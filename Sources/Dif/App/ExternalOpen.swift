@@ -7,12 +7,14 @@ struct ExternalOpenTarget: Equatable, Sendable {
     var line: Int?
     /// 0-based UTF-16 column offset (`>= 0`) for `ViewerModel.open`/`reveal` (CLI/URL inputs are 1-based).
     var column: Int?
+    /// Optional repository or linked worktree root hint (`&root=...`) from integrations such as Paseo.
+    var rootURL: URL? = nil
 }
 
 /// Parses external open requests from `diffcode://` URLs, `file://` URLs, and CLI arguments.
 enum ExternalOpenParser {
     /// Builds a canonical `diffcode://open?path=...` magic link for a repository file path and optional 1-based position.
-    static func makeOpenURL(path: String, line: Int? = nil, column: Int? = nil) -> URL? {
+    static func makeOpenURL(path: String, line: Int? = nil, column: Int? = nil, root: String? = nil) -> URL? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         var components = URLComponents()
@@ -23,6 +25,12 @@ enum ExternalOpenParser {
             items.append(URLQueryItem(name: "line", value: String(line)))
             if let column, column >= 1 {
                 items.append(URLQueryItem(name: "column", value: String(column)))
+            }
+        }
+        if let root {
+            let trimmedRoot = root.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedRoot.isEmpty {
+                items.append(URLQueryItem(name: "root", value: trimmedRoot))
             }
         }
         components.queryItems = items
@@ -59,6 +67,7 @@ enum ExternalOpenParser {
         }
         let lineItem = components.queryItems?.first(where: { $0.name == "line" })
         let colItem = components.queryItems?.first(where: { $0.name == "column" })
+        let rootItem = components.queryItems?.first(where: { $0.name == "root" })?.value
         var line: Int?
         if let lineItem {
             line = parseLineSpec(lineItem.value)
@@ -67,6 +76,9 @@ enum ExternalOpenParser {
         }
         var column = parseLineSpec(colItem?.value).map { $0 - 1 }
         var resolvedFileURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+        let rootURL: URL? = (rootItem?.isEmpty == false)
+            ? URL(fileURLWithPath: rootItem!).standardizedFileURL
+            : nil
         if lineItem == nil && line == nil {
             let parsedSuffix = parsePathAndPosition(
                 rawPath,
@@ -84,7 +96,8 @@ enum ExternalOpenParser {
         return ExternalOpenTarget(
             fileURL: resolvedFileURL,
             line: line,
-            column: line != nil ? column : nil
+            column: line != nil ? column : nil,
+            rootURL: rootURL
         )
     }
 

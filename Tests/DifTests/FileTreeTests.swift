@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import DifKit
 
@@ -114,6 +115,70 @@ final class FileTreeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(tight, 5)
         // The whole indentation never takes more than about a third of the panel.
         XCTAssertLessThanOrEqual(tight * 12, 200 * 0.3 + 12)
+    }
+
+    @MainActor
+    func testFileTreeContextMenuIncludesOpenWithDefaultAppForExistingFilesOnly() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-tree-menu-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("README.md")
+        try "hello\n".write(to: fileURL, atomically: true, encoding: .utf8)
+        let subDir = dir.appendingPathComponent("Sources", isDirectory: true)
+        try FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+
+        let store = AppStore.shared
+        let prevOpener = store.openWithDefaultApplication
+        let prevToast = store.toast
+        let prevToastAction = store.toastAction
+        var openedURLs: [URL] = []
+        defer {
+            store.openWithDefaultApplication = prevOpener
+            store.dismissToast()
+            store.toast = prevToast
+            store.toastAction = prevToastAction
+        }
+        store.openWithDefaultApplication = { url in
+            openedURLs.append(url)
+            return true
+        }
+
+        let project = Project(url: dir)
+        let openTitle = L("Open", "打开")
+        let defaultAppTitle = L("Open with Default App", "使用默认程序打开")
+
+        // 1. Existing file row includes both "Open with Default App" and "Rename…" after "Open", and invokes the default-app opener.
+        let fileRow = TreeRow(id: TreeRow.fileID("README.md"), path: "README.md", name: "README.md", depth: 0, isDirectory: false)
+        let fileMenu = FileTreePanel.contextMenu(for: fileRow, in: project, store: store, toggle: {}, open: {})
+        let openIndex = try XCTUnwrap(fileMenu.items.firstIndex { $0.title == openTitle })
+        let defaultIndex = try XCTUnwrap(fileMenu.items.firstIndex { $0.title == defaultAppTitle })
+        let renameIndex = try XCTUnwrap(fileMenu.items.firstIndex { $0.title == L("Rename…", "重命名…") })
+        XCTAssertEqual(defaultIndex, openIndex + 1)
+        XCTAssertEqual(renameIndex, defaultIndex + 1)
+
+        fileMenu.performActionForItem(at: defaultIndex)
+        XCTAssertEqual(openedURLs.map(\.standardizedFileURL), [fileURL.standardizedFileURL])
+
+        // 2. Directory row does not include "Open with Default App" or "Rename…".
+        let dirRow = TreeRow(id: TreeRow.directoryID("Sources"), path: "Sources", name: "Sources", depth: 0, isDirectory: true)
+        let dirMenu = FileTreePanel.contextMenu(for: dirRow, in: project, store: store, toggle: {}, open: {})
+        XCTAssertFalse(dirMenu.items.contains { $0.title == defaultAppTitle })
+        XCTAssertFalse(dirMenu.items.contains { $0.title == L("Rename…", "重命名…") })
+
+        // 3. Deleted / missing file row does not include "Open with Default App" or "Rename…".
+        let missingRow = TreeRow(
+            id: TreeRow.fileID("Deleted.swift"),
+            path: "Deleted.swift",
+            name: "Deleted.swift",
+            depth: 0,
+            isDirectory: false,
+            change: FileChange(path: "Deleted.swift", oldPath: nil, kind: .deleted)
+        )
+        let missingMenu = FileTreePanel.contextMenu(for: missingRow, in: project, store: store, toggle: {}, open: {})
+        XCTAssertFalse(missingMenu.items.contains { $0.title == defaultAppTitle })
+        XCTAssertFalse(missingMenu.items.contains { $0.title == L("Rename…", "重命名…") })
     }
 }
 

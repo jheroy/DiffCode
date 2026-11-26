@@ -1268,6 +1268,8 @@ private struct AIGroupChangesPane: View {
             menu.addItem(.separator())
             let fileURL = project.url.appendingPathComponent(file.path)
             if FileManager.default.fileExists(atPath: fileURL.path) {
+                store.addOpenWithDefaultAppMenuItem(for: fileURL, to: menu)
+                store.addRenameFileMenuItem(for: file.path, in: project, to: menu)
                 menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
                     NSWorkspace.shared.activateFileViewerSelecting([fileURL])
                 })

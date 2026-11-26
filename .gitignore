@@ -28,3 +28,4 @@ release/appstore/*.p8
 
 # Website: the screenshots are copied in from docs/images when the site is deployed
 /site/images/
+.alma-snapshots

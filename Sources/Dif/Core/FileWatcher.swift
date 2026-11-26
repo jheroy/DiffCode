@@ -7,14 +7,31 @@ import CoreServices
 /// are filtered down to the few files that actually signal a state change (HEAD, index, refs),
 /// which keeps git's own object churn from triggering refresh storms.
 final class FileWatcher {
+    enum EventKind: Sendable, Equatable {
+        case created
+        case changed
+        case deleted
+    }
+
+    struct FileEvent: Sendable, Equatable {
+        let path: String
+        let kind: EventKind
+    }
+
     private var stream: FSEventStreamRef?
     /// Called on the watcher's own queue, never the main thread.
     private let callback: @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void
+    private let fileEventsCallback: (@Sendable (_ events: [FileEvent]) -> Void)?
     private let queue = DispatchQueue(label: "dif.filewatcher", qos: .utility)
     private let root: String
 
-    init(root: URL, callback: @escaping @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void) {
+    init(
+        root: URL,
+        onFileEvents: (@Sendable (_ events: [FileEvent]) -> Void)? = nil,
+        callback: @escaping @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void
+    ) {
         self.root = root.path
+        self.fileEventsCallback = onFileEvents
         self.callback = callback
         start()
     }
@@ -25,11 +42,13 @@ final class FileWatcher {
         var context = FSEventStreamContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(),
                                            retain: nil, release: nil, copyDescription: nil)
         let flags = UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer | kFSEventStreamCreateFlagUseCFTypes)
-        guard let stream = FSEventStreamCreate(kCFAllocatorDefault, { _, info, count, paths, _, _ in
+        guard let stream = FSEventStreamCreate(kCFAllocatorDefault, { _, info, count, paths, eventFlags, _ in
             guard let info else { return }
             let watcher = Unmanaged<FileWatcher>.fromOpaque(info).takeUnretainedValue()
             let list = unsafeBitCast(paths, to: NSArray.self) as? [String] ?? []
-            watcher.handle(Array(list.prefix(count)))
+            let pathSlice = Array(list.prefix(count))
+            let flagBuffer = UnsafeBufferPointer(start: eventFlags, count: pathSlice.count)
+            watcher.handle(pathSlice, flags: Array(flagBuffer))
         }, &context, [root] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags) else { return }
         self.stream = stream
         FSEventStreamSetDispatchQueue(stream, queue)
@@ -44,10 +63,13 @@ final class FileWatcher {
         self.stream = nil
     }
 
-    private func handle(_ paths: [String]) {
+    private func handle(_ paths: [String], flags: [FSEventStreamEventFlags]) {
         var relevant: [String] = []
+        var fileEvents: [FileEvent] = []
         var gitState = false
-        for path in paths {
+        let fm = FileManager.default
+        let trackEvents = fileEventsCallback != nil
+        for (index, path) in paths.enumerated() {
             if let range = path.range(of: "/.git/") {
                 let inner = path[range.upperBound...]
                 if inner.hasSuffix(".lock") { continue }
@@ -59,6 +81,23 @@ final class FileWatcher {
             }
             if path.hasSuffix("/.git") { continue }
             relevant.append(path)
+
+            if trackEvents {
+                let flag = index < flags.count ? flags[index] : 0
+                let isDirFlag = (flag & FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)) != 0
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: path, isDirectory: &isDir) {
+                    if !isDir.boolValue {
+                        let createdOrRenamed = (flag & FSEventStreamEventFlags(kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRenamed)) != 0
+                        fileEvents.append(FileEvent(path: path, kind: createdOrRenamed ? .created : .changed))
+                    }
+                } else if !isDirFlag {
+                    fileEvents.append(FileEvent(path: path, kind: .deleted))
+                }
+            }
+        }
+        if !fileEvents.isEmpty {
+            fileEventsCallback?(fileEvents)
         }
         if !relevant.isEmpty || gitState { callback(relevant, gitState) }
     }

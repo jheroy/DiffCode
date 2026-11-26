@@ -372,6 +372,106 @@ actor LSPManager {
         await didClose(uri: LSPURI.uri(from: fileURL))
     }
 
+    /// Forwards external filesystem changes to any already-running LSP servers whose workspace covers
+    /// the affected files. Never cold-starts a server and never bumps `lastActivity` so idle servers
+    /// can still be reaped normally.
+    func didChangeWatchedFiles(_ events: [LSPFileEvent]) async {
+        guard isEffectivelyEnabled, !servers.isEmpty, !events.isEmpty else { return }
+
+        // Deduplicate by canonical path while keeping the highest-impact change type in a burst
+        // (deleted > created > changed).
+        var deduped: [String: (fileURL: URL, event: LSPFileEvent)] = [:]
+        deduped.reserveCapacity(events.count)
+        var order: [String] = []
+        order.reserveCapacity(events.count)
+
+        for raw in events {
+            guard let fileURL = LSPURI.fileURL(from: raw.uri) else { continue }
+            let canonical = LSPURI.canonicalFileURL(fileURL)
+            guard !Self.isIgnoredWatchedPath(canonical) else { continue }
+            let normalized = LSPFileEvent(fileURL: canonical, type: raw.type)
+            let key = canonical.path
+            if let existing = deduped[key] {
+                if Self.changePriority(normalized.type) > Self.changePriority(existing.event.type) {
+                    deduped[key] = (canonical, normalized)
+                }
+            } else {
+                deduped[key] = (canonical, normalized)
+                order.append(key)
+            }
+        }
+        guard !order.isEmpty else { return }
+
+        let resolved = order.compactMap { deduped[$0] }
+        let liveServers = Array(servers.values)
+
+        for server in liveServers {
+            let matching = resolved.compactMap { item -> JSONValue? in
+                guard Self.isFile(item.fileURL, inside: server.workspace),
+                      Self.isWatchedFileRelevant(item.fileURL, forServerID: server.descriptor.id) else {
+                    return nil
+                }
+                return .object([
+                    "uri": .string(item.event.uri),
+                    "type": .int(item.event.type.rawValue),
+                ])
+            }
+            guard !matching.isEmpty else { continue }
+            let params: JSONValue = .object(["changes": .array(matching)])
+            try? await server.transport.notify(method: "workspace/didChangeWatchedFiles", params: params)
+        }
+    }
+
+    private static func changePriority(_ type: LSPFileChangeType) -> Int {
+        switch type {
+        case .changed: return 1
+        case .created: return 2
+        case .deleted: return 3
+        }
+    }
+
+    private static func isIgnoredWatchedPath(_ fileURL: URL) -> Bool {
+        for component in fileURL.pathComponents {
+            switch component {
+            case ".git", "node_modules", ".build", "target", "dist":
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    private static func isFile(_ fileURL: URL, inside workspace: LSPWorkspaceContext) -> Bool {
+        if LSPURI.isPath(fileURL, inside: workspace.rootURL) { return true }
+        if workspace.workspaceFolders.contains(where: { LSPURI.isPath(fileURL, inside: $0) }) { return true }
+        if workspace.goWorkspace?.contains(fileURL) == true { return true }
+        return false
+    }
+
+    private static func isWatchedFileRelevant(_ fileURL: URL, forServerID serverID: String) -> Bool {
+        let ext = fileURL.pathExtension.lowercased()
+        let name = fileURL.lastPathComponent
+        switch serverID {
+        case LSPServerRegistry.go.id:
+            return ext == "go" || ext == "s" || name == "go.mod" || name == "go.sum" || name == "go.work" || name == "go.work.sum"
+        case LSPServerRegistry.rust.id:
+            return ext == "rs" || name == "Cargo.toml" || name == "Cargo.lock"
+        case LSPServerRegistry.swift.id:
+            return ext == "swift" || name == "Package.swift" || name == "Package.resolved"
+        case LSPServerRegistry.typescript.id:
+            return ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json"].contains(ext)
+        case LSPServerRegistry.python.id:
+            return ["py", "pyi", "pyw"].contains(ext)
+                || ["pyproject.toml", "pyrightconfig.json", "setup.py", "setup.cfg"].contains(name)
+        case LSPServerRegistry.cFamily.id:
+            return ["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx", "inl", "m", "mm"].contains(ext)
+                || name == "compile_commands.json" || name == "CMakeLists.txt"
+        default:
+            return true
+        }
+    }
+
     // MARK: - Semantic Tokens & Definition
 
     /// Requests full semantic tokens for an open document and decodes them into per-line spans.
@@ -1047,6 +1147,9 @@ actor LSPManager {
                 "workspace": .object([
                     "workspaceFolders": .bool(true),
                     "configuration": .bool(true),
+                    "didChangeWatchedFiles": .object([
+                        "dynamicRegistration": .bool(true),
+                    ]),
                 ]),
                 "textDocument": .object([
                     "synchronization": .object([

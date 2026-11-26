@@ -315,6 +315,8 @@ struct ChangesList: View {
             menu.addItem(ClosureMenuItem(L("Take Incoming Version", "采用传入的版本")) { store.takeSide(.theirs, path: file.path, in: project) })
             menu.addItem(.separator())
             store.addAIGroupingBlacklistMenuItem(for: file.path, in: project, to: menu)
+            store.addOpenWithDefaultAppMenuItem(for: project.url.appendingPathComponent(file.path), to: menu)
+            store.addRenameFileMenuItem(for: file.path, in: project, to: menu)
             menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
                 NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
             })
@@ -333,6 +335,8 @@ struct ChangesList: View {
             menu.addItem(.separator())
             addEditItems(row, to: menu)
             store.addAIGroupingBlacklistMenuItem(for: file.path, in: project, to: menu)
+            store.addOpenWithDefaultAppMenuItem(for: project.url.appendingPathComponent(file.path), to: menu)
+            store.addRenameFileMenuItem(for: file.path, in: project, to: menu)
             menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
                 NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
             })
@@ -604,6 +608,8 @@ struct ComparisonList: View {
         }
         menu.addItem(.separator())
         store.addAIGroupingBlacklistMenuItem(for: file.path, in: project, to: menu)
+        store.addOpenWithDefaultAppMenuItem(for: project.url.appendingPathComponent(file.path), to: menu)
+        store.addRenameFileMenuItem(for: file.path, in: project, to: menu)
         menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
             NSWorkspace.shared.activateFileViewerSelecting([project.url.appendingPathComponent(file.path)])
         })

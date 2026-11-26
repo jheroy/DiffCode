@@ -1008,7 +1008,24 @@ final class Project: Identifiable {
 
     func startWatching() {
         guard watcher == nil, !needsAccess, !isDormant else { return }
-        watcher = FileWatcher(root: url) { [weak self] _, gitStateChanged in
+        watcher = FileWatcher(
+            root: url,
+            onFileEvents: { events in
+                guard AppEnvironment.hasLSP, !events.isEmpty else { return }
+                let lspEvents = events.map { event -> LSPFileEvent in
+                    let changeType: LSPFileChangeType
+                    switch event.kind {
+                    case .created: changeType = .created
+                    case .changed: changeType = .changed
+                    case .deleted: changeType = .deleted
+                    }
+                    return LSPFileEvent(fileURL: URL(fileURLWithPath: event.path), type: changeType)
+                }
+                Task {
+                    await LSPManager.shared.didChangeWatchedFiles(lspEvents)
+                }
+            }
+        ) { [weak self] _, gitStateChanged in
             let project = self
             DispatchQueue.main.async {
                 guard let self = project else { return }

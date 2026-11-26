@@ -86,8 +86,11 @@ extension AppStore {
             // Edits are written on their own a moment after typing stops; this writes them now.
             AppCommand(id: "file.save", title: L("Save", "保存"), symbol: "square.and.arrow.down", group: .file,
                        key: "s", modifiers: .command) { viewer.saveNow() },
-            AppCommand(id: "file.reveal", title: L("Reveal in Finder", "在 Finder 中显示"), symbol: "folder", group: .file,
+            AppCommand(id: "file.openDefaultApp", title: L("Open with Default App", "使用默认程序打开"), symbol: "arrow.up.forward.app", group: .file,
                        separatorBefore: true) { [weak self] in
+                self?.openCurrentFileWithDefaultApp()
+            },
+            AppCommand(id: "file.reveal", title: L("Reveal in Finder", "在 Finder 中显示"), symbol: "folder", group: .file) { [weak self] in
                 self?.revealInFinder()
             },
             AppCommand(id: "file.copyPath", title: L("Copy Path", "复制路径"), symbol: "doc.on.doc", group: .file,

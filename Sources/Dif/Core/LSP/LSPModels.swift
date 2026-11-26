@@ -711,3 +711,26 @@ struct LSPDocumentSession: Sendable, Equatable, Hashable {
     let workspaceRoot: URL
     var isPinned: Bool = true
 }
+
+/// LSP `FileChangeType` values for `workspace/didChangeWatchedFiles`.
+enum LSPFileChangeType: Int, Sendable, Codable, Equatable, Hashable {
+    case created = 1
+    case changed = 2
+    case deleted = 3
+}
+
+/// A single file event delivered in a `workspace/didChangeWatchedFiles` notification.
+struct LSPFileEvent: Sendable, Equatable, Hashable {
+    let uri: String
+    let type: LSPFileChangeType
+
+    init(uri: String, type: LSPFileChangeType) {
+        self.uri = LSPURI.normalize(uri)
+        self.type = type
+    }
+
+    init(fileURL: URL, type: LSPFileChangeType) {
+        self.uri = LSPURI.uri(from: fileURL)
+        self.type = type
+    }
+}

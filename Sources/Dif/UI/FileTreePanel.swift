@@ -164,11 +164,28 @@ struct FileTreePanel: View {
     /// Built on the right-click, by the list's one AppKit view: a SwiftUI `.contextMenu` on every row kept some
     /// 20 KB alive for each row ever shown, and a big tree shows thousands.
     private func menu(_ row: TreeRow) -> NSMenu {
+        Self.contextMenu(
+            for: row,
+            in: project,
+            store: store,
+            toggle: { toggle(row) },
+            open: { open(row) }
+        )
+    }
+
+    @MainActor
+    static func contextMenu(
+        for row: TreeRow,
+        in project: Project,
+        store: AppStore,
+        toggle: @escaping () -> Void,
+        open: @escaping () -> Void
+    ) -> NSMenu {
         let url = project.url.appendingPathComponent(row.path)
         let menu = NSMenu()
         func add(_ title: String, _ action: @escaping () -> Void) { menu.addItem(ClosureMenuItem(title, handler: action)) }
         if row.isDirectory {
-            add(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) }
+            add(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle() }
             add(L("Collapse All", "全部折叠")) { project.treeExpanded.removeAll() }
             menu.addItem(.separator())
             add(L("New Branch…", "新建分支…")) { store.newBranch(in: project) }
@@ -176,7 +193,9 @@ struct FileTreePanel: View {
                 add(L("Open Terminal Here", "在这里打开终端")) { store.terminals.open(in: project, directory: url) }
             }
         } else {
-            add(L("Open", "打开")) { open(row) }
+            add(L("Open", "打开")) { open() }
+            store.addOpenWithDefaultAppMenuItem(for: url, to: menu)
+            store.addRenameFileMenuItem(for: row.path, in: project, to: menu)
             if let change = row.change {
                 add(L("Show Diff", "查看差异")) { store.showChangeDiff(change, in: project) }
             }

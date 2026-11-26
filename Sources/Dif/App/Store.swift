@@ -120,6 +120,8 @@ final class AppStore {
     @ObservationIgnored var logPersistTasks: [UUID: Task<Void, Never>] = [:]
     /// Hook used when opening a generated Markdown review report with the system's default viewer (overridden in tests).
     @ObservationIgnored var openReviewFile: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    /// Hook used when opening a file with the system's default application (overridden in tests).
+    @ObservationIgnored var openWithDefaultApplication: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
     @ObservationIgnored var recent: [RecentFile] = []
     /// Rollbacks and deletes that can still be undone, oldest first.
@@ -393,7 +395,7 @@ final class AppStore {
 
         var landedDirectoryProject: Project?
         var landedFile: (project: Project, relativePath: String, line: Int?, column: Int?)?
-        var landedExternalFile: (fileURL: URL, line: Int?, column: Int?)?
+        var landedExternalFile: (fileURL: URL, repoRoot: URL?, workspaceRoot: URL?, line: Int?, column: Int?)?
         var touchedProjects = false
         var rejected = 0
         var refusal: Git.Refusal?
@@ -404,14 +406,37 @@ final class AppStore {
             return self.projects.first { LSPURI.canonicalFileURL($0.url).path == targetPath }
         }
 
+        func installProjectOrWorktree(at root: URL) async -> Project {
+            if let existing = findProject(matching: root) {
+                if existing.worktreeOf == nil {
+                    existing.isDerived = false
+                }
+                self.unlockGrantedProjects()
+                return existing
+            }
+            let created = Project(url: root)
+            if let mainRoot = await Git.mainWorktreeRoot(for: root),
+               let mainProject = findProject(matching: mainRoot),
+               mainProject.id != created.id {
+                created.worktreeOf = mainProject.id
+                created.isDerived = true
+            }
+            self.install(created)
+            return created
+        }
+
         for target in targets {
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: target.fileURL.path, isDirectory: &isDirectory) else {
                 // Support `diffcode://` magic links pointing to files deleted inside an open repository.
-                let matchingProjects = projects
+                var orderedProjects = projects
                     .sorted { LSPURI.canonicalFileURL($0.url).path.count > LSPURI.canonicalFileURL($1.url).path.count }
+                if let hintedRoot = target.rootURL, let hintedProject = findProject(matching: hintedRoot) {
+                    orderedProjects.removeAll { $0.id == hintedProject.id }
+                    orderedProjects.insert(hintedProject, at: 0)
+                }
                 var matchedProject = false
-                for candidate in matchingProjects {
+                for candidate in orderedProjects {
                     guard let relPath = LSPTargetResolver.relativePath(of: target.fileURL, inside: candidate.url) else {
                         continue
                     }
@@ -438,14 +463,15 @@ final class AppStore {
                         guard await self.requestAccess(to: root) else { continue }
                     }
                     if let existing = findProject(matching: root) {
-                        existing.isDerived = false
+                        if existing.worktreeOf == nil {
+                            existing.isDerived = false
+                        }
                         self.unlockGrantedProjects()
                         touchedProjects = true
                         landedDirectoryProject = landedDirectoryProject ?? existing
                         continue
                     }
-                    let project = Project(url: root)
-                    self.install(project)
+                    let project = await installProjectOrWorktree(at: root)
                     project.refresh()
                     touchedProjects = true
                     landedDirectoryProject = landedDirectoryProject ?? project
@@ -455,29 +481,36 @@ final class AppStore {
 
             let parentDirectory = target.fileURL.deletingLastPathComponent()
             if let root = await Git.repositoryRoot(for: parentDirectory) {
+                if let hintedRoot = target.rootURL,
+                   LSPTargetResolver.relativePath(of: target.fileURL, inside: hintedRoot) == nil {
+                    // External dependency opened from another workspace (e.g. go.work sibling): keep that workspace active
+                    // unless the target's own repository is already explicitly open.
+                    let workspaceProject = findProject(matching: hintedRoot)
+                    if let workspaceProject {
+                        if selectedProjectID != workspaceProject.id {
+                            currentProject?.cancelAIGroupGeneration()
+                            pendingGroupHunkFocus = nil
+                            selectedProjectID = workspaceProject.id
+                            persistProjects()
+                        }
+                        landedExternalFile = (target.fileURL, root, workspaceProject.url, target.line, target.column)
+                        continue
+                    }
+                }
                 let rootPath = root.standardizedFileURL.path
                 if !access.covers(rootPath) {
                     guard await self.requestAccess(to: root) else { continue }
                 }
-                let project: Project
-                if let existing = findProject(matching: root) {
-                    existing.isDerived = false
-                    self.unlockGrantedProjects()
-                    project = existing
-                } else {
-                    let created = Project(url: root)
-                    self.install(created)
-                    project = created
-                }
+                let project = await installProjectOrWorktree(at: root)
                 touchedProjects = true
 
                 if let relPath = LSPTargetResolver.relativePath(of: target.fileURL, inside: project.url) {
                     landedFile = (project, relPath, target.line, target.column)
                 } else {
-                    landedExternalFile = (target.fileURL, target.line, target.column)
+                    landedExternalFile = (target.fileURL, root, nil, target.line, target.column)
                 }
             } else {
-                landedExternalFile = (target.fileURL, target.line, target.column)
+                landedExternalFile = (target.fileURL, nil, target.rootURL, target.line, target.column)
             }
         }
 
@@ -578,9 +611,9 @@ final class AppStore {
         } else if let ext = landedExternalFile {
             openExternalFile(
                 fileURL: ext.fileURL,
-                repoRoot: nil,
-                workspaceRoot: nil,
-                displayPath: LSPTargetResolver.shortenedPath(ext.fileURL),
+                repoRoot: ext.repoRoot,
+                workspaceRoot: ext.workspaceRoot,
+                displayPath: LSPTargetResolver.displayPath(for: ext.fileURL, containingRepo: ext.repoRoot),
                 line: ext.line,
                 column: ext.column
             )
@@ -1811,6 +1844,159 @@ final class AppStore {
         }
     }
 
+    func canOpenFileWithDefaultApp(at url: URL) -> Bool {
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    /// True when the viewer is showing a directly opened file that exists on disk.
+    var canOpenCurrentFileWithDefaultApp: Bool {
+        guard let request = viewer.request, request.isDirectFile else { return false }
+        if let project = currentProject, request.root == project.url {
+            let _ = project.changes
+        }
+        return canOpenFileWithDefaultApp(at: request.fileURL)
+    }
+
+    @discardableResult
+    func openFileWithDefaultApp(_ url: URL) -> Bool {
+        if viewer.isDirty, viewer.request?.fileURL.standardizedFileURL == url.standardizedFileURL {
+            viewer.saveNow()
+        }
+        guard canOpenFileWithDefaultApp(at: url) else {
+            showToast(L("File not found on disk", "磁盘上找不到该文件"))
+            return false
+        }
+        guard openWithDefaultApplication(url) else {
+            showToast(L("Could not open \(url.lastPathComponent) with default app", "无法使用默认程序打开 \(url.lastPathComponent)"))
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func openCurrentFileWithDefaultApp() -> Bool {
+        guard let url = currentFileURL else { return false }
+        return openFileWithDefaultApp(url)
+    }
+
+    @discardableResult
+    func addOpenWithDefaultAppMenuItem(for url: URL, to menu: NSMenu) -> Bool {
+        guard canOpenFileWithDefaultApp(at: url) else { return false }
+        menu.addItem(ClosureMenuItem(L("Open with Default App", "使用默认程序打开")) { [weak self] in
+            self?.openFileWithDefaultApp(url)
+        })
+        return true
+    }
+
+    func fileRenameProblem(newName: String, currentPath: String, in project: Project) -> String? {
+        let currentURL = project.url.appendingPathComponent(currentPath)
+        let currentName = currentURL.lastPathComponent
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return L("Enter a file name.", "请输入文件名。")
+        }
+        if trimmed == "." || trimmed == ".." {
+            return L("Invalid file name.", "无效的文件名。")
+        }
+        if trimmed.contains("/") || trimmed.contains(":") || trimmed.contains("\0") {
+            return L("File name cannot contain / or :.", "文件名不能包含 / 或 :。")
+        }
+        if trimmed == currentName {
+            return nil
+        }
+        let destURL = currentURL.deletingLastPathComponent().appendingPathComponent(trimmed)
+        if FileManager.default.fileExists(atPath: destURL.path) {
+            let sameID: Bool = {
+                guard let oldID = (try? currentURL.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier as? NSObject,
+                      let newID = (try? destURL.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier as? NSObject else {
+                    return trimmed.lowercased() == currentName.lowercased()
+                }
+                return oldID.isEqual(newID)
+            }()
+            if !sameID {
+                return L("“\(trimmed)” already exists.", "“\(trimmed)”已存在。")
+            }
+        }
+        return nil
+    }
+
+    func promptRenameFile(path: String, in project: Project) {
+        let url = project.url.appendingPathComponent(path)
+        guard canOpenFileWithDefaultApp(at: url) else {
+            showToast(L("File not found on disk", "磁盘上找不到该文件"))
+            return
+        }
+        let currentName = url.lastPathComponent
+        var request = DialogRequest(
+            style: .info,
+            symbol: "pencil",
+            title: L("Rename \(currentName)", "重命名 \(currentName)"),
+            message: "",
+            confirmTitle: L("Rename", "重命名")
+        )
+        request.input = .init(
+            placeholder: L("File name", "文件名"),
+            text: currentName,
+            problem: { [weak self] name in
+                self?.fileRenameProblem(newName: name, currentPath: path, in: project)
+            }
+        )
+        request.onSubmit = { [weak self] name in
+            self?.renameFile(at: path, to: name, in: project)
+        }
+        ask(request)
+    }
+
+    @discardableResult
+    func renameFile(at path: String, to rawName: String, in project: Project) -> Bool {
+        let newName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let oldURL = project.url.appendingPathComponent(path)
+        let oldName = oldURL.lastPathComponent
+        guard newName != oldName else { return false }
+        if let problem = fileRenameProblem(newName: newName, currentPath: path, in: project) {
+            showToast(problem)
+            return false
+        }
+        guard canOpenFileWithDefaultApp(at: oldURL) else {
+            showToast(L("File not found on disk", "磁盘上找不到该文件"))
+            return false
+        }
+        if viewer.isDirty, viewer.request?.fileURL.standardizedFileURL == oldURL.standardizedFileURL {
+            viewer.saveNow()
+        }
+        let parentPath = (path as NSString).deletingLastPathComponent
+        let newPath = parentPath.isEmpty ? newName : "\(parentPath)/\(newName)"
+        let newURL = project.url.appendingPathComponent(newPath)
+        do {
+            try FileManager.default.moveItem(at: oldURL, to: newURL)
+        } catch {
+            showFailure(L("Could not rename \(oldName)", "无法重命名 \(oldName)"), error)
+            return false
+        }
+        project.invalidateFiles()
+        project.refresh()
+        project.loadTree()
+        if project.treeSelectedID == TreeRow.fileID(path) {
+            project.treeSelectedID = TreeRow.fileID(newPath)
+        }
+        if viewer.request?.root == project.url, viewer.request?.path == path, viewer.request?.source == .file {
+            openFile(in: project, path: newPath, line: nil)
+        }
+        showToast(L("Renamed \(oldName) to \(newName)", "已将 \(oldName) 重命名为 \(newName)"))
+        return true
+    }
+
+    @discardableResult
+    func addRenameFileMenuItem(for path: String, in project: Project, to menu: NSMenu) -> Bool {
+        let url = project.url.appendingPathComponent(path)
+        guard canOpenFileWithDefaultApp(at: url) else { return false }
+        menu.addItem(ClosureMenuItem(L("Rename…", "重命名…")) { [weak self] in
+            self?.promptRenameFile(path: path, in: project)
+        })
+        return true
+    }
+
     /// ⌥⌘T: types the file on screen — with the selected lines, if any — into the terminal, ready to hand to an agent.
     func insertReferenceInTerminal() {
         guard let project = currentProject, let request = viewer.request, request.root == project.url else { return }
@@ -1890,6 +2076,9 @@ final class AppStore {
         menu.addItem(ClosureMenuItem(L("Select in File Tree", "在文件树中定位")) { [weak self] in self?.locateInTree() })
         if AppEnvironment.hasTerminal {
             menu.addItem(ClosureMenuItem(L("Insert Path into Terminal", "把路径插入终端")) { [weak self] in self?.insertReferenceInTerminal() })
+        }
+        if let url = currentFileURL {
+            addOpenWithDefaultAppMenuItem(for: url, to: menu)
         }
         menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) { [weak self] in self?.revealInFinder() })
         menu.addItem(.separator())

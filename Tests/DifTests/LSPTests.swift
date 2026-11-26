@@ -1904,4 +1904,198 @@ final class LSPTests: XCTestCase {
 
         await manager.shutdownAll()
     }
+
+    func testDidChangeWatchedFilesForwardsFilteredEventsWithoutColdStarting() async throws {
+        let dir = try makeTempDir(prefix: "dif-watched-files")
+        let outsideDir = try makeTempDir(prefix: "dif-watched-outside")
+        let logURL = dir.appendingPathComponent("events.jsonl")
+        let scriptURL = dir.appendingPathComponent("mock_watch_lsp.py")
+        let mainURL = dir.appendingPathComponent("main.go")
+        let newGoURL = dir.appendingPathComponent("helper.go")
+        let ignoredPngURL = dir.appendingPathComponent("logo.png")
+        let ignoredNodeModulesURL = dir.appendingPathComponent("node_modules/pkg/a.go")
+        let outsideGoURL = outsideDir.appendingPathComponent("other.go")
+
+        try writeFile(mainURL, contents: "package main\nfunc main() {}\n")
+        try writeFile(newGoURL, contents: "package main\nfunc Helper() {}\n")
+        try writeFile(outsideGoURL, contents: "package other\nfunc Other() {}\n")
+
+        let mockScript = """
+        #!/usr/bin/env python3
+        import json, sys
+
+        log_path = \(String(reflecting: logURL.path))
+
+        def record(obj):
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(obj) + "\\n")
+
+        def send(msg):
+            body = json.dumps(msg).encode("utf-8")
+            header = f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii")
+            sys.stdout.buffer.write(header + body)
+            sys.stdout.buffer.flush()
+
+        def read_msg():
+            headers = {}
+            while True:
+                line = sys.stdin.buffer.readline()
+                if not line:
+                    return None
+                if line in (b"\\r\\n", b"\\n"):
+                    break
+                if b":" in line:
+                    k, v = line.decode("ascii").split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+            length = int(headers.get("content-length", "0"))
+            body = sys.stdin.buffer.read(length)
+            return json.loads(body.decode("utf-8")) if body else None
+
+        while True:
+            msg = read_msg()
+            if msg is None:
+                break
+            method = msg.get("method")
+            req_id = msg.get("id")
+            if method == "initialize":
+                record({"method": "initialize", "params": msg.get("params")})
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"capabilities": {"textDocumentSync": 1, "definitionProvider": True}},
+                })
+            elif method == "workspace/didChangeWatchedFiles":
+                record({"method": method, "params": msg.get("params")})
+            elif method == "shutdown":
+                send({"jsonrpc": "2.0", "id": req_id, "result": None})
+            elif method == "exit":
+                break
+        """
+        try writeFile(scriptURL, contents: mockScript, executable: true)
+
+        let mockResolved = LSPResolvedServer(
+            descriptor: LSPServerRegistry.go,
+            executablePath: "/usr/bin/python3",
+            arguments: [scriptURL.path],
+            environment: ProcessInfo.processInfo.environment
+        )
+        let manager = LSPManager(
+            isEnabled: true,
+            idleTimeout: .seconds(60),
+            serverOverrides: [LSPServerRegistry.go.id: mockResolved]
+        )
+
+        // 1. Before any server is running, didChangeWatchedFiles must NOT cold-start a server.
+        await manager.didChangeWatchedFiles([LSPFileEvent(fileURL: newGoURL, type: .created)])
+        let runningBefore = await manager.runningServerCount()
+        XCTAssertEqual(runningBefore, 0)
+
+        // 2. Start server by opening main.go, then deliver a mixed batch of watched file events.
+        _ = await manager.didOpen(fileURL: mainURL, text: "package main\nfunc main() {}\n", repoRoot: dir)
+        await manager.didChangeWatchedFiles([
+            LSPFileEvent(fileURL: newGoURL, type: .changed),
+            LSPFileEvent(fileURL: newGoURL, type: .created), // duplicate path: created wins over changed
+            LSPFileEvent(fileURL: ignoredPngURL, type: .created),
+            LSPFileEvent(fileURL: ignoredNodeModulesURL, type: .created),
+            LSPFileEvent(fileURL: outsideGoURL, type: .changed),
+        ])
+
+        // Wait briefly for the mock script to flush its JSONL log.
+        var records: [JSONValue] = []
+        for _ in 0..<20 {
+            if let data = try? String(contentsOf: logURL, encoding: .utf8) {
+                let lines = data.split(separator: "\n").compactMap { line -> JSONValue? in
+                    try? JSONDecoder().decode(JSONValue.self, from: Data(line.utf8))
+                }
+                records = lines
+                if records.contains(where: { $0["method"]?.stringValue == "workspace/didChangeWatchedFiles" }) {
+                    break
+                }
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+
+        let initMsg = try XCTUnwrap(records.first(where: { $0["method"]?.stringValue == "initialize" }))
+        XCTAssertEqual(
+            initMsg["params"]?["capabilities"]?["workspace"]?["didChangeWatchedFiles"]?["dynamicRegistration"]?.boolValue,
+            true
+        )
+
+        let watchMsg = try XCTUnwrap(records.first(where: { $0["method"]?.stringValue == "workspace/didChangeWatchedFiles" }))
+        let changes = try XCTUnwrap(watchMsg["params"]?["changes"]?.arrayValue)
+        XCTAssertEqual(changes.count, 1, "Expected only in-workspace relevant deduplicated file event, got: \(changes)")
+        XCTAssertEqual(changes[0]["uri"]?.stringValue, LSPURI.uri(from: LSPURI.canonicalFileURL(newGoURL)))
+        XCTAssertEqual(changes[0]["type"]?.intValue, LSPFileChangeType.created.rawValue)
+
+        await manager.shutdownAll()
+    }
+
+    func testRealGoplsResolvesNewlyAddedFunctionAndStructAfterWatchedFileNotification() async throws {
+        guard let goplsResolved = LSPServerRegistry.resolveServer(for: LSPServerRegistry.go),
+              LSPBinaryLocator.resolve(executable: "go", searchPaths: LSPBinaryLocator.searchPaths(from: goplsResolved.environment)) != nil else {
+            throw XCTSkip("gopls or go toolchain not installed in PATH")
+        }
+
+        let dir = try makeTempDir(prefix: "dif-gopls-new-symbol")
+        try writeFile(dir.appendingPathComponent("go.mod"), contents: "module example.com/demo\n\ngo 1.21\n")
+        let mainURL = dir.appendingPathComponent("main.go")
+        let initialMain = """
+        package main
+
+        func main() {}
+        """
+        try writeFile(mainURL, contents: initialMain)
+
+        let manager = LSPManager(isEnabled: true)
+        _ = await manager.didOpen(fileURL: mainURL, text: initialMain, repoRoot: dir)
+
+        // Create a brand-new Go file on disk with a new struct and function AFTER gopls has already started.
+        let helperURL = LSPURI.canonicalFileURL(dir.appendingPathComponent("helper.go"))
+        let helperCode = """
+        package main
+
+        type NewOrder struct {
+        \tID int
+        }
+
+        func NewHelper(o NewOrder) int {
+        \treturn o.ID
+        }
+        """
+        try writeFile(helperURL, contents: helperCode)
+
+        // Notify gopls of the newly created file on disk, then edit main.go to call it.
+        await manager.didChangeWatchedFiles([LSPFileEvent(fileURL: helperURL, type: .created)])
+
+        let updatedMain = """
+        package main
+
+        func main() {
+        \to := NewOrder{ID: 1}
+        \t_ = NewHelper(o)
+        }
+        """
+        try writeFile(mainURL, contents: updatedMain)
+        await manager.didChange(fileURL: mainURL, version: 2, text: updatedMain, repoRoot: dir)
+
+        var structDefs: [LSPLocation] = []
+        var funcDefs: [LSPLocation] = []
+        for _ in 0..<12 {
+            structDefs = await manager.definition(fileURL: mainURL, line: 3, character: 8, text: updatedMain, repoRoot: dir)
+            funcDefs = await manager.definition(fileURL: mainURL, line: 4, character: 8, text: updatedMain, repoRoot: dir)
+            if !structDefs.isEmpty && !funcDefs.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+
+        XCTAssertTrue(
+            structDefs.contains { $0.fileURL.map(LSPURI.canonicalFileURL) == helperURL && $0.range.start.line == 2 },
+            "Expected gopls to resolve newly added struct NewOrder, got: \(structDefs)"
+        )
+        XCTAssertTrue(
+            funcDefs.contains { $0.fileURL.map(LSPURI.canonicalFileURL) == helperURL && $0.range.start.line == 6 },
+            "Expected gopls to resolve newly added func NewHelper, got: \(funcDefs)"
+        )
+
+        await manager.shutdownAll()
+    }
 }

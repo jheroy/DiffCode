@@ -322,7 +322,7 @@ private struct ViewerHeader: View {
                                 SemanticOptionsMenu(viewer: viewer)
                             }
                             Divider().frame(height: 14)
-                        } else if viewer.isTextDocument, shed < .buttons {
+                        } else if (viewer.isTextDocument || (viewer.isSpreadsheet && viewer.request?.isDirectFile == true)), shed < .buttons {
                             Divider().frame(height: 14)
                         }
                         if viewer.isTextDocument, shed < .buttons {
@@ -345,7 +345,7 @@ private struct ViewerHeader: View {
                             }
                         }
                         if shed < .buttons {
-                            if let request = viewer.request, request.source != .file, !request.isExternalFile, !viewer.isSpreadsheet {
+                            if let request = viewer.request, !request.isDirectFile, !viewer.isSpreadsheet {
                                 let canOpen = store.canOpenCurrentFile
                                 IconButton(
                                     symbol: "doc.plaintext",
@@ -358,14 +358,28 @@ private struct ViewerHeader: View {
                                 }
                                 .disabled(!canOpen)
                                 .opacity(canOpen ? 1 : 0.35)
-                            } else if store.canShowDiffForCurrentFile {
-                                IconButton(
-                                    symbol: "arrow.left.arrow.right",
-                                    help: L("Show Diff (⌘D)", "查看差异 (⌘D)"),
-                                    size: 12
-                                ) {
-                                    store.showDiffForCurrentFile()
+                            } else if let request = viewer.request, request.isDirectFile {
+                                if store.canShowDiffForCurrentFile {
+                                    IconButton(
+                                        symbol: "arrow.left.arrow.right",
+                                        help: L("Show Diff (⌘D)", "查看差异 (⌘D)"),
+                                        size: 12
+                                    ) {
+                                        store.showDiffForCurrentFile()
+                                    }
                                 }
+                                let canOpenDefault = store.canOpenCurrentFileWithDefaultApp
+                                IconButton(
+                                    symbol: "arrow.up.forward.app",
+                                    help: canOpenDefault
+                                        ? L("Open with Default App", "使用默认程序打开")
+                                        : L("File not found on disk", "磁盘上找不到该文件"),
+                                    size: 12.5
+                                ) {
+                                    store.openCurrentFileWithDefaultApp()
+                                }
+                                .disabled(!canOpenDefault)
+                                .opacity(canOpenDefault ? 1 : 0.35)
                             }
                         }
                         if AppEnvironment.hasTerminal, !viewer.isSpreadsheet || shed < .buttons {

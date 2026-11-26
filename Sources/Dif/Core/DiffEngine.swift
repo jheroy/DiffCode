@@ -2001,6 +2001,15 @@ struct DiffRequest: Equatable, Hashable, Sendable {
         return false
     }
 
+    /// True when the request opens a file directly (working-tree plain file or external file)
+    /// rather than comparing two revisions.
+    var isDirectFile: Bool {
+        switch source {
+        case .file, .externalFile: return true
+        case .worktree, .commit, .commitSteps: return false
+        }
+    }
+
     var fileURL: URL {
         root.appendingPathComponent(path)
     }
