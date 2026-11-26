@@ -446,12 +446,33 @@ struct LineDiffBarView: View {
         rowHeight * 2 + 1 + 8
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            Rectangle()
-                .fill(Color(cgColor: theme.separator))
-                .frame(height: 1)
+    private var cardGlassTint: Color {
+        if let snapshot {
+            if snapshot.moveContext != nil {
+                return theme.isDark ? Color(NSColor(hex: 0x221A33, alpha: 0.62)) : Color(NSColor(hex: 0xF5F0FF, alpha: 0.78))
+            }
+            let kind = snapshot.right.kind != .empty && snapshot.right.kind != .unchanged
+                ? snapshot.right.kind
+                : snapshot.left.kind
+            switch kind {
+            case .added:
+                return theme.isDark ? Color(NSColor(hex: 0x15271E, alpha: 0.62)) : Color(NSColor(hex: 0xECFDF3, alpha: 0.78))
+            case .removed:
+                return theme.isDark ? Color(NSColor(hex: 0x2B1618, alpha: 0.62)) : Color(NSColor(hex: 0xFEF2F2, alpha: 0.78))
+            case .modified:
+                return theme.isDark ? Color(NSColor(hex: 0x162133, alpha: 0.62)) : Color(NSColor(hex: 0xEFF6FF, alpha: 0.78))
+            case .moved:
+                return theme.isDark ? Color(NSColor(hex: 0x221A33, alpha: 0.62)) : Color(NSColor(hex: 0xF5F0FF, alpha: 0.78))
+            case .unchanged, .empty:
+                break
+            }
+        }
+        return theme.isDark ? Color(NSColor(hex: 0x181A20, alpha: 0.60)) : Color.white.opacity(0.76)
+    }
 
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let card = VStack(spacing: 0) {
             if let snapshot {
                 if let move = snapshot.moveContext {
                     moveBanner(move)
@@ -464,12 +485,29 @@ struct LineDiffBarView: View {
                 emptyBody
             }
         }
-        .background(Color(cgColor: theme.background))
         .overlay(alignment: .topTrailing) {
             closeButton
                 .padding(.top, snapshot?.moveContext != nil ? 3 : 4)
                 .padding(.trailing, 6)
         }
+
+        Group {
+            if #available(macOS 26.0, *) {
+                card
+                    .clipShape(shape)
+                    .glassEffect(.regular.tint(cardGlassTint), in: shape)
+                    .shadow(color: .black.opacity(theme.isDark ? 0.34 : 0.10), radius: 8, y: 2)
+            } else {
+                card
+                    .background(cardGlassTint)
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(Color(cgColor: theme.separator), lineWidth: 1))
+                    .shadow(color: .black.opacity(theme.isDark ? 0.28 : 0.08), radius: 6, y: 2)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
     }
 
     private func moveBanner(_ move: LineDiffMoveContext) -> some View {
@@ -597,7 +635,6 @@ struct LineDiffBarView: View {
         }
         .padding(.horizontal, 6)
         .frame(width: width, height: rowHeight)
-        .background(rowBackground(for: row.kind))
     }
 
     private func codeRow(
@@ -615,7 +652,6 @@ struct LineDiffBarView: View {
         .padding(.trailing, 28)
         .frame(height: rowHeight)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(rowBackground(for: row.kind))
     }
 
     private var closeButton: some View {
@@ -625,12 +661,12 @@ struct LineDiffBarView: View {
                 .foregroundStyle(Color(cgColor: closeHovered ? theme.text : theme.gutterTextStrong))
                 .frame(width: 18, height: 18)
                 .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color(cgColor: theme.background).opacity(closeHovered ? 0.95 : 0.78))
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.difText.opacity(closeHovered ? 0.14 : 0.06))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .strokeBorder(Color(cgColor: theme.separator).opacity(closeHovered ? 0.9 : 0.4), lineWidth: 0.5)
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(Color.difText.opacity(closeHovered ? 0.22 : 0.08), lineWidth: 0.5)
                 )
         }
         .buttonStyle(.plain)
@@ -655,16 +691,6 @@ struct LineDiffBarView: View {
             return ("·", Color(cgColor: theme.gutterText))
         case .empty:
             return (" ", Color(cgColor: theme.gutterText))
-        }
-    }
-
-    private func rowBackground(for kind: LineDiffRow.Kind) -> Color {
-        switch kind {
-        case .unchanged, .empty: return .clear
-        case .removed: return Color(cgColor: theme.removedLine)
-        case .added: return Color(cgColor: theme.added)
-        case .modified: return Color(cgColor: theme.modified)
-        case .moved: return Color(cgColor: theme.moved)
         }
     }
 

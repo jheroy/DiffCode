@@ -176,25 +176,34 @@ private final class StickySlotRow {
 
 private final class StickyPaneOverlay {
     let side: Side
+    let shadow = StillLayer()
     let container = StillLayer()
     let border = StillLayer()
-    let shadow = StillGradientLayer()
     var slots: [StickySlotRow] = []
 
     init(side: Side) {
         self.side = side
+
+        shadow.anchorPoint = .zero
+        shadow.zPosition = 11.9
+        shadow.cornerRadius = 10
+        shadow.cornerCurve = .continuous
+        shadow.shadowRadius = 8
+        shadow.shadowOffset = CGSize(width: 0, height: 3)
+        shadow.isHidden = true
+
         container.anchorPoint = .zero
+        container.cornerRadius = 10
+        container.cornerCurve = .continuous
         container.masksToBounds = true
         container.zPosition = 12
         container.isHidden = true
 
-        shadow.anchorPoint = .zero
-        shadow.zPosition = 12.1
-        shadow.startPoint = CGPoint(x: 0.5, y: 0)
-        shadow.endPoint = CGPoint(x: 0.5, y: 1)
-        shadow.isHidden = true
-
         border.anchorPoint = .zero
+        border.cornerRadius = 10
+        border.cornerCurve = .continuous
+        border.borderWidth = 1
+        border.backgroundColor = nil
         border.zPosition = 12.2
         border.isHidden = true
     }
@@ -4121,7 +4130,8 @@ final class CodeCanvasView: NSView {
         let lh = codeFont.lineHeight
         let scale = backingScale
         let currentMode = mode
-        let shadowClear = theme.stickyShadow.copy(alpha: 0) ?? theme.stickyShadow
+        let insetX: CGFloat = 6
+        let insetY: CGFloat = 2
 
         for paneIndex in 0..<2 {
             let overlay = stickyOverlays[paneIndex]
@@ -4158,18 +4168,24 @@ final class CodeCanvasView: NSView {
             let textR = textRect(side)
             let gutter = gutterSpan(side)
             let overlayHeight = pixelRound(layout.height)
-            let textClipX = textR.minX - band.minX
-            let textClipW = textR.width
+            let cardX = band.minX + insetX
+            let cardW = max(0, band.width - insetX * 2)
+            let cardFrame = CGRect(x: cardX, y: insetY, width: cardW, height: overlayHeight)
+            let textClipX = textR.minX - cardX
+            let textClipW = max(0, min(textR.width, cardW - textClipX - 6))
 
-            place(overlay.container, CGRect(x: band.minX, y: 0, width: band.width, height: overlayHeight))
+            place(overlay.container, cardFrame)
             overlay.container.isHidden = false
 
-            place(overlay.border, CGRect(x: band.minX, y: max(0, overlayHeight - 1), width: band.width, height: 1))
-            overlay.border.backgroundColor = theme.stickyBorder
+            place(overlay.border, cardFrame)
+            overlay.border.borderColor = theme.stickyBorder
             overlay.border.isHidden = false
 
-            place(overlay.shadow, CGRect(x: band.minX, y: overlayHeight, width: band.width, height: 6))
-            overlay.shadow.colors = [theme.stickyShadow, shadowClear]
+            place(overlay.shadow, cardFrame)
+            overlay.shadow.backgroundColor = nil
+            overlay.shadow.shadowColor = NSColor.black.cgColor
+            overlay.shadow.shadowOpacity = theme.isDark ? 0.42 : 0.16
+            overlay.shadow.shadowPath = CGPath(roundedRect: CGRect(origin: .zero, size: cardFrame.size), cornerWidth: 10, cornerHeight: 10, transform: nil)
             overlay.shadow.isHidden = false
 
             for slot in layout.slots {
@@ -4186,19 +4202,19 @@ final class CodeCanvasView: NSView {
                 let isHovered = hoveredSticky?.pane == side && hoveredSticky?.slotIndex == sIdx
                 let scope = slot.scope
 
-                place(row.rowLayer, CGRect(x: 0, y: rowY, width: band.width, height: lh))
+                place(row.rowLayer, CGRect(x: 0, y: rowY, width: cardW, height: lh))
                 row.rowLayer.backgroundColor = isHovered ? theme.stickyHoverBg : theme.stickyBg
                 row.rowLayer.isHidden = false
 
                 if !isHovered, let diffColor = stickyDiffColor(for: scope, in: doc) {
-                    place(row.diffTintLayer, CGRect(x: 0, y: 0, width: band.width, height: lh))
+                    place(row.diffTintLayer, CGRect(x: 0, y: 0, width: cardW, height: lh))
                     row.diffTintLayer.backgroundColor = diffColor
                     row.diffTintLayer.isHidden = false
                 } else {
                     row.diffTintLayer.isHidden = true
                 }
 
-                place(row.gutterLayer, CGRect(x: gutter.x, y: 0, width: gutter.width, height: lh))
+                place(row.gutterLayer, CGRect(x: gutter.x - insetX, y: 0, width: gutter.width, height: lh))
                 place(row.textClipLayer, CGRect(x: textClipX, y: 0, width: textClipW, height: lh))
 
                 let lineLayout = ctLine(scope.sourceSide, scope.sourceLine)
@@ -4241,7 +4257,7 @@ final class CodeCanvasView: NSView {
                 let visMaxY = min(overlayHeight, rowY + lh)
                 if visMaxY > visMinY {
                     stickyHits.append((
-                        rect: CGRect(x: band.minX, y: visMinY, width: band.width, height: visMaxY - visMinY),
+                        rect: CGRect(x: cardX, y: insetY + visMinY, width: cardW, height: visMaxY - visMinY),
                         pane: side,
                         slotIndex: sIdx,
                         scope: scope

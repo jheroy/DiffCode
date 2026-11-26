@@ -368,10 +368,10 @@ struct CanvasTheme {
         separator: c(0x393B40),
         rulerThumb: c(0xFFFFFF, 0.12),
         accent: c(0x548AF7),
-        stickyBg: c(0x1B1D21, 0.94),
-        stickyHoverBg: c(0x272A30, 0.96),
-        stickyBorder: c(0xFFFFFF, 0.08),
-        stickyShadow: c(0x000000, 0.34)
+        stickyBg: c(0x181B22, 0.95),
+        stickyHoverBg: c(0x252933, 0.97),
+        stickyBorder: c(0xFFFFFF, 0.18),
+        stickyShadow: c(0x000000, 0.42)
     )
 
     static let light = CanvasTheme(
@@ -398,10 +398,10 @@ struct CanvasTheme {
         separator: c(0xEBECF0),
         rulerThumb: c(0x000000, 0.10),
         accent: c(0x3574F0),
-        stickyBg: c(0xF9FAFC, 0.94),
-        stickyHoverBg: c(0xEEF2F8, 0.96),
-        stickyBorder: c(0x000000, 0.08),
-        stickyShadow: c(0x000000, 0.10)
+        stickyBg: c(0xF7F9FC, 0.95),
+        stickyHoverBg: c(0xEEF2F8, 0.97),
+        stickyBorder: c(0x000000, 0.14),
+        stickyShadow: c(0x000000, 0.14)
     )
 
     func line(_ kind: Hunk.Kind) -> CGColor {
