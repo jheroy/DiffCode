@@ -2101,7 +2101,6 @@ private struct LogAuthorFilterPopover: View {
             .padding(.vertical, 7)
         }
         .frame(width: UI.s(300), height: UI.s(340))
-        .background(Color.difElevated)
         .onAppear {
             focusToken += 1
             project.loadLogAuthors()

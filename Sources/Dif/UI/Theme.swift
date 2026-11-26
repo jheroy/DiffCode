@@ -368,9 +368,9 @@ struct CanvasTheme {
         separator: c(0x393B40),
         rulerThumb: c(0xFFFFFF, 0.12),
         accent: c(0x548AF7),
-        stickyBg: c(0x23252A),
-        stickyHoverBg: c(0x2D3038),
-        stickyBorder: c(0x393B40),
+        stickyBg: c(0x1B1D21, 0.94),
+        stickyHoverBg: c(0x272A30, 0.96),
+        stickyBorder: c(0xFFFFFF, 0.08),
         stickyShadow: c(0x000000, 0.34)
     )
 
@@ -398,9 +398,9 @@ struct CanvasTheme {
         separator: c(0xEBECF0),
         rulerThumb: c(0x000000, 0.10),
         accent: c(0x3574F0),
-        stickyBg: c(0xF9FAFC),
-        stickyHoverBg: c(0xEEF2F8),
-        stickyBorder: c(0xDFE2E8),
+        stickyBg: c(0xF9FAFC, 0.94),
+        stickyHoverBg: c(0xEEF2F8, 0.96),
+        stickyBorder: c(0x000000, 0.08),
         stickyShadow: c(0x000000, 0.10)
     )
 

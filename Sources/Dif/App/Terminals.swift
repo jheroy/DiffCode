@@ -90,6 +90,8 @@ final class DifTerminalView: TerminalView, @preconcurrency TerminalViewDelegate 
     var onResize: (() -> Void)?
     var onTitle: ((String) -> Void)?
 
+    override var isOpaque: Bool { false }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         terminalDelegate = self
@@ -406,11 +408,12 @@ final class TerminalSession: Identifiable {
             SwiftTerm.Color(red: UInt16((hex >> 16) & 0xFF) * 257, green: UInt16((hex >> 8) & 0xFF) * 257, blue: UInt16(hex & 0xFF) * 257)
         }
         view.installColors(theme.ansi.map(color))
-        view.nativeBackgroundColor = NSColor(hex: theme.background)
+        view.nativeBackgroundColor = .clear
         view.nativeForegroundColor = NSColor(hex: theme.foreground)
         view.caretColor = NSColor(hex: theme.cursor)
         view.selectedTextBackgroundColor = theme.selection
-        view.layer?.backgroundColor = NSColor(hex: theme.background).cgColor
+        view.layer?.isOpaque = false
+        view.layer?.backgroundColor = NSColor.clear.cgColor
         view.needsDisplay = true
     }
 

@@ -33,7 +33,6 @@ struct TerminalPanel: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.difWindow)
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 2) {
                 IconButton(symbol: "plus", help: L("New Terminal (⌘T)", "新建终端 (⌘T)"), size: 11.5) { manager.open(in: project) }
@@ -132,7 +131,7 @@ private struct TerminalPane: View {
             // The last pane's header shares its right end with the panel's own buttons.
             .padding(.trailing, isLast ? UI.s(26) * 2 + 12 : 6)
             .frame(height: Self.headerHeight)
-            .background(Color.difPanel)
+            .background(Color.difText.opacity(0.04))
             .overlay(alignment: .top) {
                 Rectangle().fill(isFocused ? Color.difAccent : Color.clear).frame(height: 1.5)
             }
@@ -270,7 +269,7 @@ final class TerminalContainerView: NSView {
 
     private func applyTheme() {
         let theme = TerminalTheme.current(for: effectiveAppearance)
-        layer?.backgroundColor = NSColor(hex: theme.background).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
         session.applyTheme(theme)
     }
 

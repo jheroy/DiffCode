@@ -18,7 +18,7 @@ struct GitGraphLayer: View {
                     .onTapGesture { store.dismissPopup() }
                 GitGraphDropdown()
                     .frame(width: width, height: height)
-                    .popupPanel(cornerRadius: 12)
+                    .popupPanel()
                     .offset(x: left, y: top)
             }
         }

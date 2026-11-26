@@ -63,7 +63,6 @@ struct ViewerPanel: View {
                 VimStatusBar(viewer: viewer)
             }
         }
-        .background(Color.difWindow)
         .onAppear {
             viewer.setHighlightedGroupHunks(highlightedGroupHunks)
         }
@@ -81,11 +80,11 @@ struct ViewerPanel: View {
     @ViewBuilder
     private func overlay(_ viewer: ViewerModel) -> some View {
         if viewer.request == nil {
-            ViewerEmptyState(project: project).background(Color.difWindow)
+            ViewerEmptyState(project: project)
         } else if let doc = viewer.document {
             switch doc.content {
             case .image(let old, let new):
-                ImageDiffView(old: old, new: new, leftTitle: doc.leftTitle, rightTitle: doc.rightTitle).background(Color.difWindow)
+                ImageDiffView(old: old, new: new, leftTitle: doc.leftTitle, rightTitle: doc.rightTitle)
             case .spreadsheet(let workbook, let fileURL):
                 ExcelViewerView(
                     workbook: workbook,
@@ -93,9 +92,8 @@ struct ViewerPanel: View {
                     sessionKey: viewer.excelSessionKey(for: fileURL),
                     viewer: viewer
                 )
-                .background(Color.difWindow)
             case .message(let title, let detail):
-                EmptyListState(symbol: "doc.questionmark", title: title, detail: detail).background(Color.difWindow)
+                EmptyListState(symbol: "doc.questionmark", title: title, detail: detail)
             case .text:
                 let _ = viewer.diffRevision
                 if let note = doc.note {
@@ -535,7 +533,7 @@ private struct PaneTitles: View {
             }
         }
         .frame(height: UI.s(22))
-        .background(Color.difWindow)
+        .background(Color.difText.opacity(0.03))
         .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline.opacity(0.6)).frame(height: 1) }
     }
 
@@ -571,7 +569,7 @@ private struct FindBar: View {
         }
         .padding(.horizontal, 12)
         .frame(height: UI.s(34))
-        .background(Color.difPanel)
+        .background(Color.difText.opacity(0.05))
         .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline).frame(height: 1) }
         .onChange(of: viewer.findQuery) { _, _ in viewer.runFind(reveal: true) }
     }
@@ -831,7 +829,7 @@ private struct VimStatusBar: View {
         }
         .padding(.horizontal, 10)
         .frame(height: UI.s(22))
-        .background(Color.difPanel)
+        .background(Color.difText.opacity(0.05))
         .overlay(alignment: .top) { Rectangle().fill(Color.difHairline).frame(height: 1) }
     }
 }

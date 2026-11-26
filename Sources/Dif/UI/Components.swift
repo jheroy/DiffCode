@@ -1432,22 +1432,43 @@ struct FileIcon: View {
 // MARK: - Islands & Dividers
 
 enum IslandStyle {
-    static let cornerRadius: CGFloat = 10
+    static let cornerRadius: CGFloat = 14
     static let gap: CGFloat = 7
     static let outerPadding: CGFloat = 7
 }
 
-/// Frames a workspace region as a floating rounded island card with a subtle 1pt border.
+/// Frames a workspace region as a rounded 3D Liquid Glass pane floating inside the unified smoked window shell.
 struct IslandCard: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     var background: Color = .difWindow
     var cornerRadius: CGFloat = IslandStyle.cornerRadius
 
+    private var glassTint: Color {
+        if colorScheme == .dark {
+            if background == .difSidebar { return Color(NSColor(hex: 0x181A1F, alpha: 0.42)) }
+            if background == .difPanel { return Color(NSColor(hex: 0x1A1C21, alpha: 0.46)) }
+            return Color(NSColor(hex: 0x1A1C21, alpha: 0.54))
+        } else {
+            if background == .difSidebar { return Color.white.opacity(0.45) }
+            if background == .difPanel { return Color.white.opacity(0.55) }
+            return Color.white.opacity(0.66)
+        }
+    }
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        content
-            .background(background)
-            .clipShape(shape)
-            .overlay(shape.strokeBorder(Color.difIslandBorder, lineWidth: 1))
+        if #available(macOS 26.0, *) {
+            content
+                .clipShape(shape)
+                .glassEffect(.regular.tint(glassTint), in: shape)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.08), radius: 5, y: 2)
+        } else {
+            content
+                .background(glassTint)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.difIslandBorder, lineWidth: 1))
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.30 : 0.08), radius: 4, y: 2)
+        }
     }
 }
 
@@ -1664,13 +1685,64 @@ struct SectionLabel: View {
     }
 }
 
+private struct PopupPanel: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var cornerRadius: CGFloat = 14
+
+    private var glassTint: Color {
+        colorScheme == .dark
+            ? Color(NSColor(hex: 0x16181D, alpha: 0.66))
+            : Color.white.opacity(0.76)
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if #available(macOS 26.0, *) {
+            content
+                .clipShape(shape)
+                .glassEffect(.regular.tint(glassTint), in: shape)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.50 : 0.18), radius: 28, y: 12)
+        } else {
+            content
+                .background(VisualEffect(material: .popover, blending: .withinWindow))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.difHairline, lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 30, y: 14)
+        }
+    }
+}
+
+private struct GlassCapsule: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var glassTint: Color {
+        colorScheme == .dark
+            ? Color(NSColor(hex: 0x181A20, alpha: 0.68))
+            : Color.white.opacity(0.78)
+    }
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content
+                .clipShape(Capsule())
+                .glassEffect(.regular.tint(glassTint), in: Capsule())
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.14), radius: 14, y: 5)
+        } else {
+            content
+                .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(0.3), radius: 12, y: 4))
+                .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 1))
+        }
+    }
+}
+
 extension View {
     /// The floating-panel look shared by every popup.
     func popupPanel(cornerRadius: CGFloat = 14) -> some View {
-        self
-            .background(VisualEffect(material: .popover, blending: .withinWindow))
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 1))
-            .shadow(color: .black.opacity(0.35), radius: 30, y: 14)
+        modifier(PopupPanel(cornerRadius: cornerRadius))
+    }
+
+    /// Floating glass pill used for transient toasts.
+    func glassCapsule() -> some View {
+        modifier(GlassCapsule())
     }
 }

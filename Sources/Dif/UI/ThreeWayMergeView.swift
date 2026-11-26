@@ -24,7 +24,7 @@ struct ThreeWayMergeView: View {
     var body: some View {
         let _ = session.revision
         ZStack {
-            Color.difIslandFrame.ignoresSafeArea()
+            Color(NSColor.dyn(0xF2F4F8, 0x0E0F12, lightAlpha: 0.56, darkAlpha: 0.72)).ignoresSafeArea()
             VStack(spacing: 0) {
                 titlebar
                 Rectangle().fill(Color.difHairline).frame(height: 1)

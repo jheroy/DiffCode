@@ -90,8 +90,7 @@ struct RootView: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
-                    .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(0.3), radius: 12, y: 4))
-                    .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 1))
+                    .glassCapsule()
                     .padding(.bottom, 28)
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -110,7 +109,7 @@ struct RootView: View {
             }
         }
         .background {
-            Color.difIslandFrame
+            Color(NSColor.dyn(0xECEFF5, 0x0B0C0F, lightAlpha: 0.52, darkAlpha: 0.64))
             WindowDragArea()
         }
         .ignoresSafeArea()

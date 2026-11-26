@@ -834,14 +834,14 @@ final class CodeCanvasView: NSView {
     private var lastMousePoint: CGPoint?
 
     override var isFlipped: Bool { true }
-    override var isOpaque: Bool { true }
+    override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
     override var wantsUpdateLayer: Bool { true }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         root.anchorPoint = .zero
-        root.isOpaque = true
+        root.isOpaque = false
         root.masksToBounds = true
         wantsLayer = true
         layerContentsRedrawPolicy = .onSetNeedsDisplay
@@ -2080,7 +2080,7 @@ final class CodeCanvasView: NSView {
         // The view's own backing layer stays empty; AppKit owns it, we own everything below `root`.
         if root.superlayer == nil { layer?.addSublayer(root) }
         place(root, bounds)
-        root.backgroundColor = theme.background
+        root.backgroundColor = nil
         guard let doc = document, case .text = doc.content, bounds.width > 1, bounds.height > 1 else {
             for pane in panes {
                 pane.band.isHidden = true

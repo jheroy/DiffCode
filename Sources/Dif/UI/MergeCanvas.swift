@@ -817,7 +817,7 @@ final class MergeCanvasView: NSView {
 
         if root.superlayer == nil { layer?.addSublayer(root) }
         place(root, bounds)
-        root.backgroundColor = theme.background
+        root.backgroundColor = nil
 
         guard let doc = document, bounds.width > 1, bounds.height > 1 else {
             for p in panes {
@@ -849,7 +849,7 @@ final class MergeCanvasView: NSView {
         place(leftBridge.host, CGRect(x: leftBridgeX, y: 0, width: Self.bridgeWidth, height: bounds.height))
         place(rightBridge.host, CGRect(x: rightBridgeX, y: 0, width: Self.bridgeWidth, height: bounds.height))
         for bridge in [leftBridge, rightBridge] {
-            bridge.host.backgroundColor = theme.background
+            bridge.host.backgroundColor = nil
             bridge.leftBorder.frame = CGRect(x: 0, y: 0, width: 1, height: bounds.height)
             bridge.rightBorder.frame = CGRect(x: Self.bridgeWidth - 1, y: 0, width: 1, height: bounds.height)
             bridge.leftBorder.backgroundColor = theme.separator

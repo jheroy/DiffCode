@@ -223,10 +223,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
         window.minSize = NSSize(width: 880, height: 520)
-        window.backgroundColor = Palette.window
-        // A diff viewer has no use for wide colour; 8-bit sRGB halves the size of every backing store.
-        window.depthLimit = .twentyfourBitRGB
-        window.colorSpace = .sRGB
+        window.isOpaque = false
+        window.backgroundColor = .clear
 
         // An empty compact toolbar gives the title bar enough height to centre the traffic lights on our headers.
         let toolbar = NSToolbar(identifier: "main")
@@ -236,7 +234,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let host = NSHostingView(rootView: RootView().environment(store))
         host.sizingOptions = []
-        window.contentView = host
+        host.autoresizingMask = [.width, .height]
+        let effect = NSVisualEffectView()
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = .followsWindowActiveState
+        host.frame = effect.bounds
+        effect.addSubview(host)
+        window.contentView = effect
         window.delegate = self
         window.center()
         window.setFrameAutosaveName("DifMainWindow")

@@ -531,12 +531,11 @@ struct FindInPathView: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: previewHeaderHeight)
-                    .background(Color.difPanel.opacity(0.6))
+                    .background(Color.difText.opacity(0.04))
 
                     ZStack {
                         PreviewHost { model.attachPreview($0) }
                         if model.previewDocument == nil {
-                            Color.difWindow
                             Text(model.query.count < 2 ? L("Type at least two characters", "至少输入两个字符") : (model.isSearching ? "" : L("No matches", "没有匹配项")))
                                 .font(.ui(size: 12.5))
                                 .foregroundStyle(Color.difText3)
@@ -864,13 +863,12 @@ struct ReferencesPopupView: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: previewHeaderHeight)
-                    .background(Color.difPanel.opacity(0.65))
+                    .background(Color.difText.opacity(0.04))
 
                     // Bottom section: full-file syntax-highlighted code preview
                     ZStack {
                         PreviewHost { model.attachPreview($0) }
                         if model.previewDocument == nil {
-                            Color.difWindow
                             Text(model.isLoadingPreviews
                                  ? L("Loading preview…", "正在加载预览…")
                                  : (model.filteredItems.isEmpty
@@ -1287,7 +1285,7 @@ struct FileSymbolsPopupView: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: previewHeaderHeight)
-                    .background(Color.difPanel.opacity(0.65))
+                    .background(Color.difText.opacity(0.04))
 
                     // Bottom section: syntax-highlighted code context preview
                     ReferenceCodePreviewView(
@@ -1520,7 +1518,7 @@ struct SelectionHistoryPopupView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .frame(height: bodyStripHeight)
-                    .background(Color.difPanel.opacity(0.45))
+                    .background(Color.difText.opacity(0.04))
                     .overlay(alignment: .bottom) {
                         Rectangle().fill(Color.difHairline.opacity(0.6)).frame(height: 1)
                     }
@@ -1536,10 +1534,8 @@ struct SelectionHistoryPopupView: View {
                     if let doc = model.previewDocument {
                         if case .message(let title, let detail) = doc.content {
                             EmptyListState(symbol: "doc.questionmark", title: title, detail: detail)
-                                .background(Color.difWindow)
                         }
                     } else {
-                        Color.difWindow
                         Text(previewEmptyMessage(model))
                             .font(.ui(size: 12.5))
                             .foregroundStyle(Color.difText3)
@@ -1884,7 +1880,7 @@ private struct SelectionHistoryPaneTitles: View {
             }
         }
         .frame(height: UI.s(22))
-        .background(Color.difWindow)
+        .background(Color.difText.opacity(0.03))
         .overlay(alignment: .bottom) {
             Rectangle().fill(Color.difHairline.opacity(0.6)).frame(height: 1)
         }
