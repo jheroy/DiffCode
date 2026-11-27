@@ -434,55 +434,56 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             await session.close()
         }
         cancelPendingRequests(for: threadID, decision: .cancel)
+        pruneResolvedRequests(for: threadID)
         try await threadStore.delete(id: threadID)
         await checkpointService.deleteCheckpoints(forThreadID: threadID)
         broadcast(.threadDeleted(threadID: threadID))
     }
 
     private func handleSwitchProvider(threadID: UUID, modelSelection: ModelSelection) async throws -> AgentThreadRecord {
-        guard var record = await threadStore.thread(id: threadID) else {
+        guard let initial = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
-        let providerChanged = record.modelSelection.provider != modelSelection.provider
-            || record.providerInstanceID != modelSelection.instanceID
+        let providerChanged = initial.modelSelection.provider != modelSelection.provider
+            || initial.providerInstanceID != modelSelection.instanceID
 
         if providerChanged {
             if activeRuns[threadID] != nil {
                 _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
-                record = await threadStore.thread(id: threadID) ?? record
             }
             if let oldSession = activeSessions.removeValue(forKey: threadID) {
                 await oldSession.close()
             }
-            record.providerSessionID = nil
         } else if let session = activeSessions[threadID] {
             try? await session.updateModelSelection(modelSelection)
         }
 
-        record.modelSelection = modelSelection
-        record.providerInstanceID = modelSelection.instanceID
-        record.updatedAt = Date()
-        try await threadStore.save(record)
-        broadcast(.threadUpdated(record))
-        return record
+        let updated = try await updateThread(id: threadID) { record in
+            if providerChanged {
+                record.providerSessionID = nil
+            }
+            record.modelSelection = modelSelection
+            record.providerInstanceID = modelSelection.instanceID
+            record.updatedAt = Date()
+        }
+        return updated
     }
 
     private func handleSetModelSelection(threadID: UUID, modelSelection: ModelSelection) async throws -> AgentThreadRecord {
-        guard var record = await threadStore.thread(id: threadID) else {
+        guard let existing = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
-        if record.modelSelection.provider != modelSelection.provider {
+        if existing.modelSelection.provider != modelSelection.provider {
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
         }
         if let session = activeSessions[threadID] {
             try? await session.updateModelSelection(modelSelection)
         }
-        record.modelSelection = modelSelection
-        record.providerInstanceID = modelSelection.instanceID
-        record.updatedAt = Date()
-        try await threadStore.save(record)
-        broadcast(.threadUpdated(record))
-        return record
+        return try await updateThread(id: threadID) { record in
+            record.modelSelection = modelSelection
+            record.providerInstanceID = modelSelection.instanceID
+            record.updatedAt = Date()
+        }
     }
 
     private func handleDispatchMessage(
@@ -494,7 +495,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard !AppEnvironment.isAppStore else {
             throw OrchestrationError.unsupportedInAppStore
         }
-        guard var record = await threadStore.thread(id: threadID) else {
+        guard let initial = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -502,67 +503,70 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.emptyMessage
         }
 
-        let isBusy = activeRuns[threadID] != nil || record.isRunning
+        let isBusy = activeRuns[threadID] != nil || initial.isRunning
 
         if isBusy {
             switch mode {
             case .queueAfterActive:
-                let queued = QueuedThreadMessage(
-                    text: text,
-                    attachments: attachments,
-                    interactionMode: record.interactionMode,
-                    modelSelection: record.modelSelection
-                )
-                record.queuedMessages.append(queued)
-                record.updatedAt = Date()
-                try await threadStore.save(record)
-                broadcast(.threadUpdated(record))
-                return record
+                return try await updateThread(id: threadID) { record in
+                    let queued = QueuedThreadMessage(
+                        text: text,
+                        attachments: attachments,
+                        interactionMode: record.interactionMode,
+                        modelSelection: record.modelSelection
+                    )
+                    record.queuedMessages.append(queued)
+                    record.updatedAt = Date()
+                }
 
             case .steerActive:
                 if let session = activeSessions[threadID] {
                     try await session.steer(text)
-                    if let activeTurnID = activeRuns[threadID]?.turnID,
-                       let idx = record.turns.firstIndex(where: { $0.id == activeTurnID }) {
-                        record.turns[idx].items.append(AgentTurnItem(kind: .statusNote(text: "Steered: \(trimmed)", isError: false)))
-                        record.updatedAt = Date()
-                        try await threadStore.save(record)
-                        broadcast(.threadUpdated(record))
+                    let activeTurnID = activeRuns[threadID]?.turnID
+                    return try await updateThread(id: threadID) { record in
+                        if let activeTurnID,
+                           let idx = record.turns.firstIndex(where: { $0.id == activeTurnID }) {
+                            record.turns[idx].items.append(AgentTurnItem(kind: .statusNote(text: "Steered: \(trimmed)", isError: false)))
+                            record.updatedAt = Date()
+                        }
                     }
-                    return record
                 }
-                let queued = QueuedThreadMessage(
-                    text: text,
-                    attachments: attachments,
-                    interactionMode: record.interactionMode,
-                    modelSelection: record.modelSelection
-                )
-                record.queuedMessages.append(queued)
-                record.updatedAt = Date()
-                try await threadStore.save(record)
-                broadcast(.threadUpdated(record))
-                return record
+                return try await updateThread(id: threadID) { record in
+                    let queued = QueuedThreadMessage(
+                        text: text,
+                        attachments: attachments,
+                        interactionMode: record.interactionMode,
+                        modelSelection: record.modelSelection
+                    )
+                    record.queuedMessages.append(queued)
+                    record.updatedAt = Date()
+                }
 
             case .restartActive:
                 _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
-                record = await threadStore.thread(id: threadID) ?? record
+                guard activeRuns[threadID] == nil else {
+                    throw OrchestrationError.threadBusy(threadID)
+                }
 
             case .startImmediately:
                 throw OrchestrationError.threadBusy(threadID)
             }
         }
 
+        guard let fresh = await threadStore.thread(id: threadID) else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
         return try await startTurn(
-            on: record,
+            on: fresh,
             text: text,
             attachments: attachments,
-            interactionMode: record.interactionMode,
-            modelSelection: record.modelSelection
+            interactionMode: fresh.interactionMode,
+            modelSelection: fresh.modelSelection
         )
     }
 
     private func handleInterruptRun(threadID: UUID, clearQueue: Bool) async throws -> AgentThreadRecord {
-        guard var record = await threadStore.thread(id: threadID) else {
+        guard await threadStore.thread(id: threadID) != nil else {
             throw OrchestrationError.threadNotFound(threadID)
         }
 
@@ -576,26 +580,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             run.task.cancel()
             await run.task.value
-            record = await threadStore.thread(id: threadID) ?? record
-        } else if record.isRunning {
-            record.isRunning = false
-            let now = Date()
-            for idx in record.turns.indices where record.turns[idx].status.isActive {
-                record.turns[idx].status = .cancelled
-                record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
-            }
-            if record.latestTurnStatus?.isActive == true {
-                record.latestTurnStatus = .cancelled
-            }
         }
 
-        if clearQueue && !record.queuedMessages.isEmpty {
-            record.queuedMessages.removeAll()
+        return try await updateThread(id: threadID) { record in
+            let now = Date()
+            if record.isRunning {
+                record.isRunning = false
+                for idx in record.turns.indices where record.turns[idx].status.isActive {
+                    record.turns[idx].status = .cancelled
+                    record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
+                }
+                if record.latestTurnStatus?.isActive == true {
+                    record.latestTurnStatus = .cancelled
+                }
+            }
+            if clearQueue && !record.queuedMessages.isEmpty {
+                record.queuedMessages.removeAll()
+            }
+            record.updatedAt = now
         }
-        record.updatedAt = Date()
-        try await threadStore.save(record)
-        broadcast(.threadUpdated(record))
-        return record
     }
 
     private func handleStopThread(threadID: UUID) async throws -> AgentThreadRecord {
@@ -645,42 +648,42 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         requestID: String,
         resolution: RuntimeRequestResolution
     ) async throws -> AgentThreadRecord {
-        guard var record = await threadStore.thread(id: threadID) else {
-            throw OrchestrationError.threadNotFound(threadID)
-        }
-
         let key = RequestKey(threadID: threadID, requestID: requestID)
         let pending = pendingRequests.removeValue(forKey: key)
+        let hasPending = pending != nil
 
-        var foundInTurns = false
-        for turnIdx in record.turns.indices.reversed() {
-            for itemIdx in record.turns[turnIdx].items.indices {
-                if case .runtimeRequest(let id, let title, let detail, let questions, _) = record.turns[turnIdx].items[itemIdx].kind,
-                   id == requestID {
-                    record.turns[turnIdx].items[itemIdx].kind = .runtimeRequest(
-                        requestID: id,
-                        title: title,
-                        detail: detail,
-                        questions: questions,
-                        resolution: resolution
-                    )
-                    if record.turns[turnIdx].status == .waitingApproval {
-                        record.turns[turnIdx].status = .running
-                        record.latestTurnStatus = .running
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record in
+            var foundInTurns = false
+            for turnIdx in record.turns.indices.reversed() {
+                for itemIdx in record.turns[turnIdx].items.indices {
+                    if case .runtimeRequest(let id, let title, let detail, let questions, _) = record.turns[turnIdx].items[itemIdx].kind,
+                       id == requestID {
+                        record.turns[turnIdx].items[itemIdx].kind = .runtimeRequest(
+                            requestID: id,
+                            title: title,
+                            detail: detail,
+                            questions: questions,
+                            resolution: resolution
+                        )
+                        if record.turns[turnIdx].status == .waitingApproval {
+                            record.turns[turnIdx].status = .running
+                            record.latestTurnStatus = .running
+                        }
+                        foundInTurns = true
+                        break
                     }
-                    foundInTurns = true
-                    break
                 }
+                if foundInTurns { break }
             }
-            if foundInTurns { break }
-        }
 
-        if pending == nil && !foundInTurns {
-            throw OrchestrationError.runtimeRequestNotFound(requestID)
+            if !hasPending && !foundInTurns {
+                throw OrchestrationError.runtimeRequestNotFound(requestID)
+            }
+            record.updatedAt = Date()
+        }) else {
+            throw OrchestrationError.threadNotFound(threadID)
         }
-
-        record.updatedAt = Date()
-        try await threadStore.save(record)
+        let record = mutation.record
 
         if let pending {
             for continuation in pending.continuations {
@@ -714,10 +717,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
         }
 
-        guard var record = await threadStore.thread(id: threadID) else {
+        guard let existing = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
-        guard let turnIndex = record.turns.firstIndex(where: { $0.id == turnID }) else {
+        guard existing.turns.contains(where: { $0.id == turnID }) else {
             throw OrchestrationError.turnNotFound(turnID)
         }
         guard let snapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID) else {
@@ -726,26 +729,36 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         try await checkpointService.rollback(checkpoint: snapshot)
 
-        if !filesOnly {
-            let removedTurns = Array(record.turns[turnIndex...])
-            record.turns = Array(record.turns[..<turnIndex])
-            record.latestTurnStatus = record.turns.last?.status
-            record.isRunning = false
-            record.queuedMessages.removeAll()
-            record.providerSessionID = nil
-            if let oldSession = activeSessions.removeValue(forKey: threadID) {
-                await oldSession.close()
-            }
-            for removed in removedTurns {
-                await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removed.id)
-            }
+        if !filesOnly, let oldSession = activeSessions.removeValue(forKey: threadID) {
+            await oldSession.close()
         }
 
-        record.updatedAt = Date()
-        try await threadStore.save(record)
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> [UUID] in
+            var removedTurnIDs: [UUID] = []
+            if !filesOnly {
+                guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+                    throw OrchestrationError.turnNotFound(turnID)
+                }
+                removedTurnIDs = record.turns[idx...].map(\.id)
+                record.turns = Array(record.turns[..<idx])
+                record.latestTurnStatus = record.turns.last?.status
+                record.isRunning = false
+                record.queuedMessages.removeAll()
+                record.providerSessionID = nil
+            }
+            record.updatedAt = Date()
+            return removedTurnIDs
+        }) else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+
+        for removedTurnID in mutation.result {
+            await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
+        }
+
         broadcast(.checkpointRestored(threadID: threadID, turnID: turnID, filesOnly: filesOnly))
-        broadcast(.threadUpdated(record))
-        return record
+        broadcast(.threadUpdated(mutation.record))
+        return mutation.record
     }
 
     // MARK: - Turn Execution & Streaming Accumulation
@@ -757,38 +770,59 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         interactionMode: InteractionMode,
         modelSelection: ModelSelection?
     ) async throws -> AgentThreadRecord {
-        var record = existingRecord
-        let effectiveModelSelection = modelSelection ?? record.modelSelection
-        let workingDirectory = try resolveWorkingDirectory(for: record)
+        guard activeRuns[existingRecord.id] == nil else {
+            throw OrchestrationError.threadBusy(existingRecord.id)
+        }
+        let threadID = existingRecord.id
+        let effectiveModelSelection = modelSelection ?? existingRecord.modelSelection
+        let workingDirectory = try resolveWorkingDirectory(for: existingRecord)
+        let turnID = UUID()
 
-        var turn = AgentTurnRecord(
-            userMessage: text,
-            attachments: attachments,
-            interactionMode: interactionMode,
-            runtimeMode: record.runtimeMode,
-            modelSelection: effectiveModelSelection,
-            status: .running
-        )
-
+        var checkpointID: UUID?
         if let repoRoot = await Git.repositoryRoot(for: workingDirectory),
-           let snapshot = try? await checkpointService.capture(threadID: record.id, turnID: turn.id, repoRoot: repoRoot) {
-            turn.checkpointID = snapshot.id
+           let snapshot = try? await checkpointService.capture(threadID: threadID, turnID: turnID, repoRoot: repoRoot) {
+            checkpointID = snapshot.id
         }
 
-        record.turns.append(turn)
-        record.isRunning = true
-        record.latestTurnStatus = .running
-        record.updatedAt = Date()
-        try await threadStore.save(record)
+        guard activeRuns[threadID] == nil else {
+            if checkpointID != nil {
+                await checkpointService.deleteCheckpoint(threadID: threadID, turnID: turnID)
+            }
+            throw OrchestrationError.threadBusy(threadID)
+        }
+
+        let capturedCheckpointID = checkpointID
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, String?) in
+            guard !record.isRunning else {
+                throw OrchestrationError.threadBusy(threadID)
+            }
+            let turn = AgentTurnRecord(
+                id: turnID,
+                userMessage: text,
+                attachments: attachments,
+                interactionMode: interactionMode,
+                runtimeMode: record.runtimeMode,
+                modelSelection: effectiveModelSelection,
+                checkpointID: capturedCheckpointID,
+                status: .running
+            )
+            record.turns.append(turn)
+            record.isRunning = true
+            record.latestTurnStatus = .running
+            record.updatedAt = Date()
+            return (turn, record.providerSessionID)
+        }) else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+
+        let record = mutation.record
+        let turn = mutation.result.0
+        let resumeSessionID = mutation.result.1
 
         broadcast(.threadUpdated(record))
         broadcast(.turnStarted(threadID: record.id, turn: turn))
 
-        let threadID = record.id
-        let turnID = turn.id
-        let resumeSessionID = record.providerSessionID
         let runtimeMode = record.runtimeMode
-
         let task = Task { [weak self] in
             guard let self else { return }
             await self.executeTurnTask(
@@ -898,230 +932,267 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
         activeSessions[threadID] = session
 
-        if !session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-           var record = await threadStore.thread(id: threadID),
-           record.providerSessionID != session.sessionID {
-            record.providerSessionID = session.sessionID
-            try? await threadStore.save(record)
+        let sessionID = session.sessionID
+        if !sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = try? await threadStore.mutate(id: threadID) { record in
+                if record.providerSessionID != sessionID {
+                    record.providerSessionID = sessionID
+                }
+            }
         }
         return session
     }
 
+    private struct DeltaMutationResult: Sendable {
+        var nextThinkingStartedAt: Date?
+        var startedToolID: String?
+        var startedToolAt: Date?
+        var reportedStopReason: String?
+        var reportedFailure: String?
+        var pendingKindToRegister: PendingRequestKind?
+        var openedRequestID: String?
+        var openedRequestTitle: String?
+        var openedRequestDetail: String?
+        var openedRequestQuestions: [UserInputQuestion] = []
+    }
+
     private func applyDelta(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID) async {
-        guard var record = await threadStore.thread(id: threadID),
-              let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+        let initialThinkingStartedAt = activeRuns[threadID]?.thinkingStartedAt
+        let toolStartTimes = activeRuns[threadID]?.toolCallStartTimes ?? [:]
+        let existingStopReason = activeRuns[threadID]?.reportedStopReason
+
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, { record -> DeltaMutationResult? in
+            guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+                return nil
+            }
+            var turn = record.turns[turnIdx]
+            var result = DeltaMutationResult(
+                nextThinkingStartedAt: initialThinkingStartedAt,
+                reportedStopReason: existingStopReason
+            )
+
+            switch delta {
+            case .sessionStarted(let sessionID, _):
+                let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    record.providerSessionID = trimmed
+                }
+
+            case .thinkingDelta(let chunk):
+                if result.nextThinkingStartedAt == nil {
+                    result.nextThinkingStartedAt = Date()
+                }
+                turn.thinkingText.append(chunk)
+                if let lastIdx = turn.items.indices.last,
+                   case .thinking(let existing, true, _) = turn.items[lastIdx].kind {
+                    turn.items[lastIdx].kind = .thinking(
+                        text: existing + chunk,
+                        isStreaming: true,
+                        durationSeconds: nil
+                    )
+                } else {
+                    turn.items.append(AgentTurnItem(kind: .thinking(text: chunk, isStreaming: true, durationSeconds: nil)))
+                }
+
+            case .thinkingFinished(let reportedDuration):
+                let duration = Self.resolveThinkingDuration(reported: reportedDuration, startedAt: result.nextThinkingStartedAt)
+                result.nextThinkingStartedAt = nil
+                Self.finalizeOpenThinkingItem(in: &turn, durationSeconds: duration)
+
+            case .messageDelta(let chunk):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                turn.assistantMarkdown.append(chunk)
+                if let lastIdx = turn.items.indices.last,
+                   case .markdown(let existing) = turn.items[lastIdx].kind {
+                    turn.items[lastIdx].kind = .markdown(text: existing + chunk)
+                } else {
+                    turn.items.append(AgentTurnItem(kind: .markdown(text: chunk)))
+                }
+
+            case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                result.startedToolID = id
+                result.startedToolAt = Date()
+                let resolvedTitle = title.isEmpty ? (kind ?? "Tool") : title
+                if let idx = Self.findToolCallIndex(id: id, in: turn.items),
+                   case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[idx].kind {
+                    turn.items[idx].kind = .toolCall(
+                        id: id,
+                        title: resolvedTitle.isEmpty ? prevTitle : resolvedTitle,
+                        kind: kind ?? prevKind,
+                        input: input ?? prevInput,
+                        output: prevOutput,
+                        status: .inputStreaming,
+                        segmentKey: segmentKey ?? prevSegment,
+                        durationMs: prevDuration
+                    )
+                } else {
+                    turn.items.append(AgentTurnItem(
+                        kind: .toolCall(
+                            id: id,
+                            title: resolvedTitle,
+                            kind: kind,
+                            input: input,
+                            output: nil,
+                            status: .inputStreaming,
+                            segmentKey: segmentKey,
+                            durationMs: nil
+                        )
+                    ))
+                }
+
+            case .toolCallUpdated(let id, let title, let status, let input, let output):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                var durationMs: Int?
+                if Self.isTerminalToolStatus(status), let started = toolStartTimes[id] {
+                    durationMs = max(0, Int(Date().timeIntervalSince(started) * 1000))
+                }
+                if let idx = Self.findToolCallIndex(id: id, in: turn.items),
+                   case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[idx].kind {
+                    let nextTitle = (title?.isEmpty == false) ? title! : prevTitle
+                    turn.items[idx].kind = .toolCall(
+                        id: id,
+                        title: nextTitle,
+                        kind: prevKind,
+                        input: input ?? prevInput,
+                        output: output ?? prevOutput,
+                        status: status,
+                        segmentKey: prevSegment,
+                        durationMs: durationMs ?? prevDuration
+                    )
+                } else {
+                    turn.items.append(AgentTurnItem(
+                        kind: .toolCall(
+                            id: id,
+                            title: (title?.isEmpty == false) ? title! : "Tool",
+                            kind: nil,
+                            input: input,
+                            output: output,
+                            status: status,
+                            segmentKey: nil,
+                            durationMs: durationMs
+                        )
+                    ))
+                }
+
+            case .permissionRequested(let id, let title, let kind, let detail, let rawCommand, let targetPaths):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                let composedDetail = Self.composePermissionDetail(
+                    kind: kind,
+                    detail: detail,
+                    rawCommand: rawCommand,
+                    targetPaths: targetPaths
+                )
+                turn.items.append(AgentTurnItem(
+                    kind: .runtimeRequest(
+                        requestID: id,
+                        title: title,
+                        detail: composedDetail,
+                        questions: [],
+                        resolution: nil
+                    )
+                ))
+                turn.status = .waitingApproval
+                record.latestTurnStatus = .waitingApproval
+                result.pendingKindToRegister = .permission
+                result.openedRequestID = id
+                result.openedRequestTitle = title
+                result.openedRequestDetail = composedDetail
+
+            case .userInputRequested(let id, let title, let questions):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                let resolvedTitle = (title?.isEmpty == false)
+                    ? title!
+                    : (questions.first?.header ?? questions.first?.question ?? "Input Required")
+                turn.items.append(AgentTurnItem(
+                    kind: .runtimeRequest(
+                        requestID: id,
+                        title: resolvedTitle,
+                        detail: nil,
+                        questions: questions,
+                        resolution: nil
+                    )
+                ))
+                turn.status = .waitingApproval
+                record.latestTurnStatus = .waitingApproval
+                result.pendingKindToRegister = .userInput
+                result.openedRequestID = id
+                result.openedRequestTitle = resolvedTitle
+                result.openedRequestQuestions = questions
+
+            case .usageUpdated(let usage):
+                var merged = usage
+                if merged.toolCallsCount == 0 {
+                    merged.toolCallsCount = Self.countToolCalls(in: turn.items)
+                }
+                if merged.stopReason == nil {
+                    merged.stopReason = turn.trace?.stopReason ?? existingStopReason
+                }
+                turn.trace = merged
+
+            case .statusNote(let note):
+                let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    turn.items.append(AgentTurnItem(kind: .statusNote(text: trimmed, isError: false)))
+                }
+
+            case .turnCompleted(let stopReason):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                result.reportedStopReason = stopReason
+
+            case .turnFailed(let message):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                result.reportedFailure = message
+                turn.items.append(AgentTurnItem(kind: .error(message)))
+            }
+
+            record.turns[turnIdx] = turn
+            record.updatedAt = Date()
+            return result
+        }), let effect = mutation.result else {
             return
         }
 
-        var turn = record.turns[turnIdx]
-        var run = activeRuns[threadID]
-        var openedRequest: (id: String, title: String, detail: String?, questions: [UserInputQuestion])?
-
-        switch delta {
-        case .sessionStarted(let sessionID, _):
-            let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                record.providerSessionID = trimmed
+        if var run = activeRuns[threadID], run.turnID == turnID {
+            run.thinkingStartedAt = effect.nextThinkingStartedAt
+            if let startedID = effect.startedToolID, let startedAt = effect.startedToolAt {
+                run.toolCallStartTimes[startedID] = startedAt
             }
-
-        case .thinkingDelta(let chunk):
-            if run?.thinkingStartedAt == nil {
-                run?.thinkingStartedAt = Date()
+            if let stopReason = effect.reportedStopReason {
+                run.reportedStopReason = stopReason
             }
-            turn.thinkingText.append(chunk)
-            if let lastIdx = turn.items.indices.last,
-               case .thinking(let existing, true, _) = turn.items[lastIdx].kind {
-                turn.items[lastIdx].kind = .thinking(
-                    text: existing + chunk,
-                    isStreaming: true,
-                    durationSeconds: nil
-                )
-            } else {
-                turn.items.append(AgentTurnItem(kind: .thinking(text: chunk, isStreaming: true, durationSeconds: nil)))
+            if let failure = effect.reportedFailure {
+                run.reportedFailure = failure
             }
-
-        case .thinkingFinished(let reportedDuration):
-            let duration = resolveThinkingDuration(reported: reportedDuration, startedAt: run?.thinkingStartedAt)
-            run?.thinkingStartedAt = nil
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: duration)
-
-        case .messageDelta(let chunk):
-            if let duration = closeActiveThinkingIfNeeded(in: &turn, run: &run) {
-                _ = duration
-            }
-            turn.assistantMarkdown.append(chunk)
-            if let lastIdx = turn.items.indices.last,
-               case .markdown(let existing) = turn.items[lastIdx].kind {
-                turn.items[lastIdx].kind = .markdown(text: existing + chunk)
-            } else {
-                turn.items.append(AgentTurnItem(kind: .markdown(text: chunk)))
-            }
-
-        case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
-            closeActiveThinkingIfNeeded(in: &turn, run: &run)
-            run?.toolCallStartTimes[id] = Date()
-            let resolvedTitle = title.isEmpty ? (kind ?? "Tool") : title
-            if let idx = findToolCallIndex(id: id, in: turn.items),
-               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[idx].kind {
-                turn.items[idx].kind = .toolCall(
-                    id: id,
-                    title: resolvedTitle.isEmpty ? prevTitle : resolvedTitle,
-                    kind: kind ?? prevKind,
-                    input: input ?? prevInput,
-                    output: prevOutput,
-                    status: .inputStreaming,
-                    segmentKey: segmentKey ?? prevSegment,
-                    durationMs: prevDuration
-                )
-            } else {
-                turn.items.append(AgentTurnItem(
-                    kind: .toolCall(
-                        id: id,
-                        title: resolvedTitle,
-                        kind: kind,
-                        input: input,
-                        output: nil,
-                        status: .inputStreaming,
-                        segmentKey: segmentKey,
-                        durationMs: nil
-                    )
-                ))
-            }
-
-        case .toolCallUpdated(let id, let title, let status, let input, let output):
-            closeActiveThinkingIfNeeded(in: &turn, run: &run)
-            var durationMs: Int?
-            if Self.isTerminalToolStatus(status), let started = run?.toolCallStartTimes[id] {
-                durationMs = max(0, Int(Date().timeIntervalSince(started) * 1000))
-            }
-            if let idx = findToolCallIndex(id: id, in: turn.items),
-               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[idx].kind {
-                let nextTitle = (title?.isEmpty == false) ? title! : prevTitle
-                turn.items[idx].kind = .toolCall(
-                    id: id,
-                    title: nextTitle,
-                    kind: prevKind,
-                    input: input ?? prevInput,
-                    output: output ?? prevOutput,
-                    status: status,
-                    segmentKey: prevSegment,
-                    durationMs: durationMs ?? prevDuration
-                )
-            } else {
-                turn.items.append(AgentTurnItem(
-                    kind: .toolCall(
-                        id: id,
-                        title: (title?.isEmpty == false) ? title! : "Tool",
-                        kind: nil,
-                        input: input,
-                        output: output,
-                        status: status,
-                        segmentKey: nil,
-                        durationMs: durationMs
-                    )
-                ))
-            }
-
-        case .permissionRequested(let id, let title, let kind, let detail, let rawCommand, let targetPaths):
-            closeActiveThinkingIfNeeded(in: &turn, run: &run)
-            let composedDetail = Self.composePermissionDetail(
-                kind: kind,
-                detail: detail,
-                rawCommand: rawCommand,
-                targetPaths: targetPaths
-            )
-            let key = RequestKey(threadID: threadID, requestID: id)
-            if pendingRequests[key] == nil {
-                pendingRequests[key] = PendingRuntimeRequest(turnID: turnID, kind: .permission, continuations: [])
-            } else {
-                pendingRequests[key]?.kind = .permission
-            }
-            turn.items.append(AgentTurnItem(
-                kind: .runtimeRequest(
-                    requestID: id,
-                    title: title,
-                    detail: composedDetail,
-                    questions: [],
-                    resolution: nil
-                )
-            ))
-            turn.status = .waitingApproval
-            record.latestTurnStatus = .waitingApproval
-            openedRequest = (id, title, composedDetail, [])
-
-        case .userInputRequested(let id, let title, let questions):
-            closeActiveThinkingIfNeeded(in: &turn, run: &run)
-            let resolvedTitle = (title?.isEmpty == false)
-                ? title!
-                : (questions.first?.header ?? questions.first?.question ?? "Input Required")
-            let key = RequestKey(threadID: threadID, requestID: id)
-            if pendingRequests[key] == nil {
-                pendingRequests[key] = PendingRuntimeRequest(turnID: turnID, kind: .userInput, continuations: [])
-            } else {
-                pendingRequests[key]?.kind = .userInput
-            }
-            turn.items.append(AgentTurnItem(
-                kind: .runtimeRequest(
-                    requestID: id,
-                    title: resolvedTitle,
-                    detail: nil,
-                    questions: questions,
-                    resolution: nil
-                )
-            ))
-            turn.status = .waitingApproval
-            record.latestTurnStatus = .waitingApproval
-            openedRequest = (id, resolvedTitle, nil, questions)
-
-        case .usageUpdated(let usage):
-            var merged = usage
-            if merged.toolCallsCount == 0 {
-                merged.toolCallsCount = countToolCalls(in: turn.items)
-            }
-            if merged.stopReason == nil {
-                merged.stopReason = turn.trace?.stopReason ?? run?.reportedStopReason
-            }
-            turn.trace = merged
-
-        case .statusNote(let note):
-            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                turn.items.append(AgentTurnItem(kind: .statusNote(text: trimmed, isError: false)))
-            }
-
-        case .turnCompleted(let stopReason):
-            closeActiveThinkingIfNeeded(in: &turn, run: &run)
-            run?.reportedStopReason = stopReason
-
-        case .turnFailed(let message):
-            closeActiveThinkingIfNeeded(in: &turn, run: &run)
-            run?.reportedFailure = message
-            turn.items.append(AgentTurnItem(kind: .error(message)))
-        }
-
-        if let run {
             activeRuns[threadID] = run
         }
-        record.turns[turnIdx] = turn
-        record.updatedAt = Date()
-        try? await threadStore.save(record)
 
+        if let requestID = effect.openedRequestID, let kind = effect.pendingKindToRegister {
+            let key = RequestKey(threadID: threadID, requestID: requestID)
+            if pendingRequests[key] == nil {
+                pendingRequests[key] = PendingRuntimeRequest(turnID: turnID, kind: kind, continuations: [])
+            } else {
+                pendingRequests[key]?.kind = kind
+            }
+        }
+
+        let updatedRecord = mutation.record
         broadcast(.turnDelta(threadID: threadID, turnID: turnID, delta: delta))
-        if let openedRequest {
+        if let requestID = effect.openedRequestID, let title = effect.openedRequestTitle {
             broadcast(.runtimeRequestOpened(
                 threadID: threadID,
                 turnID: turnID,
-                requestID: openedRequest.id,
-                title: openedRequest.title,
-                detail: openedRequest.detail,
-                questions: openedRequest.questions
+                requestID: requestID,
+                title: title,
+                detail: effect.openedRequestDetail,
+                questions: effect.openedRequestQuestions
             ))
-            broadcast(.threadUpdated(record))
+            broadcast(.threadUpdated(updatedRecord))
             await notifyDirect(
-                thread: record,
+                thread: updatedRecord,
                 turnID: turnID,
                 kind: .approvalRequested,
-                message: openedRequest.title
+                message: title
             )
         }
     }
@@ -1132,71 +1203,79 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         initialStatus: AgentTurnStatus,
         thrownFailureMessage: String?
     ) async {
-        var run = activeRuns.removeValue(forKey: threadID)
+        let run = activeRuns.removeValue(forKey: threadID)
         let wasInterrupted = run?.wasInterruptedByUser == true
         cancelPendingRequests(for: threadID, decision: .cancel)
+        pruneResolvedRequests(for: threadID)
 
-        guard var record = await threadStore.thread(id: threadID),
-              let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+        let capturedThinkingStartedAt = run?.thinkingStartedAt
+        let capturedReportedFailure = run?.reportedFailure
+        let capturedReportedStopReason = run?.reportedStopReason
+
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, AgentTurnStatus, QueuedThreadMessage?)? in
+            guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+                return nil
+            }
+
+            var turn = record.turns[turnIdx]
+            var mutableThinkingStart = capturedThinkingStartedAt
+            Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &mutableThinkingStart)
+
+            let resolvedStatus: AgentTurnStatus
+            if wasInterrupted || initialStatus == .cancelled {
+                resolvedStatus = .cancelled
+            } else if let failure = capturedReportedFailure {
+                resolvedStatus = .failed(failure)
+            } else if case .failed(let message) = initialStatus {
+                if !turn.items.contains(where: { if case .error = $0.kind { return true }; return false }) {
+                    turn.items.append(AgentTurnItem(kind: .error(thrownFailureMessage ?? message)))
+                }
+                resolvedStatus = .failed(message)
+            } else {
+                resolvedStatus = .completed
+            }
+
+            let finishedAt = Date()
+            turn.finishedAt = finishedAt
+            turn.status = resolvedStatus
+
+            let toolCallsCount = Self.countToolCalls(in: turn.items)
+            let elapsedMs = max(0, Int(finishedAt.timeIntervalSince(turn.startedAt) * 1000))
+            if var trace = turn.trace {
+                if trace.toolCallsCount == 0 { trace.toolCallsCount = toolCallsCount }
+                if trace.durationMs == nil { trace.durationMs = elapsedMs }
+                if trace.stopReason == nil { trace.stopReason = capturedReportedStopReason }
+                turn.trace = trace
+            } else if toolCallsCount > 0 || capturedReportedStopReason != nil {
+                turn.trace = MessageTraceUsage(
+                    toolCallsCount: toolCallsCount,
+                    stepsCount: max(1, toolCallsCount),
+                    durationMs: elapsedMs,
+                    stopReason: capturedReportedStopReason
+                )
+            }
+
+            record.turns[turnIdx] = turn
+            record.isRunning = false
+            record.latestTurnStatus = resolvedStatus
+            record.hasUnread = true
+            record.updatedAt = finishedAt
+
+            // Automatically dequeue the next queued follow-up message only when the turn finished cleanly without user interruption.
+            var nextQueued: QueuedThreadMessage?
+            if resolvedStatus == .completed, !wasInterrupted, !record.queuedMessages.isEmpty {
+                nextQueued = record.queuedMessages.removeFirst()
+            }
+            return (turn, resolvedStatus, nextQueued)
+        }), let result = mutation.result else {
             return
         }
 
-        var turn = record.turns[turnIdx]
-        if let runCopy = run {
-            var mutableRun: ActiveRun? = runCopy
-            closeActiveThinkingIfNeeded(in: &turn, run: &mutableRun)
-            run = mutableRun
-        } else {
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
-        }
+        let record = mutation.record
+        let turn = result.0
+        let resolvedStatus = result.1
+        let nextQueued = result.2
 
-        let resolvedStatus: AgentTurnStatus
-        if wasInterrupted || initialStatus == .cancelled {
-            resolvedStatus = .cancelled
-        } else if let failure = run?.reportedFailure {
-            resolvedStatus = .failed(failure)
-        } else if case .failed(let message) = initialStatus {
-            if !turn.items.contains(where: { if case .error = $0.kind { return true }; return false }) {
-                turn.items.append(AgentTurnItem(kind: .error(thrownFailureMessage ?? message)))
-            }
-            resolvedStatus = .failed(message)
-        } else {
-            resolvedStatus = .completed
-        }
-
-        let finishedAt = Date()
-        turn.finishedAt = finishedAt
-        turn.status = resolvedStatus
-
-        let toolCallsCount = countToolCalls(in: turn.items)
-        let elapsedMs = max(0, Int(finishedAt.timeIntervalSince(turn.startedAt) * 1000))
-        if var trace = turn.trace {
-            if trace.toolCallsCount == 0 { trace.toolCallsCount = toolCallsCount }
-            if trace.durationMs == nil { trace.durationMs = elapsedMs }
-            if trace.stopReason == nil { trace.stopReason = run?.reportedStopReason }
-            turn.trace = trace
-        } else if toolCallsCount > 0 || run?.reportedStopReason != nil {
-            turn.trace = MessageTraceUsage(
-                toolCallsCount: toolCallsCount,
-                stepsCount: max(1, toolCallsCount),
-                durationMs: elapsedMs,
-                stopReason: run?.reportedStopReason
-            )
-        }
-
-        record.turns[turnIdx] = turn
-        record.isRunning = false
-        record.latestTurnStatus = resolvedStatus
-        record.hasUnread = true
-        record.updatedAt = finishedAt
-
-        // Automatically dequeue the next queued follow-up message only when the turn finished cleanly without user interruption.
-        var nextQueued: QueuedThreadMessage?
-        if resolvedStatus == .completed, !wasInterrupted, !record.queuedMessages.isEmpty {
-            nextQueued = record.queuedMessages.removeFirst()
-        }
-
-        try? await threadStore.save(record)
         broadcast(.turnFinished(threadID: threadID, turn: turn))
         broadcast(.threadUpdated(record))
 
@@ -1240,15 +1319,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     private func updateThread(
         id: UUID,
-        mutate: (inout AgentThreadRecord) throws -> Void
+        mutate: @escaping @Sendable (inout AgentThreadRecord) throws -> Void
     ) async throws -> AgentThreadRecord {
-        guard var record = await threadStore.thread(id: id) else {
+        guard let updated = try await threadStore.mutate(id: id, mutate) else {
             throw OrchestrationError.threadNotFound(id)
         }
-        try mutate(&record)
-        try await threadStore.save(record)
-        broadcast(.threadUpdated(record))
-        return record
+        broadcast(.threadUpdated(updated))
+        return updated
     }
 
     private func resolveWorkingDirectory(for record: AgentThreadRecord) throws -> URL {
@@ -1274,6 +1351,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
         }
+    }
+
+    private func pruneResolvedRequests(for threadID: UUID) {
+        resolvedRequests = resolvedRequests.filter { $0.key.threadID != threadID }
     }
 
     private func notifyDirect(
@@ -1323,24 +1404,27 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     @discardableResult
-    private func closeActiveThinkingIfNeeded(in turn: inout AgentTurnRecord, run: inout ActiveRun?) -> TimeInterval? {
-        guard let startedAt = run?.thinkingStartedAt else {
+    private static func closeActiveThinkingIfNeeded(
+        in turn: inout AgentTurnRecord,
+        thinkingStartedAt: inout Date?
+    ) -> TimeInterval? {
+        guard let startedAt = thinkingStartedAt else {
             finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
             return nil
         }
         let duration = max(0, Date().timeIntervalSince(startedAt))
-        run?.thinkingStartedAt = nil
+        thinkingStartedAt = nil
         finalizeOpenThinkingItem(in: &turn, durationSeconds: duration)
         return duration
     }
 
-    private func resolveThinkingDuration(reported: TimeInterval, startedAt: Date?) -> TimeInterval {
+    private static func resolveThinkingDuration(reported: TimeInterval, startedAt: Date?) -> TimeInterval {
         if reported > 0 { return reported }
         if let startedAt { return max(0, Date().timeIntervalSince(startedAt)) }
         return 0
     }
 
-    private func finalizeOpenThinkingItem(in turn: inout AgentTurnRecord, durationSeconds: TimeInterval?) {
+    private static func finalizeOpenThinkingItem(in turn: inout AgentTurnRecord, durationSeconds: TimeInterval?) {
         for idx in turn.items.indices.reversed() {
             if case .thinking(let text, true, let existingDuration) = turn.items[idx].kind {
                 let blockDuration = durationSeconds ?? existingDuration
@@ -1357,7 +1441,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
-    private func findToolCallIndex(id: String, in items: [AgentTurnItem]) -> Int? {
+    private static func findToolCallIndex(id: String, in items: [AgentTurnItem]) -> Int? {
         items.lastIndex { item in
             if case .toolCall(let existingID, _, _, _, _, _, _, _) = item.kind {
                 return existingID == id
@@ -1366,7 +1450,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
-    private func countToolCalls(in items: [AgentTurnItem]) -> Int {
+    private static func countToolCalls(in items: [AgentTurnItem]) -> Int {
         var seen = Set<String>()
         for item in items {
             if case .toolCall(let id, _, _, _, _, _, _, _) = item.kind {

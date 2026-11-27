@@ -248,6 +248,26 @@ actor ThreadStore {
         try persistIndex()
     }
 
+    /// Atomically reads, mutates, and persists the thread for `id` in a single actor turn with no `await` gap.
+    @discardableResult
+    func mutate(id: UUID, _ body: @Sendable (inout AgentThreadRecord) throws -> Void) throws -> AgentThreadRecord? {
+        try mutateReturning(id: id) { record in
+            try body(&record)
+        }?.record
+    }
+
+    /// Atomically reads, mutates, persists, and returns both the updated record and a custom `Sendable` value.
+    func mutateReturning<Result: Sendable>(
+        id: UUID,
+        _ body: @Sendable (inout AgentThreadRecord) throws -> Result
+    ) throws -> (record: AgentThreadRecord, result: Result)? {
+        ensureLoaded()
+        guard var record = recordsByID[id] else { return nil }
+        let result = try body(&record)
+        try save(record)
+        return (record, result)
+    }
+
     /// Removes `<threadId>.json` and updates `index.json`.
     func delete(id: UUID) throws {
         ensureLoaded()
@@ -475,7 +495,7 @@ actor ThreadStore {
             indexNeedsRebuild = true
         }
 
-        if indexNeedsRebuild && !recordsByID.isEmpty {
+        if indexNeedsRebuild {
             try? persistIndex()
         }
     }

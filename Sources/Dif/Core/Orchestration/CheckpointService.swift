@@ -256,8 +256,10 @@ actor CheckpointService {
         var backedUp: [String] = []
         for path in paths {
             let sourceURL = repoRoot.appendingPathComponent(path, isDirectory: false)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: sourceURL.path, isDirectory: &isDir), !isDir.boolValue else {
+            // Use attributesOfItem (does not follow symlinks) so a symlinked external directory is never traversed.
+            guard let attrs = try? fm.attributesOfItem(atPath: sourceURL.path),
+                  let fileType = attrs[.type] as? FileAttributeType,
+                  fileType == .typeRegular || fileType == .typeSymbolicLink else {
                 continue
             }
             let destURL = backupRoot.appendingPathComponent(path, isDirectory: false)
