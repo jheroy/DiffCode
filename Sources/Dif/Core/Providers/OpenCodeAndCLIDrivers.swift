@@ -643,6 +643,8 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
                 return
             }
         }
+        try Task.checkCancellation()
+        throw ProviderDriverError.transportClosed(.opencode, "OpenCode SSE stream closed before turn completed")
     }
 
     private func processSSEFrame(
@@ -974,9 +976,11 @@ private actor PiRPCSessionActor {
     private var process: InteractiveLineProcess?
     private var nextID: Int = 1
     private var pendingRequests: [String: CheckedContinuation<JSONValue, Error>] = [:]
+    private var cancelledRequests: Set<String> = []
     private var readerTask: Task<Void, Never>?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
     private var turnCompletionCont: CheckedContinuation<Void, Error>?
+    private var turnCancelled = false
 
     init(
         executable: String,
@@ -1027,9 +1031,31 @@ private actor PiRPCSessionActor {
             }
         }
         _ = try await request(type: "prompt", payload: ["message": .string(fullPrompt)])
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            self.turnCompletionCont = cont
+        try Task.checkCancellation()
+        self.turnCancelled = false
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if self.turnCancelled || Task.isCancelled {
+                    self.turnCancelled = false
+                    cont.resume(throwing: CancellationError())
+                } else {
+                    self.turnCompletionCont = cont
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelActiveTurn()
+            }
         }
+    }
+
+    private func cancelActiveTurn() async {
+        turnCancelled = true
+        if let cont = turnCompletionCont {
+            turnCompletionCont = nil
+            cont.resume(throwing: CancellationError())
+        }
+        try? await interrupt()
     }
 
     func steer(_ prompt: String) async throws {
@@ -1072,17 +1098,36 @@ private actor PiRPCSessionActor {
         guard let process else {
             throw ProviderDriverError.sessionNotStarted(.pi)
         }
+        try Task.checkCancellation()
         let id = "dif-pi-\(nextID)"
         nextID += 1
         let frame = PiRPCDriver.makeCommandFrame(id: id, type: type, payload: payload)
-        return try await withCheckedThrowingContinuation { cont in
-            pendingRequests[id] = cont
-            do {
-                try process.sendJSON(frame)
-            } catch {
-                pendingRequests.removeValue(forKey: id)
-                cont.resume(throwing: ProviderDriverError.transportClosed(.pi, error.localizedDescription))
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                if cancelledRequests.remove(id) != nil || Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                pendingRequests[id] = cont
+                do {
+                    try process.sendJSON(frame)
+                } catch {
+                    pendingRequests.removeValue(forKey: id)
+                    cont.resume(throwing: ProviderDriverError.transportClosed(.pi, error.localizedDescription))
+                }
             }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelPendingRequest(id: id)
+            }
+        }
+    }
+
+    private func cancelPendingRequest(id: String) {
+        if let cont = pendingRequests.removeValue(forKey: id) {
+            cont.resume(throwing: CancellationError())
+        } else {
+            cancelledRequests.insert(id)
         }
     }
 
@@ -1482,6 +1527,9 @@ private actor GenericACPSessionActor {
             },
             onServerRequest: { [weak self] id, method, params in
                 await self?.handleServerRequest(id: id, method: method, params: params)
+            },
+            onDisconnect: { [weak self] _ in
+                Task { await self?.drainPendingPermissions() }
             }
         )
         self.rpc = conn
@@ -1562,10 +1610,18 @@ private actor GenericACPSessionActor {
                 promptBlocks.append(.object(["type": .string("text"), "text": .string(inline)]))
             }
         }
-        let resp = try await rpc.request(
-            method: "session/prompt",
-            params: .object(["sessionId": .string(sessionID), "prompt": .array(promptBlocks)])
-        )
+        let resp = try await withTaskCancellationHandler {
+            defer { drainPendingPermissions() }
+            return try await rpc.request(
+                method: "session/prompt",
+                params: .object(["sessionId": .string(sessionID), "prompt": .array(promptBlocks)])
+            )
+        } onCancel: {
+            Task { [weak self] in
+                await self?.interrupt()
+                await self?.drainPendingPermissions()
+            }
+        }
         onDelta(.turnCompleted(stopReason: resp["stopReason"]?.stringValue))
     }
 
@@ -1599,13 +1655,18 @@ private actor GenericACPSessionActor {
     }
 
     func close() async {
-        for (_, cont) in pendingPermissions { cont.resume(returning: .cancel) }
-        pendingPermissions.removeAll()
+        drainPendingPermissions()
         if let rpc, let sessionID {
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 1.0)
         }
         await rpc?.close()
         self.rpc = nil
+    }
+
+    private func drainPendingPermissions() {
+        let perms = pendingPermissions
+        pendingPermissions.removeAll()
+        for (_, cont) in perms { cont.resume(returning: .cancel) }
     }
 
     private func handleNotification(method: String, params: JSONValue?) {

@@ -222,8 +222,11 @@ final class InteractiveLineProcess: @unchecked Sendable {
         box.attach(proc)
 
         let cont = continuationRef!
+        let errGroup = DispatchGroup()
         let errHandle = errP.fileHandleForReading
+        errGroup.enter()
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer { errGroup.leave() }
             let fd = errHandle.fileDescriptor
             var buf = [UInt8](repeating: 0, count: 4096)
             while true {
@@ -274,6 +277,7 @@ final class InteractiveLineProcess: @unchecked Sendable {
             }
             self?.process.waitUntilExit()
             self?.box.detach()
+            errGroup.wait()
             cont.finish()
         }
     }
@@ -1772,6 +1776,9 @@ private actor AntigravitySessionActor {
             },
             onServerRequest: { [weak self] id, method, params in
                 await self?.handleServerRequest(id: id, method: method, params: params)
+            },
+            onDisconnect: { [weak self] _ in
+                Task { await self?.drainPendingReplies() }
             }
         )
         self.rpc = conn
@@ -1858,13 +1865,21 @@ private actor AntigravitySessionActor {
         }
 
         let promptBlocks = Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
-        let response = try await rpc.request(
-            method: "session/prompt",
-            params: .object([
-                "sessionId": .string(sessionID),
-                "prompt": .array(promptBlocks),
-            ])
-        )
+        let response = try await withTaskCancellationHandler {
+            defer { drainPendingReplies() }
+            return try await rpc.request(
+                method: "session/prompt",
+                params: .object([
+                    "sessionId": .string(sessionID),
+                    "prompt": .array(promptBlocks),
+                ])
+            )
+        } onCancel: {
+            Task { [weak self] in
+                try? await self?.interrupt()
+                await self?.drainPendingReplies()
+            }
+        }
         finishThinkingIfNeeded(onDelta: onDelta)
         let stopReason = response["stopReason"]?.stringValue
         onDelta(.turnCompleted(stopReason: stopReason))
@@ -1921,6 +1936,15 @@ private actor AntigravitySessionActor {
     }
 
     func close() async {
+        drainPendingReplies()
+        if let rpc, let sessionID {
+            _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 1.0)
+        }
+        await rpc?.close()
+        self.rpc = nil
+    }
+
+    private func drainPendingReplies() {
         let replies = pendingReplies
         pendingReplies.removeAll()
         for (_, reply) in replies {
@@ -1929,11 +1953,6 @@ private actor AntigravitySessionActor {
             case .userInput(let c): c.resume(returning: [:])
             }
         }
-        if let rpc, let sessionID {
-            _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 1.0)
-        }
-        await rpc?.close()
-        self.rpc = nil
     }
 
     private func applyModelSelection(_ selection: ModelSelection, on rpc: JSONRPCConnection, sessionID: String) async throws {

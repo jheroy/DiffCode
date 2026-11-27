@@ -535,6 +535,7 @@ private actor CodexSessionActor {
     private var rpc: JSONRPCConnection?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
     private var turnCompletionContinuation: CheckedContinuation<String?, Error>?
+    private var turnCancelled = false
     private var pendingReplies: [String: PendingReply] = [:]
     private var isThinking = false
     private var thinkingStart: Date?
@@ -638,12 +639,35 @@ private actor CodexSessionActor {
             self.activeTurnID = turnID
         }
 
-        let stopReason = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
-            self.turnCompletionContinuation = cont
+        try Task.checkCancellation()
+        self.turnCancelled = false
+        let stopReason = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
+                if self.turnCancelled || Task.isCancelled {
+                    self.turnCancelled = false
+                    cont.resume(throwing: CancellationError())
+                } else {
+                    self.turnCompletionContinuation = cont
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelActiveTurn()
+            }
         }
         finishThinkingIfNeeded(onDelta: onDelta)
         onDelta(.turnCompleted(stopReason: stopReason))
         self.activeTurnID = nil
+    }
+
+    private func cancelActiveTurn() async {
+        turnCancelled = true
+        drainPendingReplies()
+        if let cont = turnCompletionContinuation {
+            turnCompletionContinuation = nil
+            cont.resume(throwing: CancellationError())
+        }
+        try? await interrupt()
     }
 
     func steer(_ prompt: String) async throws {
@@ -685,14 +709,7 @@ private actor CodexSessionActor {
     }
 
     func close() async {
-        let replies = pendingReplies
-        pendingReplies.removeAll()
-        for (_, reply) in replies {
-            switch reply {
-            case .permission(let c): c.resume(returning: .cancel)
-            case .userInput(let c): c.resume(returning: [:])
-            }
-        }
+        drainPendingReplies()
         if let cont = turnCompletionContinuation {
             turnCompletionContinuation = nil
             cont.resume(throwing: CancellationError())
@@ -701,7 +718,19 @@ private actor CodexSessionActor {
         self.rpc = nil
     }
 
+    private func drainPendingReplies() {
+        let replies = pendingReplies
+        pendingReplies.removeAll()
+        for (_, reply) in replies {
+            switch reply {
+            case .permission(let c): c.resume(returning: .cancel)
+            case .userInput(let c): c.resume(returning: [:])
+            }
+        }
+    }
+
     private func handleDisconnect(detail: String) {
+        drainPendingReplies()
         if let cont = turnCompletionContinuation {
             turnCompletionContinuation = nil
             cont.resume(throwing: ProviderDriverError.transportClosed(.codex, detail))

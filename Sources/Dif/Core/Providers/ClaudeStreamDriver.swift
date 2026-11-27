@@ -571,6 +571,7 @@ private actor ClaudeSessionActor {
             }
         }
 
+        try Task.checkCancellation()
         let proc = try InteractiveLineProcess(
             executable: executable,
             arguments: args,
@@ -582,78 +583,102 @@ private actor ClaudeSessionActor {
         let renderedPrompt = Self.renderPromptWithAttachments(prompt, attachments: attachments)
         try proc.sendJSON(ClaudeDriver.makeUserInputFrame(prompt: renderedPrompt, sessionID: currentSessionID.isEmpty ? nil : currentSessionID))
 
-        var sawPartialText = false
-        var sawPartialThinking = false
-        var isThinking = false
-        var thinkingStart: Date?
-        var completed = false
-
-        for await lineData in proc.lines {
-            guard let frame = try? JSONValue.decode(from: lineData) else { continue }
-
-            if frame["type"]?.stringValue == "control_request",
-               let reqID = frame["request_id"]?.stringValue,
-               let req = frame["request"] {
-                Task { [weak self] in
-                    await self?.handleControlRequest(requestID: reqID, request: req, onDelta: onDelta, process: proc)
+        try await withTaskCancellationHandler {
+            defer {
+                drainPendingReplies()
+                if activeProcess === proc {
+                    activeProcess = nil
                 }
-                continue
+            }
+            var sawPartialText = false
+            var sawPartialThinking = false
+            var isThinking = false
+            var thinkingStart: Date?
+            var completed = false
+
+            for await lineData in proc.lines {
+                if Task.isCancelled { break }
+                guard let frame = try? JSONValue.decode(from: lineData) else { continue }
+
+                if frame["type"]?.stringValue == "control_request",
+                   let reqID = frame["request_id"]?.stringValue,
+                   let req = frame["request"] {
+                    Task { [weak self] in
+                        await self?.handleControlRequest(requestID: reqID, request: req, onDelta: onDelta, process: proc)
+                    }
+                    continue
+                }
+
+                let parsed = ClaudeDriver.parseStreamFrame(
+                    frame,
+                    sawPartialText: &sawPartialText,
+                    sawPartialThinking: &sawPartialThinking
+                )
+                if let sid = parsed.sessionID, !sid.isEmpty, sid != currentSessionID {
+                    updateSessionID(sid)
+                    onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
+                }
+                for delta in parsed.deltas {
+                    switch delta {
+                    case .thinkingDelta:
+                        if !isThinking {
+                            isThinking = true
+                            thinkingStart = Date()
+                        }
+                        onDelta(delta)
+                    case .messageDelta, .toolCallStarted:
+                        if isThinking {
+                            isThinking = false
+                            let dur = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
+                            thinkingStart = nil
+                            onDelta(.thinkingFinished(durationSeconds: max(0, dur)))
+                        }
+                        onDelta(delta)
+                    case .turnCompleted:
+                        completed = true
+                        if isThinking {
+                            isThinking = false
+                            let dur = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
+                            thinkingStart = nil
+                            onDelta(.thinkingFinished(durationSeconds: max(0, dur)))
+                        }
+                        onDelta(delta)
+                        proc.closeStdin()
+                    case .turnFailed(let detail):
+                        completed = true
+                        onDelta(delta)
+                        proc.closeStdin()
+                        throw ProviderDriverError.protocolError(.claude, detail: detail)
+                    default:
+                        onDelta(delta)
+                    }
+                }
             }
 
-            let parsed = ClaudeDriver.parseStreamFrame(
-                frame,
-                sawPartialText: &sawPartialText,
-                sawPartialThinking: &sawPartialThinking
-            )
-            if let sid = parsed.sessionID, !sid.isEmpty, sid != currentSessionID {
-                updateSessionID(sid)
-                onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
-            }
-            for delta in parsed.deltas {
-                switch delta {
-                case .thinkingDelta:
-                    if !isThinking {
-                        isThinking = true
-                        thinkingStart = Date()
-                    }
-                    onDelta(delta)
-                case .messageDelta, .toolCallStarted:
-                    if isThinking {
-                        isThinking = false
-                        let dur = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
-                        thinkingStart = nil
-                        onDelta(.thinkingFinished(durationSeconds: max(0, dur)))
-                    }
-                    onDelta(delta)
-                case .turnCompleted:
-                    completed = true
-                    if isThinking {
-                        isThinking = false
-                        let dur = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
-                        thinkingStart = nil
-                        onDelta(.thinkingFinished(durationSeconds: max(0, dur)))
-                    }
-                    onDelta(delta)
-                    proc.closeStdin()
-                case .turnFailed(let detail):
-                    completed = true
-                    onDelta(delta)
-                    proc.closeStdin()
-                    self.activeProcess = nil
-                    throw ProviderDriverError.protocolError(.claude, detail: detail)
-                default:
-                    onDelta(delta)
+            try Task.checkCancellation()
+            if !completed {
+                if let status = proc.terminationStatus, status != 0 {
+                    let tail = proc.stderrTail
+                    throw ProviderDriverError.transportClosed(.claude, tail.isEmpty ? "Exited with status \(status)" : tail)
                 }
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            }
+        } onCancel: {
+            proc.terminate()
+            Task { [weak self] in
+                await self?.drainPendingReplies()
             }
         }
+    }
 
-        self.activeProcess = nil
-        if !completed {
-            if let status = proc.terminationStatus, status != 0 {
-                let tail = proc.stderrTail
-                throw ProviderDriverError.transportClosed(.claude, tail.isEmpty ? "Exited with status \(status)" : tail)
+    private func drainPendingReplies() {
+        let replies = pendingReplies
+        pendingReplies.removeAll()
+        for (_, reply) in replies {
+            switch reply {
+            case .permission(let c): c.resume(returning: .cancel)
+            case .userInput(let c): c.resume(returning: [:])
             }
-            onDelta(.turnCompleted(stopReason: "end_turn"))
         }
     }
 
@@ -691,14 +716,7 @@ private actor ClaudeSessionActor {
     }
 
     func close() {
-        let replies = pendingReplies
-        pendingReplies.removeAll()
-        for (_, reply) in replies {
-            switch reply {
-            case .permission(let c): c.resume(returning: .cancel)
-            case .userInput(let c): c.resume(returning: [:])
-            }
-        }
+        drainPendingReplies()
         activeProcess?.terminate()
         activeProcess = nil
     }
