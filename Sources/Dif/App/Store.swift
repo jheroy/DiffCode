@@ -155,6 +155,7 @@ final class AppStore {
             window.viewsNeedDisplay = true
             window.contentView?.needsDisplay = true
         }
+        agentServices?.detachedWindowController?.applyGlassAppearance(keepActive: keepActive)
     }
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var memoryTimer: Timer?

@@ -352,6 +352,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    /// Applies an AI-generated or manually refined thread title while tracking whether a second-pass refinement is still needed.
+    @discardableResult
+    func applyGeneratedThreadTitle(
+        id: UUID,
+        title: String,
+        isManual: Bool,
+        needsRefinement: Bool
+    ) async throws -> AgentThreadRecord {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return try await updateThread(id: id) { record in
+            if !trimmed.isEmpty {
+                record.title = trimmed
+            }
+            record.hasCustomTitle = isManual
+            record.titleNeedsRefinement = isManual ? false : needsRefinement
+            record.updatedAt = Date()
+        }
+    }
+
     /// Marks a thread as read and emits a `.threadUpdated` event when its unread state changes.
     @discardableResult
     func markThreadRead(id: UUID) async throws -> AgentThreadRecord? {

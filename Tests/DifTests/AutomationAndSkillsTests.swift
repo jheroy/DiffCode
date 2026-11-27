@@ -211,6 +211,11 @@ final class AutomationAndSkillsTests: XCTestCase {
         )
         XCTAssertTrue(combinedPrompt.contains("Alma Coding Partner"))
         XCTAssertTrue(combinedPrompt.contains("diffcode://open?path="))
+        XCTAssertTrue(combinedPrompt.contains("Speak Before Acting"))
+
+        let reminder = await registry.buildPersonaTurnReminder(personaID: "soul-engineer", repoRootPath: fakeRepo.path)
+        XCTAssertTrue(reminder.contains("Active SOUL Persona"))
+        XCTAssertTrue(reminder.contains("first-person sentence"))
     }
 
     // MARK: - PlanWeaveStore DAG & 3-Cycle Review Limit

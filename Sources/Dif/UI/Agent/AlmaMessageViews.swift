@@ -194,9 +194,14 @@ enum AlmaTimelineSegment: Identifiable {
         }
     }
 
-    /// Groups consecutive completed `.thinking`, `.toolCall`, and resolved `.runtimeRequest` steps into compact stacked activity bars,
-    /// while keeping active streaming/running items and pending approval requests separated outside the collapsed stack.
-    static func group(_ items: [AgentTurnItem]) -> [AlmaTimelineSegment] {
+    /// Groups consecutive completed `.thinking`, `.toolCall`, and resolved `.runtimeRequest` steps into compact stacked activity bars.
+    /// While a turn is actively running and no non-empty assistant reply precedes/follows the trailing steps,
+    /// those pre-reply thinking/tool/permission steps remain unfolded until reply content begins or the turn finishes.
+    static func group(
+        _ items: [AgentTurnItem],
+        isTurnActive: Bool = false,
+        hasAssistantMarkdownFallback: Bool = false
+    ) -> [AlmaTimelineSegment] {
         // Collect pending runtimeRequest IDs & normalized titles so we avoid redundant double-nested approval cards.
         var pendingRequestIDs = Set<String>()
         var pendingRequestTitles = Set<String>()
@@ -206,6 +211,21 @@ enum AlmaTimelineSegment: Identifiable {
                 let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !normalized.isEmpty {
                     pendingRequestTitles.insert(normalized)
+                }
+            }
+        }
+
+        // Determine for each index whether non-empty assistant reply text follows it (or unstructured fallback reply has begun).
+        var hasReplyAfter = Array(repeating: false, count: items.count)
+        if !isTurnActive {
+            hasReplyAfter = Array(repeating: true, count: items.count)
+        } else {
+            var seenReply = hasAssistantMarkdownFallback
+            for idx in items.indices.reversed() {
+                hasReplyAfter[idx] = seenReply
+                if case let .markdown(text) = items[idx].kind,
+                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    seenReply = true
                 }
             }
         }
@@ -242,7 +262,9 @@ enum AlmaTimelineSegment: Identifiable {
             pendingItems.removeAll()
         }
 
-        for item in items {
+        for (index, item) in items.enumerated() {
+            let canFoldStep = !isTurnActive || hasReplyAfter[index]
+
             switch item.kind {
             case let .thinking(text, isStreaming, durationSeconds):
                 if isStreaming {
@@ -254,8 +276,13 @@ enum AlmaTimelineSegment: Identifiable {
                     if trimmed.isEmpty && (durationSeconds ?? 0) < 0.5 {
                         continue
                     }
-                    pendingSteps.append(.thinking(itemID: item.id, text: text, durationSeconds: durationSeconds))
-                    pendingItems.append(item)
+                    if canFoldStep {
+                        pendingSteps.append(.thinking(itemID: item.id, text: text, durationSeconds: durationSeconds))
+                        pendingItems.append(item)
+                    } else {
+                        flushPendingSteps()
+                        segments.append(.item(item))
+                    }
                 }
 
             case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
@@ -282,13 +309,16 @@ enum AlmaTimelineSegment: Identifiable {
                     // Active running tool stays separated & expanded outside/below the completed stack.
                     flushPendingSteps()
                     segments.append(.item(item))
-                } else {
+                } else if canFoldStep {
                     pendingSteps.append(.toolCall(entry))
                     pendingItems.append(item)
+                } else {
+                    flushPendingSteps()
+                    segments.append(.item(item))
                 }
 
             case let .runtimeRequest(requestID, title, detail, questions, resolution):
-                if let resolution {
+                if let resolution, canFoldStep {
                     pendingSteps.append(.permissionDecision(
                         itemID: item.id,
                         requestID: requestID,
@@ -310,6 +340,24 @@ enum AlmaTimelineSegment: Identifiable {
         }
         flushPendingSteps()
         return segments
+    }
+
+    /// Returns item IDs in the trailing pre-reply/unanswered phase of an active turn so completed steps remain expanded until reply text starts.
+    static func trailingPreReplyItemIDs(
+        in items: [AgentTurnItem],
+        isTurnActive: Bool,
+        hasAssistantMarkdownFallback: Bool
+    ) -> Set<UUID> {
+        guard isTurnActive, !hasAssistantMarkdownFallback else { return [] }
+        var ids = Set<UUID>()
+        for item in items.reversed() {
+            if case let .markdown(text) = item.kind,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                break
+            }
+            ids.insert(item.id)
+        }
+        return ids
     }
 }
 
@@ -338,20 +386,38 @@ struct AlmaThreadTurnView: View {
     @State private var changedFilesExpanded = true
     @State private var showRollbackFilesSheet = false
 
+    private var hasStructuredMarkdown: Bool {
+        turn.items.contains {
+            if case .markdown(let text) = $0.kind {
+                return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            return false
+        }
+    }
+
+    private var hasFallbackAssistantMarkdown: Bool {
+        !hasStructuredMarkdown && !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var segments: [AlmaTimelineSegment] {
-        AlmaTimelineSegment.group(turn.items)
+        AlmaTimelineSegment.group(
+            turn.items,
+            isTurnActive: turn.status.isActive,
+            hasAssistantMarkdownFallback: hasFallbackAssistantMarkdown
+        )
+    }
+
+    private var trailingPreReplyItemIDs: Set<UUID> {
+        AlmaTimelineSegment.trailingPreReplyItemIDs(
+            in: turn.items,
+            isTurnActive: turn.status.isActive,
+            hasAssistantMarkdownFallback: hasFallbackAssistantMarkdown
+        )
     }
 
     private var hasStructuredThinking: Bool {
         turn.items.contains {
             if case .thinking = $0.kind { return true }
-            return false
-        }
-    }
-
-    private var hasStructuredMarkdown: Bool {
-        turn.items.contains {
-            if case .markdown = $0.kind { return true }
             return false
         }
     }
@@ -387,6 +453,7 @@ struct AlmaThreadTurnView: View {
                     )
                 }
 
+                let preReplyIDs = trailingPreReplyItemIDs
                 ForEach(segments) { segment in
                     switch segment {
                     case .activityGroup(_, let steps):
@@ -400,9 +467,10 @@ struct AlmaThreadTurnView: View {
                         AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
 
                     case .item(let item):
-                        itemView(for: item)
+                        itemView(for: item, keepExpandedWhileActive: preReplyIDs.contains(item.id))
                     }
                 }
+                .animation(.snappy(duration: 0.2), value: segments.map(\.id))
 
                 if !hasStructuredMarkdown && !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     AlmaMarkdownView(
@@ -470,13 +538,14 @@ struct AlmaThreadTurnView: View {
     }
 
     @ViewBuilder
-    private func itemView(for item: AgentTurnItem) -> some View {
+    private func itemView(for item: AgentTurnItem, keepExpandedWhileActive: Bool = false) -> some View {
         switch item.kind {
         case let .thinking(text, isStreaming, durationSeconds):
             AlmaThinkingBlockView(
                 text: text,
                 isStreaming: isStreaming,
-                durationSeconds: durationSeconds ?? turn.thinkingDurationSeconds
+                durationSeconds: durationSeconds ?? turn.thinkingDurationSeconds,
+                keepExpandedWhileActive: keepExpandedWhileActive
             )
 
         case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
@@ -491,7 +560,11 @@ struct AlmaThreadTurnView: View {
                 segmentKey: segmentKey,
                 durationMs: durationMs
             )
-            AlmaActiveOperationCard(entry: entry, repoRootPath: repoRootPath)
+            AlmaActiveOperationCard(
+                entry: entry,
+                repoRootPath: repoRootPath,
+                keepExpandedWhileActive: keepExpandedWhileActive
+            )
 
         case let .markdown(text):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1226,10 +1299,15 @@ struct AlmaThinkingBlockView: View {
     let text: String
     let isStreaming: Bool
     let durationSeconds: TimeInterval?
+    var keepExpandedWhileActive: Bool = false
 
     @State private var expanded = false
     @State private var userPinnedOpen = false
     @State private var shimmerPhase: CGFloat = -0.6
+
+    private var shouldStayOpen: Bool {
+        isStreaming || keepExpandedWhileActive
+    }
 
     private var headerTitle: String {
         if isStreaming {
@@ -1287,15 +1365,21 @@ struct AlmaThinkingBlockView: View {
             }
             .buttonStyle(.plain)
             .onAppear {
-                if isStreaming {
+                if shouldStayOpen {
                     expanded = true
                     userPinnedOpen = false
+                }
+                if isStreaming {
                     startShimmer()
                 }
             }
             .onChange(of: isStreaming) { _, active in
                 if active {
                     startShimmer()
+                }
+            }
+            .onChange(of: shouldStayOpen) { _, keepOpen in
+                if keepOpen {
                     userPinnedOpen = false
                     withAnimation(.snappy(duration: 0.18)) {
                         expanded = true
@@ -1363,9 +1447,14 @@ struct AlmaThinkingBlockView: View {
 struct AlmaActiveOperationCard: View {
     let entry: AlmaTimelineSegment.ToolCallEntry
     var repoRootPath: String? = nil
+    var keepExpandedWhileActive: Bool = false
 
     @State private var expanded = true
     @State private var userPinnedOpen = false
+
+    private var shouldStayOpen: Bool {
+        entry.isRunning || keepExpandedWhileActive
+    }
 
     private var shortenedTitle: String {
         AlmaPathFormatter.shortenPaths(in: entry.title, repoRootPath: repoRootPath)
@@ -1499,13 +1588,13 @@ struct AlmaActiveOperationCard: View {
                 .strokeBorder(entry.isRunning ? Color.orange.opacity(0.38) : Color.difHairline, lineWidth: 1)
         )
         .onAppear {
-            if entry.isRunning {
-                expanded = true
+            expanded = shouldStayOpen
+            if shouldStayOpen {
                 userPinnedOpen = false
             }
         }
-        .onChange(of: entry.isRunning) { _, running in
-            if running {
+        .onChange(of: shouldStayOpen) { _, keepOpen in
+            if keepOpen {
                 userPinnedOpen = false
                 withAnimation(.snappy(duration: 0.18)) {
                     expanded = true

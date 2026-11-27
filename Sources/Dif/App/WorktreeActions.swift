@@ -148,9 +148,9 @@ extension AppStore {
         }
     }
 
-    /// Expands the parent repository, refreshes its work tree list, and selects the newly created work tree.
+    /// Expands the parent repository, refreshes its work tree list, and optionally selects the newly created work tree.
     @discardableResult
-    func registerCreatedWorktree(at destination: URL, under mainProject: Project?) async -> Project? {
+    func registerCreatedWorktree(at destination: URL, under mainProject: Project?, selectInMainWindow: Bool = true) async -> Project? {
         let targetKey = Self.canonicalPath(destination)
         if let mainProject, projects.contains(where: { $0.id == mainProject.id }) {
             collapsedProjects.remove(mainProject.url.path)
@@ -160,7 +160,9 @@ extension AppStore {
             // Wait briefly for `syncWorktrees`'s async task to install the derived work tree entry.
             for _ in 0..<50 {
                 if let created = projects.first(where: { Self.canonicalPath($0.url) == targetKey }) {
-                    select(created)
+                    if selectInMainWindow {
+                        select(created)
+                    }
                     return created
                 }
                 try? await Task.sleep(for: .milliseconds(30))
@@ -168,7 +170,9 @@ extension AppStore {
         }
         // Fallback when the main repository isn't listed (e.g. a standalone linked work tree) or hasn't loaded yet.
         if let existing = projects.first(where: { Self.canonicalPath($0.url) == targetKey }) {
-            select(existing)
+            if selectInMainWindow {
+                select(existing)
+            }
             return existing
         }
         addProjects([destination])

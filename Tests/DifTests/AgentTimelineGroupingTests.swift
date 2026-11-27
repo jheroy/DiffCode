@@ -305,4 +305,149 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertEqual(streamItem.id, streamingThinking.id)
         XCTAssertEqual(runItem.id, runningTool.id)
     }
+
+    func testActiveTurnBeforeReplyKeepsAllThinkingToolsAndDecisionsUnfolded() {
+        let thinking1 = AgentTurnItem(kind: .thinking(text: "Checking repo structure", isStreaming: false, durationSeconds: 0.9))
+        let tool1 = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-1",
+                title: "Read Package.swift",
+                kind: "read",
+                input: "Package.swift",
+                output: "targets",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 22
+            )
+        )
+        let permission1 = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-1",
+                title: "Allow file read",
+                detail: "Package.swift",
+                questions: [],
+                resolution: RuntimeRequestResolution(decision: .allowOnce)
+            )
+        )
+        let thinking2 = AgentTurnItem(kind: .thinking(text: "Analyzing dependencies", isStreaming: false, durationSeconds: 1.1))
+        let tool2 = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-2",
+                title: "Search symbols",
+                kind: "search",
+                input: "rg foo",
+                output: nil,
+                status: .inputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )
+        )
+
+        let items = [thinking1, tool1, permission1, thinking2, tool2]
+        let segments = AlmaTimelineSegment.group(items, isTurnActive: true)
+
+        XCTAssertEqual(segments.count, 5)
+        for (idx, segment) in segments.enumerated() {
+            guard case let .item(item) = segment else {
+                return XCTFail("Pre-reply active step \(idx) should stay unfolded .item, got \(segment)")
+            }
+            XCTAssertEqual(item.id, items[idx].id)
+        }
+
+        let preReplyIDs = AlmaTimelineSegment.trailingPreReplyItemIDs(
+            in: items,
+            isTurnActive: true,
+            hasAssistantMarkdownFallback: false
+        )
+        XCTAssertEqual(preReplyIDs, Set(items.map(\.id)))
+    }
+
+    func testActiveTurnFoldsPreviousStepsOnceReplyMarkdownBegins() {
+        let thinking1 = AgentTurnItem(kind: .thinking(text: "Phase 1 thought", isStreaming: false, durationSeconds: 1.0))
+        let tool1 = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-1",
+                title: "Read File A",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 15
+            )
+        )
+        let reply1 = AgentTurnItem(kind: .markdown(text: "Let me inspect one more file."))
+        let thinking2 = AgentTurnItem(kind: .thinking(text: "Phase 2 thought", isStreaming: false, durationSeconds: 0.7))
+        let tool2 = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-2",
+                title: "Read File B",
+                kind: "read",
+                input: nil,
+                output: "done",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 25
+            )
+        )
+
+        let items = [thinking1, tool1, reply1, thinking2, tool2]
+        let segments = AlmaTimelineSegment.group(items, isTurnActive: true)
+
+        XCTAssertEqual(segments.count, 4)
+        guard case let .activityGroup(_, beforeReplySteps) = segments[0] else {
+            return XCTFail("Expected steps before markdown reply to fold into .activityGroup, got \(segments[0])")
+        }
+        XCTAssertEqual(beforeReplySteps.count, 2)
+
+        guard case let .item(mdItem) = segments[1], mdItem.id == reply1.id else {
+            return XCTFail("Expected reply markdown segment at index 1")
+        }
+        guard case let .item(postThink) = segments[2], postThink.id == thinking2.id,
+              case let .item(postTool) = segments[3], postTool.id == tool2.id else {
+            return XCTFail("Expected trailing post-markdown active steps before next reply to stay unfolded")
+        }
+
+        let preReplyIDs = AlmaTimelineSegment.trailingPreReplyItemIDs(
+            in: items,
+            isTurnActive: true,
+            hasAssistantMarkdownFallback: false
+        )
+        XCTAssertEqual(preReplyIDs, [thinking2.id, tool2.id])
+
+        // Once the turn finishes, all completed blocks fold cleanly.
+        let finishedSegments = AlmaTimelineSegment.group(items, isTurnActive: false)
+        XCTAssertEqual(finishedSegments.count, 3)
+        guard case .activityGroup = finishedSegments[0],
+              case .item = finishedSegments[1],
+              case .activityGroup = finishedSegments[2] else {
+            return XCTFail("Expected both pre- and post-reply activity spans to fold when turn finishes")
+        }
+    }
+
+    func testUnstructuredMarkdownFallbackAllowsActivePreReplyFolding() {
+        let thinking1 = AgentTurnItem(kind: .thinking(text: "Thought", isStreaming: false, durationSeconds: 0.5))
+        let tool1 = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-1",
+                title: "Run check",
+                kind: "execute",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 10
+            )
+        )
+
+        let segments = AlmaTimelineSegment.group(
+            [thinking1, tool1],
+            isTurnActive: true,
+            hasAssistantMarkdownFallback: true
+        )
+        XCTAssertEqual(segments.count, 1)
+        guard case .activityGroup = segments[0] else {
+            return XCTFail("Expected fallback assistant markdown to fold preceding steps")
+        }
+    }
 }

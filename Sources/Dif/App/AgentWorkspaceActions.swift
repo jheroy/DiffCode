@@ -16,6 +16,7 @@ final class AgentServicesCoordinator {
     var activeConnectPort: UInt16 = 0
     var hasStarted = false
     var callbacksWired = false
+    var titleGenerationInFlight: Set<UUID> = []
 
     init(settings: Settings) {
         let relayConfig = settings.relayConfiguration
@@ -231,14 +232,20 @@ extension AppStore {
     }
 
     /// Creates a new Agent thread bound to `project`, optionally provisioning a fresh sibling Git worktree first.
-    func createAgentThread(in project: Project, createNewWorktree: Bool) {
+    func createAgentThread(
+        in project: Project,
+        createNewWorktree: Bool,
+        selectProjectInMainWindow: Bool = true
+    ) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
         if !createNewWorktree {
-            if selectedProjectID != project.id {
-                select(project)
+            if selectProjectInMainWindow {
+                if selectedProjectID != project.id {
+                    select(project)
+                }
+                openAgentWorkspace(autoCollapseListIfNeeded: true)
             }
-            openAgentWorkspace(autoCollapseListIfNeeded: true)
             Task { [weak self] in
                 await self?.createAgentThread(origin: .chat, project: project)
                 self?.agentWorkspace.composerFocusToken += 1
@@ -293,8 +300,14 @@ extension AppStore {
                     createBranch: true,
                     baseRef: nil
                 )
-                let createdProject = await self.registerCreatedWorktree(at: destination, under: mainProject)
-                self.openAgentWorkspace(autoCollapseListIfNeeded: true)
+                let createdProject = await self.registerCreatedWorktree(
+                    at: destination,
+                    under: mainProject,
+                    selectInMainWindow: selectProjectInMainWindow
+                )
+                if selectProjectInMainWindow {
+                    self.openAgentWorkspace(autoCollapseListIfNeeded: true)
+                }
                 _ = await self.createAgentThread(
                     origin: .chat,
                     project: createdProject,
@@ -444,6 +457,21 @@ extension AppStore {
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
             }
             handleTurnFinishedBanner(threadID: threadID, turn: turn)
+            if settings.autoGenerateThreadTitles,
+               let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
+               !thread.hasCustomTitle,
+               (thread.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(thread.title)) {
+                Task { [weak self, weak coordinator] in
+                    await self?.generateAndApplyThreadTitle(
+                        threadID: threadID,
+                        userMessage: thread.turns.first?.userMessage ?? turn.userMessage,
+                        assistantPreview: turn.assistantMarkdown,
+                        previousTitle: thread.title,
+                        forceEvenIfCustom: false,
+                        coordinator: coordinator
+                    )
+                }
+            }
         case .runtimeRequestOpened(let threadID, let turnID, let requestID, let title, let detail, let questions):
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
                let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) {
@@ -723,7 +751,98 @@ extension AppStore {
                 self.showToast(L("Select a repository first", "请先选择一个仓库"))
                 return
             }
-            self.createAgentThread(in: target, createNewWorktree: true)
+            self.createAgentThread(
+                in: target,
+                createNewWorktree: true,
+                selectProjectInMainWindow: self.settings.agentLayoutMode != .detachedWindow
+            )
+        }
+
+        agentWorkspace.onCreateThreadInProject = { [weak self] projectID, createNewWorktree in
+            guard let self, let target = self.project(projectID) else { return }
+            self.createAgentThread(
+                in: target,
+                createNewWorktree: createNewWorktree,
+                selectProjectInMainWindow: self.settings.agentLayoutMode != .detachedWindow
+            )
+        }
+
+        agentWorkspace.onRenameThread = { [weak self, weak coordinator] threadID, newTitle in
+            guard let self, let coordinator else { return }
+            let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            Task { [weak self] in
+                if let updated = try? await coordinator.orchestration.execute(
+                    .renameThread(threadID: threadID, title: trimmed, isManual: true)
+                ) {
+                    self?.upsertThreadInViewModel(updated)
+                }
+            }
+        }
+
+        agentWorkspace.onRegenerateThreadTitle = { [weak self, weak coordinator] threadID in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                await self?.regenerateThreadTitleManually(threadID: threadID, coordinator: coordinator)
+            }
+        }
+
+        agentWorkspace.onOpenSettingsTab = { [weak self] tab in
+            guard let self else { return }
+            UserDefaults.standard.set(tab, forKey: "settings.selectedTab")
+            self.present(.settings)
+            if self.window?.isKeyWindow != true {
+                self.window?.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+
+        agentWorkspace.onSaveProviderInstance = { [weak self] config in
+            guard let self else { return }
+            Task { [weak self] in
+                do {
+                    try await ProviderRegistry.shared.upsertConfig(config)
+                    await ProviderRegistry.shared.clearModelCache(for: config.id)
+                    await self?.refreshProvidersAndModels()
+                    self?.showToast(L("Saved provider \(config.label)", "已保存 Provider \(config.label)"))
+                } catch {
+                    self?.showToast(error.localizedDescription)
+                }
+            }
+        }
+
+        agentWorkspace.onRemoveProviderInstance = { [weak self] instanceID in
+            guard let self else { return }
+            Task { [weak self] in
+                do {
+                    try await ProviderRegistry.shared.removeConfig(id: instanceID)
+                    await ProviderRegistry.shared.clearModelCache(for: instanceID)
+                    await self?.refreshProvidersAndModels()
+                    self?.showToast(L("Removed provider instance", "已移除 Provider 实例"))
+                } catch {
+                    self?.showToast(error.localizedDescription)
+                }
+            }
+        }
+
+        agentWorkspace.onProbeProviderHealth = { [weak self] config in
+            guard let self else { return }
+            Task { [weak self] in
+                let probed = await ProviderRegistry.shared.probeAllHealth(configs: [config])
+                guard let self else { return }
+                if let status = probed.first {
+                    if let idx = self.agentWorkspace.availableProviders.firstIndex(where: { $0.instanceID == status.instanceID }) {
+                        self.agentWorkspace.availableProviders[idx] = status
+                    } else {
+                        self.agentWorkspace.availableProviders.append(status)
+                    }
+                }
+                if let models = try? await ProviderRegistry.shared.listModels(for: config.kind, config: config, forceRefresh: true),
+                   !models.isEmpty {
+                    let others = self.agentWorkspace.availableModels.filter { $0.provider != config.kind }
+                    self.agentWorkspace.availableModels = others + models
+                }
+            }
         }
 
         agentWorkspace.onSelectThread = { [weak self] threadID in
@@ -1214,10 +1333,17 @@ extension AppStore {
         var thread = await coordinator.orchestration.thread(id: threadID)
         if thread == nil {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let autoTitle = trimmed.isEmpty ? "New Thread" : String(trimmed.prefix(48))
-            thread = await createAgentThread(origin: .chat, id: threadID, title: autoTitle)
+            let fallbackTitle = ThreadTitleService.heuristicFallbackTitle(
+                from: trimmed,
+                projectTitle: currentProject?.name
+            ) ?? (trimmed.isEmpty ? "New Thread" : String(trimmed.prefix(48)))
+            thread = await createAgentThread(origin: .chat, id: threadID, title: fallbackTitle)
         }
         guard let activeThread = thread else { return }
+
+        let shouldAutoTitle = settings.autoGenerateThreadTitles
+            && !activeThread.hasCustomTitle
+            && (activeThread.turns.isEmpty || AgentThreadRecord.isPlaceholderTitle(activeThread.title))
 
         let enrichedPrompt = await injectSkillContextIfNeeded(
             prompt: text,
@@ -1229,9 +1355,114 @@ extension AppStore {
             _ = try await coordinator.orchestration.execute(
                 .dispatchMessage(threadID: activeThread.id, text: enrichedPrompt, attachments: attachments, mode: mode)
             )
+            if shouldAutoTitle {
+                let attachmentNames = attachments.map(\.name)
+                Task { [weak self, weak coordinator] in
+                    await self?.generateAndApplyThreadTitle(
+                        threadID: activeThread.id,
+                        userMessage: text,
+                        assistantPreview: nil,
+                        previousTitle: nil,
+                        attachmentNames: attachmentNames,
+                        forceEvenIfCustom: false,
+                        coordinator: coordinator
+                    )
+                }
+            }
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    private func generateAndApplyThreadTitle(
+        threadID: UUID,
+        userMessage: String,
+        assistantPreview: String?,
+        previousTitle: String?,
+        attachmentNames: [String] = [],
+        forceEvenIfCustom: Bool,
+        coordinator: AgentServicesCoordinator?
+    ) async {
+        guard !AppEnvironment.isAppStore,
+              let coordinator,
+              !coordinator.titleGenerationInFlight.contains(threadID) else {
+            return
+        }
+        coordinator.titleGenerationInFlight.insert(threadID)
+        defer { coordinator.titleGenerationInFlight.remove(threadID) }
+
+        guard let snapshot = await coordinator.orchestration.thread(id: threadID) else { return }
+        if !forceEvenIfCustom && snapshot.hasCustomTitle {
+            return
+        }
+
+        let projTitle = projectTitle(forThreadID: threadID)
+        let forkTitle = snapshot.parentThreadID.flatMap { parentID in
+            agentWorkspace.threads.first(where: { $0.id == parentID })?.title
+        }
+        let customInstructions = settings.threadTitleInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let workingDir = (snapshot.worktreePath ?? snapshot.repoRootPath).map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let generated = await ThreadTitleService.generateTitle(
+            userMessage: userMessage,
+            assistantPreview: assistantPreview,
+            previousTitle: previousTitle,
+            projectTitle: projTitle,
+            forkSourceTitle: forkTitle,
+            attachmentNames: attachmentNames,
+            customInstructions: customInstructions.isEmpty ? nil : customInstructions,
+            preferredModelSelection: settings.threadTitleModelSelection,
+            threadModelSelection: snapshot.modelSelection,
+            installedProviders: agentWorkspace.availableProviders.isEmpty ? nil : agentWorkspace.availableProviders,
+            cwd: workingDir
+        )
+
+        guard let latest = await coordinator.orchestration.thread(id: threadID) else { return }
+        if !forceEvenIfCustom && latest.hasCustomTitle {
+            return
+        }
+
+        if let generated {
+            if let updated = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                id: threadID,
+                title: generated.title,
+                isManual: false,
+                needsRefinement: generated.needsRefinement
+            ) {
+                upsertThreadInViewModel(updated)
+            }
+        } else if AgentThreadRecord.isPlaceholderTitle(latest.title),
+                  let heuristic = ThreadTitleService.heuristicFallbackTitle(from: userMessage, projectTitle: projTitle) {
+            if let updated = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                id: threadID,
+                title: heuristic,
+                isManual: false,
+                needsRefinement: true
+            ) {
+                upsertThreadInViewModel(updated)
+            }
+        }
+    }
+
+    private func regenerateThreadTitleManually(
+        threadID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) async {
+        guard let thread = await coordinator.orchestration.thread(id: threadID) else { return }
+        let userContext = thread.turns.map(\.userMessage).joined(separator: "\n\n")
+        guard !userContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showToast(L("Send a message first before regenerating a title", "请先发送一条消息再生成标题"))
+            return
+        }
+        let assistantPreview = thread.turns.last?.assistantMarkdown
+        await generateAndApplyThreadTitle(
+            threadID: threadID,
+            userMessage: userContext,
+            assistantPreview: assistantPreview,
+            previousTitle: AgentThreadRecord.isPlaceholderTitle(thread.title) ? nil : thread.title,
+            forceEvenIfCustom: true,
+            coordinator: coordinator
+        )
     }
 
     private func injectSkillContextIfNeeded(
@@ -1255,10 +1486,9 @@ extension AppStore {
             }
 
         var selectedNames: [String] = []
-        if isFirstTurn {
-            selectedNames = enabledSkills
-                .filter { $0.source == .builtIn }
-                .map(\.name)
+        if thread.interactionMode == .plan,
+           enabledSkills.contains(where: { $0.name.caseInsensitiveCompare("plan-mode") == .orderedSame }) {
+            selectedNames.append("plan-mode")
         }
         for skill in enabledSkills where slashTokens.contains(skill.name.lowercased()) {
             if !selectedNames.contains(skill.name) {
@@ -1267,9 +1497,9 @@ extension AppStore {
         }
 
         var contextSections: [String] = []
+        let personaID = thread.personaID ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID ?? "soul-engineer"
 
         if isFirstTurn {
-            let personaID = thread.personaID ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID ?? "soul-engineer"
             let personaPreamble = await SkillRegistry.shared.buildPersonaPromptPreamble(
                 personaID: personaID,
                 repoRootPath: repoRootPath
@@ -1283,6 +1513,14 @@ extension AppStore {
                 if !sideContext.isEmpty {
                     contextSections.append(sideContext)
                 }
+            }
+        } else {
+            let turnReminder = await SkillRegistry.shared.buildPersonaTurnReminder(
+                personaID: personaID,
+                repoRootPath: repoRootPath
+            )
+            if !turnReminder.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                contextSections.append(turnReminder)
             }
         }
 
@@ -1816,10 +2054,23 @@ extension AppStore {
     }
 
     private func connectServerConfigJSON() -> JSONValue {
-        .object([
+        let resolvedCwd = currentProject?.url.path
+            ?? agentWorkspace.activeRepoOrWorktreeRoot
+            ?? FileManager.default.homeDirectoryForCurrentUser.path
+        let directEndpointObjs: [JSONValue] = agentWorkspace.connectEndpoints.map { endpoint in
+            .object([
+                "kind": .string(endpoint.kind == "tailscale" ? "tailnet" : "lan"),
+                "httpBaseUrl": .string(endpoint.httpBaseURL),
+            ])
+        }
+        return .object([
             "connectRunning": .bool(agentWorkspace.isConnectRunning),
             "defaultProvider": .string(settings.defaultAgentProviderRaw),
             "relayEnabled": .bool(settings.relayConfiguration.isEnabled),
+            "cwd": .string(resolvedCwd),
+            "hostname": .string(ProcessInfo.processInfo.hostName),
+            "directEndpoints": .array(directEndpointObjs),
+            "autoGenerateThreadTitles": .bool(settings.autoGenerateThreadTitles),
         ])
     }
 
@@ -1932,30 +2183,57 @@ extension AppStore {
     }
 }
 
-/// Hosts `AgentStandaloneWindowView` in a dedicated 3-column desktop window when `agentLayoutMode == .detachedWindow`.
+/// Hosts `AgentStandaloneWindowView` in a dedicated Liquid Glass desktop window when `agentLayoutMode == .detachedWindow`.
 @MainActor
 final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate {
     private weak var store: AppStore?
+    private weak var effectView: NSVisualEffectView?
+    private weak var hostingView: NSHostingView<AnyView>?
     private var isProgrammaticClose = false
 
     init(store: AppStore) {
         self.store = store
-        let window = NSWindow(
+        let keepActive = store.settings.keepGlassWhenInactive
+        let window = TitlebarWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         window.title = L("Agent Workspace", "Agent 工作台")
-        window.titleVisibility = .visible
+        window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.tabbingMode = .disallowed
+        window.keepActiveGlassAppearance = keepActive
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 920, height: 620)
         window.setFrameAutosaveName("DifAgentWorkspaceWindow")
         window.center()
-        window.contentViewController = NSHostingController(
-            rootView: AgentStandaloneWindowView(viewModel: store.agentWorkspace)
-        )
+
+        let toolbar = NSToolbar(identifier: "agentStandalone")
+        toolbar.showsBaselineSeparator = false
+        window.toolbar = toolbar
+        window.toolbarStyle = .unifiedCompact
+
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 1180, height: 760))
+        effect.material = .hudWindow
+        effect.blendingMode = .behindWindow
+        effect.state = keepActive ? .active : .followsWindowActiveState
+        effect.autoresizingMask = [.width, .height]
+
+        let rootView = Self.makeRootView(store: store, keepActive: keepActive)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.sizingOptions = []
+        hosting.frame = effect.bounds
+        hosting.autoresizingMask = [.width, .height]
+        effect.addSubview(hosting)
+
+        window.contentView = effect
+        self.effectView = effect
+        self.hostingView = hosting
+
         super.init(window: window)
         window.delegate = self
     }
@@ -1965,7 +2243,26 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         fatalError("init(coder:) has not been implemented")
     }
 
+    private static func makeRootView(store: AppStore, keepActive: Bool) -> AnyView {
+        AnyView(
+            AgentStandaloneWindowView(viewModel: store.agentWorkspace)
+                .environment(\.keepGlassWhenInactive, keepActive)
+        )
+    }
+
+    func applyGlassAppearance(keepActive: Bool) {
+        if let titlebarWindow = window as? TitlebarWindow {
+            titlebarWindow.keepActiveGlassAppearance = keepActive
+        }
+        effectView?.state = keepActive ? .active : .followsWindowActiveState
+        if let store {
+            hostingView?.rootView = Self.makeRootView(store: store, keepActive: keepActive)
+        }
+        window?.viewsNeedDisplay = true
+    }
+
     func showAndFocus() {
+        applyGlassAppearance(keepActive: store?.settings.keepGlassWhenInactive ?? false)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
