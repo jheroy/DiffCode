@@ -1,0 +1,496 @@
+import Foundation
+
+// MARK: - Relay & Notification Models
+
+enum RelayAwarenessPhase: String, Codable, Sendable {
+    case starting
+    case running
+    case waitingForApproval = "waiting_for_approval"
+    case waitingForInput = "waiting_for_input"
+    case completed
+    case failed
+    case stale
+}
+
+struct RelayActivityPayload: Codable, Equatable, Sendable {
+    var environmentId: String
+    var threadId: String
+    var projectTitle: String
+    var threadTitle: String
+    var phase: String
+    var headline: String
+    var detail: String?
+    var modelTitle: String
+    var updatedAt: String
+    var deepLink: String
+}
+
+enum DirectNotifyEventKind: String, Codable, Sendable {
+    case completed
+    case failed
+    case approvalRequested = "approval_requested"
+}
+
+struct DirectNotifyEvent: Equatable, Sendable {
+    var kind: DirectNotifyEventKind
+    var title: String
+    var preview: String
+    var threadID: UUID?
+    var deepLink: String?
+}
+
+enum CloudRelayError: Error, Equatable, Sendable {
+    case disabledInAppStore
+    case relayNotConfigured
+    case missingCloudflaredBinary
+    case invalidEndpointURL
+    case httpFailure(status: Int)
+}
+
+// MARK: - CloudRelayAndNotifyService
+
+actor CloudRelayAndNotifyService {
+    static let relayActivityPublishTyp = "t3-env-activity+jwt"
+    static let maxPreviewLength = 220
+
+    private let authService: ConnectAuthService
+    private let urlSession: URLSession
+
+    private var relayConfig: RelayConfiguration
+    private var clerkAccessToken: String?
+    private var clerkUserID: String?
+    private var directNotifyConfigs: [DirectNotifyConfig] = []
+
+    private var cloudflaredProcess: Process?
+    private(set) var tunnelHostname: String?
+
+    init(
+        authService: ConnectAuthService,
+        relayConfig: RelayConfiguration = RelayConfiguration(),
+        urlSession: URLSession = .shared
+    ) {
+        self.authService = authService
+        self.relayConfig = relayConfig
+        self.urlSession = urlSession
+    }
+
+    // MARK: - Relay & Clerk OAuth State
+
+    func updateRelayConfiguration(_ config: RelayConfiguration) {
+        self.relayConfig = config
+    }
+
+    func currentRelayConfiguration() -> RelayConfiguration {
+        relayConfig
+    }
+
+    func setClerkOAuthState(accessToken: String?, userID: String?) {
+        self.clerkAccessToken = accessToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.clerkUserID = userID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.relayConfig.clerkAuthenticated = (self.clerkAccessToken?.isEmpty == false)
+    }
+
+    func updateDirectNotifyConfigs(_ configs: [DirectNotifyConfig]) {
+        self.directNotifyConfigs = configs
+    }
+
+    // MARK: - Ed25519 Activity Publishing to T3 Connect Relay
+
+    /// Signs a `RELAY_ACTIVITY_PUBLISH_TYP` (`t3-env-activity+jwt`) JWT and POSTs it to `/v1/environments/:id/threads/:threadId/agent-activity`.
+    func publishAgentActivity(
+        threadID: UUID,
+        projectTitle: String,
+        threadTitle: String,
+        phase: RelayAwarenessPhase,
+        headline: String,
+        detail: String? = nil,
+        modelTitle: String = "Agent",
+        now: Date = Date()
+    ) async throws {
+        guard relayConfig.isEnabled,
+              let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawRelayURL.isEmpty else {
+            throw CloudRelayError.relayNotConfigured
+        }
+
+        let normalizedRelayURL = Self.normalizeRelayIssuer(rawRelayURL)
+        let envID = relayConfig.environmentID ?? authService.environmentID
+        let threadIDString = threadID.uuidString.lowercased()
+        let truncatedDetail = detail.map { Self.truncatePreview($0, limit: 160) }
+
+        let state = RelayActivityPayload(
+            environmentId: envID,
+            threadId: threadIDString,
+            projectTitle: projectTitle,
+            threadTitle: threadTitle,
+            phase: phase.rawValue,
+            headline: headline,
+            detail: truncatedDetail,
+            modelTitle: modelTitle,
+            updatedAt: ConnectAuthService.isoString(now),
+            deepLink: "t3code://thread/\(threadIDString)"
+        )
+
+        let jwt = try await buildSignedActivityJWT(
+            environmentID: envID,
+            relayIssuer: normalizedRelayURL,
+            threadID: threadIDString,
+            state: state,
+            now: now
+        )
+
+        guard let postURL = URL(string: "\(normalizedRelayURL)/v1/environments/\(envID)/threads/\(threadIDString)/agent-activity") else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+
+        var request = URLRequest(url: postURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let clerkAccessToken, !clerkAccessToken.isEmpty {
+            request.setValue("Bearer \(clerkAccessToken)", forHTTPHeaderField: "Authorization")
+        }
+
+        struct PublishBody: Codable {
+            var state: RelayActivityPayload
+            var proof: String
+        }
+        request.httpBody = try JSONEncoder().encode(PublishBody(state: state, proof: jwt))
+
+        let (_, response) = try await urlSession.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw CloudRelayError.httpFailure(status: http.statusCode)
+        }
+    }
+
+    func buildSignedActivityJWT(
+        environmentID: String,
+        relayIssuer: String,
+        threadID: String,
+        state: RelayActivityPayload,
+        now: Date = Date()
+    ) async throws -> String {
+        struct Claims: Codable {
+            var iss: String
+            var aud: String
+            var sub: String
+            var jti: String
+            var iat: Int64
+            var exp: Int64
+            var environmentId: String
+            var threadId: String
+            var state: RelayActivityPayload
+        }
+        let iat = Int64(now.timeIntervalSince1970.rounded(.down))
+        let claims = Claims(
+            iss: "t3-env:\(environmentID)",
+            aud: Self.normalizeRelayIssuer(relayIssuer),
+            sub: environmentID,
+            jti: UUID().uuidString.lowercased(),
+            iat: iat,
+            exp: iat + 300,
+            environmentId: environmentID,
+            threadId: threadID,
+            state: state
+        )
+        let payloadData = try JSONEncoder().encode(claims)
+        return try await authService.signEdDSAJWT(typ: Self.relayActivityPublishTyp, payloadData: payloadData)
+    }
+
+    static func normalizeRelayIssuer(_ value: String) -> String {
+        var trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    // MARK: - Managed cloudflared Tunnel Subprocess Lifecycle
+
+    /// Starts a managed `cloudflared` tunnel pointing at `localPort` (disabled in App Store sandbox).
+    func startCloudflaredTunnel(localPort: UInt16, tunnelToken: String? = nil) async throws -> String? {
+        guard !AppEnvironment.isAppStore else {
+            throw CloudRelayError.disabledInAppStore
+        }
+        stopCloudflaredTunnel()
+
+        guard let binary = Self.resolveCloudflaredExecutable() else {
+            throw CloudRelayError.missingCloudflaredBinary
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        if let tunnelToken, !tunnelToken.isEmpty {
+            process.arguments = ["tunnel", "--no-autoupdate", "run", "--token", tunnelToken]
+        } else {
+            process.arguments = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(localPort)"]
+        }
+        process.environment = AppEnvironment.childEnvironment
+
+        let stderrPipe = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = stderrPipe
+        self.cloudflaredProcess = process
+
+        try process.run()
+
+        // Capture initial trycloudflare.com URL if running quick tunnel (bounded wait).
+        let capturedHostname = await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                await Self.readTunnelHostname(from: stderrPipe.fileHandleForReading)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+        self.tunnelHostname = capturedHostname
+        return capturedHostname
+    }
+
+    func stopCloudflaredTunnel() {
+        guard let process = cloudflaredProcess else { return }
+        cloudflaredProcess = nil
+        tunnelHostname = nil
+        if process.isRunning {
+            process.terminate()
+            let pid = process.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                if process.isRunning {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    private static func readTunnelHostname(from handle: FileHandle) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var accumulated = ""
+                for _ in 0..<24 {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }
+                    if let text = String(data: chunk, encoding: .utf8) {
+                        accumulated += text
+                        if let match = extractTryCloudflareHost(from: accumulated) {
+                            continuation.resume(returning: match)
+                            return
+                        }
+                    }
+                }
+                continuation.resume(returning: nil)
+            }
+        }
+    }
+
+    static func extractTryCloudflareHost(from text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: "https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)") else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              match.numberOfRanges > 1,
+              let hostRange = Range(match.range(at: 1), in: text) else {
+            return nil
+        }
+        return String(text[hostRange])
+    }
+
+    private static func resolveCloudflaredExecutable() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/cloudflared",
+            "/usr/local/bin/cloudflared",
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return path
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("cloudflared").path
+                if FileManager.default.isExecutableFile(atPath: candidate) {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Direct Phone Push Fallback (Bark / ntfy / Pushover / Webhook)
+
+    func dispatchDirectNotification(_ event: DirectNotifyEvent) async {
+        for config in directNotifyConfigs where config.isEnabled {
+            switch event.kind {
+            case .completed where !config.notifyOnCompletion: continue
+            case .failed where !config.notifyOnFailure: continue
+            case .approvalRequested where !config.notifyOnApproval: continue
+            default: break
+            }
+            guard let request = try? Self.buildDirectNotifyRequest(config: config, event: event) else {
+                continue
+            }
+            _ = try? await urlSession.data(for: request)
+        }
+    }
+
+    nonisolated static func truncatePreview(_ text: String, limit: Int = maxPreviewLength) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > limit else { return trimmed }
+        let cutoff = max(0, limit - 1)
+        return String(trimmed.prefix(cutoff)) + "…"
+    }
+
+    nonisolated static func buildDirectNotifyRequest(config: DirectNotifyConfig, event: DirectNotifyEvent) throws -> URLRequest {
+        let preview = truncatePreview(event.preview, limit: maxPreviewLength)
+        switch config.channel {
+        case .bark:
+            return try buildBarkRequest(config: config, title: event.title, body: preview, deepLink: event.deepLink)
+        case .ntfy:
+            return try buildNtfyRequest(config: config, event: event, body: preview)
+        case .pushover:
+            return try buildPushoverRequest(config: config, title: event.title, body: preview, deepLink: event.deepLink)
+        case .webhook:
+            return try buildWebhookRequest(config: config, event: event, preview: preview)
+        }
+    }
+
+    nonisolated static func buildBarkRequest(
+        config: DirectNotifyConfig,
+        title: String,
+        body: String,
+        deepLink: String? = nil
+    ) throws -> URLRequest {
+        let base = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, var components = URLComponents(string: base) else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        if !path.hasSuffix("/push") {
+            path += "/push"
+        }
+        components.path = path
+        guard let url = components.url else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+
+        var payload: [String: String] = [
+            "title": title,
+            "body": truncatePreview(body, limit: maxPreviewLength),
+        ]
+        if let key = config.topicOrKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            payload["device_key"] = key
+        }
+        if let deepLink, !deepLink.isEmpty {
+            payload["url"] = deepLink
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if let auth = config.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !auth.isEmpty {
+            request.setValue("Bearer \(auth)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return request
+    }
+
+    nonisolated static func buildNtfyRequest(
+        config: DirectNotifyConfig,
+        event: DirectNotifyEvent,
+        body: String
+    ) throws -> URLRequest {
+        var rawBase = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawBase.isEmpty else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+        while rawBase.hasSuffix("/") { rawBase.removeLast() }
+        if let topic = config.topicOrKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !topic.isEmpty,
+           !rawBase.hasSuffix("/\(topic)") {
+            rawBase += "/\(topic)"
+        }
+        guard let url = URL(string: rawBase) else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.setValue(event.title, forHTTPHeaderField: "Title")
+        let priority: String
+        switch event.kind {
+        case .approvalRequested: priority = "4"
+        case .failed: priority = "4"
+        case .completed: priority = "3"
+        }
+        request.setValue(priority, forHTTPHeaderField: "Priority")
+        if let deepLink = event.deepLink, !deepLink.isEmpty {
+            request.setValue(deepLink, forHTTPHeaderField: "Click")
+        }
+        if let auth = config.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !auth.isEmpty {
+            request.setValue("Bearer \(auth)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = Data(truncatePreview(body, limit: maxPreviewLength).utf8)
+        return request
+    }
+
+    nonisolated static func buildPushoverRequest(
+        config: DirectNotifyConfig,
+        title: String,
+        body: String,
+        deepLink: String? = nil
+    ) throws -> URLRequest {
+        let rawURL = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = rawURL.isEmpty ? "https://api.pushover.net/1/messages.json" : rawURL
+        guard let url = URL(string: target) else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+        var payload: [String: String] = [
+            "token": config.authToken ?? "",
+            "user": config.topicOrKey ?? "",
+            "title": title,
+            "message": truncatePreview(body, limit: maxPreviewLength),
+        ]
+        if let deepLink, !deepLink.isEmpty {
+            payload["url"] = deepLink
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return request
+    }
+
+    nonisolated static func buildWebhookRequest(
+        config: DirectNotifyConfig,
+        event: DirectNotifyEvent,
+        preview: String
+    ) throws -> URLRequest {
+        let rawURL = config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawURL.isEmpty, let url = URL(string: rawURL) else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+        var payload: [String: Any] = [
+            "event": event.kind.rawValue,
+            "title": event.title,
+            "preview": truncatePreview(preview, limit: maxPreviewLength),
+            "timestamp": ConnectAuthService.isoString(Date()),
+        ]
+        if let threadID = event.threadID {
+            payload["threadId"] = threadID.uuidString.lowercased()
+        }
+        if let deepLink = event.deepLink {
+            payload["deepLink"] = deepLink
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if let auth = config.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !auth.isEmpty {
+            request.setValue("Bearer \(auth)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        return request
+    }
+}
