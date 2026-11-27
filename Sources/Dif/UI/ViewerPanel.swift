@@ -131,15 +131,17 @@ private struct ConflictBar: View {
                 .foregroundStyle(Color.difText)
                 .fixedSize()
             Text(L("Left:", "左侧：")).font(.ui(size: 11.5)).foregroundStyle(Color.difText3).fixedSize()
-            Picker("", selection: Binding(get: { project.conflictBase }, set: { base in
-                project.conflictBase = base
-                store.syncViewer()
-            })) {
-                ForEach(ConflictBase.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.small)
+            GlassTextSegmentedPicker(
+                options: ConflictBase.allCases.map { ($0, $0.title) },
+                selection: Binding(get: { project.conflictBase }, set: { base in
+                    project.conflictBase = base
+                    store.syncViewer()
+                }),
+                equalWidth: false,
+                fontSize: 11,
+                horizontalPadding: 8,
+                verticalPadding: 3
+            )
             .fixedSize()
             .help(L("What the left side shows: HEAD’s version, the common ancestor, or the incoming one", "左侧显示的版本：HEAD 的、共同祖先的，或传入的"))
             Spacer(minLength: 8)
@@ -276,7 +278,7 @@ private struct ViewerHeader: View {
                     .help(L("Time to load, diff and highlight this file", "加载、比较并高亮这个文件所用的时间"))
             }
             if viewer.request != nil || AppEnvironment.hasTerminal {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     if viewer.request != nil {
                         if (viewer.isTextDocument || viewer.isSpreadsheet), shed < .buttons {
                             IconButton(symbol: "arrow.left", help: L("Previous file (⇧⌘[)", "上一个文件 (⇧⌘[)")) { store.stepFile(-1) }
@@ -288,12 +290,31 @@ private struct ViewerHeader: View {
                             if shed < .toggles {
                                 Divider().frame(height: 14)
                                 if !doc.isAddedOnly {
-                                    IconButton(symbol: "rectangle.split.2x1", help: L("Side-by-Side (⌥⌘V)", "并排视图 (⌥⌘V)"), isActive: !store.settings.unified) {
-                                        if store.settings.unified { viewer.toggleUnified() }
-                                    }
-                                    IconButton(symbol: "rectangle.grid.1x2", help: L("Unified (⌥⌘V)", "合并视图 (⌥⌘V)"), isActive: store.settings.unified) {
-                                        if !store.settings.unified { viewer.toggleUnified() }
-                                    }
+                                    GlassSegmentedControl(
+                                        options: [
+                                            .init(false, help: L("Side-by-Side (⌥⌘V)", "并排视图 (⌥⌘V)")) { isSelected, isHovering in
+                                                Image(systemName: "rectangle.split.2x1")
+                                                    .font(.ui(size: 13, weight: .medium))
+                                                    .foregroundStyle(isSelected ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (isHovering ? Color.difText : Color.difText2))
+                                                    .frame(width: UI.s(26), height: UI.s(22))
+                                            },
+                                            .init(true, help: L("Unified (⌥⌘V)", "合并视图 (⌥⌘V)")) { isSelected, isHovering in
+                                                Image(systemName: "rectangle.grid.1x2")
+                                                    .font(.ui(size: 13, weight: .medium))
+                                                    .foregroundStyle(isSelected ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (isHovering ? Color.difText : Color.difText2))
+                                                    .frame(width: UI.s(26), height: UI.s(22))
+                                            },
+                                        ],
+                                        selection: store.settings.unified,
+                                        equalWidth: false,
+                                        trackPadding: 2,
+                                        spacing: 2,
+                                        onSelect: { wantsUnified in
+                                            if store.settings.unified != wantsUnified {
+                                                viewer.toggleUnified()
+                                            }
+                                        }
+                                    )
                                     IconButton(symbol: "rectangle.split.1x2",
                                                help: L("Toggle inline line diff", "显示/隐藏底部行内对比"),
                                                isActive: store.settings.showLineDiffBar) {
@@ -887,12 +908,9 @@ private struct SemanticOptionsMenu: View {
         } label: {
             Image(systemName: "slider.horizontal.3")
                 .font(.system(size: 12 * UI.scale, weight: .medium))
-                .foregroundStyle(hasActiveFilter ? Color.difAccent : (hovered ? Color.difText : Color.difText2))
+                .foregroundStyle(hasActiveFilter ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (hovered ? Color.difText : Color.difText2))
                 .frame(width: UI.s(26), height: UI.s(24))
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(hasActiveFilter ? Color.difAccent.opacity(0.14) : (hovered ? Color.difHover : Color.clear))
-                )
+                .liquidGlassControl(.accent, in: Capsule(), isVisible: hasActiveFilter)
                 .overlay(alignment: .topTrailing) {
                     if hasActiveFilter {
                         Circle()
@@ -942,10 +960,9 @@ private struct SemanticStatusBar: View {
                                 .lineLimit(1)
                         }
                         .foregroundStyle(Color.difAccent)
-                        .padding(.horizontal, 7)
+                        .padding(.horizontal, 8)
                         .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Color.difAccent.opacity(0.10)))
-                        .overlay(Capsule().strokeBorder(Color.difAccent.opacity(0.28), lineWidth: 0.75))
+                        .liquidGlassControl(.accent, in: Capsule(), interactive: false)
                         .fixedSize()
                         .help(L("Showing only changes belonging to the selected AI group", "当前仅展示所选 AI 分组的改动，其他改动已完全隐藏"))
                     }
@@ -1041,9 +1058,9 @@ private struct SemanticStatusBar: View {
                 }
                 .padding(.horizontal, 10)
             }
-            .frame(height: UI.s(26))
-            .background(Color.difPanel.opacity(0.65))
-            .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline.opacity(0.75)).frame(height: 1) }
+            .frame(height: UI.s(28))
+            .background(Color.difText.opacity(0.03))
+            .overlay(alignment: .bottom) { Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1) }
         }
     }
 }
@@ -1068,11 +1085,9 @@ private struct SemanticPill: View {
                     .lineLimit(1)
             }
             .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(Capsule().fill(hovered ? tint.opacity(0.18) : bg))
-            .overlay(Capsule().strokeBorder(border, lineWidth: 0.75))
-            .contentShape(Capsule())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .liquidGlassControl(.tinted(tint), in: Capsule())
         }
         .buttonStyle(.plain)
         .fixedSize()

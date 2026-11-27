@@ -653,9 +653,10 @@ private struct MergeCountBadge: View {
                 .fixedSize()
         }
         .foregroundStyle(tint)
-        .padding(.horizontal, 7)
+        .padding(.horizontal, 8)
         .frame(height: UI.s(22))
-        .background(Capsule().fill(tint.opacity(0.12)))
+        .background(Capsule().fill(tint.opacity(0.14)))
+        .overlay(Capsule().strokeBorder(tint.opacity(0.28), lineWidth: 0.5))
     }
 }
 
@@ -664,7 +665,6 @@ private struct MergeToolbarChoiceButton: View {
     var symbol: String
     var enabled: Bool
     var action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
@@ -675,18 +675,13 @@ private struct MergeToolbarChoiceButton: View {
                     .font(.ui(size: 11, weight: .medium))
             }
             .foregroundStyle(enabled ? Color.difText : Color.difText3)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .frame(height: UI.s(24))
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(enabled ? Color.difText.opacity(hovering ? 0.14 : 0.08) : Color.difText.opacity(0.04))
-            )
-            .contentShape(Rectangle())
+            .liquidGlassControl(.neutral, in: Capsule(), interactive: enabled)
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
-        .onHover { hovering = $0 }
     }
 }
 

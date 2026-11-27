@@ -1108,7 +1108,6 @@ private struct ExcelColumnsFilterPopover: View {
             .padding(.vertical, 7)
         }
         .frame(width: UI.s(270), height: UI.s(340))
-        .background(Color.difElevated)
         .onAppear { focusToken += 1 }
     }
 }
@@ -1118,6 +1117,7 @@ private struct ExcelColumnsFilterPopover: View {
 private struct ExcelBottomTabsBar: View {
     let state: ExcelViewerState
     let onCopySheetName: (String) -> Void
+    @Namespace private var sheetNamespace
 
     var body: some View {
         ScrollViewReader { proxy in
@@ -1130,35 +1130,35 @@ private struct ExcelBottomTabsBar: View {
                             .foregroundStyle(isActive ? Color.difText : Color.difText2)
                             .lineLimit(1)
                             .padding(.horizontal, 11)
-                            .frame(height: UI.s(26))
-                            .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(isActive ? Color.difWindow : Color.clear)
-                            )
-                            .overlay(alignment: .bottom) {
-                                if isActive {
-                                    RoundedRectangle(cornerRadius: 1)
-                                        .fill(Color.difAccent)
-                                        .frame(height: 2)
-                                        .padding(.horizontal, 6)
-                                }
-                            }
-                            .contentShape(Rectangle())
+                            .frame(height: UI.s(24))
+                            .contentShape(Capsule())
                             .id(idx)
+                            .matchedGeometryEffect(id: idx, in: sheetNamespace, isSource: true)
                             .help(L("Click to switch · Double-click to copy name", "单击切换 · 双击复制工作表名"))
                             .onTapGesture {
-                                state.selectSheet(at: idx)
+                                withAnimation(.spring(duration: 0.24, bounce: 0.14)) {
+                                    state.selectSheet(at: idx)
+                                }
                                 if (NSApp.currentEvent?.clickCount ?? 1) >= 2 {
                                     onCopySheetName(sheet.name)
                                 }
                             }
                     }
                 }
+                .background {
+                    if state.workbook.sheets.indices.contains(state.activeSheetIndex) {
+                        Capsule()
+                            .fill(Color.clear)
+                            .liquidGlassControl(.neutral, in: Capsule())
+                            .matchedGeometryEffect(id: state.activeSheetIndex, in: sheetNamespace, properties: .frame, isSource: false)
+                    }
+                }
                 .padding(.horizontal, 6)
-                .padding(.vertical, 2)
+                .padding(.vertical, 3)
+                .animation(.spring(duration: 0.24, bounce: 0.14), value: state.activeSheetIndex)
             }
             .frame(height: UI.s(30))
-            .background(Color.difPanel)
+            .background(Color.difText.opacity(0.03))
             .onChange(of: state.activeSheetIndex) { _, newIndex in
                 withAnimation(.snappy(duration: 0.16)) {
                     proxy.scrollTo(newIndex, anchor: .center)

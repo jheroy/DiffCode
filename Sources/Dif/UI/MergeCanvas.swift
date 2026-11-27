@@ -1732,12 +1732,32 @@ final class MergeCanvasView: NSView {
         return idx == kCFNotFound ? 0 : min(max(0, idx), len)
     }
 
-    func revealCenterCaret() {
+    func revealCenterCaret(animated: Bool = false) {
         guard let container, let doc = document, let sel = centerEditSelection else { return }
         let lh = codeFont.lineHeight
         let head = sel.head
         let margin = codeFont.charWidth * 4
         let width = textRect(.center).width
+        if animated {
+            let scroll = resolveScroll()
+            let y = CGFloat(head.row) * lh - scroll.center
+            var dy: CGFloat = 0
+            if y < lh * 0.5 {
+                dy = y - lh * 0.5
+            } else if y + lh * 1.5 > bounds.height {
+                dy = y + lh * 1.5 - bounds.height
+            }
+            var dx: CGFloat = 0
+            let x = Self.textInset + xOffset(line: head.row, column: head.column) - scroll.x
+            if x < margin, scroll.x > 0 {
+                dx = max(-scroll.x, x - margin)
+            } else if x > width - margin && !doc.center.lines.isEmpty {
+                dx = x - (width - margin)
+            }
+            if abs(dx) >= 0.5 { container.scrollBy(dx: dx, dy: 0) }
+            if abs(dy) >= 0.5 { container.scroll(toY: container.scrollY + dy, animated: true) }
+            return
+        }
         for _ in 0..<4 {
             let scroll = resolveScroll()
             let y = CGFloat(head.row) * lh - scroll.center
@@ -1836,17 +1856,17 @@ final class MergeCanvasView: NSView {
         return TextPosition(row: p.row, column: p.column - ((p.column - 1) % width + 1))
     }
 
-    private func moveCaret(to target: (EditorSession.Selection) -> TextPosition, extend: Bool, collapse: ((EditorSession.Selection) -> TextPosition)? = nil) {
+    private func moveCaret(to target: (EditorSession.Selection) -> TextPosition, extend: Bool, collapse: ((EditorSession.Selection) -> TextPosition)? = nil, animated: Bool = false) {
         guard let doc = document, let sel = centerEditSelection else { return }
         doc.closeGroup()
         let head: TextPosition
         if !extend, sel.anchor != sel.head, let collapse { head = collapse(sel) } else { head = target(sel) }
         setCenterSelection(extend ? (sel.anchor, head) : (head, head))
         goalX = nil
-        revealCenterCaret()
+        revealCenterCaret(animated: animated)
     }
 
-    private func moveVertically(_ delta: Int, extend: Bool) {
+    private func moveVertically(_ delta: Int, extend: Bool, reveal: Bool = true) {
         guard let doc = document, let sel = centerEditSelection, !doc.center.lines.isEmpty else { return }
         doc.closeGroup()
         let head = sel.head
@@ -1862,7 +1882,7 @@ final class MergeCanvasView: NSView {
         }
         setCenterSelection(extend ? (sel.anchor, target) : (target, target))
         goalX = x
-        revealCenterCaret()
+        if reveal { revealCenterCaret() }
     }
 
     private func insertNewline() {
@@ -2024,27 +2044,27 @@ final class MergeCanvasView: NSView {
             switch event.keyCode {
             case 115: // Home
                 if flags.contains(.command) {
-                    moveCaret(to: { _ in TextPosition(row: 0, column: 0) }, extend: shift)
+                    moveCaret(to: { _ in TextPosition(row: 0, column: 0) }, extend: shift, animated: true)
                 } else {
                     moveCaret(to: { self.smartLineStart($0.head) }, extend: shift)
                 }
                 return true
             case 119: // End
                 if flags.contains(.command) {
-                    moveCaret(to: { _ in self.documentEnd }, extend: shift)
+                    moveCaret(to: { _ in self.documentEnd }, extend: shift, animated: true)
                 } else {
                     moveCaret(to: { TextPosition(row: $0.head.row, column: self.centerLineLength($0.head.row)) }, extend: shift)
                 }
                 return true
             case 116: // Page Up
                 let page = max(1, Int(bounds.height / codeFont.lineHeight) - 2)
-                container?.scrollBy(dx: 0, dy: CGFloat(-page) * codeFont.lineHeight)
-                moveVertically(-page, extend: shift)
+                moveVertically(-page, extend: shift, reveal: false)
+                container?.scrollByAnimated(dy: CGFloat(-page) * codeFont.lineHeight)
                 return true
             case 121: // Page Down
                 let page = max(1, Int(bounds.height / codeFont.lineHeight) - 2)
-                container?.scrollBy(dx: 0, dy: CGFloat(page) * codeFont.lineHeight)
-                moveVertically(page, extend: shift)
+                moveVertically(page, extend: shift, reveal: false)
+                container?.scrollByAnimated(dy: CGFloat(page) * codeFont.lineHeight)
                 return true
             case 51 where flags == .command:
                 deleteLines()
@@ -2315,6 +2335,7 @@ final class MergeScrollContainer: NSView {
     let scrollView = NSScrollView()
     private let spacer = MergeForwardingDocumentView()
     private var animationTimer: Timer?
+    private var animationTargetY: CGFloat?
     private var laidOutActions: [() -> Void] = []
 
     override var isFlipped: Bool { true }
@@ -2366,6 +2387,7 @@ final class MergeScrollContainer: NSView {
 
     var documentWidth: CGFloat { spacer.frame.width }
     var scrollY: CGFloat { scrollView.contentView.bounds.origin.y }
+    var targetScrollY: CGFloat { animationTargetY ?? scrollY }
     private var maxScrollY: CGFloat { max(0, spacer.frame.height - scrollView.contentView.bounds.height) }
     private var maxScrollX: CGFloat { max(0, spacer.frame.width - scrollView.contentView.bounds.width) }
 
@@ -2386,6 +2408,7 @@ final class MergeScrollContainer: NSView {
     @objc private func liveScrollStarted() {
         animationTimer?.invalidate()
         animationTimer = nil
+        animationTargetY = nil
     }
 
     private func setOrigin(_ point: CGPoint) {
@@ -2396,6 +2419,8 @@ final class MergeScrollContainer: NSView {
 
     func show(_ doc: ThreeWayMergeDocument?) {
         animationTimer?.invalidate()
+        animationTimer = nil
+        animationTargetY = nil
         canvas.setDocument(doc)
         updateDocumentSize()
         setOrigin(.zero)
@@ -2403,8 +2428,15 @@ final class MergeScrollContainer: NSView {
 
     func scrollBy(dx: CGFloat, dy: CGFloat) {
         animationTimer?.invalidate()
+        animationTimer = nil
+        animationTargetY = nil
         let origin = scrollView.contentView.bounds.origin
         setOrigin(CGPoint(x: min(max(0, origin.x + dx), maxScrollX), y: min(max(0, origin.y + dy), maxScrollY)))
+    }
+
+    /// Smoothly animates a relative vertical scroll, chaining cleanly when paged rapidly.
+    func scrollByAnimated(dy: CGFloat) {
+        scroll(toY: targetScrollY + dy, animated: true)
     }
 
     func scroll(toY target: CGFloat, animated: Bool) {
@@ -2413,19 +2445,24 @@ final class MergeScrollContainer: NSView {
         let destination = min(max(0, target), maxScrollY)
         let start = scrollView.contentView.bounds.origin
         guard animated, abs(destination - start.y) > 1, window != nil else {
+            animationTargetY = nil
             setOrigin(CGPoint(x: start.x, y: destination))
             return
         }
+        animationTargetY = destination
         let began = CACurrentMediaTime()
-        let duration = 0.16
-        let from = abs(destination - start.y) > 2400 ? destination - (destination > start.y ? 2400 : -2400) : start.y
+        let duration = 0.20
+        let from = abs(destination - start.y) > 2600 ? destination - (destination > start.y ? 2600 : -2600) : start.y
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] timer in
             let t = min(1, (CACurrentMediaTime() - began) / duration)
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let eased = 1 - pow(1 - t, 3)
                 self.setOrigin(CGPoint(x: self.scrollView.contentView.bounds.origin.x, y: from + (destination - from) * eased))
-                if t >= 1 { self.animationTimer = nil }
+                if t >= 1 {
+                    self.animationTimer = nil
+                    self.animationTargetY = nil
+                }
             }
             if t >= 1 || self == nil { timer.invalidate() }
         }

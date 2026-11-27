@@ -122,10 +122,10 @@ struct CommitPanel: View {
                     .padding(.bottom, 6)
             }
             .frame(height: min(settings.commitBoxHeight, ceiling))
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difChip))
+            .glassRecessed(cornerRadius: 10)
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(editing ? Color.difAccent.opacity(0.7) : Color.clear, lineWidth: 1.5)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(editing ? Color.difAccent.opacity(0.75) : Color.clear, lineWidth: 1.5)
             )
             // A click on the box around the text, by the buttons, still means "write here".
             .contentShape(Rectangle())
@@ -192,21 +192,14 @@ struct CommitPanel: View {
                     .font(.ui(size: 11.5, weight: .semibold))
                     .lineLimit(1)
                     .fixedSize()
-                    .foregroundStyle(Color.difAccent.opacity(canCommit ? 1 : 0.4))
-                    .padding(.horizontal, 9)
+                    .foregroundStyle(Color.difAccent.opacity(canCommit ? 1 : 0.45))
+                    .padding(.horizontal, 10)
                     .frame(height: UI.s(24))
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.difAccent.opacity(canCommit ? 0.14 : 0.06))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(Color.difAccent.opacity(canCommit ? 0.35 : 0.14), lineWidth: 1)
-                    )
-                    .contentShape(Rectangle())
+                    .liquidGlassControl(canCommit ? .accent : .neutral, in: Capsule(), interactive: canCommit)
             }
             .buttonStyle(.plain)
             .disabled(!canCommit)
+            .opacity(canCommit ? 1 : 0.55)
             .help(commitPushHelp(canCommit: canCommit, included: included, amend: amend))
             Button { store.commitCurrent() } label: {
                 HStack(spacing: 6) {
@@ -215,18 +208,18 @@ struct CommitPanel: View {
                     }
                     Text(project.status.operation == .merge ? L("Commit Merge", "提交合并")
                          : amend ? L("Amend Commit", "修改提交") : L("Commit", "提交")).font(.ui(size: 12, weight: .semibold))
-                    Text("⌘↩").font(.ui(size: 10, weight: .medium, design: .rounded)).opacity(0.65)
+                    Text("⌘↩").font(.ui(size: 10, weight: .medium, design: .rounded)).opacity(0.7)
                 }
                 .lineLimit(1)
                 .fixedSize()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 11)
+                .foregroundStyle(Color(NSColor.dyn(0x2563EB, 0x82B6FF)))
+                .padding(.horizontal, 12)
                 .frame(height: UI.s(24))
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difAccent.opacity(canCommit ? 1 : 0.38)))
-                .contentShape(Rectangle())
+                .liquidGlassControl(.neutral, in: Capsule(), interactive: canCommit)
             }
             .buttonStyle(.plain)
             .disabled(!canCommit)
+            .opacity(canCommit ? 1 : 0.48)
             .help(commitHelp(included: included, amend: amend))
         }
     }
@@ -302,11 +295,12 @@ private struct AICommitButton: View {
                 }
             }
             .frame(width: UI.s(26), height: UI.s(24))
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isGenerating ? Color.difSelection : (hovering && !isDisabled ? Color.difHover : Color.clear))
+            .liquidGlassControl(
+                .accent,
+                in: Capsule(),
+                isVisible: isGenerating,
+                interactive: !isDisabled
             )
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)

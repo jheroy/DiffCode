@@ -75,16 +75,27 @@ struct QuickOpenView: View {
                             onMove: { model.move($0) },
                             onSubmit: { model.activate() },
                             onCancel: { store.dismissPopup() },
-                            onTab: { model.cycleScope($0 ? -1 : 1) })
+                            onTab: { back in
+                                withAnimation(.spring(duration: 0.24, bounce: 0.14)) {
+                                    model.cycleScope(back ? -1 : 1)
+                                }
+                            })
                     .frame(height: UI.s(24))
                 if model.isIndexing { ProgressView().controlSize(.small).scaleEffect(0.7) }
                 if model.scope != .recent, model.scope != .branches, model.scope != .stashes {
-                    HStack(spacing: 2) {
-                        ScopeTab(title: L("All", "全部"), isSelected: model.scope == .all) { model.setScope(.all) }
-                        ScopeTab(title: L("Files", "文件"), isSelected: model.scope == .files) { model.setScope(.files) }
-                        ScopeTab(title: L("Symbols", "符号"), isSelected: model.scope == .symbols) { model.setScope(.symbols) }
-                        ScopeTab(title: L("Actions", "操作"), isSelected: model.scope == .actions) { model.setScope(.actions) }
-                    }
+                    GlassTextSegmentedPicker(
+                        options: [
+                            (QuickOpenModel.Scope.all, L("All", "全部")),
+                            (.files, L("Files", "文件")),
+                            (.symbols, L("Symbols", "符号")),
+                            (.actions, L("Actions", "操作")),
+                        ],
+                        selection: Binding(get: { model.scope }, set: { model.setScope($0) }),
+                        equalWidth: false,
+                        fontSize: 11.5,
+                        horizontalPadding: 9,
+                        verticalPadding: 3.5
+                    )
                 }
             }
             .padding(.horizontal, 16)
@@ -182,24 +193,6 @@ struct QuickOpenView: View {
             return model.scope == .symbols ? L("Indexing symbols…", "正在索引符号…") : L("Indexing files…", "正在索引文件…")
         }
         return model.query.isEmpty ? L("Type to search", "输入以搜索") : L("Nothing found", "没有找到")
-    }
-}
-
-private struct ScopeTab: View {
-    var title: String
-    var isSelected: Bool
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            Text(title)
-                .font(.ui(size: 11.5, weight: isSelected ? .semibold : .regular))
-                .foregroundStyle(isSelected ? Color.difText : Color.difText2)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(isSelected ? Color.difChip : Color.clear))
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -463,20 +456,24 @@ struct FindInPathView: View {
                         .frame(width: UI.s(150))
                         .onSubmit { model.search() }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .frame(height: UI.s(24))
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                .glassRecessed(in: Capsule())
                 if store.projects.count > 1 {
-                    HStack(spacing: 2) {
-                        ScopeTab(title: L("This Project", "当前项目"), isSelected: !model.allProjects) {
-                            model.allProjects = false
+                    GlassTextSegmentedPicker(
+                        options: [
+                            (false, L("This Project", "当前项目")),
+                            (true, L("All Projects", "所有项目")),
+                        ],
+                        selection: Binding(get: { model.allProjects }, set: {
+                            model.allProjects = $0
                             model.search()
-                        }
-                        ScopeTab(title: L("All Projects", "所有项目"), isSelected: model.allProjects) {
-                            model.allProjects = true
-                            model.search()
-                        }
-                    }
+                        }),
+                        equalWidth: false,
+                        fontSize: 11.5,
+                        horizontalPadding: 9,
+                        verticalPadding: 3.5
+                    )
                 }
                 GoFileFilterPills(excludeTestGo: $model.excludeTestGo, onlyGoFiles: $model.onlyGoFiles)
                 Spacer()
@@ -608,16 +605,9 @@ private struct FilterPillToggle: View {
             Text(label)
                 .font(.ui(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(isOn ? Color.difAccent : Color.difText2)
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .frame(height: UI.s(24))
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isOn ? Color.difAccent.opacity(0.16) : Color.difChip)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(isOn ? Color.difAccent.opacity(0.45) : Color.clear, lineWidth: 1)
-                )
+                .liquidGlassControl(isOn ? .accent : .neutral, in: Capsule())
         }
         .buttonStyle(.plain)
         .help(help)
@@ -636,7 +626,7 @@ private struct OptionToggle: View {
                 .font(.ui(size: 12, weight: .semibold, design: .monospaced))
                 .foregroundStyle(isOn ? Color.difAccent : Color.difText2)
                 .frame(width: UI.s(28), height: UI.s(24))
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(isOn ? Color.difSelection : Color.difChip))
+                .liquidGlassControl(isOn ? .accent : .neutral, in: Capsule())
         }
         .buttonStyle(.plain)
         .help(help)
@@ -1130,13 +1120,14 @@ struct FileSymbolsPopupView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 2) {
-                    ForEach(FileSymbolFilter.allCases, id: \.self) { filter in
-                        ScopeTab(title: filter.title, isSelected: model.kindFilter == filter) {
-                            model.kindFilter = filter
-                        }
-                    }
-                }
+                GlassTextSegmentedPicker(
+                    options: FileSymbolFilter.allCases.map { ($0, $0.title) },
+                    selection: Binding(get: { model.kindFilter }, set: { model.kindFilter = $0 }),
+                    equalWidth: false,
+                    fontSize: 11.5,
+                    horizontalPadding: 9,
+                    verticalPadding: 3.5
+                )
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -1677,26 +1668,27 @@ struct SelectionHistoryPopupView: View {
                 } label: {
                     Image(systemName: showCommitBody ? "text.bubble.fill" : "text.bubble")
                         .font(.ui(size: 11))
-                        .foregroundStyle(showCommitBody ? Color.difAccent : Color.difText2)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .fill(showCommitBody ? Color.difAccent.opacity(0.14) : Color.difChip)
-                        )
+                        .foregroundStyle(showCommitBody ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : Color.difText2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .liquidGlassControl(.neutral, in: Capsule(), isVisible: showCommitBody)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .help(L("Show full commit message", "显示完整提交说明"))
             }
 
-            HStack(spacing: 2) {
-                ScopeTab(title: L("Side-by-Side", "双栏"), isSelected: !model.unified) {
-                    model.setUnified(false)
-                }
-                ScopeTab(title: L("Unified", "单栏"), isSelected: model.unified) {
-                    model.setUnified(true)
-                }
-            }
+            GlassTextSegmentedPicker(
+                options: [
+                    (false, L("Side-by-Side", "双栏")),
+                    (true, L("Unified", "单栏")),
+                ],
+                selection: Binding(get: { model.unified }, set: { model.setUnified($0) }),
+                equalWidth: false,
+                fontSize: 11.5,
+                horizontalPadding: 9,
+                verticalPadding: 3.5
+            )
 
             if let entry {
                 Button {
@@ -2067,43 +2059,12 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-private struct SettingsTabButton: View {
-    let tab: SettingsTab
-    let isSelected: Bool
-    let action: () -> Void
-    @State private var isHovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                Image(systemName: tab.symbol)
-                    .font(.ui(size: 11.5, weight: .medium))
-                    .foregroundStyle(isSelected ? Color.difAccent : Color.difText3)
-                Text(tab.title)
-                    .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
-                    .foregroundStyle(isSelected ? Color.difText : Color.difText2)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? Color.difSelection : (isHovering ? Color.difHover : Color.clear))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(isSelected ? Color.difAccent.opacity(0.35) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-    }
-}
-
 struct SettingsView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var settingsTabNamespace
     @AppStorage("settings.selectedTab") private var selectedTabRaw: String = SettingsTab.general.rawValue
+    @State private var tabSlideForward = true
     /// Installed monospace families for the font pickers, read when Settings opens.
     @State private var families: [String] = []
     /// Weights genuinely available for the currently selected code font family.
@@ -2130,12 +2091,36 @@ struct SettingsView: View {
             .padding(.horizontal, 20)
             .frame(height: UI.s(44))
 
-            HStack(spacing: 6) {
-                ForEach(SettingsTab.visibleCases) { tab in
-                    SettingsTabButton(tab: tab, isSelected: activeTab == tab) {
+            HStack {
+                GlassSegmentedControl(
+                    options: SettingsTab.visibleCases.map { tab in
+                        .init(tab) { isSelected, isHovering in
+                            HStack(spacing: 6) {
+                                Image(systemName: tab.symbol)
+                                    .font(.ui(size: 11.5, weight: .medium))
+                                    .foregroundStyle(isSelected ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (isHovering ? Color.difText2 : Color.difText3))
+                                Text(tab.title)
+                                    .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Color.difText : (isHovering ? Color.difText : Color.difText2))
+                            }
+                            .lineLimit(1)
+                            .fixedSize()
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                        }
+                    },
+                    selection: activeTab,
+                    equalWidth: false,
+                    trackPadding: 3,
+                    externalNamespace: settingsTabNamespace,
+                    onSelect: { tab in
+                        let tabs = SettingsTab.visibleCases
+                        if let oldIdx = tabs.firstIndex(of: activeTab), let newIdx = tabs.firstIndex(of: tab) {
+                            tabSlideForward = newIdx >= oldIdx
+                        }
                         selectedTabRaw = tab.rawValue
                     }
-                }
+                )
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 16)
@@ -2158,8 +2143,15 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .id(activeTab)
+                .transition(.asymmetric(
+                    insertion: .move(edge: tabSlideForward ? .trailing : .leading).combined(with: .opacity),
+                    removal: .opacity
+                ))
                 .padding(20)
             }
+            .clipped()
+            .animation(.spring(duration: 0.26, bounce: 0.12), value: activeTab)
             .frame(minHeight: UI.s(220), maxHeight: UI.s(480))
         }
         .onAppear {
@@ -2186,6 +2178,10 @@ struct SettingsView: View {
         .onChange(of: settings.appearance) { _, _ in
             settings.save()
             settings.applyAppearance()
+        }
+        .onChange(of: settings.keepGlassWhenInactive) { _, _ in
+            settings.save()
+            store.applyWindowGlassState()
         }
         .onChange(of: settings.unified) { _, _ in
             settings.save()
@@ -2256,20 +2252,24 @@ struct SettingsView: View {
     private func generalTab(settings: Settings) -> some View {
         @Bindable var settings = settings
         row(L("Appearance", "外观")) {
-            Picker("", selection: $settings.appearance) {
-                ForEach(Settings.Appearance.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            GlassTextSegmentedPicker(
+                options: Settings.Appearance.allCases.map { ($0, $0.title) },
+                selection: $settings.appearance
+            )
             .frame(width: UI.s(240))
+        }
+        row(L("Keep glass active when unfocused", "失焦时保持玻璃透明")) {
+            Toggle("", isOn: $settings.keepGlassWhenInactive)
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
         }
         VStack(alignment: .trailing, spacing: 8) {
             row(L("Language", "语言")) {
-                Picker("", selection: Binding(get: { settings.language }, set: { settings.chooseLanguage($0) })) {
-                    ForEach(Settings.Language.allCases, id: \.self) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                GlassTextSegmentedPicker(
+                    options: Settings.Language.allCases.map { ($0, $0.title) },
+                    selection: Binding(get: { settings.language }, set: { settings.chooseLanguage($0) })
+                )
                 .frame(width: UI.s(240))
             }
             if settings.languageNeedsRestart {
@@ -2470,12 +2470,13 @@ struct SettingsView: View {
     private func diffTab(settings: Settings) -> some View {
         @Bindable var settings = settings
         row(L("Default view", "默认视图")) {
-            Picker("", selection: $settings.unified) {
-                Text(L("Side-by-side", "并排")).tag(false)
-                Text(L("Unified", "合并")).tag(true)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            GlassTextSegmentedPicker(
+                options: [
+                    (false, L("Side-by-side", "并排")),
+                    (true, L("Unified", "合并")),
+                ],
+                selection: $settings.unified
+            )
             .frame(width: UI.s(240))
         }
         row(L("Auto-open 3-way merge on conflicts", "遇到冲突时自动打开三方合并")) {
@@ -2491,11 +2492,10 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 8) {
                 sectionHeader(L("LSP Navigation", "LSP 跳转"))
                 row(L("Open jumped file as", "跳转目标打开方式")) {
-                    Picker("", selection: $settings.lspJumpOpenMode) {
-                        ForEach(Settings.LSPJumpOpenMode.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                    GlassTextSegmentedPicker(
+                        options: Settings.LSPJumpOpenMode.allCases.map { ($0, $0.title) },
+                        selection: $settings.lspJumpOpenMode
+                    )
                     .frame(width: UI.s(240))
                 }
                 Text(L("Applies to cross-file LSP jumps to modified files. Same-file jumps stay in the current view.",

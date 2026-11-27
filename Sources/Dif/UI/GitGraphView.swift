@@ -128,10 +128,9 @@ private struct FooterButton: View {
                 Text(title).font(.ui(size: 11.5, weight: .medium))
             }
             .foregroundStyle(hovering ? Color.difText : Color.difText2)
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
             .frame(height: UI.s(22))
-            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(hovering ? Color.difHover : Color.clear))
-            .contentShape(Rectangle())
+            .liquidGlassControl(.hover, in: Capsule(), isVisible: hovering)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
@@ -267,11 +266,7 @@ private struct TagRowActionButton: View {
                 .font(.ui(size: 10, weight: .medium))
                 .foregroundStyle(hovering ? (destructive ? Color.difRemoved : Color.difText) : Color.difText2)
                 .frame(width: UI.s(18), height: UI.s(18))
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(hovering ? Color.difText.opacity(0.12) : Color.clear)
-                )
-                .contentShape(Rectangle())
+                .liquidGlassControl(destructive ? .tinted(.difRemoved) : .hover, in: Circle(), isVisible: hovering)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }

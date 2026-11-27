@@ -1759,17 +1759,17 @@ final class ViewerModel: CodeCanvasDelegate {
         case .jumpToLine(let lineNum):
             reveal(line: lineNum, column: column)
         case .scrollCenter:
-            container?.scroll(toRow: canvas.row(forLine: line, side: .right), fraction: 0.5, animated: false)
+            container?.scroll(toRow: canvas.row(forLine: line, side: .right), fraction: 0.5, animated: true)
         case .scrollTop:
-            container?.scroll(toY: canvas.scrollYBelowSticky(forLine: line, side: .right), animated: false)
+            container?.scroll(toY: canvas.scrollYBelowSticky(forLine: line, side: .right), animated: true)
         case .scrollBottom:
-            container?.scroll(toRow: canvas.row(forLine: line, side: .right), fraction: 0.92, animated: false)
+            container?.scroll(toRow: canvas.row(forLine: line, side: .right), fraction: 0.92, animated: true)
         case .scrollHalfPage(let down):
             let rows = max(1, canvas.visibleLineCount / 2)
-            container?.scrollBy(dx: 0, dy: CGFloat(down ? rows : -rows) * canvas.codeFont.lineHeight)
+            canvas.scrollPageAnimated(deltaRows: down ? rows : -rows)
         case .scrollFullPage(let down):
             let rows = max(1, canvas.visibleLineCount - 2)
-            container?.scrollBy(dx: 0, dy: CGFloat(down ? rows : -rows) * canvas.codeFont.lineHeight)
+            canvas.scrollPageAnimated(deltaRows: down ? rows : -rows)
         case .undo:
             canvas.undoTyping()
         case .redo:

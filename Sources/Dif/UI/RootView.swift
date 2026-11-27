@@ -112,6 +112,7 @@ struct RootView: View {
             Color(NSColor.dyn(0xECEFF5, 0x0B0C0F, lightAlpha: 0.52, darkAlpha: 0.64))
             WindowDragArea()
         }
+        .environment(\.keepGlassWhenInactive, settings.keepGlassWhenInactive)
         .ignoresSafeArea()
         .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted) { providers in
             Task { @MainActor in

@@ -108,11 +108,10 @@ private struct NoticeButton: View {
                 Text(title)
             }
             .font(.ui(size: 13, weight: .medium))
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(isPrimary ? Color.difSelection : Color.difChip))
             .foregroundStyle(Color.difText)
-            .contentShape(Rectangle())
+            .liquidGlassControl(isPrimary ? .accent : .neutral, in: Capsule())
         }
         .buttonStyle(.plain)
     }

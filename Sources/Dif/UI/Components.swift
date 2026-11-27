@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import SwiftUI
 
 // MARK: - AppKit bridges
@@ -6,16 +7,20 @@ import SwiftUI
 struct VisualEffect: NSViewRepresentable {
     var material: NSVisualEffectView.Material = .sidebar
     var blending: NSVisualEffectView.BlendingMode = .behindWindow
+    var state: NSVisualEffectView.State = .active
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
-        view.state = .followsWindowActiveState
+        view.material = material
+        view.blendingMode = blending
+        view.state = state
         return view
     }
 
     func updateNSView(_ view: NSVisualEffectView, context: Context) {
         view.material = material
         view.blendingMode = blending
+        view.state = state
     }
 }
 
@@ -24,6 +29,13 @@ struct VisualEffect: NSViewRepresentable {
 /// AppKit's title-bar drag or double-click zoom/fill/minimize gestures, while keeping
 /// blank title-bar regions fully draggable and double-click zoomable.
 final class TitlebarWindow: NSWindow {
+    /// When true, keeps macOS 26 Liquid Glass materials and specular bevels in their active state even while unfocused.
+    var keepActiveGlassAppearance = true {
+        didSet { updateTrafficLightAppearance() }
+    }
+    private var trafficLightsHovered = false
+    private weak var trafficLightTrackingHost: NSView?
+    private var trafficLightTrackingArea: NSTrackingArea?
     private let interactionGuards = NSHashTable<NSView>.weakObjects()
     /// Whether the current press (`leftMouseDown` .. `leftMouseUp`) started inside a guard.
     private var mouseDownInGuard = false
@@ -79,6 +91,88 @@ final class TitlebarWindow: NSWindow {
     override func performMiniaturize(_ sender: Any?) {
         if isDispatchingGuardedEvent { return }
         super.performMiniaturize(sender)
+    }
+
+    @objc func hasKeyAppearance() -> Bool {
+        keepActiveGlassAppearance ? true : isKeyWindow
+    }
+
+    @objc func _hasActiveAppearance() -> Bool {
+        keepActiveGlassAppearance ? true : (isKeyWindow || isMainWindow)
+    }
+
+    override func becomeKey() {
+        super.becomeKey()
+        updateTrafficLightAppearance()
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        updateTrafficLightAppearance()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if event.trackingArea === trafficLightTrackingArea {
+            trafficLightsHovered = true
+            updateTrafficLightAppearance()
+            return
+        }
+        super.mouseEntered(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if event.trackingArea === trafficLightTrackingArea {
+            trafficLightsHovered = false
+            updateTrafficLightAppearance()
+            return
+        }
+        super.mouseExited(with: event)
+    }
+
+    /// Keeps the three traffic-light buttons dimmed to standard macOS inactive gray while unfocused
+    /// (and colored on hover or when focused), even when `keepActiveGlassAppearance` keeps Liquid Glass active.
+    func updateTrafficLightAppearance() {
+        installTrafficLightHoverTrackingIfNeeded()
+        let shouldDim = keepActiveGlassAppearance && !isKeyWindow && !trafficLightsHovered
+        let filter: CIFilter?
+        if shouldDim {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let f = CIFilter(name: "CIColorMatrix")
+            let w: CGFloat = isDark ? 0.04 : 0.05
+            let bias: CGFloat = isDark ? 0.25 : 0.74
+            f?.setValue(CIVector(x: w, y: w, z: w, w: 0), forKey: "inputRVector")
+            f?.setValue(CIVector(x: w, y: w, z: w, w: 0), forKey: "inputGVector")
+            f?.setValue(CIVector(x: w, y: w, z: w, w: 0), forKey: "inputBVector")
+            f?.setValue(CIVector(x: 0, y: 0, z: 0, w: 1), forKey: "inputAVector")
+            f?.setValue(CIVector(x: bias, y: bias + 0.005, z: bias + 0.015, w: 0), forKey: "inputBiasVector")
+            filter = f
+        } else {
+            filter = nil
+        }
+        for type: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
+            guard let button = standardWindowButton(type) else { continue }
+            button.wantsLayer = true
+            button.contentFilters = filter.map { [$0] } ?? []
+        }
+    }
+
+    private func installTrafficLightHoverTrackingIfNeeded() {
+        guard let close = standardWindowButton(.closeButton),
+              let host = close.superview else { return }
+        let buttons = [close, standardWindowButton(.miniaturizeButton), standardWindowButton(.zoomButton)].compactMap { $0 }
+        let unionRect = buttons.reduce(close.frame) { $0.union($1.frame) }.insetBy(dx: -4, dy: -4)
+        if trafficLightTrackingHost === host,
+           let existing = trafficLightTrackingArea,
+           existing.rect == unionRect {
+            return
+        }
+        if let oldHost = trafficLightTrackingHost, let oldArea = trafficLightTrackingArea {
+            oldHost.removeTrackingArea(oldArea)
+        }
+        let area = NSTrackingArea(rect: unionRect, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
+        host.addTrackingArea(area)
+        trafficLightTrackingHost = host
+        trafficLightTrackingArea = area
     }
 
     override func sendEvent(_ event: NSEvent) {
@@ -1202,13 +1296,9 @@ struct IconButton: View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.ui(size: size, weight: .medium))
-                .foregroundStyle(isActive ? Color.difAccent : Color.difText2)
+                .foregroundStyle(isActive ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (hovering ? Color.difText : Color.difText2))
                 .frame(width: UI.s(26), height: UI.s(24))
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(isActive ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
-                )
-                .contentShape(Rectangle())
+                .liquidGlassControl(.accent, in: Capsule(), isVisible: isActive)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
@@ -1241,12 +1331,11 @@ struct AIReviewPillButton: View {
                                 .foregroundStyle(isDisabled ? Color.difText3.opacity(0.45) : Color.difAccent)
                         }
                     }
-                    .frame(width: UI.s(20), height: UI.s(18))
-                    .background(
-                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                            .fill(isReviewing
-                                  ? Color.difSelection
-                                  : (hovering && !isDisabled ? Color.difSelection.opacity(0.9) : Color.difChip.opacity(0.8)))
+                    .frame(width: UI.s(22), height: UI.s(20))
+                    .liquidGlassControl(
+                        isReviewing || (hovering && !isDisabled) ? .accent : .neutral,
+                        in: Capsule(),
+                        interactive: !isDisabled
                     )
                 } else {
                     HStack(spacing: 3.5) {
@@ -1267,20 +1356,19 @@ struct AIReviewPillButton: View {
                     .lineLimit(1)
                     .fixedSize()
                     .foregroundStyle(isDisabled ? Color.difText3.opacity(0.45) : Color.difAccent)
-                    .padding(.horizontal, 6.5)
+                    .padding(.horizontal, 8)
                     .frame(height: UI.s(20))
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(isReviewing
-                                  ? Color.difSelection
-                                  : Color.difSelection.opacity(isDisabled ? 0.35 : (hovering ? 1.0 : 0.8)))
+                    .liquidGlassControl(
+                        isDisabled ? .neutral : .accent,
+                        in: Capsule(),
+                        interactive: !isDisabled
                     )
                 }
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
+        .opacity(isDisabled ? 0.55 : 1)
         .onHover { hovering = $0 }
         .help(help)
     }
@@ -1298,6 +1386,7 @@ struct AgentStreamPillButton: View {
     var body: some View {
         Button(action: action) {
             let tint: Color = hasError ? .difRemoved : .difAccent
+            let role: GlassControlRole = hasError ? .tinted(.difRemoved) : (hovering || isRunning ? .accent : .neutral)
             Group {
                 if compactIconOnly {
                     ZStack(alignment: .topTrailing) {
@@ -1311,13 +1400,8 @@ struct AgentStreamPillButton: View {
                                 .offset(x: 2, y: -2)
                         }
                     }
-                    .frame(width: UI.s(20), height: UI.s(18))
-                    .background(
-                        RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                            .fill(hasError
-                                  ? Color.difRemoved.opacity(hovering ? 0.22 : 0.14)
-                                  : (hovering ? Color.difSelection : Color.difChip.opacity(0.85)))
-                    )
+                    .frame(width: UI.s(22), height: UI.s(20))
+                    .liquidGlassControl(role, in: Capsule())
                 } else {
                     HStack(spacing: 3.5) {
                         if isRunning {
@@ -1337,21 +1421,11 @@ struct AgentStreamPillButton: View {
                     .lineLimit(1)
                     .fixedSize()
                     .foregroundStyle(tint)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 7.5)
                     .frame(height: UI.s(20))
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(hasError
-                                  ? Color.difRemoved.opacity(hovering ? 0.22 : 0.14)
-                                  : Color.difChip.opacity(hovering ? 1.0 : 0.85))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .strokeBorder(hasError ? Color.difRemoved.opacity(0.4) : Color.difHairline, lineWidth: 0.75)
-                    )
+                    .liquidGlassControl(role, in: Capsule())
                 }
             }
-            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
@@ -1369,9 +1443,10 @@ struct KeyCaps: View {
             Text(shortcut)
                 .font(.ui(size: size, weight: .medium, design: .rounded))
                 .foregroundStyle(Color.difText2)
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 1.5)
-                .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.difChip))
+                .background(Capsule().fill(Color.difText.opacity(0.07)))
+                .overlay(Capsule().strokeBorder(Color.difText.opacity(0.12), lineWidth: 0.5))
         }
     }
 }
@@ -1437,6 +1512,26 @@ enum IslandStyle {
     static let outerPadding: CGFloat = 7
 }
 
+private struct KeepGlassWhenInactiveKey: EnvironmentKey {
+    static let defaultValue: Bool = true
+}
+
+private struct ProjectTabNamespaceKey: EnvironmentKey {
+    static let defaultValue: Namespace.ID? = nil
+}
+
+extension EnvironmentValues {
+    var keepGlassWhenInactive: Bool {
+        get { self[KeepGlassWhenInactiveKey.self] }
+        set { self[KeepGlassWhenInactiveKey.self] = newValue }
+    }
+
+    var projectTabNamespace: Namespace.ID? {
+        get { self[ProjectTabNamespaceKey.self] }
+        set { self[ProjectTabNamespaceKey.self] = newValue }
+    }
+}
+
 /// Frames a workspace region as a rounded 3D Liquid Glass pane floating inside the unified smoked window shell.
 struct IslandCard: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
@@ -1445,9 +1540,9 @@ struct IslandCard: ViewModifier {
 
     private var glassTint: Color {
         if colorScheme == .dark {
-            if background == .difSidebar { return Color(NSColor(hex: 0x181A1F, alpha: 0.42)) }
-            if background == .difPanel { return Color(NSColor(hex: 0x1A1C21, alpha: 0.46)) }
-            return Color(NSColor(hex: 0x1A1C21, alpha: 0.54))
+            if background == .difSidebar { return Color(NSColor(hex: 0x16181D, alpha: 0.42)) }
+            if background == .difPanel { return Color(NSColor(hex: 0x181A20, alpha: 0.46)) }
+            return Color(NSColor(hex: 0x181A20, alpha: 0.54))
         } else {
             if background == .difSidebar { return Color.white.opacity(0.45) }
             if background == .difPanel { return Color.white.opacity(0.55) }
@@ -1735,6 +1830,184 @@ private struct GlassCapsule: ViewModifier {
     }
 }
 
+enum GlassControlRole {
+    case neutral
+    case accent
+    case prominent
+    case destructive
+    case hover
+    case tinted(Color)
+}
+
+private struct LiquidGlassControl<S: InsettableShape>: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var role: GlassControlRole
+    var shape: S
+    var isVisible: Bool = true
+    var interactive: Bool = true
+
+    private var fallbackFill: Color {
+        let dark = colorScheme == .dark
+        return dark ? Color.white.opacity(0.08) : Color.white.opacity(0.65)
+    }
+
+    private var fallbackBorder: Color {
+        let dark = colorScheme == .dark
+        return dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10)
+    }
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            // Pure untinted Liquid Glass for buttons and interactive controls.
+            let glass = interactive ? Glass.regular.interactive() : Glass.regular
+            content
+                .contentShape(shape)
+                .glassEffect(isVisible ? glass : .identity, in: shape)
+        } else {
+            content
+                .background(shape.fill(isVisible ? fallbackFill : Color.clear))
+                .overlay(shape.strokeBorder(isVisible ? fallbackBorder : Color.clear, lineWidth: 0.75))
+                .contentShape(shape)
+        }
+    }
+}
+
+private struct GlassRecessedTrack<S: InsettableShape>: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    var shape: S
+
+    func body(content: Content) -> some View {
+        let dark = colorScheme == .dark
+        content
+            .background(shape.fill(dark ? Color.black.opacity(0.22) : Color.black.opacity(0.045)))
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: dark
+                            ? [Color.white.opacity(0.07), Color.white.opacity(0.12)]
+                            : [Color.black.opacity(0.08), Color.white.opacity(0.55)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.75
+                )
+            )
+    }
+}
+
+/// Batches adjacent Liquid Glass controls on macOS 26+ so they share passes and morph cleanly.
+struct GlassGroup<Content: View>: View {
+    var spacing: CGFloat = 6
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+}
+
+/// Pure Liquid Glass segmented switcher with a single sliding capsule thumb and no hover-spawned buttons.
+struct GlassSegmentedControl<Value: Hashable, OptionLabel: View>: View {
+    struct Option: Identifiable {
+        let value: Value
+        let help: String?
+        let label: (Bool, Bool) -> OptionLabel
+        var id: Value { value }
+
+        init(_ value: Value, help: String? = nil, @ViewBuilder label: @escaping (_ isSelected: Bool, _ isHovering: Bool) -> OptionLabel) {
+            self.value = value
+            self.help = help
+            self.label = label
+        }
+    }
+
+    let options: [Option]
+    let selection: Value
+    var equalWidth: Bool = true
+    var trackPadding: CGFloat = 2.5
+    var spacing: CGFloat = 2
+    var externalNamespace: Namespace.ID? = nil
+    let onSelect: (Value) -> Void
+
+    @Namespace private var localNamespace
+    @State private var hoveredValue: Value?
+
+    private var activeNamespace: Namespace.ID { externalNamespace ?? localNamespace }
+
+    var body: some View {
+        HStack(spacing: spacing) {
+            ForEach(options) { option in
+                let isSelected = option.value == selection
+                let isHovering = hoveredValue == option.value
+                Button {
+                    guard !isSelected else { return }
+                    withAnimation(.spring(duration: 0.28, bounce: 0.14)) {
+                        onSelect(option.value)
+                    }
+                } label: {
+                    option.label(isSelected, isHovering)
+                        .frame(maxWidth: equalWidth ? .infinity : nil)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    if hovering {
+                        hoveredValue = option.value
+                    } else if hoveredValue == option.value {
+                        hoveredValue = nil
+                    }
+                }
+                .help(option.help ?? "")
+                .matchedGeometryEffect(id: option.value, in: activeNamespace, isSource: true)
+            }
+        }
+        .background {
+            if options.contains(where: { $0.value == selection }) {
+                Capsule()
+                    .fill(Color.clear)
+                    .liquidGlassControl(.neutral, in: Capsule())
+                    .matchedGeometryEffect(id: selection, in: activeNamespace, properties: .frame, isSource: false)
+            }
+        }
+        .padding(trackPadding)
+        .glassRecessed(in: Capsule())
+        .animation(.spring(duration: 0.28, bounce: 0.14), value: selection)
+    }
+}
+
+/// Convenience text-only segmented picker matching the pure Liquid Glass switcher style.
+struct GlassTextSegmentedPicker<Value: Hashable>: View {
+    let options: [(value: Value, title: String)]
+    @Binding var selection: Value
+    var equalWidth: Bool = true
+    var fontSize: CGFloat = 12
+    var horizontalPadding: CGFloat = 10
+    var verticalPadding: CGFloat = 4.5
+
+    var body: some View {
+        GlassSegmentedControl(
+            options: options.map { item in
+                .init(item.value) { isSelected, isHovering in
+                    Text(item.title)
+                        .font(.ui(size: fontSize, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? Color.difText : (isHovering ? Color.difText : Color.difText2))
+                        .lineLimit(1)
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, verticalPadding)
+                }
+            },
+            selection: selection,
+            equalWidth: equalWidth,
+            onSelect: { selection = $0 }
+        )
+    }
+}
+
 extension View {
     /// The floating-panel look shared by every popup.
     func popupPanel(cornerRadius: CGFloat = 14) -> some View {
@@ -1744,5 +2017,62 @@ extension View {
     /// Floating glass pill used for transient toasts.
     func glassCapsule() -> some View {
         modifier(GlassCapsule())
+    }
+
+    /// Interactive pure Liquid Glass surface for buttons, tabs, toggles, and chips (no background tint).
+    func liquidGlassControl<S: InsettableShape>(
+        _ role: GlassControlRole = .neutral,
+        in shape: S = Capsule(),
+        isVisible: Bool = true,
+        interactive: Bool = true
+    ) -> some View {
+        modifier(LiquidGlassControl(role: role, shape: shape, isVisible: isVisible, interactive: interactive))
+    }
+
+    /// Convenience rounded-rectangle variant of `liquidGlassControl`.
+    func liquidGlassControl(
+        cornerRadius: CGFloat,
+        role: GlassControlRole = .neutral,
+        isVisible: Bool = true,
+        interactive: Bool = true
+    ) -> some View {
+        modifier(LiquidGlassControl(
+            role: role,
+            shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+            isVisible: isVisible,
+            interactive: interactive
+        ))
+    }
+
+    /// Subtle recessed glass trough used behind segmented tabs, filter pills, and input fields.
+    func glassRecessed<S: InsettableShape>(in shape: S = Capsule()) -> some View {
+        modifier(GlassRecessedTrack(shape: shape))
+    }
+
+    /// Convenience rounded-rectangle variant of `glassRecessed`.
+    func glassRecessed(cornerRadius: CGFloat) -> some View {
+        modifier(GlassRecessedTrack(shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)))
+    }
+
+    /// Attaches a macOS 26+ Liquid Glass morphing identity when `active` is true.
+    @ViewBuilder
+    func glassMorphID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID, active: Bool = true) -> some View {
+        if #available(macOS 26.0, *), active {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self
+        }
+    }
+
+    /// Pure Liquid Glass capsule for selected tab items only (no hover-spawned button).
+    func glassTabBackground<ID: Hashable & Sendable>(
+        isSelected: Bool,
+        hovering: Bool = false,
+        role: GlassControlRole = .neutral,
+        id: ID,
+        in namespace: Namespace.ID?
+    ) -> some View {
+        let _ = hovering
+        return self.liquidGlassControl(role, in: Capsule(), isVisible: isSelected)
     }
 }

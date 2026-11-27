@@ -162,12 +162,7 @@ struct AIGroupPanel: View {
                                 .foregroundStyle(Color.difText)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: UI.s(30))
-                                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difChip))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .strokeBorder(Color.difAccent.opacity(0.45), lineWidth: 1)
-                                )
-                                .contentShape(Rectangle())
+                                .liquidGlassControl(.accent, in: Capsule())
                             }
                             .buttonStyle(.plain)
 
@@ -205,17 +200,14 @@ struct AIGroupPanel: View {
                                     Text(L("Group Changes with AI", "使用 AI 分组"))
                                         .font(.ui(size: 12, weight: .semibold))
                                 }
-                                .foregroundStyle(.white)
+                                .foregroundStyle(Color(NSColor.dyn(0x2563EB, 0x82B6FF)))
                                 .frame(maxWidth: .infinity)
                                 .frame(height: UI.s(30))
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(Color.difAccent.opacity(hasTargetChanges ? 1 : 0.38))
-                                )
-                                .contentShape(Rectangle())
+                                .liquidGlassControl(.neutral, in: Capsule(), interactive: hasTargetChanges)
                             }
                             .buttonStyle(.plain)
                             .disabled(!hasTargetChanges)
+                            .opacity(hasTargetChanges ? 1 : 0.48)
 
                             if let groupConv = project.activeGroupingConversation {
                                 AgentStreamPillButton(
@@ -258,51 +250,40 @@ struct AIGroupPanel: View {
     }
 
     private func creationSourcePicker(comparisonLabel: String, useComparison: Bool) -> some View {
-        HStack(spacing: 4) {
-            sourceTogglePill(
-                symbol: project.comparison?.stash != nil ? "tray.full" : "arrow.left.arrow.right",
-                title: comparisonLabel,
-                selected: useComparison
-            ) {
-                preferWorkingTreeInCreation = false
-            }
-            sourceTogglePill(
-                symbol: "square.and.pencil",
-                title: L("Working Tree", "工作区"),
-                selected: !useComparison
-            ) {
-                preferWorkingTreeInCreation = true
-            }
-        }
-        .padding(3)
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difChip.opacity(0.65)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(Color.difHairline, lineWidth: 1)
+        GlassSegmentedControl(
+            options: [
+                .init(true) { isSelected, isHovering in
+                    HStack(spacing: 4) {
+                        Image(systemName: project.comparison?.stash != nil ? "tray.full" : "arrow.left.arrow.right")
+                            .font(.ui(size: 10, weight: .semibold))
+                        Text(comparisonLabel)
+                            .font(.ui(size: 11, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .foregroundStyle(isSelected ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (isHovering ? Color.difText : Color.difText2))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                },
+                .init(false) { isSelected, isHovering in
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.ui(size: 10, weight: .semibold))
+                        Text(L("Working Tree", "工作区"))
+                            .font(.ui(size: 11, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .foregroundStyle(isSelected ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (isHovering ? Color.difText : Color.difText2))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                }
+            ],
+            selection: useComparison,
+            equalWidth: true,
+            trackPadding: 3,
+            onSelect: { preferWorkingTreeInCreation = !$0 }
         )
-    }
-
-    private func sourceTogglePill(symbol: String, title: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: symbol)
-                    .font(.ui(size: 10, weight: .semibold))
-                Text(title)
-                    .font(.ui(size: 11, weight: selected ? .semibold : .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .foregroundStyle(selected ? Color.difAccent : Color.difText2)
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(selected ? Color.difSelection : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func creationSourceChip(source: AIHunkGroupingSource) -> some View {
@@ -685,6 +666,7 @@ struct AIGroupPanel: View {
 private struct AIGroupSessionBar: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
+    @Namespace private var sessionNamespace
 
     var body: some View {
         VStack(spacing: 0) {
@@ -701,10 +683,20 @@ private struct AIGroupSessionBar: View {
                                     isActive: isActive,
                                     isGenerating: isGeneratingThis,
                                     canDelete: !project.isCommittingGroup,
-                                    onSelect: { store.selectAIGroupSession(session.id, in: project) },
-                                    onDelete: { store.deleteAIGroupSession(session.id, in: project) }
+                                    namespace: sessionNamespace,
+                                    onSelect: {
+                                        withAnimation(.spring(duration: 0.26, bounce: 0.14)) {
+                                            store.selectAIGroupSession(session.id, in: project)
+                                        }
+                                    },
+                                    onDelete: {
+                                        withAnimation(.spring(duration: 0.24, bounce: 0.12)) {
+                                            store.deleteAIGroupSession(session.id, in: project)
+                                        }
+                                    }
                                 )
                                 .id(session.id)
+                                .matchedGeometryEffect(id: session.id, in: sessionNamespace, isSource: true)
                                 .contextMenu {
                                     let isReviewingSession = project.isReviewing(sessionID: session.id)
                                     Button {
@@ -750,6 +742,16 @@ private struct AIGroupSessionBar: View {
                                 }
                             }
                         }
+                        .background {
+                            if let activeID = project.activeGroupSessionID,
+                               project.aiGroupSessions.contains(where: { $0.id == activeID }) {
+                                Capsule()
+                                    .fill(Color.clear)
+                                    .liquidGlassControl(.neutral, in: Capsule())
+                                    .matchedGeometryEffect(id: activeID, in: sessionNamespace, properties: .frame, isSource: false)
+                            }
+                        }
+                        .animation(.spring(duration: 0.26, bounce: 0.14), value: project.activeGroupSessionID)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                     }
@@ -773,6 +775,7 @@ private struct AIGroupSessionBar: View {
                 .padding(.trailing, 4)
             }
             .frame(height: UI.s(30))
+            .animation(.spring(duration: 0.26, bounce: 0.14), value: project.activeGroupSessionID)
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
         }
@@ -784,6 +787,7 @@ private struct AIGroupSessionPill: View {
     let isActive: Bool
     let isGenerating: Bool
     let canDelete: Bool
+    let namespace: Namespace.ID
     let onSelect: () -> Void
     let onDelete: () -> Void
 
@@ -806,13 +810,13 @@ private struct AIGroupSessionPill: View {
                     }
                     Text(session.source.tabTitle)
                         .font(.ui(size: 11.5, weight: isActive ? .semibold : .medium))
-                        .foregroundStyle(isActive ? Color.difText : Color.difText2)
+                        .foregroundStyle(isActive || hovering ? Color.difText : Color.difText2)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(maxWidth: UI.s(145), alignment: .leading)
                 }
-                .padding(.leading, 7)
-                .padding(.trailing, canDelete ? 2 : 7)
+                .padding(.leading, 9)
+                .padding(.trailing, canDelete ? 2 : 9)
                 .padding(.vertical, 3.5)
                 .contentShape(Rectangle())
             }
@@ -825,10 +829,10 @@ private struct AIGroupSessionPill: View {
                         .foregroundStyle(closeHovering ? Color.difText : Color.difText3)
                         .frame(width: UI.s(15), height: UI.s(15))
                         .background(
-                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                            Circle()
                                 .fill(closeHovering ? Color.difHover : Color.clear)
                         )
-                        .contentShape(Rectangle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 4)
@@ -836,14 +840,7 @@ private struct AIGroupSessionPill: View {
                 .help(L("Delete this grouping", "删除此分组集"))
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isActive ? Color.difChip : (hovering ? Color.difHover : Color.clear))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(isActive ? Color.difHairline : Color.clear, lineWidth: 1)
-        )
+        .contentShape(Capsule())
         .onHover { hovering = $0 }
         .help(session.source.tooltip)
     }
@@ -1348,16 +1345,11 @@ private struct AIGroupCommitBox: View {
                             .font(.ui(size: 11, weight: .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(canReset ? Color.difAccent : Color.difText3.opacity(0.45))
-                    .padding(.horizontal, 6)
+                    .foregroundStyle(canReset ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : Color.difText3.opacity(0.45))
+                    .padding(.horizontal, 8)
                     .frame(height: UI.s(24))
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(canReset
-                                  ? Color.difAccent.opacity(hoveringReset ? 0.2 : 0.12)
-                                  : Color.clear)
-                    )
-                    .contentShape(Rectangle())
+                    .liquidGlassControl(.neutral, in: Capsule(), isVisible: canReset, interactive: canReset)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canReset)
@@ -1379,17 +1371,12 @@ private struct AIGroupCommitBox: View {
                             } else {
                                 Image(systemName: "sparkles")
                                     .font(.ui(size: 12, weight: .medium))
-                                    .foregroundStyle(aiDisabled ? Color.difText3.opacity(0.6) : Color.difAccent)
+                                    .foregroundStyle(aiDisabled ? Color.difText3.opacity(0.6) : (hoveringAI ? Color.difText : Color(NSColor.dyn(0x2563EB, 0x82B6FF))))
                             }
                         }
                         .frame(width: UI.s(26), height: UI.s(24))
-                        .background(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(isGeneratingThisGroup
-                                      ? Color.difSelection
-                                      : (hoveringAI && !aiDisabled ? Color.difHover : Color.clear))
-                        )
-                        .contentShape(Rectangle())
+                        .liquidGlassControl(.neutral, in: Capsule(), isVisible: isGeneratingThisGroup, interactive: !aiDisabled)
+                        .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(aiDisabled)
@@ -1415,17 +1402,15 @@ private struct AIGroupCommitBox: View {
                     }
                     .lineLimit(1)
                     .fixedSize()
-                    .foregroundStyle(.white)
+                    .foregroundStyle(canCommit ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : Color.difText3)
                     .padding(.horizontal, 10)
                     .frame(height: UI.s(24))
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.difAccent.opacity(canCommit ? 1 : 0.38))
-                    )
-                    .contentShape(Rectangle())
+                    .liquidGlassControl(.neutral, in: Capsule(), interactive: canCommit)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canCommit)
+                .opacity(canCommit ? 1 : 0.55)
                 .help(commitHelp(trimmedEmpty: trimmed.isEmpty, hasFiles: hasFiles))
             }
             .padding(.horizontal, 6)
@@ -1701,11 +1686,7 @@ private struct AIGroupFilterCard: View {
                 }
             }
             .padding(9)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difChip.opacity(0.65)))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color.difHairline, lineWidth: 1)
-            )
+            .glassRecessed(cornerRadius: 10)
         }
     }
 
@@ -1732,13 +1713,13 @@ private struct AIGroupFilterCard: View {
                 .help(L("Clear file filter", "清空文件过滤"))
             }
         }
-        .padding(.horizontal, 6)
+        .padding(.horizontal, 8)
         .frame(height: height)
         .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difChip))
+        .glassRecessed(in: Capsule())
         .overlay(
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(hasText ? Color.difAccent.opacity(0.4) : Color.difHairline, lineWidth: 1)
+            Capsule()
+                .strokeBorder(hasText ? Color.difAccent.opacity(0.45) : Color.clear, lineWidth: 1)
         )
         .help(patternTooltip)
     }
@@ -1754,17 +1735,9 @@ private struct AIGroupFilterCard: View {
                 .font(.ui(size: 10.5, weight: isOn ? .semibold : .medium))
                 .foregroundStyle(isOn ? Color.difAccent : Color.difText2)
                 .lineLimit(1)
-                .padding(.horizontal, 7)
+                .padding(.horizontal, 8)
                 .frame(height: UI.s(compact ? 22 : 24))
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(isOn ? Color.difAccent.opacity(0.16) : Color.difChip)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .strokeBorder(isOn ? Color.difAccent.opacity(0.45) : Color.difHairline, lineWidth: 1)
-                )
-                .contentShape(Rectangle())
+                .liquidGlassControl(isOn ? .accent : .neutral, in: Capsule())
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -1784,17 +1757,9 @@ private struct AIGroupFilterCard: View {
                     .lineLimit(1)
             }
             .foregroundStyle(Color.difRemoved)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 8)
             .frame(height: UI.s(compact ? 22 : 24))
-            .background(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.difRemoved.opacity(0.12))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .strokeBorder(Color.difRemoved.opacity(0.35), lineWidth: 1)
-            )
-            .contentShape(Rectangle())
+            .liquidGlassControl(.tinted(.difRemoved), in: Capsule())
         }
         .buttonStyle(.plain)
         .fixedSize()

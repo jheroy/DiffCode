@@ -57,10 +57,10 @@ struct TerminalPanel: View {
                     KeyCaps(shortcut: "⌘T")
                 }
                 .font(.ui(size: 12.5, weight: .medium))
-                .padding(.horizontal, 13)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difSelection))
                 .foregroundStyle(Color.difText)
+                .liquidGlassControl(.accent, in: Capsule())
             }
             .buttonStyle(.plain)
         }

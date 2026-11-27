@@ -225,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.minSize = NSSize(width: 880, height: 520)
         window.isOpaque = false
         window.backgroundColor = .clear
+        window.keepActiveGlassAppearance = store.settings.keepGlassWhenInactive
 
         // An empty compact toolbar gives the title bar enough height to centre the traffic lights on our headers.
         let toolbar = NSToolbar(identifier: "main")
@@ -238,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let effect = NSVisualEffectView()
         effect.material = .hudWindow
         effect.blendingMode = .behindWindow
-        effect.state = .followsWindowActiveState
+        effect.state = store.settings.keepGlassWhenInactive ? .active : .followsWindowActiveState
         host.frame = effect.bounds
         effect.addSubview(host)
         window.contentView = effect

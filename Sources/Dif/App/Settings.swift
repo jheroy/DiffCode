@@ -153,6 +153,8 @@ final class Settings {
     var formatGoOnSave: Bool
     /// Show the Beyond Compare-style bottom inline line diff bar under the code viewer.
     var showLineDiffBar: Bool
+    /// Keep the window's translucent glass material active even when the window is unfocused.
+    var keepGlassWhenInactive: Bool
     /// Automatically open the 3-way merge window whenever Git stops at merge/rebase/cherry-pick/stash conflicts.
     var autoOpenThreeWayMerge: Bool
 
@@ -420,6 +422,7 @@ final class Settings {
         stickyLinesMaxCount = min(Self.stickyLinesRange.upperBound, max(Self.stickyLinesRange.lowerBound, maxSticky))
         formatGoOnSave = defaults.object(forKey: "formatGoOnSave") as? Bool ?? true
         showLineDiffBar = defaults.object(forKey: "showLineDiffBar") as? Bool ?? true
+        keepGlassWhenInactive = defaults.object(forKey: "keepGlassWhenInactive") as? Bool ?? true
         autoOpenThreeWayMerge = defaults.object(forKey: "autoOpenThreeWayMerge") as? Bool ?? true
         lspJumpOpenMode = LSPJumpOpenMode(rawValue: defaults.string(forKey: "lspJumpOpenMode") ?? "") ?? .file
         if let rawTimeout = defaults.object(forKey: "lspIdleTimeoutSeconds") as? Int,
@@ -490,6 +493,7 @@ final class Settings {
         defaults.set(stickyLinesMaxCount, forKey: "stickyLinesMaxCount")
         defaults.set(formatGoOnSave, forKey: "formatGoOnSave")
         defaults.set(showLineDiffBar, forKey: "showLineDiffBar")
+        defaults.set(keepGlassWhenInactive, forKey: "keepGlassWhenInactive")
         defaults.set(autoOpenThreeWayMerge, forKey: "autoOpenThreeWayMerge")
         defaults.set(lspJumpOpenMode.rawValue, forKey: "lspJumpOpenMode")
         defaults.set(lspIdleTimeout.rawValue, forKey: "lspIdleTimeoutSeconds")

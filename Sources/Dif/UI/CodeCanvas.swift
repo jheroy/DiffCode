@@ -2559,7 +2559,7 @@ final class CodeCanvasView: NSView {
     }
 
     /// Scrolls just enough to bring the caret into view, with a little room around it.
-    func revealCaret() {
+    func revealCaret(animated: Bool = false) {
         guard let container, let doc = document, !doc.right.lines.isEmpty else { return }
         guard editor != nil || vimModeEnabled else { return }
         let headRow: Int
@@ -2576,6 +2576,32 @@ final class CodeCanvasView: NSView {
         let lh = codeFont.lineHeight
         let margin = codeFont.charWidth * 4
         let width = textRect(.right).width
+        if animated {
+            let scroll = resolveScroll()
+            let stickyH = stickyHeight(for: .right, at: scroll)
+            let topClearance = min(stickyH + lh * 0.5, max(lh * 0.5, bounds.height - lh * 2))
+            let y = CGFloat(headRow) * lh - scroll.right
+            var dy: CGFloat = 0
+            if y < topClearance {
+                dy = y - topClearance
+            } else if y + lh * 1.5 > bounds.height {
+                dy = y + lh * 1.5 - bounds.height
+            }
+            var dx: CGFloat = 0
+            let x = textInset + xOffset(line: line.row, column: line.column) - scroll.x
+            if x < margin, scroll.x > 0 {
+                dx = max(-scroll.x, x - margin)
+            } else if x > width - margin {
+                dx = x - (width - margin)
+            }
+            if abs(dx) >= 0.5 {
+                container.scrollBy(dx: dx, dy: 0)
+            }
+            if abs(dy) >= 0.5 {
+                container.scroll(toY: container.scrollY + dy, animated: true)
+            }
+            return
+        }
         for _ in 0..<4 {
             let scroll = resolveScroll()
             let stickyH = stickyHeight(for: .right, at: scroll)
@@ -2597,6 +2623,24 @@ final class CodeCanvasView: NSView {
             guard abs(dy) >= 0.5 || abs(dx) >= 0.5 else { break }
             container.scrollBy(dx: dx, dy: dy)
         }
+    }
+
+    /// Smoothly animates a keyboard half-page or full-page scroll while keeping the moved caret in view.
+    func scrollPageAnimated(deltaRows: Int) {
+        guard let container else { return }
+        let lh = codeFont.lineHeight
+        var targetY = min(max(0, container.targetScrollY + CGFloat(deltaRows) * lh), container.maxScrollY)
+        if mode != .sideBySide, let caretPos = activeCaretPosition() {
+            let headRow = editRow(forLine: caretPos.row)
+            let caretY = CGFloat(headRow) * lh - targetY
+            let topMargin = lh * 2
+            if caretY < topMargin {
+                targetY = max(0, CGFloat(headRow) * lh - topMargin)
+            } else if caretY + lh * 1.5 > bounds.height {
+                targetY = min(container.maxScrollY, CGFloat(headRow) * lh + lh * 1.5 - bounds.height)
+            }
+        }
+        container.scroll(toY: targetY, animated: true)
     }
 
     /// Rectangles covering `ranges` of a line, in the text layer's coordinates.
@@ -5338,10 +5382,10 @@ final class CodeCanvasView: NSView {
             if command { container.scroll(toY: 0, animated: true) } else { container.scrollBy(dx: 0, dy: -lh * 3) }
         case 123: container.scrollBy(dx: -codeFont.charWidth * 8, dy: 0)
         case 124: container.scrollBy(dx: codeFont.charWidth * 8, dy: 0)
-        case 121: container.scroll(toY: container.scrollY + page, animated: true)
-        case 116: container.scroll(toY: container.scrollY - page, animated: true)
+        case 121: container.scrollByAnimated(dy: page)
+        case 116: container.scrollByAnimated(dy: -page)
         case 49:
-            container.scroll(toY: container.scrollY + (event.modifierFlags.contains(.shift) ? -page : page), animated: true)
+            container.scrollByAnimated(dy: event.modifierFlags.contains(.shift) ? -page : page)
         case 115: container.scroll(toY: 0, animated: true)
         case 119: container.scroll(toY: .greatestFiniteMagnitude, animated: true)
         case 53: delegate?.canvasDidRequestExit(self)
@@ -5418,6 +5462,7 @@ final class CodeScrollContainer: NSView {
     let scrollView = NSScrollView()
     private let spacer = ForwardingDocumentView()
     private var animationTimer: Timer?
+    private var animationTargetY: CGFloat?
     /// Called when the user scrolls by hand, so keyboard navigation can re-anchor to the viewport.
     var onUserScroll: (() -> Void)?
 
@@ -5476,7 +5521,9 @@ final class CodeScrollContainer: NSView {
 
     var documentWidth: CGFloat { spacer.frame.width }
     var scrollY: CGFloat { scrollView.contentView.bounds.origin.y }
-    private var maxScrollY: CGFloat { max(0, spacer.frame.height - scrollView.contentView.bounds.height) }
+    /// Target Y of any active scroll animation, or the current scroll position when idle.
+    var targetScrollY: CGFloat { animationTargetY ?? scrollY }
+    var maxScrollY: CGFloat { max(0, spacer.frame.height - scrollView.contentView.bounds.height) }
     private var maxScrollX: CGFloat { max(0, spacer.frame.width - scrollView.contentView.bounds.width) }
 
     func updateDocumentSize() {
@@ -5497,6 +5544,7 @@ final class CodeScrollContainer: NSView {
     @objc private func liveScrollStarted() {
         animationTimer?.invalidate()
         animationTimer = nil
+        animationTargetY = nil
         onUserScroll?()
     }
 
@@ -5509,6 +5557,8 @@ final class CodeScrollContainer: NSView {
     /// Replaces the document. `preserveScroll` keeps the viewport where it was (used for live reloads).
     func show(_ doc: DiffDocument?, mode: CodeCanvasView.Mode, preserveScroll: Bool) {
         animationTimer?.invalidate()
+        animationTimer = nil
+        animationTargetY = nil
         let origin = scrollView.contentView.bounds.origin
         canvas.setDocument(doc, mode: mode)
         updateDocumentSize()
@@ -5526,8 +5576,15 @@ final class CodeScrollContainer: NSView {
 
     func scrollBy(dx: CGFloat, dy: CGFloat) {
         animationTimer?.invalidate()
+        animationTimer = nil
+        animationTargetY = nil
         let origin = scrollView.contentView.bounds.origin
         setOrigin(CGPoint(x: min(max(0, origin.x + dx), maxScrollX), y: min(max(0, origin.y + dy), maxScrollY)))
+    }
+
+    /// Smoothly animates a relative vertical scroll, chaining cleanly when paged rapidly.
+    func scrollByAnimated(dy: CGFloat) {
+        scroll(toY: targetScrollY + dy, animated: true)
     }
 
     func scroll(toY target: CGFloat, animated: Bool) {
@@ -5536,20 +5593,25 @@ final class CodeScrollContainer: NSView {
         let destination = min(max(0, target), maxScrollY)
         let start = scrollView.contentView.bounds.origin
         guard animated, abs(destination - start.y) > 1, window != nil else {
+            animationTargetY = nil
             setOrigin(CGPoint(x: start.x, y: destination))
             return
         }
-        // A short ease-out; long jumps are capped so they still feel instant.
+        animationTargetY = destination
+        // A crisp 120fps ease-out; very long jumps are capped so they still feel snappy.
         let began = CACurrentMediaTime()
-        let duration = 0.16
-        let from = abs(destination - start.y) > 2400 ? destination - (destination > start.y ? 2400 : -2400) : start.y
+        let duration = 0.20
+        let from = abs(destination - start.y) > 2600 ? destination - (destination > start.y ? 2600 : -2600) : start.y
         let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] timer in
             let t = min(1, (CACurrentMediaTime() - began) / duration)
             MainActor.assumeIsolated {
                 guard let self else { return }
                 let eased = 1 - pow(1 - t, 3)
                 self.setOrigin(CGPoint(x: self.scrollView.contentView.bounds.origin.x, y: from + (destination - from) * eased))
-                if t >= 1 { self.animationTimer = nil }
+                if t >= 1 {
+                    self.animationTimer = nil
+                    self.animationTargetY = nil
+                }
             }
             if t >= 1 || self == nil { timer.invalidate() }
         }

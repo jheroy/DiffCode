@@ -96,13 +96,13 @@ extension CodeCanvasView: @preconcurrency NSTextInputClient {
              "moveToEndOfParagraphAndModifySelection:", "moveParagraphForwardAndModifySelection:":
             moveCaret(to: { TextPosition(row: $0.head.row, column: self.lineLength($0.head.row)) }, extend: true)
         case "moveToBeginningOfDocument:":
-            moveCaret(to: { _ in TextPosition(row: 0, column: 0) }, extend: false)
+            moveCaret(to: { _ in TextPosition(row: 0, column: 0) }, extend: false, animated: true)
         case "moveToBeginningOfDocumentAndModifySelection:":
-            moveCaret(to: { _ in TextPosition(row: 0, column: 0) }, extend: true)
+            moveCaret(to: { _ in TextPosition(row: 0, column: 0) }, extend: true, animated: true)
         case "moveToEndOfDocument:":
-            moveCaret(to: { _ in self.documentEnd }, extend: false)
+            moveCaret(to: { _ in self.documentEnd }, extend: false, animated: true)
         case "moveToEndOfDocumentAndModifySelection:":
-            moveCaret(to: { _ in self.documentEnd }, extend: true)
+            moveCaret(to: { _ in self.documentEnd }, extend: true, animated: true)
         case "pageUp:", "scrollPageUp:": movePage(-1, extend: false)
         case "pageDown:", "scrollPageDown:": movePage(1, extend: false)
         case "pageUpAndModifySelection:": movePage(-1, extend: true)
@@ -213,18 +213,19 @@ extension CodeCanvasView: @preconcurrency NSTextInputClient {
     }
 
     private func moveCaret(to target: (EditorSession.Selection) -> TextPosition, extend: Bool,
-                           collapse: ((EditorSession.Selection) -> TextPosition)? = nil) {
+                           collapse: ((EditorSession.Selection) -> TextPosition)? = nil,
+                           animated: Bool = false) {
         guard let editor, let sel = editSelection else { return }
         editor.closeGroup()
         let head: TextPosition
         if !extend, sel.anchor != sel.head, let collapse { head = collapse(sel) } else { head = target(sel) }
         setSelection(extend ? (sel.anchor, head) : (head, head))
         goalX = nil
-        revealCaret()
+        revealCaret(animated: animated)
     }
 
     /// Up and down keep to the column the caret started in, as far as the lines passed allow.
-    private func moveVertically(_ delta: Int, extend: Bool) {
+    private func moveVertically(_ delta: Int, extend: Bool, reveal: Bool = true) {
         guard let editor, let sel = editSelection else { return }
         editor.closeGroup()
         let head = sel.head
@@ -240,13 +241,13 @@ extension CodeCanvasView: @preconcurrency NSTextInputClient {
         }
         setSelection(extend ? (sel.anchor, target) : (target, target))
         goalX = x
-        revealCaret()
+        if reveal { revealCaret() }
     }
 
     private func movePage(_ direction: Int, extend: Bool) {
         let page = max(1, visibleLineCount - 2)
-        container?.scrollBy(dx: 0, dy: CGFloat(direction * page) * codeFont.lineHeight)
-        moveVertically(direction * page, extend: extend)
+        moveVertically(direction * page, extend: extend, reveal: false)
+        scrollPageAnimated(deltaRows: direction * page)
     }
 
     /// The caret's line with its line break, when nothing is selected (what ⌘C and ⌘X take then).
@@ -792,8 +793,16 @@ extension CodeCanvasView: @preconcurrency NSTextInputClient {
             }
         }
 
-        if result.cursor != nil || result.visualRange != nil || !result.edits.isEmpty {
-            revealCaret()
+        let hasExplicitScrollAction = result.actions.contains {
+            switch $0 {
+            case .scrollHalfPage, .scrollFullPage, .scrollCenter, .scrollTop, .scrollBottom:
+                return true
+            default:
+                return false
+            }
+        }
+        if !hasExplicitScrollAction, (result.cursor != nil || result.visualRange != nil || !result.edits.isEmpty) {
+            revealCaret(animated: result.jumpOrigin != nil)
         }
         refreshRelativeLineNumbersIfNeeded()
         // Force caret shape update (block <-> bar <-> replace underline) even if cursor stayed put.

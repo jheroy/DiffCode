@@ -3,16 +3,29 @@ import SwiftUI
 /// Middle column: a project's local changes, AI change groups, or its commit log.
 struct ProjectPanel: View {
     @Bindable var project: Project
+    @Namespace private var tabNamespace
 
     var body: some View {
-        switch project.tab {
-        case .changes:
-            if project.comparison != nil { ComparisonList(project: project) } else { ChangesList(project: project) }
-        case .groups:
-            AIGroupPanel(project: project)
-        case .log:
-            LogPanel(project: project)
+        ZStack {
+            switch project.tab {
+            case .changes:
+                if project.comparison != nil {
+                    ComparisonList(project: project)
+                        .transition(.opacity)
+                } else {
+                    ChangesList(project: project)
+                        .transition(.opacity)
+                }
+            case .groups:
+                AIGroupPanel(project: project)
+                    .transition(.opacity)
+            case .log:
+                LogPanel(project: project)
+                    .transition(.opacity)
+            }
         }
+        .environment(\.projectTabNamespace, tabNamespace)
+        .animation(.spring(duration: 0.28, bounce: 0.14), value: project.tab)
     }
 }
 
@@ -20,6 +33,10 @@ struct ProjectPanel: View {
 struct ProjectTabsHeader: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
+    @Environment(\.projectTabNamespace) private var sharedTabNamespace
+    @Namespace private var localTabNamespace
+
+    private var tabNamespace: Namespace.ID { sharedTabNamespace ?? localTabNamespace }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -51,22 +68,43 @@ struct ProjectTabsHeader: View {
     private enum RowButtons { case all, refresh, none }
 
     private func tabRow(buttons: RowButtons) -> some View {
-        HStack(spacing: 4) {
-            HStack(spacing: 4) {
-                TabButton(title: L("Changes", "变更"), count: project.comparison != nil ? project.compareChanges.count : project.changes.count,
-                          shortcut: "⌘0", isSelected: project.tab == .changes) {
-                    store.setTab(.changes)
-                }
-                if !AppEnvironment.isAppStore {
-                    TabButton(title: L("Groups", "分组"), count: project.groupsTabBadgeCount,
-                              shortcut: "⌘8", isSelected: project.tab == .groups) {
-                        store.setTab(.groups)
-                    }
-                }
-                TabButton(title: L("Log", "历史"), count: nil, shortcut: "⌘9", isSelected: project.tab == .log) {
-                    store.setTab(.log)
-                }
+        var tabOptions: [GlassSegmentedControl<ProjectTab, AnyView>.Option] = [
+            .init(.changes, help: "\(L("Changes", "变更")) (⌘0)") { isSelected, isHovering in
+                AnyView(tabLabel(
+                    title: L("Changes", "变更"),
+                    count: project.comparison != nil ? project.compareChanges.count : project.changes.count,
+                    isSelected: isSelected,
+                    isHovering: isHovering
+                ))
             }
+        ]
+        if !AppEnvironment.isAppStore {
+            tabOptions.append(.init(.groups, help: "\(L("Groups", "分组")) (⌘8)") { isSelected, isHovering in
+                AnyView(tabLabel(
+                    title: L("Groups", "分组"),
+                    count: project.groupsTabBadgeCount,
+                    isSelected: isSelected,
+                    isHovering: isHovering
+                ))
+            })
+        }
+        tabOptions.append(.init(.log, help: "\(L("Log", "历史")) (⌘9)") { isSelected, isHovering in
+            AnyView(tabLabel(
+                title: L("Log", "历史"),
+                count: nil,
+                isSelected: isSelected,
+                isHovering: isHovering
+            ))
+        })
+
+        return HStack(spacing: 4) {
+            GlassSegmentedControl(
+                options: tabOptions,
+                selection: project.tab,
+                equalWidth: false,
+                externalNamespace: tabNamespace,
+                onSelect: { store.setTab($0) }
+            )
             .frame(maxHeight: .infinity)
             .titlebarClickGuard(horizontalOutset: 4)
             Spacer(minLength: 0)
@@ -104,40 +142,21 @@ struct ProjectTabsHeader: View {
             }
         }
     }
-}
 
-private struct TabButton: View {
-    var title: String
-    var count: Int?
-    var shortcut: String
-    var isSelected: Bool
-    var action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Text(title).font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
-                if let count, count > 0 {
-                    Text("\(count)")
-                        .font(.ui(size: 10.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(isSelected ? Color.difAccent : Color.difText3)
-                }
+    private func tabLabel(title: String, count: Int?, isSelected: Bool, isHovering: Bool) -> some View {
+        HStack(spacing: 5) {
+            Text(title).font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+            if let count, count > 0 {
+                Text("\(count)")
+                    .font(.ui(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(isSelected ? Color.difAccent : Color.difText3)
             }
-            .foregroundStyle(isSelected ? Color.difText : Color.difText2)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? Color.difChip : (hovering ? Color.difHover : Color.clear))
-            )
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
-        .help("\(title) (\(shortcut))")
+        .foregroundStyle(isSelected ? Color.difText : (isHovering ? Color.difText : Color.difText2))
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
     }
 }
 
@@ -411,21 +430,17 @@ struct BannerButton: View {
     var title: String
     var prominent: Bool
     var action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             Text(title)
                 .font(.ui(size: 11, weight: .semibold))
-                .foregroundStyle(prominent ? Color.white : Color.difText)
-                .padding(.horizontal, 9)
+                .foregroundStyle(prominent ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : Color.difText)
+                .padding(.horizontal, 10)
                 .frame(height: UI.s(22))
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(prominent ? Color.difAccent.opacity(hovering ? 0.85 : 1) : Color.difText.opacity(hovering ? 0.16 : 0.09)))
-                .contentShape(Rectangle())
+                .liquidGlassControl(.neutral, in: Capsule())
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
     }
 }
 
@@ -448,9 +463,9 @@ struct FilterChip: View {
             .help(clearHelp)
         }
         .foregroundStyle(Color.difAccent)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 3)
-        .background(Capsule().fill(Color.difSelection))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3.5)
+        .liquidGlassControl(.accent, in: Capsule())
         .help(help)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
@@ -849,9 +864,9 @@ struct FilterField: View {
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, 10)
         .frame(height: UI.s(26))
-        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difChip))
+        .glassRecessed(in: Capsule())
         .padding(.leading, 8)
         .padding(.trailing, trailingPadding)
         .padding(.top, 8)
@@ -1297,6 +1312,7 @@ struct LogPanel: View {
 private struct LogTabBar: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
+    @Namespace private var logTabNamespace
 
     var body: some View {
         let hasHistoryTabs = project.logTabs.contains { project.liveLogTabSnapshot(for: $0.id).history != nil }
@@ -1314,10 +1330,20 @@ private struct LogTabBar: View {
                                     isActive: isActive,
                                     canClose: canClose,
                                     isSoleTab: project.logTabs.count <= 1,
-                                    onSelect: { store.selectLogTab(tab.id, in: project) },
-                                    onClose: { store.closeLogTab(tab.id, in: project) }
+                                    namespace: logTabNamespace,
+                                    onSelect: {
+                                        withAnimation(.spring(duration: 0.26, bounce: 0.14)) {
+                                            store.selectLogTab(tab.id, in: project)
+                                        }
+                                    },
+                                    onClose: {
+                                        withAnimation(.spring(duration: 0.24, bounce: 0.12)) {
+                                            store.closeLogTab(tab.id, in: project)
+                                        }
+                                    }
                                 )
                                 .id(tab.id)
+                                .matchedGeometryEffect(id: tab.id, in: logTabNamespace, isSource: true)
                                 .contextMenu {
                                     Button(L("Duplicate Tab", "复制标签")) {
                                         store.duplicateLogTab(tab.id, in: project)
@@ -1343,6 +1369,15 @@ private struct LogTabBar: View {
                                 }
                             }
                         }
+                        .background {
+                            if project.logTabs.contains(where: { $0.id == project.activeLogTabID }) {
+                                Capsule()
+                                    .fill(Color.clear)
+                                    .liquidGlassControl(.neutral, in: Capsule())
+                                    .matchedGeometryEffect(id: project.activeLogTabID, in: logTabNamespace, properties: .frame, isSource: false)
+                            }
+                        }
+                        .animation(.spring(duration: 0.26, bounce: 0.14), value: project.activeLogTabID)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                     }
@@ -1362,6 +1397,7 @@ private struct LogTabBar: View {
                 .padding(.trailing, 4)
             }
             .frame(height: UI.s(30))
+            .animation(.spring(duration: 0.26, bounce: 0.14), value: project.activeLogTabID)
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
         }
@@ -1373,6 +1409,7 @@ private struct LogTabPill: View {
     var isActive: Bool
     var canClose: Bool
     var isSoleTab: Bool
+    var namespace: Namespace.ID
     var onSelect: () -> Void
     var onClose: () -> Void
 
@@ -1388,13 +1425,13 @@ private struct LogTabPill: View {
                         .foregroundStyle(isActive ? Color.difAccent : Color.difText3)
                     Text(tab.displayTitle)
                         .font(.ui(size: 11.5, weight: isActive ? .semibold : .medium))
-                        .foregroundStyle(isActive ? Color.difText : Color.difText2)
+                        .foregroundStyle(isActive || hovering ? Color.difText : Color.difText2)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(maxWidth: UI.s(155), alignment: .leading)
                 }
-                .padding(.leading, 7)
-                .padding(.trailing, canClose ? 2 : 7)
+                .padding(.leading, 9)
+                .padding(.trailing, canClose ? 2 : 9)
                 .padding(.vertical, 3.5)
                 .contentShape(Rectangle())
             }
@@ -1407,10 +1444,10 @@ private struct LogTabPill: View {
                         .foregroundStyle(closeHovering ? Color.difText : Color.difText3)
                         .frame(width: UI.s(15), height: UI.s(15))
                         .background(
-                            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                            Circle()
                                 .fill(closeHovering ? Color.difHover : Color.clear)
                         )
-                        .contentShape(Rectangle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 4)
@@ -1418,14 +1455,7 @@ private struct LogTabPill: View {
                 .help(isSoleTab ? L("Reset Tab", "重置标签") : L("Close Tab", "关闭标签"))
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(isActive ? Color.difChip : (hovering ? Color.difHover : Color.clear))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(isActive ? Color.difHairline : Color.clear, lineWidth: 1)
-        )
+        .contentShape(Capsule())
         .onHover { hovering = $0 }
         .help(tab.tooltip)
     }
@@ -1485,9 +1515,10 @@ struct RefChip: View {
             .font(.ui(size: 10, weight: .semibold))
             .foregroundStyle(tint)
             .lineLimit(1)
-            .padding(.horizontal, 5)
+            .padding(.horizontal, 6)
             .padding(.vertical, 1)
-            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(tint.opacity(0.16)))
+            .background(Capsule().fill(tint.opacity(0.16)))
+            .overlay(Capsule().strokeBorder(tint.opacity(0.32), lineWidth: 0.5))
             .fixedSize()
     }
 
@@ -1670,14 +1701,11 @@ private struct CommitDetail: View {
                             .font(.ui(size: 10.5, weight: .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(groupDisabled ? Color.difText3.opacity(0.45) : Color.difAccent)
-                    .padding(.horizontal, 6)
-                    .frame(height: UI.s(20))
-                    .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color.difSelection.opacity(groupDisabled ? 0.35 : 1))
-                    )
-                    .contentShape(Rectangle())
+                    .foregroundStyle(groupDisabled ? Color.difText3.opacity(0.45) : Color(NSColor.dyn(0x2563EB, 0x82B6FF)))
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.neutral, in: Capsule(), interactive: !groupDisabled)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
@@ -1797,15 +1825,11 @@ private struct AuthorFilterButton: View {
                         .monospacedDigit()
                 }
             }
-            .foregroundStyle(active ? Color.difAccent : Color.difText2)
-            .padding(.horizontal, active ? 6 : 0)
+            .foregroundStyle(active ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : (hovering ? Color.difText : Color.difText2))
+            .padding(.horizontal, active ? 7 : 0)
             .frame(minWidth: UI.s(26))
             .frame(height: UI.s(24))
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(active ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
-            )
-            .contentShape(Rectangle())
+            .liquidGlassControl(.accent, in: Capsule(), isVisible: active)
         }
         .buttonStyle(.plain)
         .fixedSize()
@@ -1914,9 +1938,9 @@ private struct LogAuthorChipsBar: View {
                     .help(L("Remove \(label)", "移除 \(label)"))
                 }
                 .foregroundStyle(Color.difAccent)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(Color.difSelection))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .liquidGlassControl(.accent, in: Capsule())
                 .help(author.email.isEmpty ? author.displayName : author.gitIdentity)
             }
             if authors.count > 1 {

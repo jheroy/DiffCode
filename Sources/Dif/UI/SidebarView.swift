@@ -185,10 +185,11 @@ private struct BranchLabel: View {
                 Image(systemName: "chevron.down").font(.ui(size: 7, weight: .bold)).opacity(lit ? 1 : 0)
             }
             .foregroundStyle(lit ? Color.difText : Color.difText2)
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
-            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(lit ? Color.difText.opacity(0.1) : Color.clear))
-            .contentShape(Rectangle())
+            .background(Capsule().fill(lit ? Color.difText.opacity(0.10) : Color.clear))
+            .overlay(Capsule().strokeBorder(lit ? Color.difText.opacity(0.14) : Color.clear, lineWidth: 0.5))
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         // The text stays in line with the project name; only the highlight reaches past it.
@@ -301,18 +302,23 @@ private struct ProjectRow: View {
                 Text("\(changes)")
                     .font(.ui(size: 10.5, weight: .semibold, design: .rounded))
                     .foregroundStyle(isSelected ? Color.white : Color.difText2)
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 6.5)
                     .padding(.vertical, 1.5)
-                    .background(Capsule().fill(isSelected ? Color.difAccent : Color.difChip))
+                    .background(Capsule().fill(isSelected ? Color.difAccent.opacity(0.85) : Color.difText.opacity(0.08)))
+                    .overlay(Capsule().strokeBorder(isSelected ? Color.white.opacity(0.24) : Color.difText.opacity(0.10), lineWidth: 0.5))
             }
         }
         .padding(.horizontal, 8)
         .frame(maxHeight: .infinity)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
         )
-        .contentShape(Rectangle())
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear), lineWidth: 0.75)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onTapGesture { store.select(project) }
         .onHover { hovering = $0 }
         .help(collapsed && changes > project.changes.count
@@ -412,11 +418,7 @@ private struct RowActionButton: View {
                 .font(.ui(size: 10.5, weight: .semibold))
                 .foregroundStyle(highlighted ? Color.difAccent : (hovering ? Color.difText : Color.difText2))
                 .frame(width: UI.s(20), height: UI.s(20))
-                .background(
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(hovering ? Color.difText.opacity(0.12) : Color.clear)
-                )
-                .contentShape(Rectangle())
+                .liquidGlassControl(highlighted ? .accent : .hover, in: Circle(), isVisible: hovering || highlighted)
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
@@ -500,10 +502,10 @@ struct WelcomeView: View {
                     KeyCaps(shortcut: "⌘N")
                 }
                 .font(.ui(size: 13, weight: .medium))
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 18)
                 .padding(.vertical, 9)
-                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.difSelection))
                 .foregroundStyle(Color.difText)
+                .liquidGlassControl(.accent, in: Capsule())
             }
             .buttonStyle(.plain)
             .titlebarClickGuard()

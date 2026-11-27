@@ -314,17 +314,15 @@ private struct AgentConversationBody: View {
                         Text(L("Send", "发送"))
                             .font(.ui(size: 11.5, weight: .semibold))
                     }
-                    .foregroundStyle(.white)
+                    .foregroundStyle(canSend ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : Color.difText3)
                     .padding(.horizontal, 12)
                     .frame(height: UI.s(30))
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color.difAccent.opacity(canSend ? 1.0 : 0.38))
-                    )
-                    .contentShape(Rectangle())
+                    .liquidGlassControl(.neutral, in: Capsule(), interactive: canSend)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
+                .opacity(canSend ? 1 : 0.55)
             }
 
             HStack(spacing: 8) {

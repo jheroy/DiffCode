@@ -129,6 +129,21 @@ final class AppStore {
     /// One edit at a time: a second click while git is still working is ignored.
     @ObservationIgnored var isApplyingEdit = false
     @ObservationIgnored weak var window: NSWindow?
+
+    /// Updates the main window's glass backdrop & active appearance so it either stays fully glassy when unfocused or dims with focus.
+    func applyWindowGlassState() {
+        let keepActive = settings.keepGlassWhenInactive
+        if let titlebarWindow = window as? TitlebarWindow {
+            titlebarWindow.keepActiveGlassAppearance = keepActive
+        }
+        if let effect = window?.contentView as? NSVisualEffectView {
+            effect.state = keepActive ? .active : .followsWindowActiveState
+        }
+        if let window {
+            window.viewsNeedDisplay = true
+            window.contentView?.needsDisplay = true
+        }
+    }
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var memoryTimer: Timer?
     @ObservationIgnored private weak var responderBeforePopup: NSResponder?

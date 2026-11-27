@@ -295,7 +295,6 @@ struct DialogButton: View {
     var keys: String
     var style: Style
     var action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
@@ -303,24 +302,22 @@ struct DialogButton: View {
                 Text(title).font(.ui(size: 12.5, weight: .semibold))
                 Text(keys)
                     .font(.ui(size: 10.5, weight: .medium, design: .rounded))
-                    .opacity(0.6)
+                    .opacity(0.65)
             }
-            .foregroundStyle(style == .plain ? Color.difText : Color.white)
-            .padding(.horizontal, 14)
+            .foregroundStyle(foregroundColor)
+            .padding(.horizontal, 15)
             .frame(minWidth: UI.s(84))
             .frame(height: UI.s(30))
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(fill))
-            .contentShape(Rectangle())
+            .liquidGlassControl(.neutral, in: Capsule())
         }
         .buttonStyle(.plain)
-        .onHover { hovering = $0 }
     }
 
-    private var fill: Color {
+    private var foregroundColor: Color {
         switch style {
-        case .plain: return hovering ? Color.difText.opacity(0.14) : Color.difChip
-        case .primary: return Color.difAccent.opacity(hovering ? 0.85 : 1)
-        case .destructive: return Color(NSColor(hex: 0xD9453C)).opacity(hovering ? 0.85 : 1)
+        case .plain: return Color.difText
+        case .primary: return Color(NSColor.dyn(0x2563EB, 0x82B6FF))
+        case .destructive: return Color.difRemoved
         }
     }
 }
@@ -334,12 +331,13 @@ private struct WorktreeFormView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("", selection: Binding(get: { form.mode }, set: { form.setMode($0) })) {
-                Text(L("New branch", "新建分支")).tag(WorktreeDialogForm.Mode.newBranch)
-                Text(L("Existing branch", "已有分支")).tag(WorktreeDialogForm.Mode.existingBranch)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+            GlassTextSegmentedPicker(
+                options: [
+                    (WorktreeDialogForm.Mode.newBranch, L("New branch", "新建分支")),
+                    (.existingBranch, L("Existing branch", "已有分支")),
+                ],
+                selection: Binding(get: { form.mode }, set: { form.setMode($0) })
+            )
 
             switch form.mode {
             case .newBranch:
