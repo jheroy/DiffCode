@@ -236,6 +236,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             broadcast(.threadUpdated(updated))
             return updated
 
+        case .setThreadSettled(let threadID, let settled):
+            return try await updateThread(id: threadID) { record in
+                let now = Date()
+                record.settledOverride = settled ? .settled : .active
+                if settled {
+                    record.settledAt = now
+                } else {
+                    record.unsettledAt = now
+                }
+                record.updatedAt = now
+            }
+
+        case .setThreadPersona(let threadID, let personaID):
+            return try await updateThread(id: threadID) { record in
+                record.personaID = personaID
+                record.updatedAt = Date()
+            }
+
         case .switchProvider(let threadID, let modelSelection):
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
 
@@ -290,6 +308,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 turnID: turnID,
                 filesOnly: filesOnly
             )
+
+        case .rewindThread(let threadID, let upToTurnID):
+            return try await handleRewindThread(threadID: threadID, upToTurnID: upToTurnID)
         }
     }
 
@@ -750,6 +771,43 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         broadcast(.checkpointRestored(threadID: threadID, turnID: turnID, filesOnly: filesOnly))
+        broadcast(.threadUpdated(mutation.record))
+        return mutation.record
+    }
+
+    private func handleRewindThread(
+        threadID: UUID,
+        upToTurnID: UUID
+    ) async throws -> AgentThreadRecord {
+        if activeRuns[threadID] != nil {
+            _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
+        }
+
+        if let oldSession = activeSessions.removeValue(forKey: threadID) {
+            await oldSession.close()
+        }
+
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> [UUID] in
+            guard let cutIndex = record.turns.firstIndex(where: { $0.id == upToTurnID }) else {
+                throw OrchestrationError.turnNotFound(upToTurnID)
+            }
+            let dropStart = record.turns.index(after: cutIndex)
+            let removedTurnIDs = Array(record.turns[dropStart...].map(\.id))
+            record.turns = Array(record.turns[...cutIndex])
+            record.latestTurnStatus = record.turns.last?.status
+            record.isRunning = false
+            record.queuedMessages.removeAll()
+            record.providerSessionID = nil
+            record.updatedAt = Date()
+            return removedTurnIDs
+        }) else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+
+        for removedTurnID in mutation.result {
+            await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
+        }
+
         broadcast(.threadUpdated(mutation.record))
         return mutation.record
     }

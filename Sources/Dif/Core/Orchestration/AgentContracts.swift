@@ -515,10 +515,31 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
     var stepsCount: Int
     var durationMs: Int?
     var stopReason: String?
+    var firstTokenLatencyMs: Int?
+    var usedContextTokens: Int?
 
     var cacheHitRate: Double? {
         guard let input = inputTokens, input > 0, let cached = cachedInputTokens else { return nil }
         return min(1.0, max(0.0, Double(cached) / Double(input)))
+    }
+
+    /// Best available count of tokens occupying the context window.
+    var effectiveUsedContextTokens: Int? {
+        if let usedContextTokens { return usedContextTokens }
+        if let totalTokens { return totalTokens }
+        if inputTokens != nil || cachedInputTokens != nil || outputTokens != nil {
+            return (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (outputTokens ?? 0)
+        }
+        return nil
+    }
+
+    /// Fraction of `contextWindowTokens` currently consumed (`0...1`), or `nil` when context window is unknown.
+    var contextUsageFraction: Double? {
+        guard let limit = contextWindowTokens, limit > 0 else { return nil }
+        let used = usedContextTokens
+            ?? totalTokens
+            ?? ((inputTokens ?? 0) + (cachedInputTokens ?? 0) + (outputTokens ?? 0))
+        return min(1.0, max(0.0, Double(used) / Double(limit)))
     }
 
     init(
@@ -532,7 +553,9 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         toolCallsCount: Int = 0,
         stepsCount: Int = 0,
         durationMs: Int? = nil,
-        stopReason: String? = nil
+        stopReason: String? = nil,
+        firstTokenLatencyMs: Int? = nil,
+        usedContextTokens: Int? = nil
     ) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
@@ -545,6 +568,65 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         self.stepsCount = stepsCount
         self.durationMs = durationMs
         self.stopReason = stopReason
+        self.firstTokenLatencyMs = firstTokenLatencyMs
+        self.usedContextTokens = usedContextTokens
+    }
+}
+
+/// Git file diff summary captured for a single orchestration turn.
+struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var path: String
+    var oldPath: String?
+    var statusCode: String // "A", "M", "D", "R"
+    var additions: Int
+    var deletions: Int
+    var fromTreeOID: String?
+    var toTreeOID: String?
+    var isUntracked: Bool
+
+    var id: String { "\(fromTreeOID ?? "head")->\(toTreeOID ?? "wt"):\(path)" }
+
+    private enum CodingKeys: String, CodingKey {
+        case path
+        case oldPath
+        case statusCode
+        case additions
+        case deletions
+        case fromTreeOID
+        case toTreeOID
+        case isUntracked
+    }
+
+    init(
+        path: String,
+        oldPath: String? = nil,
+        statusCode: String,
+        additions: Int = 0,
+        deletions: Int = 0,
+        fromTreeOID: String? = nil,
+        toTreeOID: String? = nil,
+        isUntracked: Bool = false
+    ) {
+        self.path = path
+        self.oldPath = oldPath
+        self.statusCode = statusCode
+        self.additions = additions
+        self.deletions = deletions
+        self.fromTreeOID = fromTreeOID
+        self.toTreeOID = toTreeOID
+        self.isUntracked = isUntracked
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        path = try container.decode(String.self, forKey: .path)
+        oldPath = try container.decodeIfPresent(String.self, forKey: .oldPath)
+        statusCode = try container.decode(String.self, forKey: .statusCode)
+        additions = try container.decodeIfPresent(Int.self, forKey: .additions) ?? 0
+        deletions = try container.decodeIfPresent(Int.self, forKey: .deletions) ?? 0
+        fromTreeOID = try container.decodeIfPresent(String.self, forKey: .fromTreeOID)
+        toTreeOID = try container.decodeIfPresent(String.self, forKey: .toTreeOID)
+        isUntracked = try container.decodeIfPresent(Bool.self, forKey: .isUntracked) ?? false
     }
 }
 
@@ -561,6 +643,11 @@ enum AgentTurnStatus: Codable, Equatable, Hashable, Sendable {
         case .running, .waitingApproval: return true
         case .completed, .failed, .cancelled: return false
         }
+    }
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
     }
 }
 
@@ -582,6 +669,27 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var status: AgentTurnStatus
     var startedAt: Date
     var finishedAt: Date?
+    var changedFiles: [TurnChangedFile]
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case userMessage
+        case fullPrompt
+        case attachments
+        case interactionMode
+        case runtimeMode
+        case modelSelection
+        case items
+        case assistantMarkdown
+        case thinkingText
+        case thinkingDurationSeconds
+        case trace
+        case checkpointID
+        case status
+        case startedAt
+        case finishedAt
+        case changedFiles
+    }
 
     init(
         id: UUID = UUID(),
@@ -599,7 +707,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         checkpointID: UUID? = nil,
         status: AgentTurnStatus = .running,
         startedAt: Date = Date(),
-        finishedAt: Date? = nil
+        finishedAt: Date? = nil,
+        changedFiles: [TurnChangedFile] = []
     ) {
         self.id = id
         self.userMessage = userMessage
@@ -617,6 +726,28 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.status = status
         self.startedAt = startedAt
         self.finishedAt = finishedAt
+        self.changedFiles = changedFiles
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        userMessage = try container.decode(String.self, forKey: .userMessage)
+        fullPrompt = try container.decodeIfPresent(String.self, forKey: .fullPrompt)
+        attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+        interactionMode = try container.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
+        runtimeMode = try container.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
+        modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection)
+        items = try container.decodeIfPresent([AgentTurnItem].self, forKey: .items) ?? []
+        assistantMarkdown = try container.decodeIfPresent(String.self, forKey: .assistantMarkdown) ?? ""
+        thinkingText = try container.decodeIfPresent(String.self, forKey: .thinkingText) ?? ""
+        thinkingDurationSeconds = try container.decodeIfPresent(TimeInterval.self, forKey: .thinkingDurationSeconds)
+        trace = try container.decodeIfPresent(MessageTraceUsage.self, forKey: .trace)
+        checkpointID = try container.decodeIfPresent(UUID.self, forKey: .checkpointID)
+        status = try container.decode(AgentTurnStatus.self, forKey: .status)
+        startedAt = try container.decode(Date.self, forKey: .startedAt)
+        finishedAt = try container.decodeIfPresent(Date.self, forKey: .finishedAt)
+        changedFiles = try container.decodeIfPresent([TurnChangedFile].self, forKey: .changedFiles) ?? []
     }
 }
 
@@ -657,6 +788,22 @@ enum AgentThreadOrigin: String, Codable, Hashable, Sendable {
     case scheduledTask
     case t3Connect
     case planWeave
+    case sideChat
+}
+
+/// Explicit manual override for whether an agent thread is considered settled or active.
+enum AgentThreadSettledOverride: String, Codable, Hashable, Sendable {
+    case settled
+    case active
+}
+
+/// Layout presentation mode for the Agent workspace relative to the diff viewer.
+enum AgentWorkspaceLayoutMode: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case rightPane
+    case replaceViewer
+    case detachedWindow
+
+    var id: String { rawValue }
 }
 
 /// Persistent thread aggregate combining provider session state, turns, queue, and DiffCode project/worktree links.
@@ -682,6 +829,63 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var createdAt: Date
     var updatedAt: Date
     var scheduledTaskID: UUID?
+    var settledOverride: AgentThreadSettledOverride?
+    var settledAt: Date?
+    var unsettledAt: Date?
+    var parentThreadID: UUID?
+    var sideChatSourceQuote: String?
+    var personaID: String?
+
+    var isSettled: Bool {
+        if isRunning || hasUnread || latestTurnStatus == .waitingApproval || latestTurnStatus?.isFailed == true || !queuedMessages.isEmpty {
+            return false
+        }
+        return settledOverride == .settled
+    }
+
+    var latestContextUsage: (used: Int, limit: Int, fraction: Double)? {
+        for turn in turns.reversed() {
+            guard let trace = turn.trace,
+                  let limit = trace.contextWindowTokens,
+                  limit > 0,
+                  let used = trace.effectiveUsedContextTokens,
+                  let fraction = trace.contextUsageFraction else {
+                continue
+            }
+            return (used: used, limit: limit, fraction: fraction)
+        }
+        return nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case origin
+        case projectID
+        case repoRootPath
+        case worktreePath
+        case providerSessionID
+        case providerInstanceID
+        case modelSelection
+        case runtimeMode
+        case interactionMode
+        case turns
+        case queuedMessages
+        case isPinned
+        case isArchived
+        case hasUnread
+        case isRunning
+        case latestTurnStatus
+        case createdAt
+        case updatedAt
+        case scheduledTaskID
+        case settledOverride
+        case settledAt
+        case unsettledAt
+        case parentThreadID
+        case sideChatSourceQuote
+        case personaID
+    }
 
     init(
         id: UUID = UUID(),
@@ -704,7 +908,13 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         latestTurnStatus: AgentTurnStatus? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date(),
-        scheduledTaskID: UUID? = nil
+        scheduledTaskID: UUID? = nil,
+        settledOverride: AgentThreadSettledOverride? = nil,
+        settledAt: Date? = nil,
+        unsettledAt: Date? = nil,
+        parentThreadID: UUID? = nil,
+        sideChatSourceQuote: String? = nil,
+        personaID: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -727,6 +937,43 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.scheduledTaskID = scheduledTaskID
+        self.settledOverride = settledOverride
+        self.settledAt = settledAt
+        self.unsettledAt = unsettledAt
+        self.parentThreadID = parentThreadID
+        self.sideChatSourceQuote = sideChatSourceQuote
+        self.personaID = personaID
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        origin = try container.decodeIfPresent(AgentThreadOrigin.self, forKey: .origin) ?? .chat
+        projectID = try container.decodeIfPresent(UUID.self, forKey: .projectID)
+        repoRootPath = try container.decodeIfPresent(String.self, forKey: .repoRootPath)
+        worktreePath = try container.decodeIfPresent(String.self, forKey: .worktreePath)
+        providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)
+        providerInstanceID = try container.decodeIfPresent(String.self, forKey: .providerInstanceID)
+        modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection) ?? ModelSelection()
+        runtimeMode = try container.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
+        interactionMode = try container.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
+        turns = try container.decodeIfPresent([AgentTurnRecord].self, forKey: .turns) ?? []
+        queuedMessages = try container.decodeIfPresent([QueuedThreadMessage].self, forKey: .queuedMessages) ?? []
+        isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isArchived = try container.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
+        hasUnread = try container.decodeIfPresent(Bool.self, forKey: .hasUnread) ?? false
+        isRunning = try container.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
+        latestTurnStatus = try container.decodeIfPresent(AgentTurnStatus.self, forKey: .latestTurnStatus)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        scheduledTaskID = try container.decodeIfPresent(UUID.self, forKey: .scheduledTaskID)
+        settledOverride = try container.decodeIfPresent(AgentThreadSettledOverride.self, forKey: .settledOverride)
+        settledAt = try container.decodeIfPresent(Date.self, forKey: .settledAt)
+        unsettledAt = try container.decodeIfPresent(Date.self, forKey: .unsettledAt)
+        parentThreadID = try container.decodeIfPresent(UUID.self, forKey: .parentThreadID)
+        sideChatSourceQuote = try container.decodeIfPresent(String.self, forKey: .sideChatSourceQuote)
+        personaID = try container.decodeIfPresent(String.self, forKey: .personaID)
     }
 }
 
@@ -786,6 +1033,8 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case pinThread(threadID: UUID, pinned: Bool)
     case deleteThread(threadID: UUID)
     case settleThread(threadID: UUID)
+    case setThreadSettled(threadID: UUID, settled: Bool)
+    case setThreadPersona(threadID: UUID, personaID: String?)
     case switchProvider(threadID: UUID, modelSelection: ModelSelection)
     case dispatchMessage(threadID: UUID, text: String, attachments: [ChatAttachment], mode: MessageDispatchMode)
     case interruptRun(threadID: UUID, clearQueue: Bool)
@@ -798,6 +1047,7 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case setModelSelection(threadID: UUID, modelSelection: ModelSelection)
     case resolveRuntimeRequest(threadID: UUID, requestID: String, resolution: RuntimeRequestResolution)
     case rollbackCheckpoint(threadID: UUID, turnID: UUID, filesOnly: Bool)
+    case rewindThread(threadID: UUID, upToTurnID: UUID)
 }
 
 /// Streaming domain events broadcast to desktop UI and `t3-connect` WebSocket subscribers.
@@ -1037,6 +1287,35 @@ struct SkillDefinition: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.skillFilePath = skillFilePath
         self.bodyMarkdown = bodyMarkdown
         self.isEnabled = isEnabled
+    }
+}
+
+/// Discovered or built-in agent persona definition (`AGENT.md` / persona prompt).
+struct AgentPersonaDefinition: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var summary: String
+    var source: SkillSourceKind
+    var filePath: String
+    var promptMarkdown: String
+    var isDefault: Bool
+
+    init(
+        id: String,
+        name: String,
+        summary: String,
+        source: SkillSourceKind,
+        filePath: String,
+        promptMarkdown: String,
+        isDefault: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.summary = summary
+        self.source = source
+        self.filePath = filePath
+        self.promptMarkdown = promptMarkdown
+        self.isDefault = isDefault
     }
 }
 
