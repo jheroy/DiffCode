@@ -226,6 +226,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             broadcast(.threadUpdated(updated))
             return updated
 
+        case .renameThread(let threadID, let title, let isManual):
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return try await updateThread(id: threadID) { record in
+                if !trimmed.isEmpty {
+                    record.title = trimmed
+                }
+                record.hasCustomTitle = isManual
+                record.titleNeedsRefinement = false
+                record.updatedAt = Date()
+            }
+
         case .deleteThread(let threadID):
             try await handleDeleteThread(threadID: threadID)
             return nil

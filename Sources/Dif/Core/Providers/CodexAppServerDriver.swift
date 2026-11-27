@@ -36,7 +36,7 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
 
     func resolveExecutable(config: ProviderInstanceConfig) -> ResolvedExecutable? {
         guard !AppEnvironment.isAppStore else { return nil }
-        if let explicit = config.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        if let explicit = ProviderInstanceConfig.expandTildePath(config.executablePath) {
             guard FileManager.default.isExecutableFile(atPath: explicit) else { return nil }
             let name = (explicit as NSString).lastPathComponent
             return name == "codex-acp" ? .acp(path: explicit) : .appServer(path: explicit)
@@ -76,9 +76,10 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
 
         let codexHome = resolvedCodexHome(config: config)
         let authFile = codexHome.appendingPathComponent("auth.json")
-        let hasEnvKey = !(config.environmentOverrides["OPENAI_API_KEY"] ?? "").isEmpty
-            || !(config.environmentOverrides["CODEX_API_KEY"] ?? "").isEmpty
-            || !(LocalAgentEnvironment.environment()["OPENAI_API_KEY"] ?? "").isEmpty
+        let hasEnvKey = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["OPENAI_API_KEY"]) != nil
+            || ProviderInstanceConfig.nonEmpty(config.environmentOverrides["CODEX_API_KEY"]) != nil
+            || ProviderInstanceConfig.nonEmpty(config.apiKey) != nil
+            || ProviderInstanceConfig.nonEmpty(LocalAgentEnvironment.environment()["OPENAI_API_KEY"]) != nil
         let isAuth = hasEnvKey || FileManager.default.fileExists(atPath: authFile.path)
 
         return ProviderHealthStatus(
@@ -101,6 +102,7 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         guard let resolved = resolveExecutable(config: config) else {
             throw ProviderDriverError.notInstalled(.codex, detail: "codex not found")
         }
+        ensureCodexDirectories(config: config)
         let workDir = cwd ?? FileManager.default.temporaryDirectory
         let env = buildEnvironment(config: config)
         switch resolved {
@@ -155,6 +157,7 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         guard let resolved = resolveExecutable(config: config) else {
             throw ProviderDriverError.notInstalled(.codex, detail: "codex not found")
         }
+        ensureCodexDirectories(config: config)
         let env = buildEnvironment(config: config)
         switch resolved {
         case .acp(let acpPath):
@@ -185,23 +188,47 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
-    private func resolvedCodexHome(config: ProviderInstanceConfig) -> URL {
-        if let custom = config.isolatedHomePath?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-            return URL(fileURLWithPath: custom, isDirectory: true)
-        }
-        if let envHome = config.environmentOverrides["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envHome.isEmpty {
+    func resolvedCodexHome(config: ProviderInstanceConfig) -> URL {
+        if let envHome = ProviderInstanceConfig.expandTildePath(config.environmentOverrides["CODEX_HOME"]) {
             return URL(fileURLWithPath: envHome, isDirectory: true)
+        }
+        if let shadowHome = ProviderInstanceConfig.expandTildePath(config.shadowHomePath) {
+            return URL(fileURLWithPath: shadowHome, isDirectory: true)
+        }
+        if let custom = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath) {
+            return URL(fileURLWithPath: custom, isDirectory: true)
         }
         return URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent(".codex"), isDirectory: true)
     }
 
-    private func buildEnvironment(config: ProviderInstanceConfig) -> [String: String] {
-        var env = LocalAgentEnvironment.environment()
-        for (k, v) in config.environmentOverrides {
-            env[k] = v
+    func ensureCodexDirectories(config: ProviderInstanceConfig) {
+        let fm = FileManager.default
+        if let shadowHome = ProviderInstanceConfig.expandTildePath(config.shadowHomePath) {
+            try? fm.createDirectory(atPath: shadowHome, withIntermediateDirectories: true)
+            if let isolated = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath) {
+                try? fm.createDirectory(atPath: isolated, withIntermediateDirectories: true)
+            }
+        } else if let isolated = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath) {
+            try? fm.createDirectory(atPath: isolated, withIntermediateDirectories: true)
         }
-        if let isolated = config.isolatedHomePath?.trimmingCharacters(in: .whitespacesAndNewlines), !isolated.isEmpty {
+    }
+
+    func buildEnvironment(config: ProviderInstanceConfig) -> [String: String] {
+        var env = LocalAgentEnvironment.environment()
+        if let shadowHome = ProviderInstanceConfig.expandTildePath(config.shadowHomePath) {
+            env["CODEX_HOME"] = shadowHome
+        } else if let isolated = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath) {
             env["CODEX_HOME"] = isolated
+        }
+        if let apiKey = ProviderInstanceConfig.nonEmpty(config.apiKey) {
+            env["OPENAI_API_KEY"] = apiKey
+        }
+        for (k, v) in config.environmentOverrides {
+            if k == "CODEX_HOME", let expanded = ProviderInstanceConfig.expandTildePath(v) {
+                env[k] = expanded
+            } else {
+                env[k] = v
+            }
         }
         return env
     }

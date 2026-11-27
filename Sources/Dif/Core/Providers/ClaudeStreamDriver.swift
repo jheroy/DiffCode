@@ -36,7 +36,7 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
 
     func resolveExecutable(config: ProviderInstanceConfig) -> ResolvedExecutable? {
         guard !AppEnvironment.isAppStore else { return nil }
-        if let explicit = config.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        if let explicit = ProviderInstanceConfig.expandTildePath(config.executablePath) {
             guard FileManager.default.isExecutableFile(atPath: explicit) else { return nil }
             let name = (explicit as NSString).lastPathComponent
             if name.contains("acp") {
@@ -184,25 +184,54 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
-    private func resolvedConfigDirectory(config: ProviderInstanceConfig) -> URL {
-        if let custom = config.isolatedHomePath?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-            return URL(fileURLWithPath: custom, isDirectory: true)
-        }
-        if let envDir = config.environmentOverrides["CLAUDE_CONFIG_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envDir.isEmpty {
+    func resolvedConfigDirectory(config: ProviderInstanceConfig) -> URL {
+        if let envDir = ProviderInstanceConfig.expandTildePath(config.environmentOverrides["CLAUDE_CONFIG_DIR"]) {
             return URL(fileURLWithPath: envDir, isDirectory: true)
+        }
+        if let custom = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath) {
+            return URL(fileURLWithPath: custom, isDirectory: true)
         }
         return URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent(".claude"), isDirectory: true)
     }
 
-    private func buildEnvironment(config: ProviderInstanceConfig) -> [String: String] {
+    func buildEnvironment(config: ProviderInstanceConfig) -> [String: String] {
         var env = LocalAgentEnvironment.environment()
-        for (k, v) in config.environmentOverrides {
-            env[k] = v
-        }
-        if let isolated = config.isolatedHomePath?.trimmingCharacters(in: .whitespacesAndNewlines), !isolated.isEmpty {
+        if let isolated = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath) {
             env["CLAUDE_CONFIG_DIR"] = isolated
         }
+        if let window = config.autoCompactWindow, window > 0 {
+            env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = String(window)
+        }
+        if let idleMode = Self.normalizedIdleCompactionMode(config.idleCompaction), idleMode != "default" {
+            env["CLAUDE_IDLE_COMPACTION_MODE"] = idleMode
+        }
+        if let apiKey = ProviderInstanceConfig.nonEmpty(config.apiKey) {
+            env["ANTHROPIC_API_KEY"] = apiKey
+        }
+        for (k, v) in config.environmentOverrides {
+            if k == "CLAUDE_CONFIG_DIR", let expanded = ProviderInstanceConfig.expandTildePath(v) {
+                env[k] = expanded
+            } else {
+                env[k] = v
+            }
+        }
         return env
+    }
+
+    static func normalizedIdleCompactionMode(_ raw: String?) -> String? {
+        guard let trimmed = ProviderInstanceConfig.nonEmpty(raw) else { return nil }
+        switch trimmed {
+        case "default", "after_return", "before_cache_expires", "never":
+            return trimmed
+        case "onReturn":
+            return "after_return"
+        case "beforeCacheExpires":
+            return "before_cache_expires"
+        case "off":
+            return "never"
+        default:
+            return nil
+        }
     }
 
     // MARK: Pure Stream-JSON Frame Builders & Parsers (Unit-Testable)

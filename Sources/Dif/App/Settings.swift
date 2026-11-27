@@ -242,6 +242,9 @@ final class Settings {
     var defaultAgentModelID: String?
     var defaultAgentThoughtLevel: String?
     var defaultAgentPersonaID: String?
+    var autoGenerateThreadTitles: Bool
+    var threadTitleInstructions: String
+    var threadTitleModelSelectionJSON: String
 
     var relayConfiguration: RelayConfiguration {
         get {
@@ -292,6 +295,26 @@ final class Settings {
             defaultAgentProviderRaw = newValue.provider.rawValue
             defaultAgentModelID = newValue.modelID
             defaultAgentThoughtLevel = newValue.reasoningEffort
+        }
+    }
+
+    var threadTitleModelSelection: ModelSelection? {
+        get {
+            guard !threadTitleModelSelectionJSON.isEmpty,
+                  let data = threadTitleModelSelectionJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(ModelSelection.self, from: data) else {
+                return nil
+            }
+            return decoded
+        }
+        set {
+            if let newValue,
+               let data = try? JSONEncoder().encode(newValue),
+               let json = String(data: data, encoding: .utf8) {
+                threadTitleModelSelectionJSON = json
+            } else {
+                threadTitleModelSelectionJSON = ""
+            }
         }
     }
 
@@ -547,6 +570,9 @@ final class Settings {
         defaultAgentModelID = defaults.string(forKey: "defaultAgentModelID").flatMap { $0.isEmpty ? nil : $0 }
         defaultAgentThoughtLevel = defaults.string(forKey: "defaultAgentThoughtLevel").flatMap { $0.isEmpty ? nil : $0 }
         defaultAgentPersonaID = defaults.string(forKey: "defaultAgentPersonaID").flatMap { $0.isEmpty ? nil : $0 }
+        autoGenerateThreadTitles = defaults.object(forKey: "autoGenerateThreadTitles") as? Bool ?? true
+        threadTitleInstructions = defaults.string(forKey: "threadTitleInstructions") ?? ""
+        threadTitleModelSelectionJSON = defaults.string(forKey: "threadTitleModelSelectionJSON") ?? ""
     }
 
     func save() {
@@ -612,6 +638,9 @@ final class Settings {
         defaults.set(defaultAgentModelID, forKey: "defaultAgentModelID")
         defaults.set(defaultAgentThoughtLevel, forKey: "defaultAgentThoughtLevel")
         defaults.set(defaultAgentPersonaID, forKey: "defaultAgentPersonaID")
+        defaults.set(autoGenerateThreadTitles, forKey: "autoGenerateThreadTitles")
+        defaults.set(threadTitleInstructions, forKey: "threadTitleInstructions")
+        defaults.set(threadTitleModelSelectionJSON, forKey: "threadTitleModelSelectionJSON")
         // Not the language: it is written when chosen, so that quitting never puts back a stale one over a
         // choice made since in System Settings.
     }

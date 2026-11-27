@@ -83,6 +83,41 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
     var environmentOverrides: [String: String]
     var isEnabled: Bool
     var endpointURL: URL?
+    var apiKey: String?
+    var gcpProject: String?
+    var gcpLocation: String?
+    var shadowHomePath: String?
+    var autoCompactWindow: Int?
+    var idleCompaction: String?
+    var serverPassword: String?
+    var acpSource: String?
+    var acpRegistryAgentID: String?
+    var acpAuthMethodID: String?
+    var customModelIDs: [String]
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case kind
+        case label
+        case executablePath
+        case customArguments
+        case authMethod
+        case isolatedHomePath
+        case environmentOverrides
+        case isEnabled
+        case endpointURL
+        case apiKey
+        case gcpProject
+        case gcpLocation
+        case shadowHomePath
+        case autoCompactWindow
+        case idleCompaction
+        case serverPassword
+        case acpSource
+        case acpRegistryAgentID
+        case acpAuthMethodID
+        case customModelIDs
+    }
 
     init(
         id: String = UUID().uuidString,
@@ -94,7 +129,18 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
         isolatedHomePath: String? = nil,
         environmentOverrides: [String: String] = [:],
         isEnabled: Bool = true,
-        endpointURL: URL? = nil
+        endpointURL: URL? = nil,
+        apiKey: String? = nil,
+        gcpProject: String? = nil,
+        gcpLocation: String? = nil,
+        shadowHomePath: String? = nil,
+        autoCompactWindow: Int? = nil,
+        idleCompaction: String? = nil,
+        serverPassword: String? = nil,
+        acpSource: String? = nil,
+        acpRegistryAgentID: String? = nil,
+        acpAuthMethodID: String? = nil,
+        customModelIDs: [String] = []
     ) {
         self.id = id
         self.kind = kind
@@ -106,6 +152,65 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
         self.environmentOverrides = environmentOverrides
         self.isEnabled = isEnabled
         self.endpointURL = endpointURL
+        self.apiKey = apiKey
+        self.gcpProject = gcpProject
+        self.gcpLocation = gcpLocation
+        self.shadowHomePath = shadowHomePath
+        self.autoCompactWindow = autoCompactWindow
+        self.idleCompaction = idleCompaction
+        self.serverPassword = serverPassword
+        self.acpSource = acpSource
+        self.acpRegistryAgentID = acpRegistryAgentID
+        self.acpAuthMethodID = acpAuthMethodID
+        self.customModelIDs = customModelIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedKind = try container.decode(T3ProviderKind.self, forKey: .kind)
+        id = try container.decode(String.self, forKey: .id)
+        kind = decodedKind
+        label = try container.decodeIfPresent(String.self, forKey: .label) ?? decodedKind.displayName
+        executablePath = try container.decodeIfPresent(String.self, forKey: .executablePath)
+        customArguments = try container.decodeIfPresent([String].self, forKey: .customArguments) ?? []
+        authMethod = try container.decodeIfPresent(ProviderAuthMethod.self, forKey: .authMethod) ?? .cliLogin
+        isolatedHomePath = try container.decodeIfPresent(String.self, forKey: .isolatedHomePath)
+        environmentOverrides = try container.decodeIfPresent([String: String].self, forKey: .environmentOverrides) ?? [:]
+        isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        endpointURL = try container.decodeIfPresent(URL.self, forKey: .endpointURL)
+        apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey)
+        gcpProject = try container.decodeIfPresent(String.self, forKey: .gcpProject)
+        gcpLocation = try container.decodeIfPresent(String.self, forKey: .gcpLocation)
+        shadowHomePath = try container.decodeIfPresent(String.self, forKey: .shadowHomePath)
+        autoCompactWindow = try container.decodeIfPresent(Int.self, forKey: .autoCompactWindow)
+        idleCompaction = try container.decodeIfPresent(String.self, forKey: .idleCompaction)
+        serverPassword = try container.decodeIfPresent(String.self, forKey: .serverPassword)
+        acpSource = try container.decodeIfPresent(String.self, forKey: .acpSource)
+        acpRegistryAgentID = try container.decodeIfPresent(String.self, forKey: .acpRegistryAgentID)
+        acpAuthMethodID = try container.decodeIfPresent(String.self, forKey: .acpAuthMethodID)
+        customModelIDs = try container.decodeIfPresent([String].self, forKey: .customModelIDs) ?? []
+    }
+
+    /// Trims a configured path and expands a leading `~` against `homeDirectory` (defaults to `Sandbox.realHome`).
+    static func expandTildePath(_ raw: String?, homeDirectory: String = Sandbox.realHome) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed == "~" {
+            return homeDirectory
+        }
+        if trimmed.hasPrefix("~/") {
+            return (homeDirectory as NSString).appendingPathComponent(String(trimmed.dropFirst(2)))
+        }
+        return (trimmed as NSString).expandingTildeInPath
+    }
+
+    /// Returns trimmed string when non-empty, or `nil` otherwise.
+    static func nonEmpty(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 }
 
@@ -945,6 +1050,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var parentThreadID: UUID?
     var sideChatSourceQuote: String?
     var personaID: String?
+    var hasCustomTitle: Bool
+    var titleNeedsRefinement: Bool
 
     var isSettled: Bool {
         if isRunning || hasUnread || latestTurnStatus == .waitingApproval || latestTurnStatus?.isFailed == true || !queuedMessages.isEmpty {
@@ -965,6 +1072,17 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
             return (used: used, limit: limit, fraction: fraction)
         }
         return nil
+    }
+
+    static func isPlaceholderTitle(_ title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return true }
+        switch trimmed.lowercased() {
+        case "new thread", "new agent thread", "新建会话", "新建 agent 会话", "side chat":
+            return true
+        default:
+            return false
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -995,6 +1113,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case parentThreadID
         case sideChatSourceQuote
         case personaID
+        case hasCustomTitle
+        case titleNeedsRefinement
     }
 
     init(
@@ -1024,7 +1144,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         unsettledAt: Date? = nil,
         parentThreadID: UUID? = nil,
         sideChatSourceQuote: String? = nil,
-        personaID: String? = nil
+        personaID: String? = nil,
+        hasCustomTitle: Bool = false,
+        titleNeedsRefinement: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -1053,6 +1175,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.parentThreadID = parentThreadID
         self.sideChatSourceQuote = sideChatSourceQuote
         self.personaID = personaID
+        self.hasCustomTitle = hasCustomTitle
+        self.titleNeedsRefinement = titleNeedsRefinement
     }
 
     init(from decoder: Decoder) throws {
@@ -1084,6 +1208,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         parentThreadID = try container.decodeIfPresent(UUID.self, forKey: .parentThreadID)
         sideChatSourceQuote = try container.decodeIfPresent(String.self, forKey: .sideChatSourceQuote)
         personaID = try container.decodeIfPresent(String.self, forKey: .personaID)
+        hasCustomTitle = try container.decodeIfPresent(Bool.self, forKey: .hasCustomTitle) ?? false
+        titleNeedsRefinement = try container.decodeIfPresent(Bool.self, forKey: .titleNeedsRefinement) ?? false
     }
 }
 
@@ -1141,6 +1267,7 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case forkThread(sourceThreadID: UUID, upToTurnID: UUID?, newWorktreePath: String?)
     case archiveThread(threadID: UUID, archived: Bool)
     case pinThread(threadID: UUID, pinned: Bool)
+    case renameThread(threadID: UUID, title: String, isManual: Bool)
     case deleteThread(threadID: UUID)
     case settleThread(threadID: UUID)
     case setThreadSettled(threadID: UUID, settled: Bool)

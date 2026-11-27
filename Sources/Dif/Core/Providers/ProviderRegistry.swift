@@ -189,15 +189,26 @@ actor ProviderRegistry {
         }
         let cfg = overrideConfig ?? config(for: kind)
         let cacheKey = "\(cfg.kind.rawValue):\(cfg.id)"
-        if !forceRefresh, let cached = modelCache[cacheKey], !cached.isEmpty {
+        if overrideConfig == nil, !forceRefresh, let cached = modelCache[cacheKey], !cached.isEmpty {
             return cached
         }
         guard let drv = drivers[cfg.kind] else {
             throw ProviderDriverError.notInstalled(cfg.kind, detail: "Driver not registered")
         }
         let rawModels = try await drv.listModels(config: cfg, cwd: cwd)
-        let models = Self.normalizeBaseModels(rawModels)
-        if !models.isEmpty {
+        var models = Self.normalizeBaseModels(rawModels)
+        var seenIDs = Set(models.map(\.id))
+        for rawCustomID in cfg.customModelIDs {
+            let id = rawCustomID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seenIDs.insert(id).inserted else { continue }
+            models.append(ProviderModelDescriptor(
+                id: id,
+                name: id,
+                provider: cfg.kind,
+                contextWindow: Self.defaultContextWindow(for: cfg.kind, modelID: id)
+            ))
+        }
+        if overrideConfig == nil, !models.isEmpty {
             modelCache[cacheKey] = models
         }
         return models
@@ -357,5 +368,112 @@ actor ProviderRegistry {
             runtimeMode: runtimeMode,
             modelSelection: modelSelection
         )
+    }
+
+    /// Runs an ephemeral disabled-tools one-shot session to collect streamed `.messageDelta` text chunks.
+    func generateOneShotText(
+        prompt: String,
+        modelSelection: ModelSelection,
+        cwd: URL? = nil,
+        timeoutSeconds: TimeInterval = 25
+    ) async throws -> String {
+        guard !AppEnvironment.isAppStore else {
+            throw ProviderDriverError.unavailableInAppStore
+        }
+        let workDir = cwd ?? FileManager.default.temporaryDirectory
+        let session = try await startSession(
+            kind: modelSelection.provider,
+            cwd: workDir,
+            resumeSessionID: nil,
+            runtimeMode: .disabled,
+            modelSelection: modelSelection
+        )
+        let holder = OneShotSessionHolder(session: session)
+        defer {
+            Task { await holder.closeIfNeeded() }
+        }
+
+        let collector = OneShotDeltaCollector()
+        let effectiveTimeout = max(0.01, timeoutSeconds)
+
+        do {
+            let generated = try await withTaskCancellationHandler {
+                try await withThrowingTaskGroup(of: String.self) { group in
+                    group.addTask {
+                        try await session.sendPrompt(
+                            prompt,
+                            attachments: [],
+                            interactionMode: .default,
+                            runtimeMode: .disabled,
+                            modelSelection: modelSelection
+                        ) { delta in
+                            collector.append(delta)
+                        }
+                        let summary = collector.summary()
+                        let trimmed = summary.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.isEmpty, let failure = summary.failure {
+                            throw ProviderDriverError.protocolError(modelSelection.provider, detail: failure)
+                        }
+                        return trimmed
+                    }
+                    group.addTask {
+                        try await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
+                        await holder.closeIfNeeded()
+                        throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
+                    }
+                    defer { group.cancelAll() }
+                    guard let first = try await group.next() else {
+                        throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
+                    }
+                    return first
+                }
+            } onCancel: {
+                Task { await holder.closeIfNeeded() }
+            }
+            await holder.closeIfNeeded()
+            return generated
+        } catch {
+            await holder.closeIfNeeded()
+            throw error
+        }
+    }
+}
+
+private final class OneShotDeltaCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var chunks: [String] = []
+    private var failureDetail: String?
+
+    func append(_ delta: ProviderStreamDelta) {
+        lock.lock()
+        defer { lock.unlock() }
+        switch delta {
+        case .messageDelta(let text):
+            chunks.append(text)
+        case .turnFailed(let detail):
+            failureDetail = detail
+        default:
+            break
+        }
+    }
+
+    func summary() -> (text: String, failure: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (chunks.joined(), failureDetail)
+    }
+}
+
+private actor OneShotSessionHolder {
+    private var session: (any T3ProviderSession)?
+
+    init(session: any T3ProviderSession) {
+        self.session = session
+    }
+
+    func closeIfNeeded() async {
+        guard let active = session else { return }
+        session = nil
+        await active.close()
     }
 }

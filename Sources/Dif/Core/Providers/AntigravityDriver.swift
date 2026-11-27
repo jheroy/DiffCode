@@ -675,7 +675,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
     /// Returns the isolated `GEMINI_HOME` directory for `config`.
     func profileDirectory(for config: ProviderInstanceConfig) -> URL {
-        if let custom = config.isolatedHomePath?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+        if let custom = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath, homeDirectory: userHome) {
             return URL(fileURLWithPath: custom, isDirectory: true)
         }
         return supportDirectory
@@ -718,8 +718,12 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         var settingsObj: [String: Any] = [
             "auth": ["type": authType],
         ]
-        let gcpProject = config.environmentOverrides["GOOGLE_CLOUD_PROJECT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let gcpLocation = config.environmentOverrides["GOOGLE_CLOUD_LOCATION"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let gcpProject = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"])
+            ?? ProviderInstanceConfig.nonEmpty(config.gcpProject)
+            ?? ""
+        let gcpLocation = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"])
+            ?? ProviderInstanceConfig.nonEmpty(config.gcpLocation)
+            ?? ""
         if !gcpProject.isEmpty || !gcpLocation.isEmpty {
             var gcp: [String: String] = [:]
             if !gcpProject.isEmpty { gcp["project"] = gcpProject }
@@ -810,25 +814,38 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 env["SSH_CONNECTION"] = baseEnvironment["SSH_CONNECTION"] ?? "127.0.0.1 0 127.0.0.1 0"
             }
         case .oauthBusiness:
-            if let project = config.environmentOverrides["GOOGLE_CLOUD_PROJECT"], !project.isEmpty {
+            if let project = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpProject) {
                 env["GOOGLE_CLOUD_PROJECT"] = project
+                env["VERTEXAI_PROJECT"] = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["VERTEXAI_PROJECT"]) ?? project
             }
-            if let location = config.environmentOverrides["GOOGLE_CLOUD_LOCATION"], !location.isEmpty {
+            if let location = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpLocation) {
                 env["GOOGLE_CLOUD_LOCATION"] = location
+                env["VERTEXAI_LOCATION"] = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["VERTEXAI_LOCATION"]) ?? location
             }
         case .geminiApiKey, .apiKey:
-            if let apiKey = config.environmentOverrides["GEMINI_API_KEY"], !apiKey.isEmpty {
+            if let apiKey = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.apiKey) {
                 env["GEMINI_API_KEY"] = apiKey
             }
         case .agentPlatform:
-            if let apiKey = config.environmentOverrides["GOOGLE_API_KEY"], !apiKey.isEmpty {
+            if let apiKey = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_API_KEY"]) {
                 env["GOOGLE_API_KEY"] = apiKey
             }
-            if let project = config.environmentOverrides["GOOGLE_CLOUD_PROJECT"], !project.isEmpty {
-                env["GOOGLE_CLOUD_PROJECT"] = project
+            if let geminiKey = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.apiKey) {
+                env["GEMINI_API_KEY"] = geminiKey
             }
-            if let location = config.environmentOverrides["GOOGLE_CLOUD_LOCATION"], !location.isEmpty {
+            if let project = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpProject) {
+                env["GOOGLE_CLOUD_PROJECT"] = project
+                env["VERTEXAI_PROJECT"] = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["VERTEXAI_PROJECT"]) ?? project
+            }
+            if let location = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpLocation) {
                 env["GOOGLE_CLOUD_LOCATION"] = location
+                env["VERTEXAI_LOCATION"] = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["VERTEXAI_LOCATION"]) ?? location
             }
         case .none:
             break
@@ -872,7 +889,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
     func resolveExecutablePath(config: ProviderInstanceConfig) -> String? {
         guard !AppEnvironment.isAppStore else { return nil }
-        if let explicit = config.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        if let explicit = ProviderInstanceConfig.expandTildePath(config.executablePath, homeDirectory: userHome) {
             return FileManager.default.isExecutableFile(atPath: explicit) ? explicit : nil
         }
         if let resolved = LocalAgentEnvironment.resolve(executable: "agy", searchPaths: searchPathsOverride) {
@@ -1089,31 +1106,66 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         case .oauthPersonal, .cliLogin, .none:
             return nil
         case .oauthBusiness:
-            let proj = config.environmentOverrides["GOOGLE_CLOUD_PROJECT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let loc = config.environmentOverrides["GOOGLE_CLOUD_LOCATION"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let proj = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpProject)
+                ?? ""
+            let loc = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpLocation)
+                ?? ""
             return (!proj.isEmpty && !loc.isEmpty) ? nil : "Gemini Enterprise requires GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION."
         case .geminiApiKey, .apiKey:
-            let key = config.environmentOverrides["GEMINI_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let key = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.apiKey)
+                ?? ""
             return !key.isEmpty ? nil : "Enter a GEMINI_API_KEY in provider settings."
         case .agentPlatform:
-            let key = config.environmentOverrides["GOOGLE_API_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let proj = config.environmentOverrides["GOOGLE_CLOUD_PROJECT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let loc = config.environmentOverrides["GOOGLE_CLOUD_LOCATION"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let key = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.apiKey)
+                ?? ""
+            let proj = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpProject)
+                ?? ""
+            let loc = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpLocation)
+                ?? ""
             return (!key.isEmpty || (!proj.isEmpty && !loc.isEmpty))
                 ? nil
-                : "Agent Platform requires GOOGLE_API_KEY or GOOGLE_CLOUD_PROJECT + GOOGLE_CLOUD_LOCATION."
+                : "Agent Platform requires GOOGLE_API_KEY / GEMINI_API_KEY or GOOGLE_CLOUD_PROJECT + GOOGLE_CLOUD_LOCATION."
         }
     }
 
     private func checkAuthTokenOrKeyPresent(config: ProviderInstanceConfig) -> Bool {
         switch config.authMethod {
         case .geminiApiKey, .apiKey:
-            return !(config.environmentOverrides["GEMINI_API_KEY"] ?? "").isEmpty
+            return (ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.apiKey)) != nil
         case .agentPlatform:
-            return !(config.environmentOverrides["GOOGLE_API_KEY"] ?? "").isEmpty
-                || (!(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"] ?? "").isEmpty
-                    && !(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"] ?? "").isEmpty)
-        case .oauthPersonal, .oauthBusiness, .cliLogin, .none:
+            let hasKey = (ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
+                ?? ProviderInstanceConfig.nonEmpty(config.apiKey)) != nil
+            let hasProj = (ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpProject)) != nil
+            let hasLoc = (ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpLocation)) != nil
+            return hasKey || (hasProj && hasLoc)
+        case .oauthBusiness:
+            let hasProj = (ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_PROJECT"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpProject)) != nil
+            let hasLoc = (ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_CLOUD_LOCATION"])
+                ?? ProviderInstanceConfig.nonEmpty(config.gcpLocation)) != nil
+            guard hasProj && hasLoc else { return false }
+            if ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_APPLICATION_CREDENTIALS"]) != nil {
+                return true
+            }
+            let profile = profileDirectory(for: config)
+            let tokenFile = profile.appendingPathComponent("antigravity-acp/acp_token.json")
+            if FileManager.default.fileExists(atPath: tokenFile.path) {
+                return true
+            }
+            let globalCreds = URL(fileURLWithPath: userHome).appendingPathComponent(".gemini/oauth_creds.json")
+            return FileManager.default.fileExists(atPath: globalCreds.path)
+        case .oauthPersonal, .cliLogin, .none:
             let profile = profileDirectory(for: config)
             let tokenFile = profile.appendingPathComponent("antigravity-acp/acp_token.json")
             if FileManager.default.fileExists(atPath: tokenFile.path) {

@@ -17,7 +17,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
 
     func resolveExecutablePath(config: ProviderInstanceConfig) -> String? {
         guard !AppEnvironment.isAppStore else { return nil }
-        if let explicit = config.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        if let explicit = ProviderInstanceConfig.expandTildePath(config.executablePath) {
             return FileManager.default.isExecutableFile(atPath: explicit) ? explicit : nil
         }
         return LocalAgentEnvironment.resolve(executable: "opencode", searchPaths: searchPathsOverride)
@@ -106,9 +106,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
 
     private func connectOrSpawnServer(config: ProviderInstanceConfig, cwd: URL) async throws -> OpenCodeServerConnection {
         if let endpoint = config.endpointURL {
-            let password = config.environmentOverrides["OPENCODE_SERVER_PASSWORD"]
-                ?? config.environmentOverrides["OPENCODE_PASSWORD"]
-                ?? ""
+            let password = Self.resolvedServerPassword(config: config, generateIfMissing: false) ?? ""
             let conn = OpenCodeServerConnection(baseURL: endpoint, password: password, ownedProcess: nil)
             try await conn.verifyServer()
             return conn
@@ -118,13 +116,8 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             throw ProviderDriverError.notInstalled(.opencode, detail: "opencode not found")
         }
         let port = try Self.allocateEphemeralPort()
-        let password = config.environmentOverrides["OPENCODE_SERVER_PASSWORD"] ?? Self.generateServerPassword()
-        var env = LocalAgentEnvironment.environment()
-        for (k, v) in config.environmentOverrides {
-            env[k] = v
-        }
-        env["OPENCODE_SERVER_PASSWORD"] = password
-        env["OPENCODE_PASSWORD"] = password
+        let password = Self.resolvedServerPassword(config: config, generateIfMissing: true) ?? Self.generateServerPassword()
+        let env = Self.buildEnvironment(config: config, serverPassword: password)
 
         var args = Self.makeServeArguments(port: port)
         args.append(contentsOf: config.customArguments)
@@ -139,6 +132,30 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         let conn = OpenCodeServerConnection(baseURL: baseURL, password: password, ownedProcess: proc)
         try await conn.verifyServer()
         return conn
+    }
+
+    static func resolvedServerPassword(config: ProviderInstanceConfig, generateIfMissing: Bool = false) -> String? {
+        if let envPass = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["OPENCODE_SERVER_PASSWORD"])
+            ?? ProviderInstanceConfig.nonEmpty(config.environmentOverrides["OPENCODE_PASSWORD"]) {
+            return envPass
+        }
+        if let configured = ProviderInstanceConfig.nonEmpty(config.serverPassword) {
+            return configured
+        }
+        return generateIfMissing ? generateServerPassword() : nil
+    }
+
+    static func buildEnvironment(config: ProviderInstanceConfig, serverPassword: String? = nil) -> [String: String] {
+        var env = LocalAgentEnvironment.environment()
+        if let password = ProviderInstanceConfig.nonEmpty(serverPassword)
+            ?? ProviderInstanceConfig.nonEmpty(config.serverPassword) {
+            env["OPENCODE_SERVER_PASSWORD"] = password
+            env["OPENCODE_PASSWORD"] = password
+        }
+        for (k, v) in config.environmentOverrides {
+            env[k] = v
+        }
+        return env
     }
 
     private static func waitForListeningURL(process: InteractiveLineProcess, fallbackPort: UInt16) async throws -> URL {
@@ -493,7 +510,9 @@ fileprivate actor OpenCodeServerConnection {
         }
         var req = URLRequest(url: components.url!)
         req.httpMethod = method
-        req.setValue(OpenCodeDriver.makeBasicAuthHeader(password: password), forHTTPHeaderField: "Authorization")
+        if !password.isEmpty {
+            req.setValue(OpenCodeDriver.makeBasicAuthHeader(password: password), forHTTPHeaderField: "Authorization")
+        }
         req.setValue(accept, forHTTPHeaderField: "Accept")
         if let body {
             req.httpBody = body
@@ -728,7 +747,7 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
 
     func resolveExecutablePath(config: ProviderInstanceConfig) -> String? {
         guard !AppEnvironment.isAppStore else { return nil }
-        if let explicit = config.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        if let explicit = ProviderInstanceConfig.expandTildePath(config.executablePath) {
             return FileManager.default.isExecutableFile(atPath: explicit) ? explicit : nil
         }
         return LocalAgentEnvironment.resolve(executable: "pi", searchPaths: searchPathsOverride)
@@ -1309,16 +1328,99 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
+    static func isRegistrySource(_ config: ProviderInstanceConfig) -> Bool {
+        if let source = ProviderInstanceConfig.nonEmpty(config.acpSource)?.lowercased() {
+            return source == "registry"
+        }
+        return ProviderInstanceConfig.nonEmpty(config.acpRegistryAgentID) != nil
+    }
+
+    static func resolvedRegistryAgentID(for config: ProviderInstanceConfig) -> String? {
+        guard isRegistrySource(config) else { return nil }
+        return ProviderInstanceConfig.nonEmpty(config.acpRegistryAgentID)
+    }
+
+    static func resolvedAuthMethodID(configured: String?, initializeResult: JSONValue? = nil) -> String? {
+        if let explicit = ProviderInstanceConfig.nonEmpty(configured) {
+            return explicit
+        }
+        if let methods = initializeResult?["authMethods"]?.arrayValue {
+            for method in methods {
+                if let id = ProviderInstanceConfig.nonEmpty(method["id"]?.stringValue) {
+                    return id
+                }
+            }
+        }
+        return nil
+    }
+
+    static func buildEnvironment(
+        config: ProviderInstanceConfig,
+        registryEnvironment: [String: String] = [:]
+    ) -> [String: String] {
+        var env = LocalAgentEnvironment.environment()
+        for (k, v) in registryEnvironment {
+            env[k] = v
+        }
+        for (k, v) in config.environmentOverrides {
+            env[k] = v
+        }
+        return env
+    }
+
     func resolveExecutablePath(config: ProviderInstanceConfig) -> String? {
         guard !AppEnvironment.isAppStore else { return nil }
-        if let explicit = config.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+        if let explicit = ProviderInstanceConfig.expandTildePath(config.executablePath) {
             if explicit.contains("/") {
                 return FileManager.default.isExecutableFile(atPath: explicit) ? explicit : nil
             }
             return LocalAgentEnvironment.resolve(executable: explicit, searchPaths: searchPathsOverride)
         }
+        if let agentID = Self.resolvedRegistryAgentID(for: config),
+           let agentExe = LocalAgentEnvironment.resolve(executable: agentID, searchPaths: searchPathsOverride) {
+            return agentExe
+        }
         guard let defaultName = Self.defaultExecutableName(for: kind) else { return nil }
         return LocalAgentEnvironment.resolve(executable: defaultName, searchPaths: searchPathsOverride)
+    }
+
+    func resolveLaunchSpec(
+        config: ProviderInstanceConfig,
+        runtimeMode: RuntimeMode = .approvalRequired,
+        registryIndex: ACPRegistryIndex? = nil
+    ) -> (executable: String, arguments: [String], environment: [String: String])? {
+        guard !AppEnvironment.isAppStore else { return nil }
+        if let exe = resolveExecutablePath(config: config) {
+            let args = config.customArguments.isEmpty
+                ? Self.defaultArguments(for: kind, runtimeMode: runtimeMode)
+                : config.customArguments
+            return (exe, args, Self.buildEnvironment(config: config))
+        }
+
+        if let agentID = Self.resolvedRegistryAgentID(for: config),
+           let agent = registryIndex?.agents.first(where: { $0.id == agentID }) {
+            if let binary = agent.distribution.binary?[ACPRegistryClient.currentPlatformKey],
+               let cmd = ProviderInstanceConfig.expandTildePath(binary.cmd) {
+                let resolvedCmd = cmd.contains("/")
+                    ? (FileManager.default.isExecutableFile(atPath: cmd) ? cmd : nil)
+                    : LocalAgentEnvironment.resolve(executable: cmd, searchPaths: searchPathsOverride)
+                if let resolvedCmd {
+                    let args = config.customArguments.isEmpty ? (binary.args ?? []) : config.customArguments
+                    return (resolvedCmd, args, Self.buildEnvironment(config: config, registryEnvironment: binary.env ?? [:]))
+                }
+            }
+            if let npx = agent.distribution.npx,
+               let npxPath = LocalAgentEnvironment.resolve(executable: "npx", searchPaths: searchPathsOverride) {
+                let args = ["-y", npx.package] + (npx.args ?? []) + config.customArguments
+                return (npxPath, args, Self.buildEnvironment(config: config, registryEnvironment: npx.env ?? [:]))
+            }
+            if let uvx = agent.distribution.uvx,
+               let uvxPath = LocalAgentEnvironment.resolve(executable: "uvx", searchPaths: searchPathsOverride) {
+                let args = [uvx.package] + (uvx.args ?? []) + config.customArguments
+                return (uvxPath, args, Self.buildEnvironment(config: config, registryEnvironment: uvx.env ?? [:]))
+            }
+        }
+        return nil
     }
 
     func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
@@ -1333,8 +1435,21 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
                 detail: ProviderDriverError.unavailableInAppStore.errorDescription
             )
         }
+        if Self.isRegistrySource(config), Self.resolvedRegistryAgentID(for: config) == nil {
+            return ProviderHealthStatus(
+                provider: kind,
+                instanceID: config.id,
+                isInstalled: false,
+                isAuthenticated: false,
+                transportKind: .acp,
+                activeAuthMethod: config.authMethod,
+                detail: "ACP Registry agent ID is required."
+            )
+        }
         guard let exe = resolveExecutablePath(config: config) else {
-            let expected = Self.defaultExecutableName(for: kind) ?? "custom ACP executable"
+            let expected = Self.resolvedRegistryAgentID(for: config)
+                ?? Self.defaultExecutableName(for: kind)
+                ?? "custom ACP executable"
             return ProviderHealthStatus(
                 provider: kind,
                 instanceID: config.id,
@@ -1360,25 +1475,48 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
         }
-        guard let exe = resolveExecutablePath(config: config) else {
+        let spec: (executable: String, arguments: [String], environment: [String: String])
+        if let localSpec = resolveLaunchSpec(config: config) {
+            spec = localSpec
+        } else if Self.resolvedRegistryAgentID(for: config) != nil,
+                  let fetched = try? await ACPRegistryClient.fetchRegistry(),
+                  let registrySpec = resolveLaunchSpec(config: config, registryIndex: fetched) {
+            spec = registrySpec
+        } else {
             throw ProviderDriverError.notInstalled(kind, detail: "Executable not found")
         }
-        let workDir = cwd ?? FileManager.default.temporaryDirectory
-        var env = LocalAgentEnvironment.environment()
-        for (k, v) in config.environmentOverrides { env[k] = v }
 
-        let args = config.customArguments.isEmpty
-            ? Self.defaultArguments(for: kind)
-            : config.customArguments
-        let proc = try InteractiveLineProcess(executable: exe, arguments: args, environment: env, workingDirectory: workDir)
+        let workDir = cwd ?? FileManager.default.temporaryDirectory
+        let proc = try InteractiveLineProcess(
+            executable: spec.executable,
+            arguments: spec.arguments,
+            environment: spec.environment,
+            workingDirectory: workDir
+        )
         let rpc = JSONRPCConnection(provider: kind, process: proc)
         defer { Task { await rpc.close() } }
 
-        _ = try await rpc.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
-        let sessionResult = try await rpc.request(
-            method: "session/new",
-            params: .object(["cwd": .string(workDir.path), "mcpServers": .array([])])
-        )
+        let initResult = try await rpc.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+        if let explicitAuth = ProviderInstanceConfig.nonEmpty(config.acpAuthMethodID) {
+            _ = try? await rpc.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
+        }
+        let sessionResult: JSONValue
+        do {
+            sessionResult = try await rpc.request(
+                method: "session/new",
+                params: .object(["cwd": .string(workDir.path), "mcpServers": .array([])])
+            )
+        } catch {
+            if let fallbackAuth = Self.resolvedAuthMethodID(configured: config.acpAuthMethodID, initializeResult: initResult) {
+                _ = try? await rpc.request(method: "authenticate", params: .object(["methodId": .string(fallbackAuth)]))
+                sessionResult = try await rpc.request(
+                    method: "session/new",
+                    params: .object(["cwd": .string(workDir.path), "mcpServers": .array([])])
+                )
+            } else {
+                throw error
+            }
+        }
         if let sid = sessionResult["sessionId"]?.stringValue {
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sid)]))
         }
@@ -1399,23 +1537,26 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
         }
-        guard let exe = resolveExecutablePath(config: config) else {
+        let spec: (executable: String, arguments: [String], environment: [String: String])
+        if let localSpec = resolveLaunchSpec(config: config, runtimeMode: runtimeMode) {
+            spec = localSpec
+        } else if Self.resolvedRegistryAgentID(for: config) != nil,
+                  let fetched = try? await ACPRegistryClient.fetchRegistry(),
+                  let registrySpec = resolveLaunchSpec(config: config, runtimeMode: runtimeMode, registryIndex: fetched) {
+            spec = registrySpec
+        } else {
             throw ProviderDriverError.notInstalled(kind, detail: "Executable not found")
         }
-        var env = LocalAgentEnvironment.environment()
-        for (k, v) in config.environmentOverrides { env[k] = v }
-        let args = config.customArguments.isEmpty
-            ? Self.defaultArguments(for: kind, runtimeMode: runtimeMode)
-            : config.customArguments
 
         let session = GenericACPSession(
             provider: kind,
-            executable: exe,
-            arguments: args,
-            environment: env,
+            executable: spec.executable,
+            arguments: spec.arguments,
+            environment: spec.environment,
             cwd: cwd,
             runtimeMode: runtimeMode,
-            modelSelection: modelSelection
+            modelSelection: modelSelection,
+            authMethodID: ProviderInstanceConfig.nonEmpty(config.acpAuthMethodID)
         )
         try await session.connect(resumeSessionID: resumeSessionID)
         return session
@@ -1436,7 +1577,8 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
         environment: [String: String],
         cwd: URL,
         runtimeMode: RuntimeMode,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        authMethodID: String? = nil
     ) {
         self.provider = provider
         self.stateActor = GenericACPSessionActor(
@@ -1446,7 +1588,8 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
             environment: environment,
             cwd: cwd,
             runtimeMode: runtimeMode,
-            modelSelection: modelSelection
+            modelSelection: modelSelection,
+            authMethodID: authMethodID
         )
     }
 
@@ -1503,6 +1646,7 @@ private actor GenericACPSessionActor {
     private let cwd: URL
     private var runtimeMode: RuntimeMode
     private var modelSelection: ModelSelection?
+    private let authMethodID: String?
     private var sessionID: String?
     private var rpc: JSONRPCConnection?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
@@ -1515,7 +1659,8 @@ private actor GenericACPSessionActor {
         environment: [String: String],
         cwd: URL,
         runtimeMode: RuntimeMode,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        authMethodID: String?
     ) {
         self.provider = provider
         self.executable = executable
@@ -1524,6 +1669,7 @@ private actor GenericACPSessionActor {
         self.cwd = cwd
         self.runtimeMode = runtimeMode
         self.modelSelection = modelSelection
+        self.authMethodID = authMethodID
     }
 
     func connect(resumeSessionID: String?) async throws -> String {
@@ -1547,22 +1693,25 @@ private actor GenericACPSessionActor {
         )
         self.rpc = conn
 
-        _ = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
-        let sid: String
-        if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
-            if let resumed = try? await conn.request(
-                method: "session/resume",
-                params: .object(["sessionId": .string(resume), "cwd": .string(cwd.path), "mcpServers": .array([])])
-            ) {
-                sid = resumed["sessionId"]?.stringValue ?? resume
-            } else {
+        let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+        if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
+            _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
+        }
+
+        func openSession() async throws -> String {
+            if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
+                if let resumed = try? await conn.request(
+                    method: "session/resume",
+                    params: .object(["sessionId": .string(resume), "cwd": .string(cwd.path), "mcpServers": .array([])])
+                ) {
+                    return resumed["sessionId"]?.stringValue ?? resume
+                }
                 let loaded = try await conn.request(
                     method: "session/load",
                     params: .object(["sessionId": .string(resume), "cwd": .string(cwd.path), "mcpServers": .array([])])
                 )
-                sid = loaded["sessionId"]?.stringValue ?? resume
+                return loaded["sessionId"]?.stringValue ?? resume
             }
-        } else {
             let created = try await conn.request(
                 method: "session/new",
                 params: .object(["cwd": .string(cwd.path), "mcpServers": .array([])])
@@ -1570,7 +1719,19 @@ private actor GenericACPSessionActor {
             guard let newID = created["sessionId"]?.stringValue, !newID.isEmpty else {
                 throw ProviderDriverError.protocolError(provider, detail: "session/new returned no sessionId")
             }
-            sid = newID
+            return newID
+        }
+
+        let sid: String
+        do {
+            sid = try await openSession()
+        } catch {
+            if let fallbackAuth = GenericACPDriver.resolvedAuthMethodID(configured: authMethodID, initializeResult: initResult) {
+                _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(fallbackAuth)]))
+                sid = try await openSession()
+            } else {
+                throw error
+            }
         }
         self.sessionID = sid
 
