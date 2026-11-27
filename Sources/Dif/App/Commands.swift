@@ -110,17 +110,17 @@ extension AppStore {
                 } else {
                     let hiding = self.listVisible
                     withAnimation(.snappy(duration: 0.2)) { self.listVisible.toggle() }
-                    if hiding, let name = self.focusedListName, name != KeyboardListName.tree {
+                    if hiding, self.focusedListName != nil {
                         self.viewer.focusCanvas()
                     }
                 }
             },
-            AppCommand(id: "view.files", title: L("Project Files", "项目文件"), symbol: "folder", group: .view,
+            AppCommand(id: "view.projectFiles", title: L("Project Files", "项目文件"), symbol: "folder", group: .view,
                        key: "1", modifiers: .command) { [weak self] in self?.toggleFileTree() },
             AppCommand(id: "view.changes", title: L("Local Changes", "本地变更"), symbol: "list.bullet.indent", group: .view,
                        key: "0", modifiers: .command) { [weak self] in self?.toggleTab(.changes) },
-            AppCommand(id: "view.threads", title: L("Agent Threads", "Agent 会话"), symbol: "bubble.left.and.sparkles", group: .view,
-                       key: "7", modifiers: .command) { [weak self] in self?.toggleTab(.threads) },
+            AppCommand(id: "view.files", title: L("Files", "文件"), symbol: "folder", group: .view,
+                       key: "7", modifiers: .command) { [weak self] in self?.toggleTab(.files) },
             AppCommand(id: "view.groups", title: L("AI Change Groups", "AI 变更分组"), symbol: "sparkles.rectangle.stack", group: .view,
                        key: "8", modifiers: .command) { [weak self] in self?.toggleTab(.groups) },
             AppCommand(id: "view.log", title: L("Git Log", "提交历史"), symbol: "clock.arrow.circlepath", group: .view,
@@ -208,7 +208,7 @@ extension AppStore {
             AppCommand(id: "nav.prevSplitter", title: L("Focus File List", "聚焦文件列表"), symbol: "rectangle.lefthalf.inset.filled", group: .navigate,
                        key: "h", modifiers: .command) { [weak self] in
                 guard let self else { return }
-                if self.focusedListName == KeyboardListName.list, self.sidebarVisible {
+                if self.currentProject?.tab == .files {
                     self.focusTree()
                 } else {
                     self.focusList()
@@ -358,7 +358,6 @@ extension AppStore {
         .filter { AppEnvironment.hasLSP || ($0.id != "nav.back" && $0.id != "nav.forward" && $0.id != "nav.implementation" && $0.id != "nav.typeDefinition") }
         .filter {
             !AppEnvironment.isAppStore || ![
-                "view.threads",
                 "view.groups",
                 "ai.reviewChanges",
                 "view.agent",

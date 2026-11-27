@@ -166,10 +166,12 @@ final class AppStore {
         viewer.onExit = { [weak self] in
             guard let self else { return }
             // Escape returns to wherever the file was picked: the tree, the commit's file list in Log, else the changes list.
-            if self.currentProject?.browsedPath != nil, self.sidebarVisible {
+            if self.currentProject?.tab == .files, self.listVisible {
                 self.focusTree()
             } else if self.currentProject?.tab == .log, self.listVisible {
                 self.logFilesFocusToken += 1
+            } else if self.currentProject?.browsedPath != nil {
+                self.focusTree()
             } else {
                 self.focusList()
             }
@@ -976,6 +978,7 @@ final class AppStore {
         }
         updateDormancy()
         project.refresh()
+        if listVisible && project.tab == .files { project.loadTree() }
         syncViewer()
     }
 
@@ -1033,18 +1036,9 @@ final class AppStore {
             openThreeWayMerge(in: project, automatic: true)
         }
         project.lastConflictSignature = currentSig
-        if !AppEnvironment.isAppStore,
-           project.hasLoaded,
-           project.errorMessage == nil,
-           !project.hasUserChosenTab,
-           project.comparison == nil,
-           project.changes.isEmpty,
-           project.tab == .changes {
-            project.tab = .threads
-        }
         syncAgentWorkspaceContext()
         guard project.id == selectedProjectID else { return }
-        if sidebarVisible { project.loadTree() }
+        if listVisible && project.tab == .files { project.loadTree() }
         syncViewer()
         // A merge starting or ending, or a file's tick changing with its status, changes what can be picked.
         updateCommitTicks()
@@ -1223,7 +1217,22 @@ final class AppStore {
             let resolved = resolvedRequest(request)
             syncGroupHunkFilter(nil, for: resolved)
             viewer.open(resolved)
-        case .threads:
+        case .files:
+            if let id = project.treeSelectedID, id.hasPrefix("f:") {
+                let path = String(id.dropFirst(2))
+                if FileManager.default.fileExists(atPath: project.url.appendingPathComponent(path).path) {
+                    project.browsedPath = path
+                    let request = resolvedRequest(plainFileRequest(for: path, in: project))
+                    syncGroupHunkFilter(nil, for: request)
+                    if request == viewer.request {
+                        viewer.reloadIfStale(base: project.status.headOID)
+                    } else {
+                        let samePlainFile = viewer.request?.path == path && viewer.request?.root == project.url && viewer.request?.source == .file
+                        viewer.open(request, preserveScroll: samePlainFile)
+                    }
+                    return
+                }
+            }
             if viewer.request?.root != project.url {
                 viewer.highlightedGroupHunks = nil
                 viewer.clear()
@@ -1306,7 +1315,7 @@ final class AppStore {
 
     /// "Always Select Opened File": the tree follows whatever the viewer shows.
     func follow(_ path: String, in project: Project) {
-        guard settings.followFile, sidebarVisible, project.treeSelectedID != TreeRow.fileID(path) else { return }
+        guard settings.followFile, listVisible, project.tab == .files, project.treeSelectedID != TreeRow.fileID(path) else { return }
         project.revealInTree(path, flash: false)
     }
 
@@ -1345,8 +1354,17 @@ final class AppStore {
             focusTree()
             return
         }
+        project.hasUserChosenTab = true
+        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if project.tab != .files {
+            pendingGroupHunkFocus = nil
+            project.tab = .files
+            schedulePersistLogState(for: project)
+        }
+        project.loadTree()
         if project.revealInTree(path, flash: true) {
-            focusTree()
+            treeFocusToken += 1
+            KeyCatcher.pending = (treeFocusToken, CACurrentMediaTime())
         } else {
             showToast(L("This file is not in the working tree", "这个文件不在当前工作区里"))
         }
@@ -1354,7 +1372,7 @@ final class AppStore {
 
     func setTab(_ tab: ProjectTab) {
         guard let project = currentProject else { return }
-        let targetTab: ProjectTab = (AppEnvironment.isAppStore && (tab == .groups || tab == .threads)) ? .changes : tab
+        let targetTab: ProjectTab = (AppEnvironment.isAppStore && tab == .groups) ? .changes : tab
         project.hasUserChosenTab = true
         let wasExternal = externalRequest != nil
         exitExternalFileMode()
@@ -1366,7 +1384,9 @@ final class AppStore {
             syncViewer()
             schedulePersistLogState(for: project)
         }
-        if targetTab != .threads {
+        if targetTab == .files {
+            focusTree()
+        } else {
             focusList()
         }
     }
@@ -1378,13 +1398,7 @@ final class AppStore {
         exitExternalFileMode()
         if let path = project.browsedPath {
             // Browsing plain files from the tree or search: walk the files the tree shows.
-            let files = project.treeRows().filter { !$0.isDirectory }
-            if !files.isEmpty {
-                let current = files.firstIndex { $0.path == path } ?? files.firstIndex { $0.id == project.treeSelectedID }
-                let index = current.map { $0 + delta } ?? (delta > 0 ? 0 : files.count - 1)
-                guard index >= 0, index < files.count else { return false }
-                project.treeSelectedID = files[index].id
-                treeSelectionChanged(project)
+            if stepTreeFile(in: project, currentPath: path, delta: delta) {
                 return true
             }
         }
@@ -1426,9 +1440,21 @@ final class AppStore {
             for id in ChangeTree.ancestors(of: target.path, in: project.commitCollapsed) { project.commitCollapsed.remove(id) }
             project.selectedCommitFileID = ChangeRow.fileID(target.path)
             commitFileSelectionChanged(project)
-        case .threads:
-            return false
+        case .files:
+            return stepTreeFile(in: project, currentPath: nil, delta: delta)
         }
+        return true
+    }
+
+    private func stepTreeFile(in project: Project, currentPath: String?, delta: Int) -> Bool {
+        let files = project.treeRows().filter { !$0.isDirectory }
+        guard !files.isEmpty else { return false }
+        let current = currentPath.flatMap { path in files.firstIndex { $0.path == path } }
+            ?? files.firstIndex { $0.id == project.treeSelectedID }
+        let index = current.map { $0 + delta } ?? (delta > 0 ? 0 : files.count - 1)
+        guard files.indices.contains(index) else { return false }
+        project.treeSelectedID = files[index].id
+        treeSelectionChanged(project)
         return true
     }
 
@@ -1736,13 +1762,16 @@ final class AppStore {
 
     /// ⌘0 / ⌘7 / ⌘8 / ⌘9: show that tool window, or hide the list if it is already showing it.
     func toggleTab(_ tab: ProjectTab) {
-        if AppEnvironment.isAppStore && (tab == .groups || tab == .threads) { return }
+        if AppEnvironment.isAppStore && tab == .groups { return }
         guard let project = currentProject else { return }
         if listVisible, project.tab == tab {
             // As in the IDE: the first press brings the keyboard to the tool window, the next one hides it.
-            if let name = focusedListName, name != KeyboardListName.tree {
+            let targetListName = tab == .files ? KeyboardListName.tree : KeyboardListName.list
+            if focusedListName == targetListName {
                 withAnimation(.snappy(duration: 0.2)) { listVisible = false }
                 viewer.focusCanvas()
+            } else if tab == .files {
+                focusTree()
             } else {
                 focusList()
             }
@@ -1752,14 +1781,14 @@ final class AppStore {
         }
     }
 
-    /// ⌘1, the IDE's Project tool window: the file tree in the sidebar. Pressed again with the tree focused, it hides the sidebar.
+    /// ⌘1, the IDE's Project tool window: the file tree in the middle list column. Pressed again with the tree focused, it hides the column.
     func toggleFileTree() {
-        guard currentProject != nil else {
+        guard let project = currentProject else {
             toggleSidebar()
             return
         }
-        if sidebarVisible, focusedListName == KeyboardListName.tree {
-            withAnimation(.snappy(duration: 0.2)) { sidebarVisible = false }
+        if listVisible, project.tab == .files, focusedListName == KeyboardListName.tree {
+            withAnimation(.snappy(duration: 0.2)) { listVisible = false }
             viewer.focusCanvas()
         } else {
             focusTree()
@@ -1767,8 +1796,19 @@ final class AppStore {
     }
 
     func focusTree() {
-        if !sidebarVisible { withAnimation(.snappy(duration: 0.2)) { sidebarVisible = true } }
-        currentProject?.loadTree()
+        guard let project = currentProject else { return }
+        project.hasUserChosenTab = true
+        let wasExternal = externalRequest != nil
+        exitExternalFileMode()
+        if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
+        if project.tab != .files || wasExternal {
+            pendingGroupHunkFocus = nil
+            project.tab = .files
+            project.browsedPath = nil
+            syncViewer()
+            schedulePersistLogState(for: project)
+        }
+        project.loadTree()
         treeFocusToken += 1
         KeyCatcher.pending = (treeFocusToken, CACurrentMediaTime())
     }
@@ -1779,6 +1819,9 @@ final class AppStore {
                 sidebarVisible = saved.sidebar
                 listVisible = saved.list
                 panelsBeforeMaximize = nil
+                if listVisible, currentProject?.tab == .files {
+                    currentProject?.loadTree()
+                }
             } else {
                 panelsBeforeMaximize = (sidebarVisible, listVisible)
                 sidebarVisible = false
@@ -1847,9 +1890,7 @@ final class AppStore {
         case .navigateForward:
             navigateForward()
         case .focusLeftPane:
-            if listVisible {
-                focusList()
-            } else if sidebarVisible {
+            if currentProject?.tab == .files {
                 focusTree()
             } else {
                 focusList()

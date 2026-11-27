@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Left column: the projects, and under them the file tree of the one that is selected.
+/// Left column: the projects (with nested active Agent threads in Direct edition), and in Direct edition
+/// a resizable bottom island for settled threads above the sidebar footer.
 struct SidebarView: View {
     @Environment(AppStore.self) private var store
     /// The projects' height when a drag of the divider under them began.
@@ -9,23 +10,37 @@ struct SidebarView: View {
     @State private var footerHeight: CGFloat = 35
 
     var body: some View {
+        let rows = store.projectRows
+        let activeByProject = AppEnvironment.isAppStore
+            ? [UUID: [AgentThreadRecord]]()
+            : Self.activeThreadsByProjectID(projects: store.projects, threads: store.agentWorkspace.threads)
+        let activeThreadCount = rows.reduce(0) { $0 + (activeByProject[store.projects[$1.index].id]?.count ?? 0) }
+        let showSettledIsland = !AppEnvironment.isAppStore
+            && (!store.projects.isEmpty || !store.agentWorkspace.settledThreads.isEmpty)
+            && !store.gitMissing
+            && !(store.currentProject?.needsAccess ?? false)
+
         GeometryReader { proxy in
-            if let project = store.currentProject, !project.needsAccess, !store.gitMissing {
+            if showSettledIsland {
                 let room = max(0, proxy.size.height - topChromeHeight - footerHeight)
-                // The projects take the room they need, up to about a third; once the divider has been
-                // dragged, exactly that much, blank space and all. The tree keeps at least its bar.
-                let height = Self.projectsHeight(count: store.projectRows.count,
-                                                 available: proxy.size.height,
-                                                 chosen: store.settings.projectsHeight,
-                                                 room: room,
-                                                 dividerHeight: IslandStyle.gap)
+                // Projects + nested active threads take the room they need up to a balanced cap;
+                // once the divider has been dragged, respect that height while leaving room for the settled island.
+                let height = Self.projectsHeight(
+                    count: rows.count,
+                    available: proxy.size.height,
+                    chosen: store.settings.projectsHeight,
+                    room: room,
+                    dividerHeight: IslandStyle.gap,
+                    activeThreadCount: activeThreadCount
+                )
                 VStack(spacing: 0) {
                     VStack(spacing: 0) {
                         projectsHeader
                             .background(heightReader { value in
                                 if abs(topChromeHeight - value) > 0.5 { topChromeHeight = value }
                             })
-                        projects.frame(height: height)
+                        projects(rows: rows, activeByProject: activeByProject)
+                            .frame(height: height)
                     }
                     .islandCard(background: .difSidebar)
 
@@ -39,14 +54,13 @@ struct SidebarView: View {
                         if dragStart == nil { dragStart = height }
                         store.settings.projectsHeight = Self.clampedChoice(start + translation, room: room, dividerHeight: IslandStyle.gap)
                     }, onDoubleClick: {
-                        // Back to the height that follows the number of projects.
+                        // Back to the height that follows the number of projects and active threads.
                         store.settings.projectsHeight = nil
                         store.settings.save()
                     })
 
                     VStack(spacing: 0) {
-                        FileTreePanel(project: project)
-                            .id(project.id)
+                        SidebarSettledThreadsPanel()
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         sidebarFooter
                             .background(heightReader { value in
@@ -58,7 +72,8 @@ struct SidebarView: View {
             } else {
                 VStack(spacing: 0) {
                     projectsHeader
-                    projects
+                    projects(rows: rows, activeByProject: activeByProject)
+                        .frame(maxHeight: .infinity)
                     sidebarFooter
                 }
                 .islandCard(background: .difSidebar)
@@ -98,10 +113,9 @@ struct SidebarView: View {
         }
     }
 
-    private var projects: some View {
+    private func projects(rows: [ProjectTree.Row], activeByProject: [UUID: [AgentThreadRecord]]) -> some View {
         ScrollView {
             LazyVStack(spacing: Self.rowSpacing) {
-                let rows = store.projectRows
                 // Room for the arrows only when something can be folded, so a plain list looks as it always did.
                 let nested = rows.contains { $0.hasChildren || $0.depth > 0 }
                 ForEach(rows.map { ProjectRowItem(project: store.projects[$0.index], row: $0) }) { item in
@@ -111,6 +125,19 @@ struct SidebarView: View {
                                parent: row.parent.map { store.projects[$0] })
                         .frame(height: Self.rowHeight)
                         .id(project.id)
+
+                    if !AppEnvironment.isAppStore, let threads = activeByProject[project.id], !threads.isEmpty {
+                        ForEach(threads) { thread in
+                            SidebarActiveThreadRow(
+                                project: project,
+                                thread: thread,
+                                depth: row.depth,
+                                isSelected: store.agentWorkspace.selectedThreadID == thread.id
+                            )
+                            .frame(height: Self.threadRowHeight)
+                            .id(thread.id)
+                        }
+                    }
                 }
             }
             .padding(.horizontal, 8)
@@ -119,37 +146,125 @@ struct SidebarView: View {
     }
 
     static var rowHeight: CGFloat { UI.s(40) }
+    static var threadRowHeight: CGFloat { UI.s(26) }
     private static let rowSpacing: CGFloat = 2
     private static let bottomPadding: CGFloat = 6
 
-    /// The file tree's least: its filter bar and the project's name under it, so it can be put nearly out of the
-    /// way and still be found.
-    static var treeMinimum: CGFloat { UI.s(56) }
+    /// Minimum height reserved for the bottom sidebar island (settled threads header + list/caption).
+    static var treeMinimum: CGFloat { UI.s(72) }
 
     /// The least the column can be shown in: the title bar's strip, the heading, the row and a half a dragged
-    /// divider keeps, the divider, the tree's bar and the footer. The terminals never take more than leaves this.
+    /// divider keeps, the divider, the bottom island's bar and the footer. The terminals never take more than leaves this.
     static func minimumHeight(titlebar: CGFloat) -> CGFloat {
         let heading = UI.s(24) + 4
-        return titlebar + heading + ((rowHeight + rowSpacing) * 1.5).rounded() + 1 + treeMinimum + 1 + UI.s(34)
+        return titlebar + heading + ((rowHeight + rowSpacing) * 1.5).rounded() + IslandStyle.gap + treeMinimum + 1 + UI.s(34)
     }
 
-    /// What a drag of the divider may ask for: a row and a half at least, and room left for the tree's bar.
+    /// What a drag of the divider may ask for: a row and a half at least, and room left for the bottom island.
     static func clampedChoice(_ height: CGFloat, room: CGFloat, dividerHeight: CGFloat = 1) -> Double {
         let step = rowHeight + rowSpacing
         return Double(max(step * 1.5, min(height, room - dividerHeight - treeMinimum)).rounded())
     }
 
-    /// Every project when they fit; otherwise a cut that leaves half a row showing, so the list reads as scrollable.
-    /// A height the user dragged to (`chosen`) is kept as it is, even where it leaves room below the projects: that
-    /// room takes folders dropped to add them. `room` is what the projects, the divider and the tree share.
-    static func projectsHeight(count: Int, available: CGFloat, chosen: Double? = nil, room: CGFloat = .infinity, dividerHeight: CGFloat = 1) -> CGFloat {
+    /// Every project (and visible nested active thread) when they fit; otherwise a cut that leaves room for the
+    /// bottom island. A height the user dragged to (`chosen`) is kept as it is, even where it leaves room below the
+    /// projects: that room takes folders dropped to add them.
+    static func projectsHeight(
+        count: Int,
+        available: CGFloat,
+        chosen: Double? = nil,
+        room: CGFloat = .infinity,
+        dividerHeight: CGFloat = 1,
+        activeThreadCount: Int = 0
+    ) -> CGFloat {
         let step = rowHeight + rowSpacing
-        let all = CGFloat(max(1, count)) * step - rowSpacing + bottomPadding
+        let threadStep = threadRowHeight + rowSpacing
+        let all = CGFloat(max(1, count)) * step + CGFloat(max(0, activeThreadCount)) * threadStep - rowSpacing + bottomPadding
         if let chosen {
             return CGFloat(clampedChoice(CGFloat(chosen), room: room, dividerHeight: dividerHeight))
         }
+        if activeThreadCount > 0 {
+            let cap = max(step * 2.5, available * 0.62)
+            return max(0, min(room - dividerHeight - treeMinimum, min(all, cap)))
+        }
         let limit = max(step * 2.5, min(step * 6.5, available * 0.34))
         return max(0, min(room - dividerHeight - treeMinimum, all <= limit ? all : ((limit / step - 0.5).rounded(.down) + 0.5) * step))
+    }
+
+    // MARK: - Active Thread Ownership Resolution
+
+    static func canonicalPath(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    static func projectLookup(for projects: [Project]) -> (byID: [UUID: Project], byPath: [String: Project]) {
+        let byID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var byPath: [String: Project] = [:]
+        for project in projects {
+            guard let path = canonicalPath(project.url.path) else { continue }
+            if let existing = byPath[path] {
+                if existing.worktreeOf != nil && project.worktreeOf == nil {
+                    byPath[path] = project
+                }
+            } else {
+                byPath[path] = project
+            }
+        }
+        return (byID, byPath)
+    }
+
+    static func owningProject(
+        for thread: AgentThreadRecord,
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> Project? {
+        let wtMatch = canonicalPath(thread.worktreePath).flatMap { byPath[$0] }
+        if let pid = thread.projectID, let idMatch = byID[pid] {
+            // Prefer a more specific child worktree/subproject when the thread's worktreePath matches one directly.
+            if let wtMatch, wtMatch.id != idMatch.id,
+               wtMatch.worktreeOf == idMatch.id || wtMatch.url.path.hasPrefix(idMatch.url.path + "/") {
+                return wtMatch
+            }
+            return idMatch
+        }
+        if let wtMatch {
+            return wtMatch
+        }
+        if let repoPath = canonicalPath(thread.repoRootPath), let repoMatch = byPath[repoPath] {
+            return repoMatch
+        }
+        return nil
+    }
+
+    /// Assigns each active (unsettled, non-archived, non-sideChat) thread to at most one owning `Project`,
+    /// guaranteeing a worktree's thread is never duplicated under both parent and child worktree.
+    static func activeThreadsByProjectID(projects: [Project], threads: [AgentThreadRecord]) -> [UUID: [AgentThreadRecord]] {
+        let (byID, byPath) = projectLookup(for: projects)
+        let active = threads
+            .filter { !$0.isSettled && !$0.isArchived && $0.origin != .sideChat }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+
+        var grouped: [UUID: [AgentThreadRecord]] = [:]
+        for thread in active {
+            guard let owner = owningProject(for: thread, byID: byID, byPath: byPath) else { continue }
+            grouped[owner.id, default: []].append(thread)
+        }
+        return grouped
+    }
+
+    static func openThread(_ threadID: UUID, in project: Project?, store: AppStore) {
+        if let project, store.selectedProjectID != project.id {
+            store.select(project)
+        }
+        store.agentWorkspace.selectedThreadID = threadID
+        store.agentWorkspace.onSelectThread?(threadID)
+        store.openAgentWorkspace()
     }
 }
 
@@ -516,6 +631,387 @@ private struct SidebarFooter: View {
         .padding(.leading, 14)
         .padding(.trailing, 8)
         .frame(height: UI.s(34))
+    }
+}
+
+// MARK: - Nested Active Thread Row & Settled Threads Panel
+
+private struct SidebarActiveThreadRow: View {
+    let project: Project
+    let thread: AgentThreadRecord
+    var depth: Int
+    var isSelected: Bool
+
+    @Environment(AppStore.self) private var store
+    @State private var hovering = false
+
+    private var isWaiting: Bool {
+        thread.latestTurnStatus == .waitingApproval
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: openThread) {
+                HStack(spacing: 6) {
+                    statusIndicator
+                        .frame(width: UI.s(14), height: UI.s(14))
+
+                    Text(thread.title)
+                        .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 4)
+
+                    if !hovering {
+                        Text(thread.updatedAt.formatted(.relative(presentation: .named)))
+                            .font(.ui(size: 9.5))
+                            .foregroundStyle(Color.difText3)
+                            .lineLimit(1)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if hovering {
+                Button {
+                    store.agentWorkspace.onSetThreadSettled?(thread.id, true)
+                } label: {
+                    Image(systemName: "checkmark.circle")
+                        .font(.ui(size: 11.5))
+                        .foregroundStyle(Color.difAdded)
+                }
+                .buttonStyle(.plain)
+                .help(L("Settle Thread", "标记为已沉淀"))
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear), lineWidth: 0.75)
+        )
+        .padding(.leading, CGFloat(depth) * UI.s(14) + 20)
+        .onHover { hovering = $0 }
+        .help(thread.title)
+        .contextMenu {
+            Button {
+                openThread()
+            } label: {
+                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.sparkles")
+            }
+
+            Divider()
+
+            Button {
+                store.agentWorkspace.onSetThreadSettled?(thread.id, true)
+            } label: {
+                Label(L("Mark Settled", "标记为已沉淀"), systemImage: "checkmark.circle")
+            }
+
+            Button {
+                store.agentWorkspace.onPinThread?(thread.id, !thread.isPinned)
+            } label: {
+                Label(
+                    thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
+                    systemImage: thread.isPinned ? "pin.slash" : "pin"
+                )
+            }
+
+            Button {
+                if store.selectedProjectID != project.id {
+                    store.select(project)
+                }
+                store.agentWorkspace.onForkThread?(thread.id)
+                store.openAgentWorkspace()
+            } label: {
+                Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
+            }
+
+            Button {
+                store.agentWorkspace.onArchiveThread?(thread.id, !thread.isArchived)
+            } label: {
+                Label(
+                    thread.isArchived ? L("Unarchive", "取消归档") : L("Archive Thread", "归档会话"),
+                    systemImage: "archivebox"
+                )
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                store.agentWorkspace.onDeleteThread?(thread.id)
+            } label: {
+                Label(L("Delete Thread", "删除会话"), systemImage: "trash")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var statusIndicator: some View {
+        if thread.isRunning {
+            AlmaWorkingDotGrid()
+        } else if isWaiting {
+            Image(systemName: "hand.raised.fill")
+                .font(.ui(size: 10))
+                .foregroundStyle(Color.orange)
+        } else if thread.hasUnread {
+            Circle()
+                .fill(Color.difAccent)
+                .frame(width: 6.5, height: 6.5)
+        } else if thread.isPinned {
+            Image(systemName: "pin.fill")
+                .font(.ui(size: 9.5))
+                .foregroundStyle(Color.difAccent)
+        } else {
+            Image(systemName: "bubble.left")
+                .font(.ui(size: 10))
+                .foregroundStyle(Color.difText3)
+        }
+    }
+
+    private func openThread() {
+        SidebarView.openThread(thread.id, in: project, store: store)
+    }
+}
+
+private struct SidebarSettledThreadsPanel: View {
+    @Environment(AppStore.self) private var store
+    @State private var showSearch = false
+    @State private var searchText = ""
+
+    private var filteredThreads: [AgentThreadRecord] {
+        let source = store.agentWorkspace.settledThreads
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return source }
+        let (byID, byPath) = SidebarView.projectLookup(for: store.projects)
+        return source.filter { item in
+            if item.title.localizedCaseInsensitiveContains(needle)
+                || (item.worktreePath?.localizedCaseInsensitiveContains(needle) ?? false)
+                || (item.repoRootPath?.localizedCaseInsensitiveContains(needle) ?? false) {
+                return true
+            }
+            if let owner = SidebarView.owningProject(for: item, byID: byID, byPath: byPath) {
+                return owner.name.localizedCaseInsensitiveContains(needle)
+                    || owner.branchLabel.localizedCaseInsensitiveContains(needle)
+            }
+            return false
+        }
+    }
+
+    var body: some View {
+        let allSettled = store.agentWorkspace.settledThreads
+        let items = filteredThreads
+        let (byID, byPath) = SidebarView.projectLookup(for: store.projects)
+
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                SectionLabel(text: L("Settled", "已沉淀"))
+
+                Text("\(allSettled.count)")
+                    .font(.ui(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.difText.opacity(0.08)))
+
+                Spacer(minLength: 4)
+
+                IconButton(
+                    symbol: "archivebox",
+                    help: store.agentWorkspace.includeArchivedThreads
+                        ? L("Hide Archived Threads", "隐藏已归档会话")
+                        : L("Show Archived Threads", "显示已归档会话"),
+                    isActive: store.agentWorkspace.includeArchivedThreads,
+                    size: 11
+                ) {
+                    store.agentWorkspace.includeArchivedThreads.toggle()
+                }
+
+                IconButton(
+                    symbol: "magnifyingglass",
+                    help: L("Filter Settled Threads", "筛选已沉淀会话"),
+                    isActive: showSearch || !searchText.isEmpty,
+                    size: 11
+                ) {
+                    withAnimation(.snappy(duration: 0.16)) {
+                        if showSearch {
+                            searchText = ""
+                            showSearch = false
+                        } else {
+                            showSearch = true
+                        }
+                    }
+                }
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            if showSearch || !searchText.isEmpty {
+                FilterField(text: $searchText, placeholder: L("Filter settled", "筛选已沉淀"))
+            }
+
+            if items.isEmpty {
+                VStack(spacing: 4) {
+                    Spacer(minLength: 6)
+                    Text(allSettled.isEmpty
+                        ? L("No settled threads", "暂无已沉淀会话")
+                        : L("No matching threads", "没有匹配的会话"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                    Spacer(minLength: 6)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(items) { item in
+                            let owner = SidebarView.owningProject(for: item, byID: byID, byPath: byPath)
+                            SidebarSettledThreadRow(
+                                thread: item,
+                                ownerProject: owner,
+                                subtitle: subtitle(for: item, owner: owner),
+                                isSelected: store.agentWorkspace.selectedThreadID == item.id
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+
+    private func subtitle(for thread: AgentThreadRecord, owner: Project?) -> String {
+        var parts: [String] = []
+        if let owner {
+            let rootName = owner.worktreeOf.flatMap { store.project($0)?.name }
+            if let rootName, rootName != owner.name {
+                parts.append("\(rootName)/\(owner.name)")
+            } else {
+                parts.append(owner.name)
+            }
+            let branch = owner.branchLabel
+            if !branch.isEmpty {
+                parts.append(branch)
+            }
+        } else if let wt = thread.worktreePath, !wt.isEmpty {
+            parts.append((wt as NSString).lastPathComponent)
+        } else if let repo = thread.repoRootPath, !repo.isEmpty {
+            parts.append((repo as NSString).lastPathComponent)
+        } else {
+            parts.append(thread.updatedAt.formatted(.relative(presentation: .named)))
+        }
+        if thread.isArchived {
+            parts.append(L("Archived", "已归档"))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct SidebarSettledThreadRow: View {
+    let thread: AgentThreadRecord
+    let ownerProject: Project?
+    let subtitle: String
+    var isSelected: Bool
+
+    @Environment(AppStore.self) private var store
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: openThread) {
+                HStack(spacing: 6) {
+                    Group {
+                        if thread.isRunning {
+                            AlmaWorkingDotGrid()
+                        } else {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.ui(size: 10.5))
+                                .foregroundStyle(Color.difAdded)
+                        }
+                    }
+                    .frame(width: UI.s(14), height: UI.s(14))
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(thread.title)
+                            .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? Color.difText : Color.difText2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.ui(size: 10))
+                                .foregroundStyle(Color.difText3)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if hovering || isSelected {
+                Button {
+                    store.agentWorkspace.onSetThreadSettled?(thread.id, false)
+                } label: {
+                    Image(systemName: "arrow.uturn.backward.circle")
+                        .font(.ui(size: 11.5))
+                        .foregroundStyle(Color.difText2)
+                }
+                .buttonStyle(.plain)
+                .help(L("Reopen as Active", "重新标记为待处理"))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear), lineWidth: 0.75)
+        )
+        .onHover { hovering = $0 }
+        .help(subtitle.isEmpty ? thread.title : "\(thread.title)\n\(subtitle)")
+        .contextMenu {
+            Button {
+                openThread()
+            } label: {
+                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.sparkles")
+            }
+
+            Button {
+                store.agentWorkspace.onSetThreadSettled?(thread.id, false)
+            } label: {
+                Label(L("Reopen as Active", "重新标记为待处理"), systemImage: "arrow.uturn.backward.circle")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                store.agentWorkspace.onDeleteThread?(thread.id)
+            } label: {
+                Label(L("Delete Thread", "删除会话"), systemImage: "trash")
+            }
+        }
+    }
+
+    private func openThread() {
+        SidebarView.openThread(thread.id, in: ownerProject, store: store)
     }
 }
 
