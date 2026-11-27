@@ -3,9 +3,40 @@ import CoreImage
 import Observation
 import SwiftUI
 
+// MARK: - Workspace Project Snapshot
+
+/// Lightweight project or git worktree item surfaced in standalone Agent workspace navigation.
+struct WorkspaceProjectItem: Identifiable, Equatable, Hashable, Sendable {
+    let id: UUID
+    let name: String
+    let branch: String
+    let path: String
+    let isWorktree: Bool
+    let parentID: UUID?
+    let changesCount: Int
+
+    init(
+        id: UUID,
+        name: String,
+        branch: String,
+        path: String,
+        isWorktree: Bool = false,
+        parentID: UUID? = nil,
+        changesCount: Int = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.branch = branch
+        self.path = path
+        self.isWorktree = isWorktree
+        self.parentID = parentID
+        self.changesCount = changesCount
+    }
+}
+
 // MARK: - View Model
 
-/// Decoupled observable state and action bridge for `AgentWorkspaceView`.
+/// Decoupled observable state and action bridge for `AgentWorkspaceView` and `AgentStandaloneWindowView`.
 @MainActor
 @Observable
 final class AgentWorkspaceViewModel {
@@ -13,6 +44,8 @@ final class AgentWorkspaceViewModel {
     var threads: [AgentThreadRecord] = []
     var selectedThreadID: UUID?
     var includeArchivedThreads: Bool = false
+    var layoutMode: AgentWorkspaceLayoutMode = .rightPane
+    var activeSideChatThreadID: UUID? = nil
 
     // Composer & provider controls
     var draftText: String = ""
@@ -23,11 +56,15 @@ final class AgentWorkspaceViewModel {
     var availableProviders: [ProviderHealthStatus] = []
     var providerInstances: [ProviderInstanceConfig] = []
     var availableModels: [ProviderModelDescriptor] = []
+    var availablePersonas: [AgentPersonaDefinition] = []
+    var selectedPersonaID: String? = nil
     var selectedModelSelection: ModelSelection = ModelSelection()
     var selectedRuntimeMode: RuntimeMode = .approvalRequired
     var selectedInteractionMode: InteractionMode = .default
 
-    // Workspace context
+    // Workspace & projects context
+    var projectsSnapshot: [WorkspaceProjectItem] = []
+    var activeProjectID: UUID? = nil
     var activeRepoRootPath: String?
     var activeWorktreePath: String?
     var activeBranchName: String?
@@ -49,12 +86,17 @@ final class AgentWorkspaceViewModel {
     // Callbacks wired by host (`AppStore` or standalone preview)
     var onOpenLink: ((URL) -> OpenURLAction.Result)?
     var onClosePanel: (() -> Void)?
+    var onChangeLayoutMode: ((AgentWorkspaceLayoutMode) -> Void)?
     var onSelectThread: ((UUID) -> Void)?
     var onCreateThread: ((AgentThreadOrigin) -> Void)?
+    var onCreateWorktreeAndThread: ((UUID?) -> Void)?
+    var onSelectProject: ((UUID) -> Void)?
     var onForkThread: ((UUID) -> Void)?
     var onPinThread: ((UUID, Bool) -> Void)?
     var onArchiveThread: ((UUID, Bool) -> Void)?
     var onDeleteThread: ((UUID) -> Void)?
+    var onSetThreadSettled: ((UUID, Bool) -> Void)?
+    var onSetThreadPersona: ((UUID?, String?) -> Void)?
     var onSendMessage: ((UUID, String, [ChatAttachment], MessageDispatchMode) -> Void)?
     var onInterruptRun: ((UUID) -> Void)?
     var onUpdateModelSelection: ((UUID?, ModelSelection) -> Void)?
@@ -62,6 +104,11 @@ final class AgentWorkspaceViewModel {
     var onUpdateInteractionMode: ((UUID?, InteractionMode) -> Void)?
     var onResolveRuntimeRequest: ((UUID, String, RuntimeRequestResolution) -> Void)?
     var onRollbackCheckpoint: ((UUID, UUID, Bool) -> Void)?
+    var onRewindThread: ((UUID, UUID) -> Void)?
+    var onRollbackTurnFiles: ((UUID, UUID, Bool) -> Void)?
+    var onOpenTurnChangedFileDiff: ((TurnChangedFile) -> Void)?
+    var onOpenSideChat: ((UUID, String) -> Void)?
+    var onBringBackSideChat: ((UUID) -> Void)?
 
     // Queue management
     var onEditQueuedMessage: ((UUID, UUID, String) -> Void)?
@@ -97,11 +144,24 @@ final class AgentWorkspaceViewModel {
     init() {}
 
     var visibleThreads: [AgentThreadRecord] {
-        let filtered = includeArchivedThreads ? threads : threads.filter { !$0.isArchived }
+        let filtered = threads.filter { thread in
+            if thread.origin == .sideChat && thread.id != selectedThreadID {
+                return false
+            }
+            return includeArchivedThreads || !thread.isArchived
+        }
         return filtered.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
             return lhs.updatedAt > rhs.updatedAt
         }
+    }
+
+    var unsettledThreads: [AgentThreadRecord] {
+        visibleThreads.filter { $0.origin != .sideChat && !$0.isSettled }
+    }
+
+    var settledThreads: [AgentThreadRecord] {
+        visibleThreads.filter { $0.origin != .sideChat && $0.isSettled }
     }
 
     var selectedThread: AgentThreadRecord? {
@@ -111,8 +171,40 @@ final class AgentWorkspaceViewModel {
         return visibleThreads.first
     }
 
+    var activeSideChatThread: AgentThreadRecord? {
+        guard let activeSideChatThreadID else { return nil }
+        return threads.first(where: { $0.id == activeSideChatThreadID })
+    }
+
+    var activeThreadAggregatedChangedFiles: [TurnChangedFile] {
+        aggregatedChangedFiles(for: selectedThread)
+    }
+
+    func aggregatedChangedFiles(for thread: AgentThreadRecord?) -> [TurnChangedFile] {
+        guard let turns = thread?.turns else { return [] }
+        var byPath: [String: TurnChangedFile] = [:]
+        var orderedPaths: [String] = []
+        for turn in turns {
+            for file in turn.changedFiles {
+                if byPath[file.path] == nil {
+                    orderedPaths.append(file.path)
+                }
+                byPath[file.path] = file
+            }
+        }
+        return orderedPaths.compactMap { byPath[$0] }
+    }
+
     var activeRepoOrWorktreeRoot: String? {
         selectedThread?.worktreePath ?? selectedThread?.repoRootPath ?? activeWorktreePath ?? activeRepoRootPath
+    }
+
+    var activePersona: AgentPersonaDefinition? {
+        let targetID = selectedThread?.personaID ?? selectedPersonaID
+        if let targetID, let match = availablePersonas.first(where: { $0.id == targetID }) {
+            return match
+        }
+        return availablePersonas.first(where: { $0.isDefault })
     }
 
     var activeModelDescriptor: ProviderModelDescriptor? {
@@ -126,37 +218,758 @@ final class AgentWorkspaceViewModel {
     }
 }
 
+// MARK: - Model & Reasoning Display Helpers
+
+enum AgentModelDisplayHelpers {
+    private static let effortSuffixPattern = #"\s*\((?:low|medium|med|high|xhigh|very[ _-]?high|max|minimal)\)\s*$"#
+
+    /// Strips fallback effort suffixes such as `(Low)`, `(Medium)`, `(High)`, or `(XHigh)` from model display names.
+    static func cleanBaseModelName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let regex = try? NSRegularExpression(pattern: effortSuffixPattern, options: [.caseInsensitive]) else {
+            return trimmed
+        }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let stripped = regex.stringByReplacingMatches(in: trimmed, options: [], range: range, withTemplate: "")
+        let result = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? trimmed : result
+    }
+
+    /// Collapses variant descriptors sharing the same base model name so the model menu stays strictly base-model only.
+    static func baseModels(
+        from rawModels: [ProviderModelDescriptor],
+        selectedModelID: String?
+    ) -> [ProviderModelDescriptor] {
+        var order: [String] = []
+        var grouped: [String: [ProviderModelDescriptor]] = [:]
+        for model in rawModels {
+            let key = cleanBaseModelName(model.name).lowercased()
+            if grouped[key] == nil {
+                order.append(key)
+            }
+            grouped[key, default: []].append(model)
+        }
+
+        return order.compactMap { key in
+            guard let variants = grouped[key], let first = variants.first else { return nil }
+            let preferred = variants.first(where: { $0.id == selectedModelID })
+                ?? variants.first(where: \.isDefault)
+                ?? first
+            var mergedEfforts: [String] = []
+            var seenEfforts: Set<String> = []
+            for variant in variants {
+                for effort in variant.supportedReasoningEfforts {
+                    let norm = effort.lowercased()
+                    if seenEfforts.insert(norm).inserted {
+                        mergedEfforts.append(effort)
+                    }
+                }
+            }
+            return ProviderModelDescriptor(
+                id: preferred.id,
+                name: cleanBaseModelName(preferred.name),
+                provider: preferred.provider,
+                isDefault: variants.contains(where: \.isDefault),
+                supportedReasoningEfforts: mergedEfforts.isEmpty ? preferred.supportedReasoningEfforts : mergedEfforts,
+                defaultReasoningEffort: preferred.defaultReasoningEffort,
+                options: preferred.options,
+                contextWindow: preferred.contextWindow ?? variants.compactMap(\.contextWindow).first
+            )
+        }
+    }
+
+    /// Finds the reasoning/thinking option exposed by a model descriptor, if any.
+    static func thinkingOption(in descriptor: ProviderModelDescriptor?) -> ProviderOptionDescriptor? {
+        descriptor?.options.first(where: {
+            let key = $0.id.lowercased()
+            let cat = ($0.category ?? "").lowercased()
+            return key.contains("thought") || key.contains("reason") || cat.contains("thought") || cat.contains("reason")
+        })
+    }
+
+    /// Builds a `ModelSelection` for `targetModel` while preserving the user's chosen `reasoningEffort` when supported.
+    static func selectionPreservingEffort(
+        for targetModel: ProviderModelDescriptor,
+        provider: T3ProviderKind,
+        previous: ModelSelection,
+        previousDescriptor: ProviderModelDescriptor?
+    ) -> ModelSelection {
+        let prevThoughtOption = thinkingOption(in: previousDescriptor)
+        let previousEffort: String? = {
+            if let direct = previous.reasoningEffort, !direct.isEmpty {
+                return direct
+            }
+            if let optID = prevThoughtOption?.id,
+               let val = previous.options.first(where: { $0.optionID == optID })?.value,
+               !val.isEmpty {
+                return val
+            }
+            return nil
+        }()
+
+        let nextThoughtOption = thinkingOption(in: targetModel)
+        let supported: [String] = {
+            if let choices = nextThoughtOption?.choices, !choices.isEmpty {
+                return choices.map(\.value)
+            }
+            return targetModel.supportedReasoningEfforts
+        }()
+
+        let chosenEffort: String? = {
+            if let previousEffort {
+                if supported.isEmpty {
+                    return previousEffort
+                }
+                if let matched = supported.first(where: { $0.caseInsensitiveCompare(previousEffort) == .orderedSame }) {
+                    return matched
+                }
+            }
+            return targetModel.defaultReasoningEffort ?? previousEffort
+        }()
+
+        var updatedOptions = previous.options.filter { opt in
+            let key = opt.optionID.lowercased()
+            return !key.contains("thought") && !key.contains("reason")
+        }
+        if let optionID = nextThoughtOption?.id, let chosenEffort, !chosenEffort.isEmpty {
+            updatedOptions.append(ProviderOptionSelection(optionID: optionID, value: chosenEffort))
+        }
+
+        return ModelSelection(
+            provider: provider,
+            instanceID: previous.instanceID,
+            modelID: targetModel.id,
+            reasoningEffort: chosenEffort,
+            options: updatedOptions
+        )
+    }
+
+    /// Maps raw effort strings (`low`, `medium`, `high`, `xhigh`) to localized user-friendly labels.
+    static func friendlyReasoningLabel(_ value: String, fallback: String? = nil) -> String {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "none":
+            return L("Off", "关闭")
+        case "minimal", "min":
+            return L("Minimal", "极简")
+        case "low":
+            return L("Low", "低")
+        case "medium", "med":
+            return L("Medium", "中")
+        case "high":
+            return L("High", "高")
+        case "xhigh", "max", "very_high", "very-high":
+            return L("Max", "极高")
+        default:
+            if let fallback, !fallback.isEmpty {
+                return fallback
+            }
+            return value.capitalized
+        }
+    }
+}
+
 // MARK: - Main Workspace View
 
-/// Persistent, compact Alma-inspired workspace pane for multi-turn agent threads, approvals, skills, schedules, and mobile connect.
+/// Persistent, compact Alma-inspired workspace pane for multi-turn agent threads, approvals, skills, schedules, side chat, and mobile connect.
 struct AgentWorkspaceView: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
 
     @State private var showConnectSheet = false
     @State private var showSchedulesSkillsSheet = false
-    @State private var showFileInserter = false
-    @State private var showSkillInserter = false
-    @State private var fileSearchQuery = ""
-    @State private var skillSearchQuery = ""
-    @State private var composerFocused = false
-    @State private var isNearBottom = true
-    @State private var scrollToBottomToken = 0
-    @State private var editingQueuedID: UUID?
-    @State private var editingQueuedText = ""
+    @State private var schedulesInitialTab: SchedulesAndSkillsSheet.Tab = .schedules
+    @State private var showChangedFilesPopover = false
+    @State private var isSideChatCollapsed = false
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
-    private var effectiveModelSelection: ModelSelection {
-        thread?.modelSelection ?? viewModel.selectedModelSelection
+    var body: some View {
+        GeometryReader { geo in
+            let isWide = geo.size.width >= 680
+            let hasSideChat = viewModel.activeSideChatThread != nil
+
+            VStack(spacing: 0) {
+                threadHeaderBar
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+
+                if hasSideChat && isWide {
+                    HStack(spacing: 0) {
+                        mainConversationColumn
+                        Rectangle().fill(Color.difHairline).frame(width: 1)
+                        if let sideThread = viewModel.activeSideChatThread {
+                            AgentSideChatDrawer(
+                                viewModel: viewModel,
+                                sideThread: sideThread,
+                                isCompact: false,
+                                isCollapsed: $isSideChatCollapsed
+                            )
+                            .frame(width: min(380, max(280, geo.size.width * 0.40)))
+                        }
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        mainConversationColumn
+                        if let sideThread = viewModel.activeSideChatThread {
+                            Rectangle().fill(Color.difHairline).frame(height: 1)
+                            AgentSideChatDrawer(
+                                viewModel: viewModel,
+                                sideThread: sideThread,
+                                isCompact: true,
+                                isCollapsed: $isSideChatCollapsed
+                            )
+                            .frame(height: isSideChatCollapsed ? 38 : min(320, max(210, geo.size.height * 0.45)))
+                        }
+                    }
+                }
+            }
+        }
+        .background(Color.difWindow)
+        .sheet(isPresented: $showConnectSheet) {
+            ConnectPairingSheet(viewModel: viewModel)
+        }
+        .sheet(isPresented: $showSchedulesSkillsSheet) {
+            SchedulesAndSkillsSheet(viewModel: viewModel, initialTab: schedulesInitialTab)
+        }
+        .onChange(of: viewModel.connectSheetToken) { _, _ in
+            showConnectSheet = true
+        }
+        .onChange(of: viewModel.schedulesSheetToken) { _, _ in
+            schedulesInitialTab = .schedules
+            showSchedulesSkillsSheet = true
+        }
+        .onChange(of: viewModel.activeSideChatThreadID) { _, newValue in
+            if newValue != nil {
+                isSideChatCollapsed = false
+            }
+        }
     }
 
-    private var effectiveRuntimeMode: RuntimeMode {
-        thread?.runtimeMode ?? viewModel.selectedRuntimeMode
+    private var mainConversationColumn: some View {
+        VStack(spacing: 0) {
+            AgentTimelineScrollView(viewModel: viewModel, thread: thread)
+
+            if let thread, !thread.queuedMessages.isEmpty {
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+                AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread)
+            }
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            AgentComposerPanel(
+                viewModel: viewModel,
+                thread: thread,
+                onOpenPersonasManager: {
+                    schedulesInitialTab = .personas
+                    showSchedulesSkillsSheet = true
+                }
+            )
+        }
     }
 
-    private var effectiveInteractionMode: InteractionMode {
-        thread?.interactionMode ?? viewModel.selectedInteractionMode
+    // MARK: - Header & Thread Switcher
+
+    private var threadHeaderBar: some View {
+        let changedFiles = viewModel.activeThreadAggregatedChangedFiles
+        return HStack(spacing: 5) {
+            AgentThreadSwitcherMenu(viewModel: viewModel, currentThread: thread)
+
+            if let branchLabel = activeContextPillLabel {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.ui(size: 9, weight: .semibold))
+                    Text(branchLabel)
+                        .font(.code(9.5))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .foregroundStyle(Color.difText2)
+                .padding(.horizontal, 6)
+                .frame(height: UI.s(22))
+                .frame(maxWidth: 96)
+                .background(Capsule().fill(Color.difChip))
+                .help(viewModel.activeRepoOrWorktreeRoot ?? branchLabel)
+            }
+
+            if !changedFiles.isEmpty {
+                AgentChangedFilesPopoverButton(
+                    files: changedFiles,
+                    isPresented: $showChangedFilesPopover,
+                    onOpenDiff: { file in
+                        viewModel.onOpenTurnChangedFileDiff?(file)
+                    }
+                )
+            }
+
+            Spacer(minLength: 4)
+
+            if let thread {
+                Button {
+                    viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
+                } label: {
+                    Image(systemName: thread.isSettled ? "checkmark.circle.fill" : "tray.and.arrow.down")
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(thread.isSettled ? Color.difAdded : Color.difText2)
+                        .frame(width: UI.s(22), height: UI.s(22))
+                        .liquidGlassControl(thread.isSettled ? .accent : .neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(
+                    thread.isSettled
+                        ? L("Reopen Thread (Mark Active)", "重新标记为待处理")
+                        : L("Settle Thread (Done for Now)", "标记为已沉淀")
+                )
+
+                AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
+            }
+
+            Button {
+                viewModel.onCreateThread?(.chat)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.ui(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+                    .frame(width: UI.s(22), height: UI.s(22))
+                    .liquidGlassControl(.neutral, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(L("New Thread", "新建会话"))
+
+            Button {
+                schedulesInitialTab = .schedules
+                showSchedulesSkillsSheet = true
+            } label: {
+                Image(systemName: "calendar.badge.clock")
+                    .font(.ui(size: 11, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .frame(width: UI.s(22), height: UI.s(22))
+                    .liquidGlassControl(.neutral, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
+
+            Button {
+                showConnectSheet = true
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "qrcode")
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(viewModel.isConnectRunning ? Color.difAccent : Color.difText2)
+                    if viewModel.isConnectRunning {
+                        Circle()
+                            .fill(Color.difAdded)
+                            .frame(width: 5, height: 5)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+                .frame(width: UI.s(22), height: UI.s(22))
+                .liquidGlassControl(viewModel.isConnectRunning ? .accent : .neutral, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
+
+            AgentLayoutModeSwitcher(
+                currentMode: viewModel.layoutMode,
+                onSelect: { mode in
+                    viewModel.layoutMode = mode
+                    viewModel.onChangeLayoutMode?(mode)
+                }
+            )
+
+            if let onClose = viewModel.onClosePanel {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.ui(size: 10, weight: .bold))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: UI.s(20), height: UI.s(20))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(L("Close Agent Pane", "关闭 Agent 面板"))
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
     }
+
+    private var activeContextPillLabel: String? {
+        if let branch = viewModel.activeBranchName, !branch.isEmpty {
+            return branch
+        }
+        if let path = thread?.worktreePath ?? viewModel.activeWorktreePath, !path.isEmpty {
+            return (path as NSString).lastPathComponent
+        }
+        return nil
+    }
+}
+
+// MARK: - Shared Header & Navigation Controls
+
+/// Grouped thread switcher menu separating Pinned, Active (Unsettled), and Settled threads.
+struct AgentThreadSwitcherMenu: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let currentThread: AgentThreadRecord?
+
+    var body: some View {
+        let pinned = viewModel.visibleThreads.filter(\.isPinned)
+        let active = viewModel.unsettledThreads.filter { !$0.isPinned }
+        let settled = viewModel.settledThreads.filter { !$0.isPinned }
+
+        return Menu {
+            if !pinned.isEmpty {
+                Section(L("Pinned", "已置顶")) {
+                    ForEach(pinned) { item in
+                        threadMenuRow(item)
+                    }
+                }
+            }
+
+            if !active.isEmpty {
+                Section(L("Active", "待处理")) {
+                    ForEach(active) { item in
+                        threadMenuRow(item)
+                    }
+                }
+            }
+
+            if !settled.isEmpty {
+                Section(L("Settled", "已沉淀")) {
+                    ForEach(settled) { item in
+                        threadMenuRow(item)
+                    }
+                }
+            }
+
+            if !viewModel.visibleThreads.isEmpty {
+                Divider()
+            }
+
+            Button {
+                viewModel.includeArchivedThreads.toggle()
+            } label: {
+                Label(
+                    viewModel.includeArchivedThreads
+                        ? L("Hide Archived", "隐藏已归档")
+                        : L("Show Archived", "显示已归档"),
+                    systemImage: "archivebox"
+                )
+            }
+
+            Divider()
+
+            Button {
+                viewModel.onCreateThread?(.chat)
+            } label: {
+                Label(L("New Thread", "新建会话"), systemImage: "plus")
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if currentThread?.isRunning == true {
+                    AlmaWorkingDotGrid()
+                } else if currentThread?.hasUnread == true {
+                    Circle()
+                        .fill(Color.difAccent)
+                        .frame(width: 6.5, height: 6.5)
+                } else {
+                    Image(systemName: currentThread?.isSettled == true ? "checkmark.circle.fill" : "sparkles")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(currentThread?.isSettled == true ? Color.difAdded : Color.difAccent)
+                }
+
+                Text(currentThread?.title ?? L("New Agent Thread", "新建 Agent 会话"))
+                    .font(.ui(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Image(systemName: "chevron.down")
+                    .font(.ui(size: 8.5, weight: .bold))
+                    .foregroundStyle(Color.difText3)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: UI.s(24))
+            .liquidGlassControl(.neutral, in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .frame(minWidth: 72)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func threadMenuRow(_ item: AgentThreadRecord) -> some View {
+        Button {
+            viewModel.selectedThreadID = item.id
+            viewModel.onSelectThread?(item.id)
+        } label: {
+            HStack {
+                if item.isPinned { Image(systemName: "pin.fill") }
+                Text(item.title)
+                if item.isRunning { Text("●") }
+                if item.id == currentThread?.id { Image(systemName: "checkmark") }
+            }
+        }
+    }
+}
+
+/// Thread actions dropdown menu shared by pane and standalone headers.
+struct AgentThreadActionsMenu: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord
+
+    var body: some View {
+        Menu {
+            Button {
+                viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
+            } label: {
+                Label(
+                    thread.isSettled ? L("Reopen as Active", "重新标记为待处理") : L("Mark Settled", "标记为已沉淀"),
+                    systemImage: thread.isSettled ? "arrow.uturn.backward.circle" : "checkmark.circle"
+                )
+            }
+
+            Button {
+                viewModel.onPinThread?(thread.id, !thread.isPinned)
+            } label: {
+                Label(
+                    thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
+                    systemImage: thread.isPinned ? "pin.slash" : "pin"
+                )
+            }
+
+            Button {
+                viewModel.onForkThread?(thread.id)
+            } label: {
+                Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
+            }
+
+            Button {
+                viewModel.onArchiveThread?(thread.id, !thread.isArchived)
+            } label: {
+                Label(
+                    thread.isArchived ? L("Unarchive", "取消归档") : L("Archive Thread", "归档会话"),
+                    systemImage: "archivebox"
+                )
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                viewModel.onDeleteThread?(thread.id)
+            } label: {
+                Label(L("Delete Thread", "删除会话"), systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.ui(size: 12, weight: .medium))
+                .foregroundStyle(Color.difText2)
+                .frame(width: UI.s(22), height: UI.s(22))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(L("Thread Actions", "会话操作"))
+    }
+}
+
+/// Compact 3-mode layout switcher (`右侧边栏` / `主视图居中` / `独立新窗口`).
+struct AgentLayoutModeSwitcher: View {
+    let currentMode: AgentWorkspaceLayoutMode
+    let onSelect: (AgentWorkspaceLayoutMode) -> Void
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(AgentWorkspaceLayoutMode.allCases) { mode in
+                let active = currentMode == mode
+                Button {
+                    onSelect(mode)
+                } label: {
+                    Image(systemName: symbol(for: mode))
+                        .font(.ui(size: 10, weight: active ? .bold : .medium))
+                        .foregroundStyle(active ? Color.difAccent : Color.difText2)
+                        .frame(width: UI.s(20), height: UI.s(19))
+                        .background(
+                            Capsule()
+                                .fill(active ? Color.difSelection.opacity(0.75) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(label(for: mode))
+            }
+        }
+        .padding(2)
+        .glassRecessed(in: Capsule())
+    }
+
+    private func symbol(for mode: AgentWorkspaceLayoutMode) -> String {
+        switch mode {
+        case .rightPane: return "sidebar.right"
+        case .replaceViewer: return "rectangle.inset.filled"
+        case .detachedWindow: return "macwindow.on.rectangle"
+        }
+    }
+
+    private func label(for mode: AgentWorkspaceLayoutMode) -> String {
+        switch mode {
+        case .rightPane: return L("Right Sidebar", "右侧边栏")
+        case .replaceViewer: return L("Center Stage", "主视图居中")
+        case .detachedWindow: return L("Detached Window", "独立新窗口")
+        }
+    }
+}
+
+// MARK: - Session Changed Files Strip & List
+
+/// Header popover trigger summarizing all files modified in the active thread.
+struct AgentChangedFilesPopoverButton: View {
+    let files: [TurnChangedFile]
+    @Binding var isPresented: Bool
+    let onOpenDiff: (TurnChangedFile) -> Void
+
+    var body: some View {
+        let totalAdded = files.reduce(0) { $0 + $1.additions }
+        let totalDeleted = files.reduce(0) { $0 + $1.deletions }
+
+        Button {
+            isPresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "doc.badge.gearshape")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                Text(L("\(files.count) changed", "已改 \(files.count) 个文件"))
+                    .font(.ui(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: UI.s(22))
+            .liquidGlassControl(.neutral, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help(L("Modified files across this thread (+\(totalAdded) -\(totalDeleted))", "本会话已修改文件 (+\(totalAdded) -\(totalDeleted))"))
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 6) {
+                    Text(L("Changed Files (\(files.count))", "本会话已改文件 (\(files.count))"))
+                        .font(.ui(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                    Spacer()
+                    if totalAdded > 0 {
+                        Text("+\(totalAdded)")
+                            .font(.code(10, weight: .semibold))
+                            .foregroundStyle(Color.difAdded)
+                    }
+                    if totalDeleted > 0 {
+                        Text("-\(totalDeleted)")
+                            .font(.code(10, weight: .semibold))
+                            .foregroundStyle(Color.difRemoved)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+
+                ScrollView {
+                    AgentChangedFilesListView(files: files) { file in
+                        isPresented = false
+                        onOpenDiff(file)
+                    }
+                    .padding(8)
+                }
+                .frame(maxHeight: 280)
+            }
+            .frame(width: 340)
+            .background(Color.difWindow)
+        }
+    }
+}
+
+/// Reusable clickable file diff summary list used in header popovers and standalone inspector drawers.
+struct AgentChangedFilesListView: View {
+    let files: [TurnChangedFile]
+    let onOpenDiff: (TurnChangedFile) -> Void
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 4) {
+            ForEach(files) { file in
+                Button {
+                    onOpenDiff(file)
+                } label: {
+                    HStack(spacing: 7) {
+                        Text(badgeLetter(for: file))
+                            .font(.code(9.5, weight: .bold))
+                            .foregroundStyle(badgeColor(for: file))
+                            .frame(width: 16, height: 16)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(badgeColor(for: file).opacity(0.14)))
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text((file.path as NSString).lastPathComponent)
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText)
+                                .lineLimit(1)
+                            let dir = (file.path as NSString).deletingLastPathComponent
+                            if !dir.isEmpty {
+                                Text(dir)
+                                    .font(.code(9.5))
+                                    .foregroundStyle(Color.difText3)
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                        }
+
+                        Spacer(minLength: 6)
+
+                        HStack(spacing: 4) {
+                            if file.additions > 0 {
+                                Text("+\(file.additions)")
+                                    .foregroundStyle(Color.difAdded)
+                            }
+                            if file.deletions > 0 {
+                                Text("-\(file.deletions)")
+                                    .foregroundStyle(Color.difRemoved)
+                            }
+                        }
+                        .font(.code(10, weight: .semibold))
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difPanel))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func badgeLetter(for file: TurnChangedFile) -> String {
+        if file.isUntracked { return "U" }
+        return file.statusCode.isEmpty ? "M" : String(file.statusCode.prefix(1)).uppercased()
+    }
+
+    private func badgeColor(for file: TurnChangedFile) -> Color {
+        switch badgeLetter(for: file) {
+        case "A", "U": return .difAdded
+        case "D": return .difRemoved
+        case "R": return .teal
+        default: return .difAccent
+        }
+    }
+}
+
+// MARK: - Smooth Message Timeline
+
+/// Smoothly auto-scrolling timeline shared by the main pane, standalone window, and side-chat drawer.
+struct AgentTimelineScrollView: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord?
+    var horizontalPadding: CGFloat = 14
+    var verticalPadding: CGFloat = 14
+    var emptyTitle: String = L("Ready to Assist", "准备就绪")
+    var emptyDetail: String = L(
+        "Ask about this diff, edit code in a worktree, or type @file / /skill to inject context.",
+        "可针对当前 diff 提问、在 worktree 中协同修改代码，或输入 @file / /skill 快速注入上下文。"
+    )
+
+    @State private var isNearBottom = true
+    @State private var scrollToBottomToken = 0
+    @State private var lastAutoScrollAt: Date = .distantPast
+    @State private var scrollThrottleTask: Task<Void, Never>?
 
     private var timelineFingerprint: Int {
         var hasher = Hasher()
@@ -192,248 +1005,17 @@ struct AgentWorkspaceView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            threadHeaderBar
-            Rectangle().fill(Color.difHairline).frame(height: 1)
-
-            timelineArea
-
-            if let thread, !thread.queuedMessages.isEmpty {
-                Rectangle().fill(Color.difHairline).frame(height: 1)
-                queuedMessagesStrip(for: thread)
-            }
-
-            Rectangle().fill(Color.difHairline).frame(height: 1)
-            composerArea
-        }
-        .background(Color.difWindow)
-        .sheet(isPresented: $showConnectSheet) {
-            ConnectPairingSheet(viewModel: viewModel)
-        }
-        .sheet(isPresented: $showSchedulesSkillsSheet) {
-            SchedulesAndSkillsSheet(viewModel: viewModel)
-        }
-        .onChange(of: viewModel.connectSheetToken) { _, _ in
-            showConnectSheet = true
-        }
-        .onChange(of: viewModel.schedulesSheetToken) { _, _ in
-            showSchedulesSkillsSheet = true
-        }
-    }
-
-    // MARK: - Header & Thread Switcher
-
-    private var threadHeaderBar: some View {
-        HStack(spacing: 6) {
-            Menu {
-                ForEach(viewModel.visibleThreads) { item in
-                    Button {
-                        viewModel.selectedThreadID = item.id
-                        viewModel.onSelectThread?(item.id)
-                    } label: {
-                        HStack {
-                            if item.isPinned { Image(systemName: "pin.fill") }
-                            Text(item.title)
-                            if item.isRunning { Text("●") }
-                            if item.id == thread?.id { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-                if !viewModel.visibleThreads.isEmpty {
-                    Divider()
-                }
-                Button {
-                    viewModel.includeArchivedThreads.toggle()
-                } label: {
-                    Label(
-                        viewModel.includeArchivedThreads
-                            ? L("Hide Archived", "隐藏已归档")
-                            : L("Show Archived", "显示已归档"),
-                        systemImage: "archivebox"
-                    )
-                }
-                Divider()
-                Button {
-                    viewModel.onCreateThread?(.chat)
-                } label: {
-                    Label(L("New Thread", "新建会话"), systemImage: "plus")
-                }
-            } label: {
-                HStack(spacing: 6) {
-                    if thread?.isRunning == true {
-                        AlmaWorkingDotGrid()
-                    } else if thread?.hasUnread == true {
-                        Circle()
-                            .fill(Color.difAccent)
-                            .frame(width: 6.5, height: 6.5)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.ui(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.difAccent)
-                    }
-
-                    Text(thread?.title ?? L("New Agent Thread", "新建 Agent 会话"))
-                        .font(.ui(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.difText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Image(systemName: "chevron.down")
-                        .font(.ui(size: 8.5, weight: .bold))
-                        .foregroundStyle(Color.difText3)
-                }
-                .padding(.horizontal, 8)
-                .frame(height: UI.s(24))
-                .liquidGlassControl(.neutral, in: Capsule())
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize(horizontal: false, vertical: true)
-
-            if let branchLabel = activeContextPillLabel {
-                HStack(spacing: 4) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.ui(size: 9.5, weight: .semibold))
-                    Text(branchLabel)
-                        .font(.code(10))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .foregroundStyle(Color.difText2)
-                .padding(.horizontal, 7)
-                .frame(height: UI.s(22))
-                .background(Capsule().fill(Color.difChip))
-                .help(viewModel.activeRepoOrWorktreeRoot ?? branchLabel)
-            }
-
-            Spacer(minLength: 4)
-
-            if let thread {
-                Menu {
-                    Button {
-                        viewModel.onPinThread?(thread.id, !thread.isPinned)
-                    } label: {
-                        Label(
-                            thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
-                            systemImage: thread.isPinned ? "pin.slash" : "pin"
-                        )
-                    }
-
-                    Button {
-                        viewModel.onForkThread?(thread.id)
-                    } label: {
-                        Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
-                    }
-
-                    Button {
-                        viewModel.onArchiveThread?(thread.id, !thread.isArchived)
-                    } label: {
-                        Label(
-                            thread.isArchived ? L("Unarchive", "取消归档") : L("Archive Thread", "归档会话"),
-                            systemImage: "archivebox"
-                        )
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        viewModel.onDeleteThread?(thread.id)
-                    } label: {
-                        Label(L("Delete Thread", "删除会话"), systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.ui(size: 12.5, weight: .medium))
-                        .foregroundStyle(Color.difText2)
-                        .frame(width: UI.s(24), height: UI.s(24))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help(L("Thread Actions", "会话操作"))
-            }
-
-            Button {
-                viewModel.onCreateThread?(.chat)
-            } label: {
-                Image(systemName: "plus")
-                    .font(.ui(size: 11.5, weight: .semibold))
-                    .foregroundStyle(Color.difText2)
-                    .frame(width: UI.s(24), height: UI.s(24))
-                    .liquidGlassControl(.neutral, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(L("New Thread", "新建会话"))
-
-            Button {
-                showSchedulesSkillsSheet = true
-            } label: {
-                Image(systemName: "calendar.badge.clock")
-                    .font(.ui(size: 11.5, weight: .medium))
-                    .foregroundStyle(Color.difText2)
-                    .frame(width: UI.s(24), height: UI.s(24))
-                    .liquidGlassControl(.neutral, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(L("Schedules, Skills & Permissions", "定时任务、Skills 与权限"))
-
-            Button {
-                showConnectSheet = true
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "qrcode")
-                        .font(.ui(size: 11.5, weight: .medium))
-                        .foregroundStyle(viewModel.isConnectRunning ? Color.difAccent : Color.difText2)
-                    if viewModel.isConnectRunning {
-                        Circle()
-                            .fill(Color.difAdded)
-                            .frame(width: 5.5, height: 5.5)
-                            .offset(x: 2, y: -2)
-                    }
-                }
-                .frame(width: UI.s(24), height: UI.s(24))
-                .liquidGlassControl(viewModel.isConnectRunning ? .accent : .neutral, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
-
-            if let onClose = viewModel.onClosePanel {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.ui(size: 10.5, weight: .bold))
-                        .foregroundStyle(Color.difText2)
-                        .frame(width: UI.s(22), height: UI.s(22))
-                        .liquidGlassControl(.neutral, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(L("Close Agent Pane", "关闭 Agent 面板"))
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-    }
-
-    private var activeContextPillLabel: String? {
-        if let branch = viewModel.activeBranchName, !branch.isEmpty {
-            return branch
-        }
-        if let path = thread?.worktreePath ?? viewModel.activeWorktreePath, !path.isEmpty {
-            return (path as NSString).lastPathComponent
-        }
-        return nil
-    }
-
-    // MARK: - Message Timeline
-
-    private var timelineArea: some View {
         ZStack(alignment: .bottom) {
             if let thread, !thread.turns.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 18) {
                             ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
+                                // TODO(impl-app-shell): wire rewind / rollback-files / diff / side-chat closures once p2-timeline merges.
                                 AlmaThreadTurnView(
                                     turn: turn,
                                     turnNumber: index + 1,
-                                    repoRootPath: viewModel.activeRepoOrWorktreeRoot,
+                                    repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
                                     onOpenURL: viewModel.onOpenLink,
                                     onResolveRuntimeRequest: { reqID, resolution in
                                         viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
@@ -445,26 +1027,37 @@ struct AgentWorkspaceView: View {
                             }
 
                             Color.clear
-                                .frame(height: 1)
+                                .frame(height: 20)
                                 .id("workspace-timeline-bottom")
                                 .onAppear { isNearBottom = true }
                                 .onDisappear { isNearBottom = false }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 14)
+                        .padding(.horizontal, horizontalPadding)
+                        .padding(.vertical, verticalPadding)
                     }
                     .onAppear {
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                     }
+                    .onDisappear {
+                        scrollThrottleTask?.cancel()
+                        scrollThrottleTask = nil
+                    }
+                    .onChange(of: thread.id) { _, _ in
+                        scrollThrottleTask?.cancel()
+                        scrollThrottleTask = nil
+                        isNearBottom = true
+                        lastAutoScrollAt = Date()
+                        proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                    }
                     .onChange(of: timelineFingerprint) { _, _ in
-                        if isNearBottom {
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
-                            }
-                        }
+                        guard isNearBottom else { return }
+                        scheduleSmoothAutoScroll(proxy: proxy)
                     }
                     .onChange(of: scrollToBottomToken) { _, _ in
-                        withAnimation(.snappy(duration: 0.2)) {
+                        scrollThrottleTask?.cancel()
+                        scrollThrottleTask = nil
+                        lastAutoScrollAt = Date()
+                        withAnimation(.easeOut(duration: 0.16)) {
                             proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                         }
                     }
@@ -472,11 +1065,8 @@ struct AgentWorkspaceView: View {
             } else {
                 EmptyListState(
                     symbol: "bubble.left.and.sparkles",
-                    title: L("Ready to Assist", "准备就绪"),
-                    detail: L(
-                        "Ask about this diff, edit code in a worktree, or type @file / /skill to inject context.",
-                        "可针对当前 diff 提问、在 worktree 中协同修改代码，或输入 @file / /skill 快速注入上下文。"
-                    )
+                    title: emptyTitle,
+                    detail: emptyDetail
                 )
             }
 
@@ -502,9 +1092,41 @@ struct AgentWorkspaceView: View {
         }
     }
 
-    // MARK: - Queued Message Strip
+    private func scheduleSmoothAutoScroll(proxy: ScrollViewProxy) {
+        let now = Date()
+        let elapsed = now.timeIntervalSince(lastAutoScrollAt)
+        if elapsed >= 0.09 {
+            scrollThrottleTask?.cancel()
+            scrollThrottleTask = nil
+            lastAutoScrollAt = now
+            withAnimation(.easeOut(duration: 0.16)) {
+                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+            }
+            return
+        }
 
-    private func queuedMessagesStrip(for thread: AgentThreadRecord) -> some View {
+        scrollThrottleTask?.cancel()
+        scrollThrottleTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled, isNearBottom else { return }
+            lastAutoScrollAt = Date()
+            withAnimation(.easeOut(duration: 0.16)) {
+                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+            }
+        }
+    }
+}
+
+// MARK: - Queued Messages Strip
+
+struct AgentQueuedMessagesStrip: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord
+
+    @State private var editingQueuedID: UUID?
+    @State private var editingQueuedText = ""
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Image(systemName: "text.line.first.and.arrowtriangle.forward")
@@ -617,10 +1239,45 @@ struct AgentWorkspaceView: View {
         .padding(.vertical, 7)
         .background(Color.difChip.opacity(0.45))
     }
+}
 
-    // MARK: - IME-Safe Composer
+// MARK: - Composer Panel & Context Meter
 
-    private var composerArea: some View {
+/// IME-safe composer with separated Model / Thinking Strength menus, Persona picker, and Context Usage % meter.
+struct AgentComposerPanel: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord?
+    var onOpenPersonasManager: (() -> Void)? = nil
+
+    @State private var showFileInserter = false
+    @State private var showSkillInserter = false
+    @State private var fileSearchQuery = ""
+    @State private var skillSearchQuery = ""
+    @State private var composerFocused = false
+
+    private var effectiveModelSelection: ModelSelection {
+        thread?.modelSelection ?? viewModel.selectedModelSelection
+    }
+
+    private var effectiveRuntimeMode: RuntimeMode {
+        thread?.runtimeMode ?? viewModel.selectedRuntimeMode
+    }
+
+    private var effectiveInteractionMode: InteractionMode {
+        thread?.interactionMode ?? viewModel.selectedInteractionMode
+    }
+
+    private var activeDescriptor: ProviderModelDescriptor? {
+        let sel = effectiveModelSelection
+        if let modelID = sel.modelID,
+           let exact = viewModel.availableModels.first(where: { $0.id == modelID && $0.provider == sel.provider }) {
+            return exact
+        }
+        return viewModel.availableModels.first(where: { $0.provider == sel.provider && $0.isDefault })
+            ?? viewModel.availableModels.first(where: { $0.provider == sel.provider })
+    }
+
+    var body: some View {
         let trimmed = viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRunning = thread?.isRunning ?? false
         let canSend = !trimmed.isEmpty || !viewModel.pendingAttachments.isEmpty
@@ -688,6 +1345,7 @@ struct AgentWorkspaceView: View {
                     HStack(spacing: 5) {
                         providerAndModelMenu
                         thinkingStrengthMenu
+                        personaPickerMenu
                         runtimeModeMenu
                         interactionModeToggle
                         fileInserterButton
@@ -700,19 +1358,26 @@ struct AgentWorkspaceView: View {
 
                 actionButtons(isRunning: isRunning, canSend: canSend)
             }
+
+            contextUsageMeterRow
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, 9)
     }
+
+    // MARK: Model & Thinking Menus (Item 1)
 
     private var providerAndModelMenu: some View {
         let sel = effectiveModelSelection
         let titleText: String = {
             if let modelID = sel.modelID,
                let desc = viewModel.availableModels.first(where: { $0.id == modelID }) {
-                return "\(sel.provider.displayName) · \(desc.name)"
+                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
             }
-            return sel.modelID.map { "\(sel.provider.displayName) · \($0)" } ?? sel.provider.displayName
+            if let modelID = sel.modelID {
+                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(modelID))"
+            }
+            return sel.provider.displayName
         }()
 
         return Menu {
@@ -724,11 +1389,22 @@ struct AgentWorkspaceView: View {
             Divider()
 
             ForEach(T3ProviderKind.allCases) { kind in
-                let models = viewModel.availableModels.filter { $0.provider == kind }
+                let rawModels = viewModel.availableModels.filter { $0.provider == kind }
+                let models = AgentModelDisplayHelpers.baseModels(from: rawModels, selectedModelID: sel.modelID)
                 let health = viewModel.availableProviders.first(where: { $0.provider == kind })
                 if models.isEmpty {
                     Button {
-                        applyModelSelection(ModelSelection(provider: kind, modelID: nil))
+                        var next = ModelSelection(
+                            provider: kind,
+                            instanceID: sel.instanceID,
+                            modelID: nil,
+                            reasoningEffort: sel.reasoningEffort,
+                            options: sel.options
+                        )
+                        if kind != sel.provider {
+                            next.instanceID = nil
+                        }
+                        applyModelSelection(next)
                     } label: {
                         HStack {
                             Text(kind.displayName)
@@ -744,19 +1420,17 @@ struct AgentWorkspaceView: View {
                     Menu(kind.displayName) {
                         ForEach(models) { model in
                             Button {
-                                applyModelSelection(
-                                    ModelSelection(
-                                        provider: kind,
-                                        instanceID: sel.instanceID,
-                                        modelID: model.id,
-                                        reasoningEffort: model.defaultReasoningEffort ?? sel.reasoningEffort,
-                                        options: sel.options
-                                    )
+                                let updated = AgentModelDisplayHelpers.selectionPreservingEffort(
+                                    for: model,
+                                    provider: kind,
+                                    previous: sel,
+                                    previousDescriptor: activeDescriptor
                                 )
+                                applyModelSelection(updated)
                             } label: {
                                 HStack {
                                     Text(model.name)
-                                    if sel.provider == kind && sel.modelID == model.id {
+                                    if sel.provider == kind && isModelMatch(model, selectedID: sel.modelID) {
                                         Image(systemName: "checkmark")
                                     }
                                 }
@@ -783,20 +1457,31 @@ struct AgentWorkspaceView: View {
         .fixedSize()
     }
 
+    private func isModelMatch(_ baseModel: ProviderModelDescriptor, selectedID: String?) -> Bool {
+        guard let selectedID else { return false }
+        if baseModel.id == selectedID { return true }
+        guard let selectedDesc = viewModel.availableModels.first(where: { $0.id == selectedID }) else {
+            return false
+        }
+        return AgentModelDisplayHelpers.cleanBaseModelName(selectedDesc.name)
+            .caseInsensitiveCompare(baseModel.name) == .orderedSame
+    }
+
     private var thinkingStrengthMenu: some View {
         let sel = effectiveModelSelection
-        let descriptor = viewModel.activeModelDescriptor
-        let thoughtOption = descriptor?.options.first(where: {
-            let key = $0.id.lowercased()
-            return key.contains("thought") || key.contains("reason")
-        })
+        let descriptor = activeDescriptor
+        let thoughtOption = AgentModelDisplayHelpers.thinkingOption(in: descriptor)
 
         let choices: [(value: String, label: String)] = {
             if let thoughtOption, !thoughtOption.choices.isEmpty {
-                return thoughtOption.choices.map { ($0.value, $0.label) }
+                return thoughtOption.choices.map {
+                    ($0.value, AgentModelDisplayHelpers.friendlyReasoningLabel($0.value, fallback: $0.label))
+                }
             }
             if let supported = descriptor?.supportedReasoningEfforts, !supported.isEmpty {
-                return supported.map { ($0, $0.capitalized) }
+                return supported.map {
+                    ($0, AgentModelDisplayHelpers.friendlyReasoningLabel($0))
+                }
             }
             return [
                 ("low", L("Low", "低")),
@@ -807,12 +1492,20 @@ struct AgentWorkspaceView: View {
         }()
 
         let currentValue: String = {
+            if let direct = sel.reasoningEffort, !direct.isEmpty {
+                return direct
+            }
             if let optionID = thoughtOption?.id,
                let match = sel.options.first(where: { $0.optionID == optionID }) {
                 return match.value
             }
-            return sel.reasoningEffort ?? descriptor?.defaultReasoningEffort ?? "medium"
+            return descriptor?.defaultReasoningEffort ?? "medium"
         }()
+
+        let currentFriendlyLabel = AgentModelDisplayHelpers.friendlyReasoningLabel(
+            currentValue,
+            fallback: choices.first(where: { $0.value.caseInsensitiveCompare(currentValue) == .orderedSame })?.label
+        )
 
         return Menu {
             ForEach(choices, id: \.value) { choice in
@@ -827,7 +1520,7 @@ struct AgentWorkspaceView: View {
                 } label: {
                     HStack {
                         Text(choice.label)
-                        if currentValue == choice.value {
+                        if currentValue.caseInsensitiveCompare(choice.value) == .orderedSame {
                             Image(systemName: "checkmark")
                         }
                     }
@@ -838,7 +1531,7 @@ struct AgentWorkspaceView: View {
                 Image(systemName: "brain")
                     .font(.ui(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color.difText2)
-                Text(currentValue)
+                Text(currentFriendlyLabel)
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText2)
             }
@@ -850,6 +1543,87 @@ struct AgentWorkspaceView: View {
         .fixedSize()
         .help(L("Thinking strength / reasoning effort", "思考深度 / 推理强度"))
     }
+
+    // MARK: Persona Picker Pill (Item 6)
+
+    private var personaPickerMenu: some View {
+        let activePersona = viewModel.activePersona
+        let currentID = thread?.personaID ?? viewModel.selectedPersonaID ?? activePersona?.id
+        let displayName = activePersona?.name ?? L("SOUL", "默认人设")
+        let tooltipText: String = {
+            if let activePersona {
+                return activePersona.summary.isEmpty
+                    ? activePersona.name
+                    : "\(activePersona.name) — \(activePersona.summary)"
+            }
+            return L("Select agent persona (SOUL / Developer / Architect / Custom .md)", "选择 Agent 人设（SOUL / 开发者 / 架构师 / 自定义 .md）")
+        }()
+
+        return Menu {
+            if viewModel.availablePersonas.isEmpty {
+                Text(L("No persona files loaded yet", "暂未加载人设文件"))
+            } else {
+                ForEach(viewModel.availablePersonas) { persona in
+                    Button {
+                        viewModel.selectedPersonaID = persona.id
+                        viewModel.onSetThreadPersona?(thread?.id, persona.id)
+                    } label: {
+                        HStack {
+                            Text(persona.isDefault ? "\(persona.name) (\(L("Default", "默认")))" : persona.name)
+                            if currentID == persona.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+
+                if thread?.personaID != nil || viewModel.selectedPersonaID != nil {
+                    Divider()
+                    Button {
+                        viewModel.selectedPersonaID = nil
+                        viewModel.onSetThreadPersona?(thread?.id, nil)
+                    } label: {
+                        Label(L("Reset to Default Persona", "恢复默认人设"), systemImage: "arrow.counterclockwise")
+                    }
+                }
+            }
+
+            Divider()
+
+            Button {
+                viewModel.onReloadSkills?()
+            } label: {
+                Label(L("Reload Personas & Skills", "重新加载人设与 Skills"), systemImage: "arrow.clockwise")
+            }
+
+            if let onOpenPersonasManager {
+                Button {
+                    onOpenPersonasManager()
+                } label: {
+                    Label(L("View & Preview Personas…", "查看与预览人设详情…"), systemImage: "person.text.rectangle")
+                }
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: "person.crop.circle")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                Text(displayName)
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: UI.s(22))
+            .frame(maxWidth: 130)
+            .liquidGlassControl(.neutral, in: Capsule())
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help(tooltipText)
+    }
+
+    // MARK: Mode, Quick Insert & Attachments
 
     private var runtimeModeMenu: some View {
         let mode = effectiveRuntimeMode
@@ -1071,6 +1845,88 @@ struct AgentWorkspaceView: View {
         }
     }
 
+    // MARK: Context Usage % Meter (Item 13)
+
+    private var resolvedContextUsage: (used: Int, limit: Int, fraction: Double)? {
+        if let exact = thread?.latestContextUsage {
+            return exact
+        }
+        guard let turns = thread?.turns,
+              let fallbackLimit = activeDescriptor?.contextWindow,
+              fallbackLimit > 0 else {
+            return nil
+        }
+        for turn in turns.reversed() {
+            if let used = turn.trace?.effectiveUsedContextTokens {
+                let fraction = min(1.0, max(0.0, Double(used) / Double(fallbackLimit)))
+                return (used: used, limit: fallbackLimit, fraction: fraction)
+            }
+        }
+        return nil
+    }
+
+    private var contextUsageMeterRow: some View {
+        let usage = resolvedContextUsage
+        let ringColor: Color = {
+            guard let fraction = usage?.fraction else { return Color.difText3.opacity(0.5) }
+            if fraction > 0.85 { return .difRemoved }
+            if fraction >= 0.60 { return .orange }
+            return .difAdded
+        }()
+
+        return HStack(spacing: 6) {
+            ZStack {
+                Circle()
+                    .stroke(Color.difHairline, lineWidth: 2)
+                if let usage {
+                    Circle()
+                        .trim(from: 0, to: CGFloat(min(1, max(0, usage.fraction))))
+                        .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                }
+            }
+            .frame(width: 11, height: 11)
+
+            if let usage {
+                let percentText = String(format: "%.1f%%", usage.fraction * 100)
+                let usedLabel = formatTokenCount(usage.used)
+                let limitLabel = formatTokenCount(usage.limit)
+                Text(L("Context \(percentText) (\(usedLabel) / \(limitLabel))", "上下文 \(percentText) (\(usedLabel) / \(limitLabel))"))
+                    .font(.code(10, weight: .medium))
+                    .foregroundStyle(usage.fraction > 0.85 ? Color.difRemoved : (usage.fraction >= 0.60 ? Color.orange : Color.difText2))
+            } else {
+                Text(L("Waiting for first turn usage", "等待首轮用量数据"))
+                    .font(.ui(size: 10))
+                    .foregroundStyle(Color.difText3)
+            }
+
+            Spacer()
+
+            if let persona = viewModel.activePersona, !persona.isDefault {
+                Text(persona.name)
+                    .font(.ui(size: 9.5, weight: .medium))
+                    .foregroundStyle(Color.difText3)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.top, 1)
+    }
+
+    private func formatTokenCount(_ count: Int) -> String {
+        if count >= 1_000_000 {
+            return String(format: "%.1fM", Double(count) / 1_000_000)
+        }
+        if count >= 10_000 {
+            return "\(Int((Double(count) / 1_000).rounded()))k"
+        }
+        if count >= 1_000 {
+            return String(format: "%.1fk", Double(count) / 1_000)
+        }
+        return "\(count)"
+    }
+
+    // MARK: Actions
+
     private func dispatchComposerMessage(mode: MessageDispatchMode) {
         let message = viewModel.draftText
         let attachments = viewModel.pendingAttachments
@@ -1080,9 +1936,7 @@ struct AgentWorkspaceView: View {
         let targetThreadID = thread?.id ?? UUID()
         viewModel.draftText = ""
         viewModel.pendingAttachments = []
-        isNearBottom = true
         viewModel.onSendMessage?(targetThreadID, message, attachments, mode)
-        scrollToBottomToken += 1
     }
 
     private func appendToDraft(_ snippet: String) {
@@ -1117,6 +1971,179 @@ struct AgentWorkspaceView: View {
         case .autoAcceptEdits: return "pencil.and.outline"
         case .fullAccess: return "shield.lefthalf.filled"
         }
+    }
+}
+
+// MARK: - Side Chat Split Drawer (Item 10)
+
+/// Independent contextual side-chat drawer allowing focused follow-up Q&A and 1-click Bring Back to main thread.
+struct AgentSideChatDrawer: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let sideThread: AgentThreadRecord
+    let isCompact: Bool
+    @Binding var isCollapsed: Bool
+
+    @State private var sideDraftText = ""
+    @State private var sideFocusToken = 0
+    @State private var sideComposerFocused = false
+
+    var body: some View {
+        let excerpt = (sideThread.sideChatSourceQuote ?? sideThread.title)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                if isCompact {
+                    Button {
+                        withAnimation(.snappy(duration: 0.16)) {
+                            isCollapsed.toggle()
+                        }
+                    } label: {
+                        Image(systemName: isCollapsed ? "chevron.up" : "chevron.down")
+                            .font(.ui(size: 9.5, weight: .bold))
+                            .foregroundStyle(Color.difText2)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.ui(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+
+                Text(L("Side Chat · \(excerpt)", "旁聊 · \(excerpt)"))
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(sideThread.sideChatSourceQuote ?? sideThread.title)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    viewModel.onBringBackSideChat?(sideThread.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.uturn.left.circle.fill")
+                            .font(.ui(size: 10))
+                        Text(L("Bring Back", "带回主对话"))
+                            .font(.ui(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(21))
+                    .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(sideThread.turns.isEmpty || sideThread.isRunning)
+                .opacity((sideThread.turns.isEmpty || sideThread.isRunning) ? 0.5 : 1)
+                .help(L("Package side-chat Q&A summary back into the main thread", "将旁聊问答结论打包带回主对话"))
+
+                Button {
+                    viewModel.activeSideChatThreadID = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.ui(size: 9.5, weight: .bold))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: UI.s(20), height: UI.s(20))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(L("Close Side Chat", "关闭旁聊"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.difPanel)
+
+            if !isCompact || !isCollapsed {
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+
+                AgentTimelineScrollView(
+                    viewModel: viewModel,
+                    thread: sideThread,
+                    horizontalPadding: 11,
+                    verticalPadding: 10,
+                    emptyTitle: L("Focused Side Chat", "专注旁聊"),
+                    emptyDetail: L(
+                        "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
+                        "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
+                    )
+                )
+
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+
+                sideComposerBar
+            }
+        }
+        .background(Color.difWindow)
+    }
+
+    private var sideComposerBar: some View {
+        let trimmed = sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRunning = sideThread.isRunning
+        let canSend = !trimmed.isEmpty
+
+        return HStack(alignment: .bottom, spacing: 6) {
+            AlmaComposerEditor(
+                text: $sideDraftText,
+                placeholder: L("Ask in side chat…", "在旁聊中追问…"),
+                focusToken: sideFocusToken,
+                onSubmit: {
+                    guard canSend else { return }
+                    sendSideMessage()
+                },
+                onCancel: {},
+                onFocusChange: { sideComposerFocused = $0 }
+            )
+            .frame(minHeight: UI.s(32), maxHeight: UI.s(76))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(sideComposerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline, lineWidth: 1)
+            )
+
+            if isRunning {
+                Button {
+                    viewModel.onInterruptRun?(sideThread.id)
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.ui(size: 10))
+                        .foregroundStyle(Color.difRemoved)
+                        .frame(width: UI.s(26), height: UI.s(26))
+                        .liquidGlassControl(.destructive, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button {
+                    sendSideMessage()
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.ui(size: 10))
+                        .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
+                        .frame(width: UI.s(26), height: UI.s(26))
+                        .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .opacity(canSend ? 1 : 0.55)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+    }
+
+    private func sendSideMessage() {
+        let text = sideDraftText
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        sideDraftText = ""
+        viewModel.onSendMessage?(
+            sideThread.id,
+            text,
+            [],
+            sideThread.isRunning ? .steerActive : .startImmediately
+        )
     }
 }
 
@@ -1691,22 +2718,26 @@ struct ConnectPairingSheet: View {
     }
 }
 
-// MARK: - Schedules, Skills & TCC Sheet
+// MARK: - Schedules, Skills, Personas & TCC Sheet
 
-/// Modal sheet for creating/running scheduled tasks, browsing local & built-in skills, and inspecting macOS TCC permissions.
+/// Modal sheet for creating/running scheduled tasks, browsing local & built-in skills, previewing personas, and inspecting macOS TCC permissions.
 struct SchedulesAndSkillsSheet: View {
     enum Tab: String, CaseIterable, Hashable {
         case schedules
         case skills
+        case personas
         case permissions
     }
 
     @Bindable var viewModel: AgentWorkspaceViewModel
+    let initialTab: Tab
     @Environment(\.dismiss) private var dismiss
 
-    @State private var activeTab: Tab = .schedules
+    @State private var activeTab: Tab
     @State private var skillQuery = ""
     @State private var expandedSkillID: String?
+    @State private var personaQuery = ""
+    @State private var expandedPersonaID: String?
 
     // New schedule draft fields
     @State private var newName = ""
@@ -1720,14 +2751,21 @@ struct SchedulesAndSkillsSheet: View {
     @State private var newIsHeartbeat = false
     @State private var newPrompt = ""
 
+    init(viewModel: AgentWorkspaceViewModel, initialTab: Tab = .schedules) {
+        self.viewModel = viewModel
+        self.initialTab = initialTab
+        _activeTab = State(initialValue: initialTab)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "sparkles.rectangle.stack")
                     .font(.ui(size: 14, weight: .semibold))
                     .foregroundStyle(Color.difAccent)
-                Text(L("Automation, Skills & Permissions", "定时任务、Skills 与系统权限"))
+                Text(L("Automation, Skills, Personas & Permissions", "定时任务、Skills、人设与系统权限"))
                     .font(.ui(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
 
                 Spacer()
 
@@ -1735,12 +2773,13 @@ struct SchedulesAndSkillsSheet: View {
                     options: [
                         (.schedules, L("Schedules", "定时任务")),
                         (.skills, L("Skills", "Skills")),
+                        (.personas, L("Personas", "人设 (Personas)")),
                         (.permissions, L("Permissions", "权限")),
                     ],
                     selection: $activeTab,
                     equalWidth: false,
                     fontSize: 11,
-                    horizontalPadding: 10,
+                    horizontalPadding: 9,
                     verticalPadding: 4
                 )
 
@@ -1762,13 +2801,14 @@ struct SchedulesAndSkillsSheet: View {
                     switch activeTab {
                     case .schedules: schedulesTab
                     case .skills: skillsTab
+                    case .personas: personasTab
                     case .permissions: permissionsTab
                     }
                 }
                 .padding(16)
             }
         }
-        .frame(width: 660, height: 640)
+        .frame(width: 700, height: 640)
         .background(Color.difWindow)
     }
 
@@ -2047,6 +3087,129 @@ struct SchedulesAndSkillsSheet: View {
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.difPanel))
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                }
+            }
+        }
+    }
+
+    // MARK: Personas Tab (Item 6)
+
+    private var personasTab: some View {
+        let activePersonaID = viewModel.selectedThread?.personaID ?? viewModel.selectedPersonaID ?? viewModel.activePersona?.id
+        let filtered = viewModel.availablePersonas.filter {
+            personaQuery.isEmpty
+                || $0.name.localizedCaseInsensitiveContains(personaQuery)
+                || $0.summary.localizedCaseInsensitiveContains(personaQuery)
+                || $0.promptMarkdown.localizedCaseInsensitiveContains(personaQuery)
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                TextField(L("Search built-in & custom .md personas…", "搜索内置及自定义 .md 人设…"), text: $personaQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.ui(size: 11.5))
+
+                Button {
+                    viewModel.onReloadSkills?()
+                } label: {
+                    Label(L("Reload", "重新扫描"), systemImage: "arrow.clockwise")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .frame(height: UI.s(24))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if filtered.isEmpty {
+                Text(L("No personas discovered.", "未发现匹配的人设。"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+            } else {
+                ForEach(filtered) { persona in
+                    let isActive = activePersonaID == persona.id
+                    let isExpanded = expandedPersonaID == persona.id || filtered.count == 1
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: isActive ? "person.crop.circle.fill" : "person.crop.circle")
+                                .font(.ui(size: 16))
+                                .foregroundStyle(isActive ? Color.difAccent : Color.difText2)
+                                .padding(.top, 2)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(persona.name)
+                                        .font(.ui(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(Color.difText)
+                                    if persona.isDefault {
+                                        Text(L("DEFAULT", "默认"))
+                                            .font(.code(9, weight: .bold))
+                                            .foregroundStyle(Color.difAccent)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+                                    }
+                                    Text(persona.source.rawValue)
+                                        .font(.code(9.5))
+                                        .foregroundStyle(Color.difText2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.difChip))
+                                }
+
+                                if !persona.summary.isEmpty {
+                                    Text(persona.summary)
+                                        .font(.ui(size: 11))
+                                        .foregroundStyle(Color.difText2)
+                                }
+
+                                if !persona.filePath.isEmpty {
+                                    Text(persona.filePath)
+                                        .font(.code(9.5))
+                                        .foregroundStyle(Color.difText3)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+
+                            Spacer()
+
+                            Button {
+                                viewModel.selectedPersonaID = persona.id
+                                viewModel.onSetThreadPersona?(viewModel.selectedThread?.id, persona.id)
+                            } label: {
+                                Text(isActive ? L("Active", "当前使用") : L("Use Persona", "启用此人设"))
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(isActive ? Color.difAdded : Color.difAccent)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: UI.s(22))
+                                    .liquidGlassControl(isActive ? .neutral : .accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                expandedPersonaID = expandedPersonaID == persona.id ? nil : persona.id
+                            } label: {
+                                Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                    .font(.ui(size: 10, weight: .bold))
+                                    .foregroundStyle(Color.difText3)
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if isExpanded && !persona.promptMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            AlmaMarkdownView(markdown: persona.promptMarkdown, fontSize: 11.5)
+                                .padding(10)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.difWindow.opacity(0.85)))
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.difPanel))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(isActive ? Color.difAccent.opacity(0.45) : Color.difHairline, lineWidth: isActive ? 1 : 0.75)
+                    )
                 }
             }
         }
