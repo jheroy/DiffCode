@@ -599,8 +599,12 @@ struct AgentStandaloneWindowView: View {
             Spacer()
 
             Button {
-                schedulesInitialTab = .schedules
-                showSchedulesSkillsSheet = true
+                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                    onOpenSettingsTab("agent")
+                } else {
+                    schedulesInitialTab = .schedules
+                    showSchedulesSkillsSheet = true
+                }
             } label: {
                 Image(systemName: "calendar.badge.clock")
                     .font(.ui(size: 11.5))
@@ -610,7 +614,11 @@ struct AgentStandaloneWindowView: View {
             .help(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
 
             Button {
-                showConnectSheet = true
+                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                    onOpenSettingsTab("agent")
+                } else {
+                    showConnectSheet = true
+                }
             } label: {
                 Image(systemName: "qrcode")
                     .font(.ui(size: 11.5))
@@ -618,6 +626,18 @@ struct AgentStandaloneWindowView: View {
             }
             .buttonStyle(.plain)
             .help(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
+
+            if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                Button {
+                    onOpenSettingsTab("providers")
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.ui(size: 11.5))
+                        .foregroundStyle(Color.difText2)
+                }
+                .buttonStyle(.plain)
+                .help(L("Providers & Model Instances Settings", "Providers 与模型实例设置"))
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -690,8 +710,12 @@ struct AgentStandaloneWindowView: View {
                 viewModel: viewModel,
                 thread: thread,
                 onOpenPersonasManager: {
-                    schedulesInitialTab = .personas
-                    showSchedulesSkillsSheet = true
+                    if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                        onOpenSettingsTab("agent")
+                    } else {
+                        schedulesInitialTab = .personas
+                        showSchedulesSkillsSheet = true
+                    }
                 }
             )
         }

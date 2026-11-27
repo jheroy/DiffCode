@@ -103,6 +103,8 @@ final class AgentWorkspaceViewModel {
     var onCreateThreadInProject: ((UUID, Bool) -> Void)?
     var onSelectProject: ((UUID) -> Void)?
     var onForkThread: ((UUID) -> Void)?
+    var onRenameThread: ((UUID, String) -> Void)?
+    var onRegenerateThreadTitle: ((UUID) -> Void)?
     var onPinThread: ((UUID, Bool) -> Void)?
     var onArchiveThread: ((UUID, Bool) -> Void)?
     var onDeleteThread: ((UUID) -> Void)?
@@ -127,7 +129,11 @@ final class AgentWorkspaceViewModel {
     var onRemoveQueuedMessage: ((UUID, UUID) -> Void)?
     var onReorderQueuedMessage: ((UUID, UUID, Int) -> Void)?
 
-    // Provider, attachment & workspace hooks
+    // Provider, settings, attachment & workspace hooks
+    var onOpenSettingsTab: ((String) -> Void)?
+    var onSaveProviderInstance: ((ProviderInstanceConfig) -> Void)?
+    var onRemoveProviderInstance: ((String) -> Void)?
+    var onProbeProviderHealth: ((ProviderInstanceConfig) -> Void)?
     var onRefreshProviders: (() -> Void)?
     var onCaptureScreenshot: (() -> Void)?
     var onAttachFiles: (() -> Void)?
@@ -493,8 +499,12 @@ struct AgentWorkspaceView: View {
                 viewModel: viewModel,
                 thread: thread,
                 onOpenPersonasManager: {
-                    schedulesInitialTab = .personas
-                    showSchedulesSkillsSheet = true
+                    if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                        onOpenSettingsTab("agent")
+                    } else {
+                        schedulesInitialTab = .personas
+                        showSchedulesSkillsSheet = true
+                    }
                 }
             )
         }
@@ -569,8 +579,12 @@ struct AgentWorkspaceView: View {
             .help(L("New Thread", "新建会话"))
 
             Button {
-                schedulesInitialTab = .schedules
-                showSchedulesSkillsSheet = true
+                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                    onOpenSettingsTab("agent")
+                } else {
+                    schedulesInitialTab = .schedules
+                    showSchedulesSkillsSheet = true
+                }
             } label: {
                 Image(systemName: "calendar.badge.clock")
                     .font(.ui(size: 11, weight: .medium))
@@ -582,7 +596,11 @@ struct AgentWorkspaceView: View {
             .help(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
 
             Button {
-                showConnectSheet = true
+                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                    onOpenSettingsTab("agent")
+                } else {
+                    showConnectSheet = true
+                }
             } label: {
                 ZStack(alignment: .topTrailing) {
                     Image(systemName: "qrcode")
@@ -748,8 +766,29 @@ struct AgentThreadActionsMenu: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let thread: AgentThreadRecord
 
+    @State private var showRenamePopover = false
+    @State private var renameDraft = ""
+    @FocusState private var renameFieldFocused: Bool
+
     var body: some View {
         Menu {
+            Button {
+                renameDraft = thread.title
+                DispatchQueue.main.async {
+                    showRenamePopover = true
+                }
+            } label: {
+                Label(L("Rename Thread…", "重命名会话…"), systemImage: "pencil")
+            }
+
+            Button {
+                viewModel.onRegenerateThreadTitle?(thread.id)
+            } label: {
+                Label(L("Regenerate Title (AI)", "AI 重新生成标题"), systemImage: "wand.and.stars")
+            }
+
+            Divider()
+
             Button {
                 viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
             } label: {
@@ -799,6 +838,101 @@ struct AgentThreadActionsMenu: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .help(L("Thread Actions", "会话操作"))
+        .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
+            renameThreadPopover
+        }
+    }
+
+    private var renameThreadPopover: some View {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text(L("Rename Thread", "重命名会话"))
+                    .font(.ui(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                Spacer()
+                Button {
+                    showRenamePopover = false
+                    viewModel.onRegenerateThreadTitle?(thread.id)
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.ui(size: 10))
+                        Text(L("AI Title", "AI 生成"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.difSelection.opacity(0.55)))
+                }
+                .buttonStyle(.plain)
+                .help(L("Regenerate Title (AI)", "AI 重新生成标题"))
+            }
+
+            TextField(L("Thread title…", "输入会话标题…"), text: $renameDraft)
+                .textFieldStyle(.plain)
+                .font(.ui(size: 12))
+                .foregroundStyle(Color.difText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.difPanel)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.difHairline, lineWidth: 1)
+                )
+                .focused($renameFieldFocused)
+                .onSubmit {
+                    commitRename()
+                }
+
+            HStack(spacing: 6) {
+                Spacer()
+                Button {
+                    showRenamePopover = false
+                } label: {
+                    Text(L("Cancel", "取消"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .padding(.horizontal, 10)
+                        .frame(height: UI.s(23))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    commitRename()
+                } label: {
+                    Text(L("Save", "保存"))
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(trimmed.isEmpty ? Color.difText3 : Color.difAccent)
+                        .padding(.horizontal, 11)
+                        .frame(height: UI.s(23))
+                        .liquidGlassControl(trimmed.isEmpty ? .neutral : .accent, in: Capsule(), interactive: !trimmed.isEmpty)
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmed.isEmpty)
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+        .onAppear {
+            renameDraft = thread.title
+            DispatchQueue.main.async {
+                renameFieldFocused = true
+            }
+        }
+    }
+
+    private func commitRename() {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        showRenamePopover = false
+        viewModel.onRenameThread?(thread.id, trimmed)
     }
 }
 
@@ -987,7 +1121,40 @@ struct AgentChangedFilesListView: View {
     }
 }
 
-// MARK: - Smooth Message Timeline
+// MARK: - Smooth Message Timeline & Turn Minimap
+
+private struct TimelineTurnFramesPreferenceKey: PreferenceKey {
+    static var defaultValue: [UUID: CGRect] { [:] }
+    static func reduce(value: inout [UUID: CGRect], nextValue: () -> [UUID: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+private struct TimelineViewportSizePreferenceKey: PreferenceKey {
+    static var defaultValue: CGSize { .zero }
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next != .zero {
+            value = next
+        }
+    }
+}
+
+private struct MinimapCardHeightPreferenceKey: PreferenceKey {
+    static var defaultValue: CGFloat { 0 }
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
+/// Mutable reference cache for turn frames so scroll position tracking does not invalidate SwiftUI state on every pixel.
+@MainActor
+private final class TimelineTurnFramesCache {
+    var frames: [UUID: CGRect] = [:]
+}
 
 /// Smoothly auto-scrolling timeline shared by the main pane, standalone window, and side-chat drawer.
 struct AgentTimelineScrollView: View {
@@ -1012,10 +1179,193 @@ struct AgentTimelineScrollView: View {
         return quoted + "\n\n"
     }
 
+    /// Strips common Markdown syntax into a clean single-paragraph plain excerpt for hover preview cards and quotes.
+    static func plainMarkdownExcerpt(_ markdown: String, maxLength: Int = 240) -> String {
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return "" }
+
+        var cleanedLines: [String] = []
+        cleanedLines.reserveCapacity(12)
+
+        for rawLine in normalized.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = String(rawLine).trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("```") || line.hasPrefix("~~~") {
+                continue
+            }
+            while line.hasPrefix(">") {
+                line.removeFirst()
+                line = line.trimmingCharacters(in: .whitespaces)
+            }
+            if line.hasPrefix("#") {
+                let rest = line.drop(while: { $0 == "#" })
+                if rest.first == " " || rest.isEmpty {
+                    line = String(rest).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            for prefix in ["- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] ", "- ", "* ", "+ "] {
+                if line.hasPrefix(prefix) {
+                    line = String(line.dropFirst(prefix.count))
+                    break
+                }
+            }
+            if let dotRange = line.range(of: #"^\d+\.\s+"#, options: .regularExpression) {
+                line.removeSubrange(dotRange)
+            }
+            let nonRule = line.filter { $0 != "-" && $0 != "=" && $0 != "|" && $0 != ":" && $0 != " " }
+            if nonRule.isEmpty { continue }
+            if line.hasPrefix("|") && line.hasSuffix("|") {
+                line = line
+                    .split(separator: "|", omittingEmptySubsequences: true)
+                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                    .joined(separator: " · ")
+            }
+            cleanedLines.append(line)
+            if cleanedLines.count >= 12 { break }
+        }
+
+        var combined = cleanedLines.joined(separator: " ")
+        combined = combined.replacingOccurrences(
+            of: #"!?\[([^\]]+)\]\([^\)]+\)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        for token in ["**", "__", "~~", "`"] {
+            combined = combined.replacingOccurrences(of: token, with: "")
+        }
+        combined = combined
+            .replacingOccurrences(of: #"(?<!\S)\*+|\*+(?!\S)"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard combined.count > maxLength else { return combined }
+        let endIdx = combined.index(combined.startIndex, offsetBy: maxLength)
+        return String(combined[..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    /// Returns a readable assistant excerpt or fallback status string for `turn`.
+    static func assistantExcerpt(for turn: AgentTurnRecord) -> String {
+        let direct = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let structured = turn.items.compactMap { item -> String? in
+            if case .markdown(let text) = item.kind {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }.joined(separator: "\n\n")
+
+        let source = (!direct.isEmpty && direct.count >= structured.count)
+            ? direct
+            : (!structured.isEmpty ? structured : direct)
+        let plain = plainMarkdownExcerpt(source, maxLength: 260)
+        if !plain.isEmpty {
+            return plain
+        }
+
+        if let note = turn.items.reversed().compactMap({ item -> String? in
+            switch item.kind {
+            case .error(let msg): return msg
+            case .statusNote(let msg, _): return msg
+            default: return nil
+            }
+        }).first, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return plainMarkdownExcerpt(note, maxLength: 200)
+        }
+
+        switch turn.status {
+        case .running:
+            return L("Generating response…", "正在生成回复…")
+        case .waitingApproval:
+            return L("Waiting for approval…", "等待审批…")
+        case .failed(let msg):
+            let trimmed = msg.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? L("Turn failed", "执行失败") : trimmed
+        case .cancelled:
+            return L("Cancelled", "已取消")
+        case .completed:
+            let toolCount = turn.items.reduce(0) { count, item in
+                if case .toolCall = item.kind { return count + 1 }
+                return count
+            }
+            if toolCount > 0 {
+                return L("Completed \(toolCount) tool steps", "已完成 \(toolCount) 个工具步骤")
+            }
+            return L("Completed", "已完成")
+        }
+    }
+
+    /// Builds a concise user + assistant excerpt suitable for quoting into the composer.
+    static func formatTurnQuote(for turn: AgentTurnRecord) -> String {
+        let user = turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let assistant = assistantExcerpt(for: turn)
+        let clampedUser = user.count > 180 ? String(user.prefix(180)) + "…" : user
+        var parts: [String] = []
+        if !clampedUser.isEmpty {
+            parts.append(clampedUser)
+        }
+        if !assistant.isEmpty {
+            parts.append(assistant)
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    /// Determines which turn is currently active/visible near the top-center of the timeline viewport.
+    static func resolveActiveTurnIndex(
+        turns: [AgentTurnRecord],
+        frames: [UUID: CGRect],
+        viewportHeight: CGFloat,
+        isNearBottom: Bool,
+        pinnedTurnID: UUID? = nil
+    ) -> Int? {
+        guard !turns.isEmpty else { return nil }
+        let safeHeight = max(1, viewportHeight)
+
+        if isNearBottom {
+            if let pinnedTurnID,
+               let pinnedIdx = turns.firstIndex(where: { $0.id == pinnedTurnID }),
+               let pinnedFrame = frames[pinnedTurnID],
+               pinnedFrame.maxY > 0,
+               pinnedFrame.minY < safeHeight {
+                return pinnedIdx
+            }
+            return turns.count - 1
+        }
+
+        let targetY = min(115, safeHeight * 0.28)
+        var bestIndex: Int?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+
+        for (idx, turn) in turns.enumerated() {
+            guard let frame = frames[turn.id] else { continue }
+            guard frame.maxY > 0, frame.minY < safeHeight else { continue }
+            if frame.minY <= targetY && frame.maxY >= targetY {
+                return idx
+            }
+            let dist: CGFloat
+            if frame.minY > targetY {
+                dist = frame.minY - targetY
+            } else {
+                dist = targetY - frame.maxY
+            }
+            if dist < bestDistance {
+                bestDistance = dist
+                bestIndex = idx
+            }
+        }
+
+        return bestIndex ?? (turns.count - 1)
+    }
+
     @State private var isNearBottom = true
     @State private var scrollToBottomToken = 0
     @State private var lastAutoScrollAt: Date = .distantPast
     @State private var scrollThrottleTask: Task<Void, Never>?
+    @State private var viewportSize: CGSize = .zero
+    @State private var activeTurnIndex: Int?
+    @State private var pinnedTurnID: UUID?
+    @State private var framesCache = TimelineTurnFramesCache()
 
     private var timelineFingerprint: Int {
         var hasher = Hasher()
@@ -1054,73 +1404,149 @@ struct AgentTimelineScrollView: View {
         ZStack(alignment: .bottom) {
             if let thread, !thread.turns.isEmpty {
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
-                                AlmaThreadTurnView(
-                                    turn: turn,
-                                    turnNumber: index + 1,
-                                    repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
-                                    onOpenURL: viewModel.onOpenLink,
-                                    onResolveRuntimeRequest: { reqID, resolution in
-                                        viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
-                                    },
-                                    onRollback: { turnID, filesOnly in
-                                        viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
-                                    },
-                                    onOpenChangedFileDiff: { file in
-                                        viewModel.onOpenTurnChangedFileDiff?(file)
-                                    },
-                                    onRewindConversation: { turnID in
-                                        viewModel.onRewindThread?(thread.id, turnID)
-                                    },
-                                    onConfirmRollbackFiles: { turnID, _, rollbackConversationToo in
-                                        let filesOnly = !rollbackConversationToo
-                                        if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
-                                            onRollbackTurnFiles(thread.id, turnID, filesOnly)
-                                        } else {
+                    ZStack(alignment: .bottom) {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
+                                    AlmaThreadTurnView(
+                                        turn: turn,
+                                        turnNumber: index + 1,
+                                        repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+                                        onOpenURL: viewModel.onOpenLink,
+                                        onResolveRuntimeRequest: { reqID, resolution in
+                                            viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
+                                        },
+                                        onRollback: { turnID, filesOnly in
                                             viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
+                                        },
+                                        onOpenChangedFileDiff: { file in
+                                            viewModel.onOpenTurnChangedFileDiff?(file)
+                                        },
+                                        onRewindConversation: { turnID in
+                                            viewModel.onRewindThread?(thread.id, turnID)
+                                        },
+                                        onConfirmRollbackFiles: { turnID, _, rollbackConversationToo in
+                                            let filesOnly = !rollbackConversationToo
+                                            if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
+                                                onRollbackTurnFiles(thread.id, turnID, filesOnly)
+                                            } else {
+                                                viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
+                                            }
+                                        },
+                                        onRequestRollbackFiles: { requestedTurn, requestedTurnNumber in
+                                            viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
+                                                threadID: thread.id,
+                                                turnNumber: requestedTurnNumber,
+                                                turn: requestedTurn,
+                                                repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
+                                            )
+                                        },
+                                        onAskSelectionInCurrentThread: { quote in
+                                            quoteTextIntoComposer(quote)
+                                        },
+                                        onOpenSelectionInSideChat: { quote in
+                                            let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+                                            viewModel.onOpenSideChat?(targetThreadID, quote)
                                         }
-                                    },
-                                    onRequestRollbackFiles: { requestedTurn, requestedTurnNumber in
-                                        viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
-                                            threadID: thread.id,
-                                            turnNumber: requestedTurnNumber,
-                                            turn: requestedTurn,
-                                            repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
-                                        )
-                                    },
-                                    onAskSelectionInCurrentThread: { quote in
-                                        if let onAskSelectionOverride {
-                                            onAskSelectionOverride(quote)
-                                            return
+                                    )
+                                    .id(turn.id)
+                                    .background(
+                                        GeometryReader { turnGeo in
+                                            Color.clear.preference(
+                                                key: TimelineTurnFramesPreferenceKey.self,
+                                                value: [turn.id: turnGeo.frame(in: .named("agentTimelineScroll"))]
+                                            )
                                         }
-                                        let formatted = Self.formatSelectionQuote(quote)
-                                        guard !formatted.isEmpty else { return }
-                                        if viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                            viewModel.draftText = formatted
-                                        } else {
-                                            viewModel.draftText += "\n\n" + formatted
-                                        }
-                                        viewModel.composerFocusToken += 1
-                                    },
-                                    onOpenSelectionInSideChat: { quote in
-                                        let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
-                                        viewModel.onOpenSideChat?(targetThreadID, quote)
+                                    )
+                                }
+
+                                Color.clear
+                                    .frame(height: 20)
+                                    .id("workspace-timeline-bottom")
+                                    .onAppear {
+                                        isNearBottom = true
+                                        pinnedTurnID = nil
+                                        refreshActiveTurnIndex(turns: thread.turns)
                                     }
+                                    .onDisappear {
+                                        isNearBottom = false
+                                        refreshActiveTurnIndex(turns: thread.turns)
+                                    }
+                            }
+                            .padding(.leading, horizontalPadding)
+                            .padding(.trailing, horizontalPadding + 28)
+                            .padding(.vertical, verticalPadding)
+                        }
+                        .coordinateSpace(name: "agentTimelineScroll")
+                        .background(
+                            GeometryReader { viewportGeo in
+                                Color.clear.preference(
+                                    key: TimelineViewportSizePreferenceKey.self,
+                                    value: viewportGeo.size
                                 )
                             }
-
-                            Color.clear
-                                .frame(height: 20)
-                                .id("workspace-timeline-bottom")
-                                .onAppear { isNearBottom = true }
-                                .onDisappear { isNearBottom = false }
+                        )
+                        .onPreferenceChange(TimelineViewportSizePreferenceKey.self) { newSize in
+                            if abs(newSize.width - viewportSize.width) > 0.5 || abs(newSize.height - viewportSize.height) > 0.5 {
+                                viewportSize = newSize
+                                refreshActiveTurnIndex(turns: thread.turns)
+                            }
                         }
-                        .padding(.horizontal, horizontalPadding)
-                        .padding(.vertical, verticalPadding)
+                        .onPreferenceChange(TimelineTurnFramesPreferenceKey.self) { frames in
+                            framesCache.frames = frames
+                            refreshActiveTurnIndex(turns: thread.turns)
+                        }
+
+                        if !isNearBottom {
+                            Button {
+                                pinnedTurnID = nil
+                                isNearBottom = true
+                                scrollToBottomToken += 1
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down")
+                                        .font(.ui(size: 10, weight: .bold))
+                                    Text(L("Jump to latest", "回到底部"))
+                                        .font(.ui(size: 11, weight: .semibold))
+                                }
+                                .foregroundStyle(Color.difText)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .glassCapsule()
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.bottom, 10)
+                        }
+
+                        if viewportSize.height > 72 {
+                            AgentTimelineTurnMinimapOverlay(
+                                turns: thread.turns,
+                                activeTurnIndex: activeTurnIndex,
+                                viewportSize: viewportSize,
+                                onJumpToTurn: { index in
+                                    guard thread.turns.indices.contains(index) else { return }
+                                    let targetTurn = thread.turns[index]
+                                    pinnedTurnID = targetTurn.id
+                                    activeTurnIndex = index
+                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                        proxy.scrollTo(targetTurn.id, anchor: .top)
+                                    }
+                                },
+                                onScrubToTurn: { index in
+                                    guard thread.turns.indices.contains(index) else { return }
+                                    let targetTurn = thread.turns[index]
+                                    pinnedTurnID = targetTurn.id
+                                    activeTurnIndex = index
+                                    proxy.scrollTo(targetTurn.id, anchor: .top)
+                                },
+                                onQuoteTurn: { turn in
+                                    quoteTextIntoComposer(Self.formatTurnQuote(for: turn))
+                                }
+                            )
+                        }
                     }
                     .onAppear {
+                        activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                     }
                     .onDisappear {
@@ -1130,9 +1556,17 @@ struct AgentTimelineScrollView: View {
                     .onChange(of: thread.id) { _, _ in
                         scrollThrottleTask?.cancel()
                         scrollThrottleTask = nil
+                        pinnedTurnID = nil
                         isNearBottom = true
+                        activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         lastAutoScrollAt = Date()
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                    }
+                    .onChange(of: thread.turns.count) { _, newCount in
+                        pinnedTurnID = nil
+                        if isNearBottom {
+                            activeTurnIndex = newCount > 0 ? newCount - 1 : nil
+                        }
                     }
                     .onChange(of: timelineFingerprint) { _, _ in
                         guard isNearBottom else { return }
@@ -1141,6 +1575,8 @@ struct AgentTimelineScrollView: View {
                     .onChange(of: scrollToBottomToken) { _, _ in
                         scrollThrottleTask?.cancel()
                         scrollThrottleTask = nil
+                        pinnedTurnID = nil
+                        activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         lastAutoScrollAt = Date()
                         withAnimation(.easeOut(duration: 0.16)) {
                             proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
@@ -1154,26 +1590,34 @@ struct AgentTimelineScrollView: View {
                     detail: emptyDetail
                 )
             }
+        }
+    }
 
-            if !isNearBottom && !(thread?.turns.isEmpty ?? true) {
-                Button {
-                    isNearBottom = true
-                    scrollToBottomToken += 1
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down")
-                            .font(.ui(size: 10, weight: .bold))
-                        Text(L("Jump to latest", "回到底部"))
-                            .font(.ui(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.difText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .glassCapsule()
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 10)
-            }
+    private func quoteTextIntoComposer(_ quote: String) {
+        if let onAskSelectionOverride {
+            onAskSelectionOverride(quote)
+            return
+        }
+        let formatted = Self.formatSelectionQuote(quote)
+        guard !formatted.isEmpty else { return }
+        if viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            viewModel.draftText = formatted
+        } else {
+            viewModel.draftText += "\n\n" + formatted
+        }
+        viewModel.composerFocusToken += 1
+    }
+
+    private func refreshActiveTurnIndex(turns: [AgentTurnRecord]) {
+        let resolved = Self.resolveActiveTurnIndex(
+            turns: turns,
+            frames: framesCache.frames,
+            viewportHeight: viewportSize.height,
+            isNearBottom: isNearBottom,
+            pinnedTurnID: pinnedTurnID
+        )
+        if resolved != activeTurnIndex {
+            activeTurnIndex = resolved
         }
     }
 
@@ -1199,6 +1643,473 @@ struct AgentTimelineScrollView: View {
                 proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
             }
         }
+    }
+}
+
+// MARK: - Alma Turn Minimap & Hover Preview Card
+
+/// Descriptor for one horizontal capsule tick in `AgentTimelineTurnMinimap`.
+struct MinimapTickItem: Identifiable, Equatable, Sendable {
+    let id: String
+    let turnIndex: Int
+    let isPrimary: Bool
+    let baseWidth: CGFloat
+}
+
+/// Deterministic vertical layout for turn ticks and micro-ticks inside `AgentTimelineTurnMinimap`.
+struct MinimapTickLayout: Equatable, Sendable {
+    let ticks: [MinimapTickItem]
+    let tickHeight: CGFloat
+    let tickSpacing: CGFloat
+    let railVerticalPadding: CGFloat
+    let railTopY: CGFloat
+
+    var railContentHeight: CGFloat {
+        guard !ticks.isEmpty else { return 0 }
+        return CGFloat(ticks.count) * tickHeight + CGFloat(max(0, ticks.count - 1)) * tickSpacing
+    }
+
+    var railContainerHeight: CGFloat {
+        railContentHeight + railVerticalPadding * 2
+    }
+
+    var railContainerTopY: CGFloat {
+        max(4, railTopY - railVerticalPadding)
+    }
+
+    func primaryTickCenterY(forTurnIndex turnIndex: Int) -> CGFloat {
+        let tickIdx = ticks.firstIndex(where: { $0.turnIndex == turnIndex && $0.isPrimary })
+            ?? ticks.firstIndex(where: { $0.turnIndex == turnIndex })
+            ?? 0
+        return railTopY + CGFloat(tickIdx) * (tickHeight + tickSpacing) + tickHeight / 2
+    }
+
+    func turnIndex(atLocalY localY: CGFloat) -> Int? {
+        guard !ticks.isEmpty else { return nil }
+        let adjustedY = localY - railVerticalPadding
+        let pitch = max(1, tickHeight + tickSpacing)
+        let rawIdx = Int(((adjustedY - tickHeight / 2) / pitch).rounded())
+        let clamped = min(max(0, rawIdx), ticks.count - 1)
+        return ticks[clamped].turnIndex
+    }
+
+    static func build(for turns: [AgentTurnRecord], viewportHeight: CGFloat) -> MinimapTickLayout {
+        guard !turns.isEmpty else {
+            return MinimapTickLayout(ticks: [], tickHeight: 2.5, tickSpacing: 5.5, railVerticalPadding: 10, railTopY: 14)
+        }
+
+        let maxMicroTicksPerTurn: Int = {
+            if turns.count <= 14 { return 3 }
+            if turns.count <= 28 { return 1 }
+            return 0
+        }()
+
+        let microWidthPattern: [CGFloat] = [7, 9.5, 6.5, 8.5]
+        var ticks: [MinimapTickItem] = []
+        ticks.reserveCapacity(turns.count * (1 + maxMicroTicksPerTurn))
+
+        for (idx, turn) in turns.enumerated() {
+            let contentWeight = turn.userMessage.count
+                + turn.assistantMarkdown.count
+                + turn.thinkingText.count
+                + turn.items.count * 120
+            let primaryWidth = min(16, 10 + CGFloat(min(contentWeight, 2400)) / 400.0)
+            ticks.append(
+                MinimapTickItem(
+                    id: "turn-\(turn.id.uuidString)-primary",
+                    turnIndex: idx,
+                    isPrimary: true,
+                    baseWidth: primaryWidth
+                )
+            )
+
+            let microCount: Int
+            if maxMicroTicksPerTurn == 0 {
+                microCount = 0
+            } else if contentWeight > 1800 {
+                microCount = min(3, maxMicroTicksPerTurn)
+            } else if contentWeight > 850 {
+                microCount = min(2, maxMicroTicksPerTurn)
+            } else if contentWeight > 280 {
+                microCount = min(1, maxMicroTicksPerTurn)
+            } else {
+                microCount = 0
+            }
+
+            if microCount > 0 {
+                for sub in 0..<microCount {
+                    let microWidth = microWidthPattern[(idx + sub) % microWidthPattern.count]
+                    ticks.append(
+                        MinimapTickItem(
+                            id: "turn-\(turn.id.uuidString)-micro-\(sub)",
+                            turnIndex: idx,
+                            isPrimary: false,
+                            baseWidth: microWidth
+                        )
+                    )
+                }
+            }
+        }
+
+        let railVerticalPadding: CGFloat = 10
+        let maxRailContentHeight = max(36, viewportHeight - 28)
+        let tickHeight: CGFloat = ticks.count > 96 ? 2.0 : 2.5
+        let idealSpacing: CGFloat = 5.5
+        let minSpacing: CGFloat = ticks.count > 96 ? 1.0 : 1.5
+        let fittedSpacing: CGFloat = {
+            guard ticks.count > 1 else { return idealSpacing }
+            let availableForGaps = maxRailContentHeight - CGFloat(ticks.count) * tickHeight
+            let raw = availableForGaps / CGFloat(ticks.count - 1)
+            return min(idealSpacing, max(minSpacing, raw))
+        }()
+
+        let totalHeight = CGFloat(ticks.count) * tickHeight + CGFloat(max(0, ticks.count - 1)) * fittedSpacing
+        let railTopY = max(14, (viewportHeight - totalHeight) / 2)
+
+        return MinimapTickLayout(
+            ticks: ticks,
+            tickHeight: tickHeight,
+            tickSpacing: fittedSpacing,
+            railVerticalPadding: railVerticalPadding,
+            railTopY: railTopY
+        )
+    }
+}
+
+/// Overlay container coordinating the right-aligned vertical tick rail and floating turn preview card.
+struct AgentTimelineTurnMinimapOverlay: View {
+    let turns: [AgentTurnRecord]
+    let activeTurnIndex: Int?
+    let viewportSize: CGSize
+    let onJumpToTurn: (Int) -> Void
+    let onScrubToTurn: (Int) -> Void
+    let onQuoteTurn: (AgentTurnRecord) -> Void
+
+    @State private var hoveredTurnIndex: Int?
+    @State private var isHoveringRail = false
+    @State private var isHoveringCard = false
+    @State private var hoverDismissTask: Task<Void, Never>?
+    @State private var measuredCardHeight: CGFloat = 0
+    @State private var lastScrubbedTurnIndex: Int?
+    @State private var quotedTurnID: UUID?
+    @State private var quoteBadgeResetTask: Task<Void, Never>?
+
+    var body: some View {
+        let layout = MinimapTickLayout.build(for: turns, viewportHeight: viewportSize.height)
+        let cardWidth = min(300, max(200, viewportSize.width - 50))
+
+        ZStack(alignment: .topTrailing) {
+            if let hoveredIndex = hoveredTurnIndex, turns.indices.contains(hoveredIndex) {
+                let hoveredTurn = turns[hoveredIndex]
+                let anchorY = layout.primaryTickCenterY(forTurnIndex: hoveredIndex)
+                let effectiveHeight = measuredCardHeight > 12 ? measuredCardHeight : 114
+                let minTop: CGFloat = 10
+                let maxTop = max(minTop, viewportSize.height - effectiveHeight - 10)
+                let cardTopY = min(max(minTop, anchorY - effectiveHeight / 2), maxTop)
+
+                AgentTimelineTurnPreviewCard(
+                    turn: hoveredTurn,
+                    turnIndex: hoveredIndex,
+                    cardWidth: cardWidth,
+                    isRecentlyQuoted: quotedTurnID == hoveredTurn.id,
+                    onJump: {
+                        onJumpToTurn(hoveredIndex)
+                    },
+                    onQuote: {
+                        onQuoteTurn(hoveredTurn)
+                        markTurnQuoted(hoveredTurn.id)
+                    }
+                )
+                .background(
+                    GeometryReader { cardGeo in
+                        Color.clear.preference(
+                            key: MinimapCardHeightPreferenceKey.self,
+                            value: cardGeo.size.height
+                        )
+                    }
+                )
+                // Invisible 6pt bridge meets the 26pt rail flush at W-32 so moving left to `+` never flickers.
+                .padding(.trailing, 6)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    isHoveringCard = hovering
+                    if hovering {
+                        cancelHoverDismiss()
+                    } else {
+                        scheduleHoverDismissIfNeeded()
+                    }
+                }
+                .padding(.trailing, 32)
+                .offset(y: cardTopY)
+                .animation(.easeOut(duration: 0.12), value: hoveredTurnIndex)
+                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
+            }
+
+            AgentTimelineTurnMinimap(
+                layout: layout,
+                activeTurnIndex: activeTurnIndex,
+                hoveredTurnIndex: hoveredTurnIndex,
+                onHoverPhaseChanged: { phase in
+                    switch phase {
+                    case .active(let location):
+                        isHoveringRail = true
+                        cancelHoverDismiss()
+                        if !isHoveringCard, let idx = layout.turnIndex(atLocalY: location.y) {
+                            if hoveredTurnIndex != idx {
+                                hoveredTurnIndex = idx
+                            }
+                        }
+                    case .ended:
+                        isHoveringRail = false
+                        scheduleHoverDismissIfNeeded()
+                    }
+                },
+                onDragChanged: { location, translation in
+                    isHoveringRail = true
+                    cancelHoverDismiss()
+                    guard let idx = layout.turnIndex(atLocalY: location.y) else { return }
+                    if hoveredTurnIndex != idx {
+                        hoveredTurnIndex = idx
+                    }
+                    if abs(translation.height) > 3 && lastScrubbedTurnIndex != idx {
+                        lastScrubbedTurnIndex = idx
+                        onScrubToTurn(idx)
+                    }
+                },
+                onDragEnded: { location in
+                    lastScrubbedTurnIndex = nil
+                    if let idx = layout.turnIndex(atLocalY: location.y) {
+                        hoveredTurnIndex = idx
+                        onJumpToTurn(idx)
+                    }
+                }
+            )
+            .padding(.trailing, 6)
+            .offset(y: layout.railContainerTopY)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .onPreferenceChange(MinimapCardHeightPreferenceKey.self) { height in
+            if abs(height - measuredCardHeight) > 0.5 {
+                measuredCardHeight = height
+            }
+        }
+        .onChange(of: turns.count) { _, newCount in
+            if let current = hoveredTurnIndex, current >= newCount {
+                hoveredTurnIndex = newCount > 0 ? newCount - 1 : nil
+            }
+        }
+        .onDisappear {
+            hoverDismissTask?.cancel()
+            hoverDismissTask = nil
+            quoteBadgeResetTask?.cancel()
+            quoteBadgeResetTask = nil
+        }
+    }
+
+    private func cancelHoverDismiss() {
+        hoverDismissTask?.cancel()
+        hoverDismissTask = nil
+    }
+
+    private func scheduleHoverDismissIfNeeded() {
+        cancelHoverDismiss()
+        guard !isHoveringRail && !isHoveringCard else { return }
+        hoverDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(170))
+            guard !Task.isCancelled, !isHoveringRail, !isHoveringCard else { return }
+            withAnimation(.easeOut(duration: 0.14)) {
+                hoveredTurnIndex = nil
+            }
+        }
+    }
+
+    private func markTurnQuoted(_ id: UUID) {
+        quoteBadgeResetTask?.cancel()
+        quotedTurnID = id
+        quoteBadgeResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            if quotedTurnID == id {
+                quotedTurnID = nil
+            }
+        }
+    }
+}
+
+/// Right-aligned vertical turn tick rail with pointer hover and scrub support.
+struct AgentTimelineTurnMinimap: View {
+    let layout: MinimapTickLayout
+    let activeTurnIndex: Int?
+    let hoveredTurnIndex: Int?
+    let onHoverPhaseChanged: (HoverPhase) -> Void
+    let onDragChanged: (CGPoint, CGSize) -> Void
+    let onDragEnded: (CGPoint) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: layout.tickSpacing) {
+            ForEach(layout.ticks) { tick in
+                let isPrimaryHovered = tick.isPrimary && hoveredTurnIndex == tick.turnIndex
+                let isPrimaryActive = tick.isPrimary && activeTurnIndex == tick.turnIndex
+                let isTurnHovered = hoveredTurnIndex == tick.turnIndex
+
+                Capsule()
+                    .fill(tickColor(
+                        isPrimary: tick.isPrimary,
+                        isPrimaryHovered: isPrimaryHovered,
+                        isPrimaryActive: isPrimaryActive,
+                        isTurnHovered: isTurnHovered
+                    ))
+                    .frame(
+                        width: tickWidth(
+                            baseWidth: tick.baseWidth,
+                            isPrimaryHovered: isPrimaryHovered,
+                            isPrimaryActive: isPrimaryActive,
+                            isTurnHovered: isTurnHovered
+                        ),
+                        height: layout.tickHeight
+                    )
+            }
+        }
+        .padding(.vertical, layout.railVerticalPadding)
+        .frame(width: 26, height: layout.railContainerHeight, alignment: .trailing)
+        .contentShape(Rectangle())
+        .animation(.easeOut(duration: 0.12), value: hoveredTurnIndex)
+        .animation(.easeOut(duration: 0.14), value: activeTurnIndex)
+        .onContinuousHover(coordinateSpace: .local) { phase in
+            onHoverPhaseChanged(phase)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                .onChanged { value in
+                    onDragChanged(value.location, value.translation)
+                }
+                .onEnded { value in
+                    onDragEnded(value.location)
+                }
+        )
+    }
+
+    private func tickWidth(
+        baseWidth: CGFloat,
+        isPrimaryHovered: Bool,
+        isPrimaryActive: Bool,
+        isTurnHovered: Bool
+    ) -> CGFloat {
+        if isPrimaryHovered { return 18 }
+        if isPrimaryActive { return 16.5 }
+        if isTurnHovered { return min(14, baseWidth + 2) }
+        return baseWidth
+    }
+
+    private func tickColor(
+        isPrimary: Bool,
+        isPrimaryHovered: Bool,
+        isPrimaryActive: Bool,
+        isTurnHovered: Bool
+    ) -> Color {
+        if isPrimaryHovered {
+            return colorScheme == .dark ? .white : .difAccent
+        }
+        if isPrimaryActive {
+            return colorScheme == .dark ? Color.white.opacity(0.84) : Color.difAccent.opacity(0.86)
+        }
+        if isTurnHovered {
+            return isPrimary ? Color.difText2.opacity(0.92) : Color.difText2.opacity(0.68)
+        }
+        return isPrimary ? Color.difText3.opacity(0.76) : Color.difText3.opacity(0.38)
+    }
+}
+
+/// Floating glass preview card anchored beside a hovered turn tick, offering jump-to-turn and quote-to-composer.
+struct AgentTimelineTurnPreviewCard: View {
+    let turn: AgentTurnRecord
+    let turnIndex: Int
+    let cardWidth: CGFloat
+    let isRecentlyQuoted: Bool
+    let onJump: () -> Void
+    let onQuote: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var promptTitle: String {
+        let trimmed = turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? L("Turn \(turnIndex + 1)", "第 \(turnIndex + 1) 轮") : trimmed
+    }
+
+    private var replySnippet: String {
+        AgentTimelineScrollView.assistantExcerpt(for: turn)
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button(action: onJump) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(promptTitle)
+                        .font(.ui(size: 13, weight: .bold))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .padding(.trailing, 34)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if !replySnippet.isEmpty {
+                        Text(replySnippet)
+                            .font(.ui(size: 11.5))
+                            .foregroundStyle(Color.difText2)
+                            .lineLimit(3)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .frame(width: cardWidth, alignment: .leading)
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onQuote) {
+                Image(systemName: isRecentlyQuoted ? "checkmark" : "plus")
+                    .font(.ui(size: 12, weight: .medium))
+                    .foregroundStyle(isRecentlyQuoted ? Color.difAdded : Color.difText2)
+                    .frame(width: 26, height: 26)
+                    .background(
+                        Circle()
+                            .fill(Color.difPanel.opacity(0.88))
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                isRecentlyQuoted ? Color.difAdded.opacity(0.6) : Color.difHairline,
+                                lineWidth: 1
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 11)
+            .padding(.trailing, 12)
+            .help(L("Quote turn into composer", "引用本轮内容到输入框"))
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.difElevated.opacity(colorScheme == .dark ? 0.82 : 0.90))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.difHairline, lineWidth: 1)
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+            radius: 14,
+            x: 0,
+            y: 6
+        )
     }
 }
 
@@ -1471,6 +2382,13 @@ struct AgentComposerPanel: View {
                 viewModel.onRefreshProviders?()
             } label: {
                 Label(L("Refresh Providers & Models", "刷新 Provider 与模型"), systemImage: "arrow.clockwise")
+            }
+            if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                Button {
+                    onOpenSettingsTab("providers")
+                } label: {
+                    Label(L("Manage Providers & Instances…", "管理 Providers 与实例…"), systemImage: "slider.horizontal.3")
+                }
             }
             Divider()
 
