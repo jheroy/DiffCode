@@ -458,4 +458,131 @@ final class ConnectProtocolTests: XCTestCase {
         let ntfyBodyText = String(data: try XCTUnwrap(ntfyRequest.httpBody), encoding: .utf8) ?? ""
         XCTAssertLessThanOrEqual(ntfyBodyText.count, 220)
     }
+
+    // MARK: - 8. Wire Command Mapping & Pre-Turn Checkpoint Diff Ranges
+
+    func testWireRuntimeModeAndRuntimeRequestDecisionMapping() async throws {
+        let auth = ConnectAuthService(environmentID: "env-cmd", persistToDisk: false)
+        let router = EffectRPCRouter(authService: auth)
+        let threadID = UUID()
+
+        // t3code "decline" MUST map to .denyOnce (never .allowOnce)
+        let declineCmd = try await router.parseOrchestrationCommand(.object([
+            "type": .string("runtime-request.respond"),
+            "threadId": .string(threadID.uuidString),
+            "requestId": .string("req-1"),
+            "decision": .string("decline"),
+        ]))
+        guard case .resolveRuntimeRequest(_, let declReqID, let declRes) = declineCmd else {
+            return XCTFail("Expected resolveRuntimeRequest")
+        }
+        XCTAssertEqual(declReqID, "req-1")
+        XCTAssertEqual(declRes.decision, .denyOnce)
+
+        // accept / acceptForSession / cancel
+        let acceptCmd = try await router.parseOrchestrationCommand(.object([
+            "type": .string("runtime-request.respond"),
+            "threadId": .string(threadID.uuidString),
+            "requestId": .string("req-2"),
+            "decision": .string("acceptForSession"),
+        ]))
+        if case .resolveRuntimeRequest(_, _, let res) = acceptCmd {
+            XCTAssertEqual(res.decision, .allowAlways)
+        } else {
+            XCTFail("Expected resolveRuntimeRequest")
+        }
+
+        // Omitted decision with answers -> .submitAnswers preserving arrays & scalar strings
+        let answersCmd = try await router.parseOrchestrationCommand(.object([
+            "type": .string("runtime-request.respond"),
+            "threadId": .string(threadID.uuidString),
+            "requestId": .string("req-3"),
+            "answers": .object([
+                "q1": .array([.string("optA"), .string("optB")]),
+                "q2": .string("scalarB"),
+            ]),
+        ]))
+        if case .resolveRuntimeRequest(_, _, let res) = answersCmd {
+            XCTAssertEqual(res.decision, .submitAnswers)
+            XCTAssertEqual(res.answers, ["q1": ["optA", "optB"], "q2": ["scalarB"]])
+        } else {
+            XCTFail("Expected resolveRuntimeRequest")
+        }
+
+        // Unknown decision MUST throw invalid_command instead of falling back to .allowOnce
+        do {
+            _ = try await router.parseOrchestrationCommand(.object([
+                "type": .string("runtime-request.respond"),
+                "threadId": .string(threadID.uuidString),
+                "requestId": .string("req-bad"),
+                "decision": .string("bogus"),
+            ]))
+            XCTFail("Expected invalid_command for unknown decision")
+        } catch let err as ConnectAuthError {
+            XCTAssertEqual(err, .invalidRequest(reason: "invalid_command"))
+        }
+
+        // Hyphenated t3code RuntimeMode wire strings & camelCase variants
+        let modePairs: [(String, RuntimeMode)] = [
+            ("read-only", .readOnly),
+            ("approval-required", .approvalRequired),
+            ("auto-accept-edits", .autoAcceptEdits),
+            ("auto", .autoAcceptEdits),
+            ("full-access", .fullAccess),
+            ("disabled", .disabled),
+            ("approvalRequired", .approvalRequired),
+        ]
+        for (raw, expected) in modePairs {
+            let cmd = try await router.parseOrchestrationCommand(.object([
+                "type": .string("thread.runtime-mode.set"),
+                "threadId": .string(threadID.uuidString),
+                "runtimeMode": .string(raw),
+            ]))
+            if case .setRuntimeMode(_, let parsed) = cmd {
+                XCTAssertEqual(parsed, expected, "Failed for \(raw)")
+            } else {
+                XCTFail("Expected setRuntimeMode for \(raw)")
+            }
+        }
+
+        do {
+            _ = try await router.parseOrchestrationCommand(.object([
+                "type": .string("thread.runtime-mode.set"),
+                "threadId": .string(threadID.uuidString),
+                "runtimeMode": .string("unknown-mode"),
+            ]))
+            XCTFail("Expected invalid_command for unknown runtimeMode")
+        } catch let err as ConnectAuthError {
+            XCTAssertEqual(err, .invalidRequest(reason: "invalid_command"))
+        }
+    }
+
+    @MainActor
+    func testPreTurnCheckpointDiffRangeSelection() {
+        let t0 = AgentTurnRecord(id: UUID(), userMessage: "First", checkpointID: UUID())
+        let t1 = AgentTurnRecord(id: UUID(), userMessage: "Second", checkpointID: UUID())
+        let turns = [t0, t1]
+        let snapshots = [t0.id: "oid-pre-0", t1.id: "oid-pre-1"]
+
+        XCTAssertEqual(
+            AppStore.selectTurnDiffSpec(turns: turns, snapshotsByTurnID: snapshots, fromTurnCount: 0, toTurnCount: 1),
+            .range(fromOID: "oid-pre-0", toOID: "oid-pre-1")
+        )
+        XCTAssertEqual(
+            AppStore.selectTurnDiffSpec(turns: turns, snapshotsByTurnID: snapshots, fromTurnCount: 0, toTurnCount: 2),
+            .workingTree(fromOID: "oid-pre-0")
+        )
+        XCTAssertEqual(
+            AppStore.selectTurnDiffSpec(turns: turns, snapshotsByTurnID: snapshots, fromTurnCount: 1, toTurnCount: 2),
+            .workingTree(fromOID: "oid-pre-1")
+        )
+        XCTAssertEqual(
+            AppStore.selectTurnDiffSpec(turns: turns, snapshotsByTurnID: snapshots, fromTurnCount: 2, toTurnCount: 2),
+            .empty
+        )
+        XCTAssertEqual(
+            AppStore.selectTurnDiffSpec(turns: turns, snapshotsByTurnID: snapshots, fromTurnCount: -1, toTurnCount: 1),
+            .range(fromOID: "oid-pre-0", toOID: "oid-pre-1")
+        )
+    }
 }

@@ -113,13 +113,13 @@ enum MarkdownDocumentParser {
             guard fenceStartLine > 0 else {
                 return ("", normalized)
             }
-            let prefix = lines[..<fenceStartLine].joined(separator: "\n")
+            let prefix = lines[..<fenceStartLine].joined(separator: "\n") + "\n"
             let tail = lines[fenceStartLine...].joined(separator: "\n")
             return (prefix, tail)
         }
 
         if let boundary = lastStableBoundaryLine, boundary > 0, boundary < lines.count {
-            let prefix = lines[..<boundary].joined(separator: "\n")
+            let prefix = lines[..<boundary].joined(separator: "\n") + "\n"
             let tail = lines[boundary...].joined(separator: "\n")
             return (prefix, tail)
         }
@@ -470,13 +470,13 @@ enum MarkdownDocumentParser {
             return nil
         }
         var text = String(afterHashes).trimmingCharacters(in: .whitespaces)
-        while text.hasSuffix("#") {
-            let withoutLast = text.dropLast()
-            if withoutLast.isEmpty || withoutLast.last == " " || withoutLast.last == "\t" {
-                text = String(withoutLast).trimmingCharacters(in: .whitespaces)
-            } else {
-                break
-            }
+        var stripped = text[...]
+        while stripped.last == "#" {
+            stripped = stripped.dropLast()
+        }
+        if stripped.count < text.count,
+           stripped.isEmpty || stripped.last == " " || stripped.last == "\t" {
+            text = String(stripped).trimmingCharacters(in: .whitespaces)
         }
         return (level, text)
     }
@@ -677,7 +677,7 @@ enum MarkdownDocumentParser {
 
     private static let inlineCodeRegex = try! NSRegularExpression(pattern: "`([^`\n]+)`", options: [])
     private static let barePathRegex = try! NSRegularExpression(
-        pattern: #"(?<![\w:/(\[`])((?:\./|\../|/)?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.[A-Za-z0-9]{1,10})(?::(\d+)(?::(\d+))?)?(?![\w/.\-`])"#,
+        pattern: #"(?<![\w:/(\[`])((?:\./|\../|/)?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.[A-Za-z0-9]{1,10})(?::(\d+)(?::(\d+))?)?(?![\w/\-`]|\.\w)"#,
         options: []
     )
     private static let markdownLinkRegex = try! NSRegularExpression(

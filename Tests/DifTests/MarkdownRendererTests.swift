@@ -130,7 +130,7 @@ final class MarkdownRendererTests: XCTestCase {
 
         XCTAssertEqual(MarkdownDocumentParser.languageSpec(forFenceLanguage: "swift").name, "Swift")
         XCTAssertEqual(MarkdownDocumentParser.languageSpec(forFenceLanguage: "golang").name, "Go")
-        XCTAssertEqual(MarkdownDocumentParser.languageSpec(forFenceLanguage: "tsx").name, "JavaScript / TypeScript")
+        XCTAssertEqual(MarkdownDocumentParser.languageSpec(forFenceLanguage: "tsx").name, "JavaScript")
         XCTAssertEqual(MarkdownDocumentParser.languageSpec(forFenceLanguage: "py").name, "Python")
         XCTAssertEqual(MarkdownDocumentParser.languageSpec(forFenceLanguage: "zsh").name, "Shell")
         XCTAssertEqual(MarkdownDocumentParser.languageSpec(forFenceLanguage: "dockerfile").name, "Shell")

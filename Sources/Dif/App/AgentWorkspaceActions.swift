@@ -1214,6 +1214,38 @@ extension AppStore {
         )
     }
 
+    enum TurnDiffSpec: Equatable, Sendable {
+        case empty
+        case range(fromOID: String, toOID: String)
+        case workingTree(fromOID: String)
+        case headFallback
+    }
+
+    nonisolated static func selectTurnDiffSpec(
+        turns: [AgentTurnRecord],
+        snapshotsByTurnID: [UUID: String],
+        fromTurnCount: Int,
+        toTurnCount: Int
+    ) -> TurnDiffSpec {
+        let turnCount = turns.count
+        guard turnCount > 0 else {
+            return (fromTurnCount <= 0 && toTurnCount > 0) ? .headFallback : .empty
+        }
+        let clampedFrom = max(0, fromTurnCount)
+        guard clampedFrom < turnCount, toTurnCount > clampedFrom else {
+            return .empty
+        }
+        guard let fromOID = snapshotsByTurnID[turns[clampedFrom].id], !fromOID.isEmpty else {
+            return .headFallback
+        }
+        if toTurnCount < turnCount,
+           let toOID = snapshotsByTurnID[turns[toTurnCount].id],
+           !toOID.isEmpty {
+            return .range(fromOID: fromOID, toOID: toOID)
+        }
+        return .workingTree(fromOID: fromOID)
+    }
+
     private nonisolated static func computeTurnDiff(
         orchestration: OrchestrationEngine,
         threadID: UUID,
@@ -1225,20 +1257,29 @@ extension AppStore {
             return ConnectTurnDiffResult(threadId: threadID.uuidString.lowercased(), fromTurnCount: fromTurnCount, toTurnCount: toTurnCount, diff: "")
         }
         let repoURL = URL(fileURLWithPath: path, isDirectory: true)
-        let fromIdx = max(0, min(fromTurnCount, thread.turns.count) - 1)
-        let toIdx = max(0, min(toTurnCount, thread.turns.count) - 1)
-        var diffText = ""
-        if !thread.turns.isEmpty,
-           let fromSnap = await CheckpointService.shared.snapshot(threadID: threadID, turnID: thread.turns[fromIdx].id),
-           let fromOID = fromSnap.treeOID {
-            if toIdx > fromIdx,
-               let toSnap = await CheckpointService.shared.snapshot(threadID: threadID, turnID: thread.turns[toIdx].id),
-               let toOID = toSnap.treeOID {
-                diffText = (try? await Git.runString(["diff", fromOID, toOID], in: repoURL)) ?? ""
-            } else {
-                diffText = (try? await Git.runString(["diff", fromOID], in: repoURL)) ?? ""
+        var snapshotsByTurnID: [UUID: String] = [:]
+        for turn in thread.turns {
+            if let snap = await CheckpointService.shared.snapshot(threadID: threadID, turnID: turn.id),
+               let treeOID = snap.treeOID, !treeOID.isEmpty {
+                snapshotsByTurnID[turn.id] = treeOID
             }
-        } else {
+        }
+
+        let spec = selectTurnDiffSpec(
+            turns: thread.turns,
+            snapshotsByTurnID: snapshotsByTurnID,
+            fromTurnCount: fromTurnCount,
+            toTurnCount: toTurnCount
+        )
+        let diffText: String
+        switch spec {
+        case .empty:
+            diffText = ""
+        case .range(let fromOID, let toOID):
+            diffText = (try? await Git.runString(["diff", fromOID, toOID], in: repoURL)) ?? ""
+        case .workingTree(let fromOID):
+            diffText = (try? await Git.runString(["diff", fromOID], in: repoURL)) ?? ""
+        case .headFallback:
             diffText = (try? await Git.runString(["diff", "HEAD"], in: repoURL)) ?? ""
         }
         return ConnectTurnDiffResult(threadId: threadID.uuidString.lowercased(), fromTurnCount: fromTurnCount, toTurnCount: toTurnCount, diff: diffText)
@@ -1249,7 +1290,7 @@ extension AppStore {
         threadID: UUID,
         toTurnCount: Int
     ) async -> ConnectTurnDiffResult {
-        await computeTurnDiff(orchestration: orchestration, threadID: threadID, fromTurnCount: 1, toTurnCount: toTurnCount)
+        await computeTurnDiff(orchestration: orchestration, threadID: threadID, fromTurnCount: 0, toTurnCount: toTurnCount)
     }
 
     private func startConnectServer(port: UInt16, coordinator: AgentServicesCoordinator) async {

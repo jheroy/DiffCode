@@ -597,9 +597,6 @@ actor EffectRPCRouter {
                   let threadID = UUID(uuidString: threadIDStr) else {
                 throw ConnectAuthError.invalidRequest(reason: "invalid_command")
             }
-            if let orchestration = bridge.orchestration {
-                _ = try await orchestration.execute(.stopThread(threadID: threadID))
-            }
             try await bridge.forceStopThread(threadID)
             return .object(["stopped": .bool(true)])
 
@@ -1119,7 +1116,7 @@ actor EffectRPCRouter {
         }
     }
 
-    private func parseOrchestrationCommand(_ payload: JSONValue) throws -> OrchestrationCommand {
+    func parseOrchestrationCommand(_ payload: JSONValue) throws -> OrchestrationCommand {
         // Accept native Swift Codable OrchestrationCommand directly if provided.
         if let direct = try? payload.decodeAs(OrchestrationCommand.self) {
             return direct
@@ -1150,7 +1147,7 @@ actor EffectRPCRouter {
             guard let threadIDStr = obj["threadId"]?.stringValue,
                   let threadID = UUID(uuidString: threadIDStr),
                   let modeStr = obj["runtimeMode"]?.stringValue,
-                  let mode = RuntimeMode(rawValue: modeStr) else {
+                  let mode = Self.parseRuntimeMode(modeStr) else {
                 throw ConnectAuthError.invalidRequest(reason: "invalid_command")
             }
             return .setRuntimeMode(threadID: threadID, runtimeMode: mode)
@@ -1178,12 +1175,23 @@ actor EffectRPCRouter {
                   let requestID = obj["requestId"]?.stringValue else {
                 throw ConnectAuthError.invalidRequest(reason: "invalid_command")
             }
-            let decisionStr = obj["decision"]?.stringValue ?? "allowOnce"
-            let decision = RuntimeRequestDecision(rawValue: decisionStr) ?? .allowOnce
+            let answers = Self.parseRuntimeRequestAnswers(obj["answers"])
+            let rawDecision = obj["decision"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let decision: RuntimeRequestDecision
+            if let rawDecision, !rawDecision.isEmpty {
+                guard let parsed = Self.parseRuntimeRequestDecision(rawDecision) else {
+                    throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+                }
+                decision = parsed
+            } else if !answers.isEmpty {
+                decision = .submitAnswers
+            } else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
             return .resolveRuntimeRequest(
                 threadID: threadID,
                 requestID: requestID,
-                resolution: RuntimeRequestResolution(decision: decision)
+                resolution: RuntimeRequestResolution(decision: decision, answers: answers)
             )
 
         case "checkpoint.rollback":
@@ -1199,5 +1207,54 @@ actor EffectRPCRouter {
         default:
             throw ConnectAuthError.invalidRequest(reason: "invalid_command")
         }
+    }
+
+    static func parseRuntimeMode(_ raw: String) -> RuntimeMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "read-only", "readOnly":
+            return .readOnly
+        case "approval-required", "approvalRequired":
+            return .approvalRequired
+        case "auto-accept-edits", "auto", "autoAcceptEdits":
+            return .autoAcceptEdits
+        case "full-access", "fullAccess":
+            return .fullAccess
+        case "disabled":
+            return .disabled
+        default:
+            return nil
+        }
+    }
+
+    static func parseRuntimeRequestDecision(_ raw: String) -> RuntimeRequestDecision? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "accept", "allowOnce":
+            return .allowOnce
+        case "acceptForSession", "acceptAlways", "allowAlways":
+            return .allowAlways
+        case "decline", "denyOnce":
+            return .denyOnce
+        case "denyAlways":
+            return .denyAlways
+        case "cancel":
+            return .cancel
+        case "submitAnswers":
+            return .submitAnswers
+        default:
+            return nil
+        }
+    }
+
+    static func parseRuntimeRequestAnswers(_ raw: JSONValue?) -> [String: [String]] {
+        guard let obj = raw?.objectValue else { return [:] }
+        var parsed: [String: [String]] = [:]
+        for (key, value) in obj {
+            if let arr = value.arrayValue {
+                parsed[key] = arr.compactMap { $0.stringValue }
+            } else if let str = value.stringValue {
+                parsed[key] = [str]
+            }
+        }
+        return parsed
     }
 }
