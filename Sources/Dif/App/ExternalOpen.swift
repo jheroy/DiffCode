@@ -1,5 +1,12 @@
 import Foundation
 
+/// How an external or in-chat link prefers to open the target path in DiffCode.
+enum OpenTargetMode: String, Equatable, Hashable, Codable, Sendable {
+    case auto
+    case file
+    case diff
+}
+
 /// Parsed target from a `diffcode://` URL, file URL, or CLI launch argument.
 struct ExternalOpenTarget: Equatable, Sendable {
     var fileURL: URL
@@ -9,12 +16,20 @@ struct ExternalOpenTarget: Equatable, Sendable {
     var column: Int?
     /// Optional repository or linked worktree root hint (`&root=...`) from integrations such as Paseo.
     var rootURL: URL? = nil
+    /// Preferred viewer mode (`&mode=diff|file|auto`), defaulting to `.auto`.
+    var mode: OpenTargetMode = .auto
 }
 
 /// Parses external open requests from `diffcode://` URLs, `file://` URLs, and CLI arguments.
 enum ExternalOpenParser {
     /// Builds a canonical `diffcode://open?path=...` magic link for a repository file path and optional 1-based position.
-    static func makeOpenURL(path: String, line: Int? = nil, column: Int? = nil, root: String? = nil) -> URL? {
+    static func makeOpenURL(
+        path: String,
+        line: Int? = nil,
+        column: Int? = nil,
+        root: String? = nil,
+        mode: OpenTargetMode = .auto
+    ) -> URL? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         var components = URLComponents()
@@ -33,6 +48,9 @@ enum ExternalOpenParser {
                 items.append(URLQueryItem(name: "root", value: trimmedRoot))
             }
         }
+        if mode != .auto {
+            items.append(URLQueryItem(name: "mode", value: mode.rawValue))
+        }
         components.queryItems = items
         // Escape parentheses so Markdown `[label](diffcode://...)` links never terminate early.
         if let query = components.percentEncodedQuery, query.contains("(") || query.contains(")") {
@@ -44,14 +62,28 @@ enum ExternalOpenParser {
     }
 
     /// Builds a canonical `diffcode://open?path=...` magic link from a local file URL and optional 1-based position.
-    static func makeOpenURL(fileURL: URL, line: Int? = nil, column: Int? = nil) -> URL? {
-        makeOpenURL(path: fileURL.standardizedFileURL.path, line: line, column: column)
+    static func makeOpenURL(
+        fileURL: URL,
+        line: Int? = nil,
+        column: Int? = nil,
+        root: URL? = nil,
+        mode: OpenTargetMode = .auto
+    ) -> URL? {
+        makeOpenURL(
+            path: fileURL.standardizedFileURL.path,
+            line: line,
+            column: column,
+            root: root?.standardizedFileURL.path,
+            mode: mode
+        )
     }
 
     /// Parses a `file://` or `diffcode://open?path=...&line=...&column=...` URL.
     static func parseURL(_ url: URL) -> ExternalOpenTarget? {
         if url.isFileURL {
-            return ExternalOpenTarget(fileURL: url.standardizedFileURL, line: nil, column: nil)
+            let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let line = parseLineSpec(components?.fragment)
+            return ExternalOpenTarget(fileURL: url.standardizedFileURL, line: line, column: nil)
         }
         guard url.scheme?.lowercased() == "diffcode",
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -68,6 +100,7 @@ enum ExternalOpenParser {
         let lineItem = components.queryItems?.first(where: { $0.name == "line" })
         let colItem = components.queryItems?.first(where: { $0.name == "column" })
         let rootItem = components.queryItems?.first(where: { $0.name == "root" })?.value
+        let modeItem = components.queryItems?.first(where: { $0.name == "mode" })?.value
         var line: Int?
         if let lineItem {
             line = parseLineSpec(lineItem.value)
@@ -75,14 +108,16 @@ enum ExternalOpenParser {
             line = parseLineSpec(fragment)
         }
         var column = parseLineSpec(colItem?.value).map { $0 - 1 }
-        var resolvedFileURL = URL(fileURLWithPath: rawPath).standardizedFileURL
         let rootURL: URL? = (rootItem?.isEmpty == false)
             ? URL(fileURLWithPath: rootItem!).standardizedFileURL
             : nil
+        let baseDir = rootURL ?? URL(fileURLWithPath: "/")
+        var resolvedFileURL = resolvePath(rawPath, currentDirectory: baseDir)
+        let mode = modeItem.flatMap { OpenTargetMode(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) } ?? .auto
         if lineItem == nil && line == nil {
             let parsedSuffix = parsePathAndPosition(
                 rawPath,
-                currentDirectory: URL(fileURLWithPath: "/"),
+                currentDirectory: baseDir,
                 forcePositionSplit: true
             )
             if parsedSuffix.line != nil {
@@ -97,7 +132,8 @@ enum ExternalOpenParser {
             fileURL: resolvedFileURL,
             line: line,
             column: line != nil ? column : nil,
-            rootURL: rootURL
+            rootURL: rootURL,
+            mode: mode
         )
     }
 
@@ -267,7 +303,10 @@ enum ExternalOpenParser {
         if path.hasPrefix("/") {
             return URL(fileURLWithPath: path).standardizedFileURL
         }
-        return URL(fileURLWithPath: path, relativeTo: currentDirectory).standardizedFileURL
+        let directory = currentDirectory.hasDirectoryPath
+            ? currentDirectory
+            : URL(fileURLWithPath: currentDirectory.path, isDirectory: true)
+        return URL(fileURLWithPath: path, relativeTo: directory).standardizedFileURL
     }
 
     private static func parseLineSpec(_ raw: String?) -> Int? {
