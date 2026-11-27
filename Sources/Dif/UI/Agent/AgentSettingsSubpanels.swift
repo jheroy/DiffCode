@@ -1,0 +1,3234 @@
+import AppKit
+import CoreImage
+import Foundation
+import SwiftUI
+
+// MARK: - Shared Styling Helpers
+
+private struct AgentSettingsSectionHeader: View {
+    let title: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.ui(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .fixedSize()
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(height: 1)
+        }
+    }
+}
+
+private struct AgentSettingsRow<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(title)
+                .font(.ui(size: 12.5))
+                .foregroundStyle(Color.difText2)
+            Spacer(minLength: 8)
+            content()
+        }
+    }
+}
+
+private enum AgentSettingsQRHelper {
+    static func makeImage(from text: String, size: CGFloat) -> NSImage? {
+        guard let data = text.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scale = max(1, floor(size / max(1, output.extent.width)))
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+    }
+}
+
+private enum AgentSettingsThoughtOptions {
+    static let levels: [String] = ["low", "medium", "high", "xhigh", "max"]
+
+    static func displayLabel(for raw: String?) -> String {
+        guard let raw = ProviderInstanceConfig.nonEmpty(raw) else {
+            return L("Provider Default", "跟随模型默认")
+        }
+        switch raw.lowercased() {
+        case "xhigh":
+            return L("XHigh", "超高 (XHigh)")
+        case "max":
+            return L("Max", "最高 (Max)")
+        default:
+            return AgentModelDisplayHelpers.friendlyReasoningLabel(raw)
+        }
+    }
+}
+
+private func agentSettingsHealthStatus(
+    for config: ProviderInstanceConfig,
+    in statuses: [ProviderHealthStatus]
+) -> ProviderHealthStatus? {
+    statuses.first(where: { $0.instanceID == config.id })
+        ?? statuses.first(where: { $0.provider == config.kind && $0.instanceID == nil })
+        ?? statuses.first(where: { $0.provider == config.kind })
+}
+
+// MARK: - Thread Auto-Title Settings Section (AI Tab)
+
+/// Settings controls for automatic AI thread titling (`ThreadTitleService`), title model override, and custom rules.
+struct ThreadTitleSettingsSection: View {
+    @Bindable var settings: Settings
+    @Bindable var viewModel: AgentWorkspaceViewModel
+
+    var body: some View {
+        let enabledInstances = viewModel.providerInstances.filter(\.isEnabled)
+        let currentSelection = settings.threadTitleModelSelection
+
+        VStack(alignment: .leading, spacing: 10) {
+            AgentSettingsSectionHeader(title: L("Thread Auto-Title", "会话自动标题"))
+
+            VStack(alignment: .leading, spacing: 4) {
+                AgentSettingsRow(title: L("Auto-generate thread titles", "自动生成会话标题")) {
+                    Toggle("", isOn: Binding(
+                        get: { settings.autoGenerateThreadTitles },
+                        set: { newValue in
+                            settings.autoGenerateThreadTitles = newValue
+                            settings.save()
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+                Text(L("Generates concise 3–8 word titles for new threads using AI (or a local fallback when offline).",
+                       "新建会话时自动使用 AI 生成 3–8 词的简短标题（离线时回退到本地摘要）。"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if settings.autoGenerateThreadTitles {
+                AgentSettingsRow(title: L("Title model", "标题生成模型")) {
+                    HStack(spacing: 6) {
+                        Menu {
+                            Button {
+                                settings.threadTitleModelSelection = nil
+                                settings.save()
+                            } label: {
+                                HStack {
+                                    Text(L("Follow Active Thread Model", "跟随当前会话模型"))
+                                    if currentSelection == nil {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+
+                            Divider()
+
+                            if enabledInstances.isEmpty {
+                                ForEach(T3ProviderKind.allCases) { kind in
+                                    titleProviderMenuItem(
+                                        kind: kind,
+                                        instanceID: nil,
+                                        label: kind.displayName,
+                                        customModelIDs: [],
+                                        currentSelection: currentSelection
+                                    )
+                                }
+                            } else {
+                                ForEach(enabledInstances) { instance in
+                                    let displayTitle = instance.label == instance.kind.displayName
+                                        ? instance.label
+                                        : "\(instance.label) (\(instance.kind.displayName))"
+                                    titleProviderMenuItem(
+                                        kind: instance.kind,
+                                        instanceID: instance.id,
+                                        label: displayTitle,
+                                        customModelIDs: instance.customModelIDs,
+                                        currentSelection: currentSelection
+                                    )
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(titleModelSummary(currentSelection, instances: enabledInstances))
+                                    .font(.ui(size: 11.5))
+                                    .foregroundStyle(Color.difText)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(width: UI.s(260), height: UI.s(24))
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                        }
+                        .menuStyle(.borderlessButton)
+
+                        IconButton(
+                            symbol: "arrow.clockwise",
+                            help: L("Refresh providers & models", "刷新 Provider 与模型"),
+                            size: 11.5
+                        ) {
+                            viewModel.onRefreshProviders?()
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(L("Custom title instructions (optional)", "自定义标题规则（可选）"))
+                            .font(.ui(size: 12.5))
+                            .foregroundStyle(Color.difText2)
+                        Spacer()
+                        let hasCustom = !settings.threadTitleInstructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button {
+                            settings.threadTitleInstructions = ""
+                            settings.save()
+                        } label: {
+                            Text(L("Reset Default", "恢复默认"))
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(hasCustom ? Color.difAccent : Color.difText3)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difChip))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!hasCustom)
+                    }
+
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: Binding(
+                            get: { settings.threadTitleInstructions },
+                            set: { newValue in
+                                settings.threadTitleInstructions = newValue
+                                settings.save()
+                            }
+                        ))
+                        .font(.ui(size: 11.5))
+                        .scrollContentBackground(.hidden)
+                        .padding(6)
+
+                        if settings.threadTitleInstructions.isEmpty {
+                            Text(L("Optional: override the default 3–8 word rules (e.g. \"Always write in Chinese, max 15 chars, focus on technical domain\").",
+                                   "可选：覆盖默认 3–8 词规则（例如：「始终使用中文、不超过 15 字、突出核心模块或问题」）。"))
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText3)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 9)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(height: UI.s(72))
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.difHairline, lineWidth: 1)
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func titleProviderMenuItem(
+        kind: T3ProviderKind,
+        instanceID: String?,
+        label: String,
+        customModelIDs: [String],
+        currentSelection: ModelSelection?
+    ) -> some View {
+        let baseModels = AgentModelDisplayHelpers.baseModels(
+            from: viewModel.availableModels.filter { $0.provider == kind },
+            selectedModelID: currentSelection?.modelID
+        )
+        let extraCustomIDs = customModelIDs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { customID in
+                !customID.isEmpty && !baseModels.contains(where: { $0.id == customID })
+            }
+        let isMatchingInstance = currentSelection?.provider == kind
+            && (instanceID == nil || currentSelection?.instanceID == nil || currentSelection?.instanceID == instanceID)
+
+        if baseModels.isEmpty && extraCustomIDs.isEmpty {
+            Button {
+                settings.threadTitleModelSelection = ModelSelection(
+                    provider: kind,
+                    instanceID: instanceID,
+                    modelID: nil
+                )
+                settings.save()
+            } label: {
+                HStack {
+                    Text(label)
+                    if isMatchingInstance && currentSelection?.modelID == nil {
+                        Image(systemName: "checkmark")
+                    }
+                }
+            }
+        } else {
+            Menu(label) {
+                Button {
+                    settings.threadTitleModelSelection = ModelSelection(
+                        provider: kind,
+                        instanceID: instanceID,
+                        modelID: nil
+                    )
+                    settings.save()
+                } label: {
+                    HStack {
+                        Text(L("Provider Default", "Provider 默认模型"))
+                        if isMatchingInstance && currentSelection?.modelID == nil {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                Divider()
+
+                ForEach(baseModels) { model in
+                    Button {
+                        settings.threadTitleModelSelection = ModelSelection(
+                            provider: kind,
+                            instanceID: instanceID,
+                            modelID: model.id
+                        )
+                        settings.save()
+                    } label: {
+                        HStack {
+                            Text(model.name)
+                            if isMatchingInstance && currentSelection?.modelID == model.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+
+                ForEach(extraCustomIDs, id: \.self) { customID in
+                    Button {
+                        settings.threadTitleModelSelection = ModelSelection(
+                            provider: kind,
+                            instanceID: instanceID,
+                            modelID: customID
+                        )
+                        settings.save()
+                    } label: {
+                        HStack {
+                            Text("\(customID) (\(L("custom", "自定义")))")
+                            if isMatchingInstance && currentSelection?.modelID == customID {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func titleModelSummary(
+        _ selection: ModelSelection?,
+        instances: [ProviderInstanceConfig]
+    ) -> String {
+        guard let selection else {
+            return L("Follow Active Thread Model", "跟随当前会话模型")
+        }
+        let instanceLabel = selection.instanceID
+            .flatMap { id in instances.first(where: { $0.id == id })?.label }
+            ?? selection.provider.displayName
+        if let modelID = ProviderInstanceConfig.nonEmpty(selection.modelID) {
+            if let desc = viewModel.availableModels.first(where: { $0.id == modelID && $0.provider == selection.provider }) {
+                return "\(instanceLabel) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
+            }
+            return "\(instanceLabel) · \(modelID)"
+        }
+        return "\(instanceLabel) · \(L("Default", "默认"))"
+    }
+}
+
+// MARK: - Unified Agent Settings Panel
+
+/// Comprehensive Agent configuration panel consolidating Defaults, Schedules & Heartbeat, Skills, Personas, T3 Connect/Relay/Notify, and macOS TCC Permissions.
+struct AgentSettingsPanel: View {
+    enum Section: String, CaseIterable, Identifiable, Hashable {
+        case defaults
+        case schedules
+        case skills
+        case personas
+        case connect
+        case permissions
+
+        var id: String { rawValue }
+
+        var symbol: String {
+            switch self {
+            case .defaults: return "slider.horizontal.3"
+            case .schedules: return "calendar.badge.clock"
+            case .skills: return "hammer"
+            case .personas: return "person.crop.circle"
+            case .connect: return "iphone.gen3.radiowaves.left.and.right"
+            case .permissions: return "hand.raised"
+            }
+        }
+
+        @MainActor var title: String {
+            switch self {
+            case .defaults: return L("Defaults", "默认设置")
+            case .schedules: return L("Schedules", "定时任务")
+            case .skills: return L("Skills", "Skills 技能")
+            case .personas: return L("Personas", "人设 Personas")
+            case .connect: return L("Connect & Notify", "连接与通知")
+            case .permissions: return L("Permissions", "系统权限")
+            }
+        }
+    }
+
+    @Bindable var settings: Settings
+    let store: AppStore
+    @Bindable var viewModel: AgentWorkspaceViewModel
+
+    @AppStorage("settings.agentSubSection") private var selectedSectionRaw: String = Section.defaults.rawValue
+
+    // Skills & Personas state
+    @State private var skillQuery = ""
+    @State private var expandedSkillID: String?
+    @State private var loadedSkillBodies: [String: String] = [:]
+    @State private var personaQuery = ""
+    @State private var expandedPersonaID: String?
+    @State private var personaFeedback: String?
+
+    // Schedule draft fields
+    @State private var newTaskName = ""
+    @State private var newTaskKind: ScheduleKind = .interval
+    @State private var newIntervalMinutes = "30"
+    @State private var newFixedHHMM = "09:00"
+    @State private var newOnceDate = Date().addingTimeInterval(3600)
+    @State private var newCronExpr = "0 9 * * 1-5"
+    @State private var newThreadMode: ScheduleThreadMode = .newThread
+    @State private var newRuntimeMode: RuntimeMode = .readOnly
+    @State private var newIsHeartbeat = false
+    @State private var newPrompt = ""
+
+    // Connect / Relay / Notify draft fields
+    @State private var selectedNotifyChannel: DirectNotifyChannel = .bark
+    @State private var connectPortText: String = ""
+    @State private var relayDraft: RelayConfiguration = RelayConfiguration()
+    @State private var notifyDrafts: [DirectNotifyConfig] = DirectNotifyChannel.allCases.map {
+        DirectNotifyConfig(channel: $0)
+    }
+
+    private var activeSection: Section {
+        Section(rawValue: selectedSectionRaw) ?? .defaults
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            subSectionSidebar
+                .frame(width: UI.s(176))
+                .background(Color.difSidebar.opacity(0.35))
+
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(width: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    switch activeSection {
+                    case .defaults:
+                        defaultsSection
+                    case .schedules:
+                        schedulesSection
+                    case .skills:
+                        skillsSection
+                    case .personas:
+                        personasSection
+                    case .connect:
+                        connectSection
+                    case .permissions:
+                        permissionsSection
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onAppear {
+            syncLocalDraftsFromSettings()
+        }
+        .onChange(of: settings.relayConfigJSON) { _, _ in
+            relayDraft = settings.relayConfiguration
+        }
+        .onChange(of: settings.directNotifyConfigsJSON) { _, _ in
+            notifyDrafts = settings.directNotifyConfigs
+        }
+        .task {
+            guard !AppEnvironment.isAppStore else { return }
+            store.startAgentServicesIfNeeded()
+            if viewModel.availablePersonas.isEmpty || viewModel.discoveredSkills.isEmpty {
+                viewModel.onReloadSkills?()
+            }
+            viewModel.onRefreshTCCPermissions?()
+        }
+    }
+
+    private func syncLocalDraftsFromSettings() {
+        connectPortText = settings.connectPort > 0 ? String(settings.connectPort) : ""
+        relayDraft = settings.relayConfiguration
+        notifyDrafts = settings.directNotifyConfigs
+    }
+
+    // MARK: Left Sub-Section Navigation
+
+    private var subSectionSidebar: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Section.allCases) { section in
+                    let isSelected = activeSection == section
+                    Button {
+                        selectedSectionRaw = section.rawValue
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: section.symbol)
+                                .font(.ui(size: 11.5, weight: .medium))
+                                .foregroundStyle(isSelected ? Color.difAccent : Color.difText2)
+                                .frame(width: 16)
+                            Text(section.title)
+                                .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? Color.difText : Color.difText2)
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            sectionBadge(for: section)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(isSelected ? Color.difSelection.opacity(0.65) : Color.clear)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .strokeBorder(isSelected ? Color.difAccent.opacity(0.35) : Color.clear, lineWidth: 0.75)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(10)
+        }
+    }
+
+    @ViewBuilder
+    private func sectionBadge(for section: Section) -> some View {
+        switch section {
+        case .schedules where !viewModel.scheduledTasks.isEmpty:
+            Text("\(viewModel.scheduledTasks.count)")
+                .font(.code(9.5, weight: .semibold))
+                .foregroundStyle(Color.difText3)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(Color.difChip))
+        case .connect where viewModel.isConnectRunning:
+            Circle()
+                .fill(Color.difAdded)
+                .frame(width: 6, height: 6)
+        case .permissions where hasDeniedPermission:
+            Circle()
+                .fill(Color.difRemoved)
+                .frame(width: 6, height: 6)
+        default:
+            EmptyView()
+        }
+    }
+
+    private var hasDeniedPermission: Bool {
+        let tcc = viewModel.tccPermissions
+        return tcc.screenRecording == .denied
+            || tcc.accessibility == .denied
+            || tcc.notifications == .denied
+            || tcc.localNetwork == .denied
+    }
+
+    // MARK: 1. Defaults Section
+
+    private var defaultsSection: some View {
+        let currentProvider = T3ProviderKind(rawValue: settings.defaultAgentProviderRaw) ?? .agy
+        let configuredProviders: [T3ProviderKind] = {
+            var seen: Set<T3ProviderKind> = []
+            var list: [T3ProviderKind] = []
+            for instance in viewModel.providerInstances where instance.isEnabled {
+                if seen.insert(instance.kind).inserted {
+                    list.append(instance.kind)
+                }
+            }
+            if !list.contains(currentProvider) {
+                list.append(currentProvider)
+            }
+            return list.isEmpty ? T3ProviderKind.allCases : list
+        }()
+        let providerModels = AgentModelDisplayHelpers.baseModels(
+            from: viewModel.availableModels.filter { $0.provider == currentProvider },
+            selectedModelID: settings.defaultAgentModelID
+        )
+        let customModelIDs = viewModel.providerInstances
+            .filter { $0.kind == currentProvider && $0.isEnabled }
+            .flatMap(\.customModelIDs)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let defaultPersonaName: String = {
+            if let savedID = settings.defaultAgentPersonaID,
+               let match = viewModel.availablePersonas.first(where: { $0.id == savedID }) {
+                return match.name
+            }
+            if let builtInDefault = viewModel.availablePersonas.first(where: \.isDefault) {
+                return L("Built-in (\(builtInDefault.name))", "内置默认（\(builtInDefault.name)）")
+            }
+            return L("Built-in Default", "内置默认")
+        }()
+
+        return VStack(alignment: .leading, spacing: 14) {
+            AgentSettingsSectionHeader(title: L("New Thread Defaults", "新会话默认设置"))
+
+            VStack(alignment: .leading, spacing: 10) {
+                AgentSettingsRow(title: L("Default Provider", "默认 Provider")) {
+                    HStack(spacing: 6) {
+                        Menu {
+                            ForEach(configuredProviders) { kind in
+                                Button {
+                                    settings.defaultAgentProviderRaw = kind.rawValue
+                                    settings.defaultAgentModelID = nil
+                                    settings.save()
+                                    if viewModel.selectedThread == nil {
+                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                    }
+                                    viewModel.onRefreshProviders?()
+                                } label: {
+                                    HStack {
+                                        Text(kind.displayName)
+                                        if currentProvider == kind {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                            if configuredProviders.count < T3ProviderKind.allCases.count {
+                                Divider()
+                                ForEach(T3ProviderKind.allCases.filter { !configuredProviders.contains($0) }) { kind in
+                                    Button {
+                                        settings.defaultAgentProviderRaw = kind.rawValue
+                                        settings.defaultAgentModelID = nil
+                                        settings.save()
+                                        if viewModel.selectedThread == nil {
+                                            viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                        }
+                                        viewModel.onRefreshProviders?()
+                                    } label: {
+                                        Text("\(kind.displayName) (\(L("disabled/unconfigured", "未启用")))")
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(currentProvider.displayName)
+                                    .font(.ui(size: 11.5))
+                                    .foregroundStyle(Color.difText)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(width: UI.s(236), height: UI.s(24))
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                        }
+                        .menuStyle(.borderlessButton)
+
+                        IconButton(
+                            symbol: "arrow.clockwise",
+                            help: L("Refresh models", "刷新模型"),
+                            size: 11.5
+                        ) {
+                            viewModel.onRefreshProviders?()
+                        }
+                    }
+                }
+
+                AgentSettingsRow(title: L("Default Model ID", "默认模型 ID")) {
+                    HStack(spacing: 6) {
+                        TextField(
+                            L("Provider default", "使用 Provider 默认"),
+                            text: Binding(
+                                get: { settings.defaultAgentModelID ?? "" },
+                                set: { raw in
+                                    settings.defaultAgentModelID = ProviderInstanceConfig.nonEmpty(raw)
+                                    settings.save()
+                                    if viewModel.selectedThread == nil {
+                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                    }
+                                }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(182))
+
+                        Menu {
+                            Button {
+                                settings.defaultAgentModelID = nil
+                                settings.save()
+                                if viewModel.selectedThread == nil {
+                                    viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                }
+                            } label: {
+                                HStack {
+                                    Text(L("Provider Default", "Provider 默认"))
+                                    if settings.defaultAgentModelID == nil {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+
+                            if !providerModels.isEmpty || !customModelIDs.isEmpty {
+                                Divider()
+                            }
+
+                            ForEach(providerModels) { model in
+                                Button {
+                                    settings.defaultAgentModelID = model.id
+                                    settings.save()
+                                    if viewModel.selectedThread == nil {
+                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                    }
+                                } label: {
+                                    HStack {
+                                        Text(model.name)
+                                        if settings.defaultAgentModelID == model.id {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+
+                            ForEach(Array(Set(customModelIDs)).sorted(), id: \.self) { customID in
+                                if !providerModels.contains(where: { $0.id == customID }) {
+                                    Button {
+                                        settings.defaultAgentModelID = customID
+                                        settings.save()
+                                        if viewModel.selectedThread == nil {
+                                            viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                        }
+                                    } label: {
+                                        HStack {
+                                            Text("\(customID) (\(L("custom", "自定义")))")
+                                            if settings.defaultAgentModelID == customID {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "list.bullet")
+                                .font(.ui(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.difText2)
+                                .frame(width: UI.s(26), height: UI.s(24))
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .help(L("Pick from discovered models", "从已发现模型中选择"))
+                    }
+                }
+
+                AgentSettingsRow(title: L("Default Thought Level", "默认思考深度")) {
+                    Menu {
+                        Button {
+                            settings.defaultAgentThoughtLevel = nil
+                            settings.save()
+                            if viewModel.selectedThread == nil {
+                                viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                            }
+                        } label: {
+                            HStack {
+                                Text(L("Provider Default", "跟随模型默认"))
+                                if settings.defaultAgentThoughtLevel == nil {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        Divider()
+                        ForEach(AgentSettingsThoughtOptions.levels, id: \.self) { level in
+                            Button {
+                                settings.defaultAgentThoughtLevel = level
+                                settings.save()
+                                if viewModel.selectedThread == nil {
+                                    viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                }
+                            } label: {
+                                HStack {
+                                    Text(AgentSettingsThoughtOptions.displayLabel(for: level))
+                                    if settings.defaultAgentThoughtLevel?.caseInsensitiveCompare(level) == .orderedSame {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(AgentSettingsThoughtOptions.displayLabel(for: settings.defaultAgentThoughtLevel))
+                                .font(.ui(size: 11.5))
+                                .foregroundStyle(Color.difText)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.ui(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.difText3)
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(width: UI.s(236), height: UI.s(24))
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                    }
+                    .menuStyle(.borderlessButton)
+                }
+
+                AgentSettingsRow(title: L("Default Persona", "默认人设")) {
+                    Menu {
+                        Button {
+                            settings.defaultAgentPersonaID = nil
+                            settings.save()
+                            viewModel.selectedPersonaID = viewModel.availablePersonas.first(where: \.isDefault)?.id ?? "soul-engineer"
+                        } label: {
+                            HStack {
+                                Text(L("Built-in Default", "内置默认"))
+                                if settings.defaultAgentPersonaID == nil {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                        if !viewModel.availablePersonas.isEmpty {
+                            Divider()
+                        }
+                        ForEach(viewModel.availablePersonas) { persona in
+                            Button {
+                                settings.defaultAgentPersonaID = persona.id
+                                settings.save()
+                                viewModel.selectedPersonaID = persona.id
+                            } label: {
+                                HStack {
+                                    Text(persona.name)
+                                    if settings.defaultAgentPersonaID == persona.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(defaultPersonaName)
+                                .font(.ui(size: 11.5))
+                                .foregroundStyle(Color.difText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.ui(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.difText3)
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(width: UI.s(236), height: UI.s(24))
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                    }
+                    .menuStyle(.borderlessButton)
+                }
+            }
+
+            AgentSettingsSectionHeader(title: L("Workspace Layout", "工作区布局"))
+
+            AgentSettingsRow(title: L("Preferred presentation", "默认展示模式")) {
+                GlassTextSegmentedPicker(
+                    options: [
+                        (AgentWorkspaceLayoutMode.rightPane, L("Side Pane", "右侧栏")),
+                        (.replaceViewer, L("Full Area", "主区域")),
+                        (.detachedWindow, L("Window", "独立窗口")),
+                    ],
+                    selection: Binding(
+                        get: { settings.agentLayoutMode },
+                        set: { mode in
+                            settings.agentLayoutMode = mode
+                            settings.save()
+                            viewModel.layoutMode = mode
+                        }
+                    ),
+                    fontSize: 11,
+                    horizontalPadding: 8,
+                    verticalPadding: 4
+                )
+                .frame(width: UI.s(236))
+            }
+
+            Text(L("These defaults apply to newly created agent threads and scheduled tasks.",
+                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务。"))
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: 2. Schedules & Heartbeat Section
+
+    private var schedulesSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            AgentSettingsSectionHeader(title: L("Create Scheduled Task / Heartbeat", "新建定时任务 / Heartbeat"))
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    TextField(L("Task name", "任务名称"), text: $newTaskName)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.ui(size: 11.5))
+
+                    Picker("", selection: $newTaskKind) {
+                        Text(L("Interval", "间隔")).tag(ScheduleKind.interval)
+                        Text(L("Fixed Time", "每日定时")).tag(ScheduleKind.fixedTime)
+                        Text(L("Once", "单次")).tag(ScheduleKind.once)
+                        Text(L("Cron", "Cron")).tag(ScheduleKind.cron)
+                    }
+                    .labelsHidden()
+                    .frame(width: UI.s(118))
+                }
+
+                HStack(spacing: 8) {
+                    switch newTaskKind {
+                    case .interval:
+                        TextField(L("Minutes", "分钟"), text: $newIntervalMinutes)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                            .frame(width: UI.s(78))
+                        Text(L("min", "分钟"))
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText2)
+                    case .fixedTime:
+                        TextField("HH:mm", text: $newFixedHHMM)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                            .frame(width: UI.s(82))
+                    case .once:
+                        DatePicker("", selection: $newOnceDate)
+                            .labelsHidden()
+                    case .cron:
+                        TextField("0 9 * * 1-5", text: $newCronExpr)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Picker("", selection: $newThreadMode) {
+                        Text(L("New Thread", "新建会话")).tag(ScheduleThreadMode.newThread)
+                        Text(L("Continue", "继续会话")).tag(ScheduleThreadMode.continueThread)
+                        Text(L("Fresh Session", "全新 Session")).tag(ScheduleThreadMode.freshSession)
+                    }
+                    .labelsHidden()
+                    .frame(width: UI.s(126))
+
+                    Picker("", selection: $newRuntimeMode) {
+                        Text(L("Read Only", "只读")).tag(RuntimeMode.readOnly)
+                        Text(L("Approvals", "需审批")).tag(RuntimeMode.approvalRequired)
+                        Text(L("Auto-Edit", "自动编辑")).tag(RuntimeMode.autoAcceptEdits)
+                        Text(L("Full Access", "完全权限")).tag(RuntimeMode.fullAccess)
+                    }
+                    .labelsHidden()
+                    .frame(width: UI.s(116))
+                }
+
+                TextField(L("Agent prompt or heartbeat instruction…", "输入定期执行的 Agent 指令…"), text: $newPrompt)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.ui(size: 11.5))
+
+                HStack {
+                    Toggle(L("Heartbeat (skip notify on HEARTBEAT_OK)", "Heartbeat（返回 HEARTBEAT_OK 时静默）"), isOn: $newIsHeartbeat)
+                        .font(.ui(size: 11))
+                    Spacer()
+                    Button {
+                        createScheduledTask()
+                    } label: {
+                        Label(L("Add Schedule", "添加任务"), systemImage: "plus")
+                            .font(.ui(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 11)
+                            .frame(height: UI.s(25))
+                            .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(
+                        newTaskName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || newPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+                }
+            }
+            .padding(11)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 1))
+
+            AgentSettingsSectionHeader(
+                title: L("Configured Tasks (\(viewModel.scheduledTasks.count))", "已配置任务 (\(viewModel.scheduledTasks.count))")
+            )
+
+            if viewModel.scheduledTasks.isEmpty {
+                Text(L("No scheduled tasks configured yet.", "暂无定时任务。"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+            } else {
+                ForEach(viewModel.scheduledTasks) { task in
+                    HStack(alignment: .top, spacing: 10) {
+                        Toggle("", isOn: Binding(
+                            get: { task.isEnabled },
+                            set: { viewModel.onToggleScheduledTask?(task.id, $0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(task.name)
+                                    .font(.ui(size: 12, weight: .semibold))
+                                Text(task.kind.rawValue)
+                                    .font(.code(9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.difChip))
+                                if task.isHeartbeat {
+                                    Text("HEARTBEAT")
+                                        .font(.code(9, weight: .bold))
+                                        .foregroundStyle(Color.difAccent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+                                }
+                            }
+                            Text(task.prompt)
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difText2)
+                                .lineLimit(2)
+                            HStack(spacing: 10) {
+                                if let next = task.nextRunAt {
+                                    Text(L("Next: \(next.formatted(date: .abbreviated, time: .shortened))",
+                                           "下次: \(next.formatted(date: .abbreviated, time: .shortened))"))
+                                }
+                                if let status = task.lastStatus {
+                                    Text(L("Last: \(status)", "上次: \(status)"))
+                                }
+                            }
+                            .font(.code(9.5))
+                            .foregroundStyle(Color.difText3)
+                            if let lastError = task.lastError, !lastError.isEmpty {
+                                Text(lastError)
+                                    .font(.ui(size: 10.5))
+                                    .foregroundStyle(Color.difRemoved)
+                                    .lineLimit(2)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            viewModel.onStartTask?(task)
+                        } label: {
+                            Label(L("Run Now", "立即执行"), systemImage: "play.fill")
+                                .font(.ui(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            viewModel.onDeleteScheduledTask?(task.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.ui(size: 11))
+                                .foregroundStyle(Color.difRemoved)
+                                .frame(width: UI.s(22), height: UI.s(22))
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Delete task", "删除任务"))
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                }
+            }
+        }
+    }
+
+    private func createScheduledTask() {
+        let trimmedName = newTaskName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = newPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !trimmedPrompt.isEmpty else { return }
+
+        let intervalSec = (Int(newIntervalMinutes) ?? 30) * 60
+        let record = ScheduledTaskRecord(
+            name: trimmedName,
+            kind: newTaskKind,
+            intervalSeconds: newTaskKind == .interval ? max(60, intervalSec) : nil,
+            fixedTimeHHMM: newTaskKind == .fixedTime ? newFixedHHMM : nil,
+            onceAt: newTaskKind == .once ? newOnceDate : nil,
+            cronExpression: newTaskKind == .cron ? newCronExpr : nil,
+            threadMode: newThreadMode,
+            repoRootPath: viewModel.activeRepoOrWorktreeRoot,
+            prompt: trimmedPrompt,
+            modelSelection: settings.defaultAgentModelSelection,
+            runtimeMode: newRuntimeMode,
+            isHeartbeat: newIsHeartbeat
+        )
+        viewModel.onSaveScheduledTask?(record)
+        newTaskName = ""
+        newPrompt = ""
+    }
+
+    // MARK: 3. Skills Section
+
+    private var skillsSection: some View {
+        let filtered = viewModel.discoveredSkills.filter {
+            skillQuery.isEmpty
+                || $0.name.localizedCaseInsensitiveContains(skillQuery)
+                || $0.description.localizedCaseInsensitiveContains(skillQuery)
+                || $0.skillFilePath.localizedCaseInsensitiveContains(skillQuery)
+        }
+        let sourceOrder: [SkillSourceKind] = [.builtIn, .workspaceLocal, .agentsDir, .claudeDir, .geminiDir, .almaDir]
+        let grouped: [(source: SkillSourceKind, items: [SkillDefinition])] = sourceOrder.compactMap { source in
+            let items = filtered.filter { $0.source == source }
+            return items.isEmpty ? nil : (source, items)
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                TextField(L("Search discovered & built-in skills…", "搜索本地及内置 Skills…"), text: $skillQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.ui(size: 11.5))
+
+                Button {
+                    loadedSkillBodies.removeAll()
+                    viewModel.onReloadSkills?()
+                } label: {
+                    Label(L("Reload", "重新扫描"), systemImage: "arrow.clockwise")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .frame(height: UI.s(24))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if grouped.isEmpty {
+                Text(L("No skills discovered.", "未发现匹配的 Skill。"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+            } else {
+                ForEach(grouped, id: \.source) { group in
+                    VStack(alignment: .leading, spacing: 8) {
+                        AgentSettingsSectionHeader(title: "\(skillSourceTitle(group.source)) (\(group.items.count))")
+                        ForEach(group.items) { skill in
+                            skillCard(skill)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func skillCard(_ skill: SkillDefinition) -> some View {
+        let isExpanded = expandedSkillID == skill.id
+        let bodyText = skill.bodyMarkdown ?? loadedSkillBodies[skill.id]
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Toggle("", isOn: Binding(
+                    get: { skill.isEnabled },
+                    set: { viewModel.onToggleSkillEnabled?(skill.id, $0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("/\(skill.name)")
+                            .font(.code(11.5, weight: .semibold))
+                            .foregroundStyle(Color.difText)
+                        Text(skill.source.rawValue)
+                            .font(.code(9.5))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.difChip))
+                    }
+                    Text(skill.description)
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(isExpanded ? nil : 2)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    if isExpanded {
+                        expandedSkillID = nil
+                    } else {
+                        expandedSkillID = skill.id
+                        if skill.bodyMarkdown == nil, loadedSkillBodies[skill.id] == nil {
+                            Task {
+                                if let loaded = await SkillRegistry.shared.loadBody(for: skill) {
+                                    loadedSkillBodies[skill.id] = loaded
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.ui(size: 10, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isExpanded {
+                if !skill.skillFilePath.isEmpty {
+                    Text(skill.skillFilePath)
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
+                if let bodyText, !bodyText.isEmpty {
+                    AlmaMarkdownView(markdown: bodyText, fontSize: 11.5)
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difWindow.opacity(0.8)))
+                }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+
+    private func skillSourceTitle(_ source: SkillSourceKind) -> String {
+        switch source {
+        case .builtIn: return L("Built-in Skills", "内置 Skills")
+        case .workspaceLocal: return L("Workspace (.diffcode / .agents)", "当前仓库")
+        case .agentsDir: return "~/.agents/skills"
+        case .claudeDir: return "~/.claude/skills"
+        case .geminiDir: return "~/.gemini/config/skills"
+        case .almaDir: return "~/.config/alma/skills"
+        }
+    }
+
+    // MARK: 4. Personas Section
+
+    private var personasSection: some View {
+        let activeThreadPersonaID = viewModel.selectedThread?.personaID ?? viewModel.selectedPersonaID ?? viewModel.activePersona?.id
+        let configuredDefaultID = settings.defaultAgentPersonaID ?? viewModel.availablePersonas.first(where: \.isDefault)?.id
+        let customPersonasDir = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
+            .appendingPathComponent(".diffcode/personas", isDirectory: true)
+        let filtered = viewModel.availablePersonas.filter {
+            personaQuery.isEmpty
+                || $0.name.localizedCaseInsensitiveContains(personaQuery)
+                || $0.summary.localizedCaseInsensitiveContains(personaQuery)
+                || $0.promptMarkdown.localizedCaseInsensitiveContains(personaQuery)
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                TextField(L("Search built-in & custom .md personas…", "搜索内置及自定义 .md 人设…"), text: $personaQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.ui(size: 11.5))
+
+                Button {
+                    viewModel.onReloadSkills?()
+                } label: {
+                    Label(L("Reload", "重新扫描"), systemImage: "arrow.clockwise")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .frame(height: UI.s(24))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("Custom .md personas directory", "自定义 .md 人设目录"))
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                    Text("~/.diffcode/personas/ · <repo>/.diffcode/personas/ · ~/.config/alma/SOUL.md")
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                if !AppEnvironment.isAppStore {
+                    Button {
+                        Task {
+                            do {
+                                let written = try await SkillRegistry.shared.installDefaultPersonaTemplatesIfMissing(overwrite: false)
+                                NSWorkspace.shared.open(customPersonasDir)
+                                viewModel.onReloadSkills?()
+                                personaFeedback = written.isEmpty
+                                    ? L("Opened ~/.diffcode/personas/", "已打开 ~/.diffcode/personas/")
+                                    : L("Created \(written.count) persona template(s)", "已创建 \(written.count) 个人设模板")
+                            } catch {
+                                personaFeedback = error.localizedDescription
+                            }
+                        }
+                    } label: {
+                        Label(L("Open Folder", "打开目录"), systemImage: "folder")
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(9)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difChip.opacity(0.65)))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+
+            if let personaFeedback {
+                Text(personaFeedback)
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difAccent)
+            }
+
+            if filtered.isEmpty {
+                Text(L("No personas discovered.", "未发现匹配的人设。"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+            } else {
+                ForEach(filtered) { persona in
+                    let isDefault = (configuredDefaultID == persona.id) || (configuredDefaultID == nil && persona.isDefault)
+                    let isActive = activeThreadPersonaID == persona.id
+                    let isExpanded = expandedPersonaID == persona.id || filtered.count == 1
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: isActive ? "person.crop.circle.fill" : "person.crop.circle")
+                                .font(.ui(size: 16))
+                                .foregroundStyle(isActive ? Color.difAccent : Color.difText2)
+                                .padding(.top, 2)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(persona.name)
+                                        .font(.ui(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(Color.difText)
+                                    if isDefault {
+                                        Text(L("DEFAULT", "默认"))
+                                            .font(.code(9, weight: .bold))
+                                            .foregroundStyle(Color.difAccent)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+                                    }
+                                    if isActive {
+                                        Text(L("ACTIVE", "当前使用"))
+                                            .font(.code(9, weight: .bold))
+                                            .foregroundStyle(Color.difAdded)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.difAdded.opacity(0.16)))
+                                    }
+                                    Text(persona.source.rawValue)
+                                        .font(.code(9.5))
+                                        .foregroundStyle(Color.difText2)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.difChip))
+                                }
+
+                                if !persona.summary.isEmpty {
+                                    Text(persona.summary)
+                                        .font(.ui(size: 11))
+                                        .foregroundStyle(Color.difText2)
+                                }
+
+                                if !persona.filePath.isEmpty {
+                                    Text(persona.filePath)
+                                        .font(.code(9.5))
+                                        .foregroundStyle(Color.difText3)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+
+                            Spacer(minLength: 4)
+
+                            VStack(alignment: .trailing, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Button {
+                                        settings.defaultAgentPersonaID = persona.id
+                                        settings.save()
+                                        viewModel.selectedPersonaID = persona.id
+                                    } label: {
+                                        Text(isDefault ? L("Default", "已默认") : L("Set Default", "设为默认"))
+                                            .font(.ui(size: 10.5, weight: .medium))
+                                            .foregroundStyle(isDefault ? Color.difText3 : Color.difText)
+                                            .padding(.horizontal, 8)
+                                            .frame(height: UI.s(22))
+                                            .liquidGlassControl(.neutral, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isDefault)
+
+                                    Button {
+                                        viewModel.selectedPersonaID = persona.id
+                                        viewModel.onSetThreadPersona?(viewModel.selectedThread?.id, persona.id)
+                                    } label: {
+                                        Text(isActive ? L("Active", "当前使用") : L("Apply Thread", "应用到当前会话"))
+                                            .font(.ui(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(isActive ? Color.difAdded : Color.difAccent)
+                                            .padding(.horizontal, 9)
+                                            .frame(height: UI.s(22))
+                                            .liquidGlassControl(isActive ? .neutral : .accent, in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        expandedPersonaID = isExpanded ? nil : persona.id
+                                    } label: {
+                                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                            .font(.ui(size: 10, weight: .bold))
+                                            .foregroundStyle(Color.difText3)
+                                            .frame(width: 20, height: 20)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+
+                        if isExpanded && !persona.promptMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            AlmaMarkdownView(markdown: persona.promptMarkdown, fontSize: 11.5)
+                                .padding(10)
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difWindow.opacity(0.85)))
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(isActive ? Color.difAccent.opacity(0.45) : Color.difHairline, lineWidth: isActive ? 1 : 0.75)
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: 5. T3 Connect, Relay & Direct Notify Section
+
+    private var connectSection: some View {
+        let endpoints = viewModel.connectQRInfo?.endpoints ?? viewModel.connectEndpoints
+        let pendingDevices = viewModel.pairedDevices.filter { !$0.isApproved }
+        let approvedDevices = viewModel.pairedDevices.filter(\.isApproved)
+        let notifyIndex = notifyDrafts.firstIndex(where: { $0.channel == selectedNotifyChannel })
+
+        return VStack(alignment: .leading, spacing: 14) {
+            AgentSettingsSectionHeader(title: L("T3 Connect Server", "T3 Connect 服务"))
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(viewModel.isConnectRunning ? Color.difAdded : Color.difText3.opacity(0.45))
+                        .frame(width: 7, height: 7)
+                    Text(viewModel.isConnectRunning ? L("Connect Server Active", "Connect 服务运行中") : L("Connect Server Stopped", "Connect 服务未启动"))
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { viewModel.isConnectRunning },
+                        set: { viewModel.onToggleConnectServer?($0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 14) {
+                    Toggle(L("Auto-start on launch", "启动时自动开启"), isOn: Binding(
+                        get: { settings.connectAutoStart },
+                        set: { newValue in
+                            settings.connectAutoStart = newValue
+                            settings.save()
+                        }
+                    ))
+                    .font(.ui(size: 11.5))
+
+                    Spacer()
+
+                    HStack(spacing: 6) {
+                        Text(L("Port", "端口"))
+                            .font(.ui(size: 11.5))
+                            .foregroundStyle(Color.difText2)
+                        TextField(L("Auto (0)", "自动"), text: $connectPortText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                            .frame(width: UI.s(76))
+                            .onChange(of: connectPortText) { _, newValue in
+                                let digits = newValue.filter(\.isNumber)
+                                if digits != newValue {
+                                    connectPortText = digits
+                                }
+                                let parsed = min(65535, max(0, Int(digits) ?? 0))
+                                if settings.connectPort != parsed {
+                                    settings.connectPort = parsed
+                                    settings.save()
+                                }
+                            }
+                    }
+                }
+            }
+            .padding(11)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+
+            HStack(alignment: .top, spacing: 14) {
+                Group {
+                    if let qr = viewModel.connectQRInfo,
+                       let image = AgentSettingsQRHelper.makeImage(from: qr.pairingURL, size: 140) {
+                        Image(nsImage: image)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 130, height: 130)
+                            .padding(7)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.white))
+                    } else {
+                        VStack(spacing: 6) {
+                            Image(systemName: "qrcode")
+                                .font(.ui(size: 30, weight: .light))
+                                .foregroundStyle(Color.difText3)
+                            Text(L("No active QR", "暂无配对二维码"))
+                                .font(.ui(size: 10.5))
+                                .foregroundStyle(Color.difText3)
+                        }
+                        .frame(width: 144, height: 144)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.difChip))
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    SectionLabel(text: L("Pairing Code", "配对码"))
+                    if let qr = viewModel.connectQRInfo {
+                        HStack(spacing: 8) {
+                            Text(qr.pairingCode)
+                                .font(.code(15, weight: .bold))
+                                .foregroundStyle(Color.difText)
+                                .textSelection(.enabled)
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(qr.pairingCode, forType: .string)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.ui(size: 11))
+                                    .foregroundStyle(Color.difText2)
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("Copy pairing code", "复制配对码"))
+                        }
+                        Text(L("Expires \(qr.expiresAt.formatted(date: .omitted, time: .shortened))",
+                               "有效期至 \(qr.expiresAt.formatted(date: .omitted, time: .shortened))"))
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difText3)
+                    } else {
+                        Text(L("Generate an ephemeral QR & 12-character code to pair T3 Mobile or Web.",
+                               "生成一次性配对二维码和 12 位配对码以连接 T3 Mobile / Web。"))
+                            .font(.ui(size: 11.5))
+                            .foregroundStyle(Color.difText2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Button {
+                        viewModel.onGeneratePairingQR?()
+                    } label: {
+                        Label(L("Generate Pairing QR", "生成配对二维码"), systemImage: "arrow.clockwise")
+                            .font(.ui(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 11)
+                            .frame(height: UI.s(26))
+                            .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(11)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+
+            AgentSettingsSectionHeader(title: L("Direct Endpoints (LAN / Tailscale / Relay)", "可达端点"))
+            if endpoints.isEmpty {
+                Text(L("No active Connect endpoints advertised yet.", "尚未广播任何 Connect 端点。"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+            } else {
+                ForEach(endpoints) { endpoint in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(endpoint.isReachable ? Color.difAdded : Color.difText3)
+                            .frame(width: 6.5, height: 6.5)
+                        Text(endpoint.label)
+                            .font(.ui(size: 11.5, weight: .semibold))
+                        Text(endpoint.kind.uppercased())
+                            .font(.code(9.5, weight: .semibold))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.difChip))
+                        Text(endpoint.wsURL.absoluteString)
+                            .font(.code(10.5))
+                            .foregroundStyle(Color.difText2)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(endpoint.wsURL.absoluteString, forType: .string)
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.ui(size: 10.5))
+                                .foregroundStyle(Color.difText2)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
+                }
+            }
+
+            AgentSettingsSectionHeader(
+                title: L("Paired Devices (\(viewModel.pairedDevices.count))", "已配对设备 (\(viewModel.pairedDevices.count))")
+            )
+            if viewModel.pairedDevices.isEmpty {
+                Text(L("No mobile or web clients paired yet.", "暂无已配对的移动端或 Web 客户端。"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText3)
+            } else {
+                if !pendingDevices.isEmpty {
+                    SectionLabel(text: L("Pending Approval", "待批准"))
+                    ForEach(pendingDevices) { device in
+                        deviceRow(device)
+                    }
+                }
+                if !approvedDevices.isEmpty {
+                    SectionLabel(text: L("Approved", "已批准"))
+                    ForEach(approvedDevices) { device in
+                        deviceRow(device)
+                    }
+                }
+            }
+
+            AgentSettingsSectionHeader(title: L("Cloud Relay & Tunnel", "云端 Relay 与隧道"))
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle(L("Enable Relay / Remote Tunnel", "启用 Relay / 远程隧道"), isOn: $relayDraft.isEnabled)
+                    .font(.ui(size: 11.5))
+                TextField(
+                    L("Relay URL (e.g. https://relay.t3.codes)", "Relay 地址（例如 https://relay.t3.codes）"),
+                    text: Binding(
+                        get: { relayDraft.relayURL ?? "" },
+                        set: { relayDraft.relayURL = ProviderInstanceConfig.nonEmpty($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.code(11))
+
+                HStack(spacing: 14) {
+                    Toggle(L("Publish-only", "仅发布"), isOn: $relayDraft.publishOnly)
+                    Toggle(L("Use cloudflared", "使用 cloudflared"), isOn: $relayDraft.useCloudflared)
+                    Spacer()
+                    Button {
+                        settings.relayConfiguration = relayDraft
+                        settings.save()
+                        viewModel.relayConfig = relayDraft
+                        viewModel.onUpdateRelayConfig?(relayDraft)
+                    } label: {
+                        Text(L("Save Relay", "保存 Relay"))
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 10)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .font(.ui(size: 11))
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+
+            AgentSettingsSectionHeader(title: L("Direct Push Notifications (Zero-Account)", "直连推送通知（免账号）"))
+            GlassTextSegmentedPicker(
+                options: DirectNotifyChannel.allCases.map { ($0, $0.rawValue.capitalized) },
+                selection: $selectedNotifyChannel,
+                fontSize: 11,
+                verticalPadding: 4
+            )
+
+            if let notifyIndex {
+                let configBinding = $notifyDrafts[notifyIndex]
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle(L("Enabled", "启用"), isOn: configBinding.isEnabled)
+                        .font(.ui(size: 11.5))
+
+                    TextField(L("Endpoint URL", "推送 Endpoint URL"), text: configBinding.endpointURL)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            L("Topic / Device Key", "Topic / 设备 Key"),
+                            text: Binding(
+                                get: { notifyDrafts[notifyIndex].topicOrKey ?? "" },
+                                set: { notifyDrafts[notifyIndex].topicOrKey = ProviderInstanceConfig.nonEmpty($0) }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+
+                        SecureField(
+                            L("Bearer / Auth Token (optional)", "认证 Token（可选）"),
+                            text: Binding(
+                                get: { notifyDrafts[notifyIndex].authToken ?? "" },
+                                set: { notifyDrafts[notifyIndex].authToken = ProviderInstanceConfig.nonEmpty($0) }
+                            )
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                    }
+
+                    HStack(spacing: 12) {
+                        Toggle(L("Completion", "完成"), isOn: configBinding.notifyOnCompletion)
+                        Toggle(L("Failure", "失败"), isOn: configBinding.notifyOnFailure)
+                        Toggle(L("Approval", "待审批"), isOn: configBinding.notifyOnApproval)
+                        Spacer()
+                        Button {
+                            viewModel.onTestDirectNotify?(notifyDrafts[notifyIndex])
+                        } label: {
+                            Text(L("Test", "测试"))
+                                .font(.ui(size: 11, weight: .medium))
+                                .padding(.horizontal, 10)
+                                .frame(height: UI.s(23))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            let updated = notifyDrafts[notifyIndex]
+                            var allConfigs = settings.directNotifyConfigs
+                            if let idx = allConfigs.firstIndex(where: { $0.channel == updated.channel }) {
+                                allConfigs[idx] = updated
+                            } else {
+                                allConfigs.append(updated)
+                            }
+                            settings.directNotifyConfigs = allConfigs
+                            settings.save()
+                            viewModel.directNotifyConfigs = allConfigs
+                            viewModel.onSaveDirectNotifyConfig?(updated)
+                        } label: {
+                            Text(L("Save", "保存"))
+                                .font(.ui(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 10)
+                                .frame(height: UI.s(23))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .font(.ui(size: 11))
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+            }
+        }
+    }
+
+    private func deviceRow(_ device: ConnectedClientDevice) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: device.platform.lowercased().contains("ios") ? "iphone" : "desktopcomputer")
+                .font(.ui(size: 12))
+                .foregroundStyle(Color.difAccent)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(device.deviceName)
+                        .font(.ui(size: 12, weight: .semibold))
+                    Text(device.verificationCode)
+                        .font(.code(10.5, weight: .bold))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.difSelection.opacity(0.6)))
+                }
+                Text("\(device.platform) · \(device.proofKeyThumbprint.prefix(12))")
+                    .font(.code(10))
+                    .foregroundStyle(Color.difText3)
+            }
+            Spacer()
+            if !device.isApproved {
+                Button {
+                    viewModel.onApproveDevice?(device.id, true)
+                } label: {
+                    Text(L("Approve", "批准"))
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difAdded)
+                        .padding(.horizontal, 9)
+                        .frame(height: UI.s(22))
+                        .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text(L("Approved", "已批准"))
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.difAdded)
+            }
+
+            Button {
+                viewModel.onRevokeDevice?(device.id)
+            } label: {
+                Text(L("Revoke", "撤销"))
+                    .font(.ui(size: 11, weight: .medium))
+                    .foregroundStyle(Color.difRemoved)
+                    .padding(.horizontal, 9)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.destructive, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+
+    // MARK: 6. macOS TCC Permissions Section
+
+    private var permissionsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                AgentSettingsSectionHeader(title: L("macOS TCC & System Permissions", "macOS TCC 与系统权限"))
+                Spacer(minLength: 8)
+                Button {
+                    viewModel.onRefreshTCCPermissions?()
+                } label: {
+                    Label(L("Refresh", "刷新"), systemImage: "arrow.clockwise")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .padding(.horizontal, 10)
+                        .frame(height: UI.s(24))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            tccRow(
+                id: "screenRecording",
+                symbol: "camera.viewfinder",
+                title: L("Screen Recording", "屏幕录制"),
+                detail: L("Needed for region screenshots & computer-use visual context.", "用于区域截图与屏幕视觉上下文捕获。"),
+                state: viewModel.tccPermissions.screenRecording
+            )
+            tccRow(
+                id: "accessibility",
+                symbol: "accessibility",
+                title: L("Accessibility", "辅助功能"),
+                detail: L("Allows optional UI automation skills to inspect active windows.", "允许 UI 自动化技能检查当前窗口。"),
+                state: viewModel.tccPermissions.accessibility
+            )
+            tccRow(
+                id: "notifications",
+                symbol: "bell.badge",
+                title: L("Notifications", "系统通知"),
+                detail: L("Alerts when long-running turns finish or wait for approval.", "长耗时任务完成或等待审批时发送桌面通知。"),
+                state: viewModel.tccPermissions.notifications
+            )
+            tccRow(
+                id: "localNetwork",
+                symbol: "wifi",
+                title: L("Local Network", "本地网络"),
+                detail: L("Used by T3 Connect LAN/Tailscale listener for mobile pairing.", "供 T3 Connect 局域网/Tailscale 移动端配对使用。"),
+                state: viewModel.tccPermissions.localNetwork
+            )
+        }
+    }
+
+    private func tccRow(
+        id: String,
+        symbol: String,
+        title: String,
+        detail: String,
+        state: MacTCCPermissionStatus.State
+    ) -> some View {
+        let (label, color): (String, Color) = switch state {
+        case .granted: (L("Granted", "已授权"), .difAdded)
+        case .denied: (L("Denied", "已拒绝"), .difRemoved)
+        case .notDetermined: (L("Not Determined", "未决定"), .orange)
+        case .unavailable: (L("Unavailable", "不可用"), .difText3)
+        }
+
+        return HStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.ui(size: 15))
+                .foregroundStyle(Color.difAccent)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.ui(size: 12, weight: .semibold))
+                Text(detail)
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText2)
+            }
+            Spacer()
+            Text(label)
+                .font(.ui(size: 10.5, weight: .semibold))
+                .foregroundStyle(color)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(Capsule().fill(color.opacity(0.15)))
+
+            Button {
+                viewModel.onOpenTCCSettings?(id)
+            } label: {
+                Text(L("Settings…", "打开设置…"))
+                    .font(.ui(size: 11, weight: .medium))
+                    .padding(.horizontal, 9)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.neutral, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+}
+
+// MARK: - Dedicated Providers Multi-Instance Settings Panel
+
+/// Master-detail multi-instance settings panel for all 9 `T3ProviderKind` drivers, modeled after `t3code`.
+struct ProvidersSettingsPanel: View {
+    let store: AppStore
+    @Bindable var viewModel: AgentWorkspaceViewModel
+
+    @State private var selectedInstanceID: String?
+    @State private var draft: ProviderInstanceConfig?
+    @State private var originalSnapshot: ProviderInstanceConfig?
+    @State private var endpointText = ""
+    @State private var launchArgsText = ""
+    @State private var autoCompactText = ""
+
+    @State private var newCustomModelID = ""
+    @State private var newEnvKey = ""
+    @State private var newEnvValue = ""
+
+    @State private var probingInstanceIDs: Set<String> = []
+    @State private var localProbedStatuses: [String: ProviderHealthStatus] = [:]
+    @State private var fetchedModelsByInstance: [String: [ProviderModelDescriptor]] = [:]
+    @State private var loadingModelsInstanceID: String?
+    @State private var modelLoadError: String?
+
+    @State private var acpRegistryAgents: [ACPRegistryAgent] = []
+    @State private var isLoadingRegistry = false
+    @State private var registryError: String?
+
+    @State private var feedbackMessage: String?
+    @State private var feedbackIsError = false
+
+    private var isDirty: Bool {
+        guard let draft, let originalSnapshot else { return false }
+        let originalURL = originalSnapshot.endpointURL?.absoluteString ?? ""
+        if endpointText.trimmingCharacters(in: .whitespacesAndNewlines) != originalURL {
+            return true
+        }
+        return normalizedForComparison(draft) != normalizedForComparison(originalSnapshot)
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            masterSidebar
+                .frame(width: UI.s(214))
+                .background(Color.difSidebar.opacity(0.35))
+
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(width: 1)
+
+            detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            await bootstrapInstancesIfNeeded()
+        }
+        .onChange(of: viewModel.providerInstances) { _, instances in
+            if let selectedInstanceID,
+               let latest = instances.first(where: { $0.id == selectedInstanceID }) {
+                if !isDirty {
+                    loadDraft(from: latest)
+                }
+            } else if let first = instances.first {
+                selectInstance(first)
+            } else {
+                self.selectedInstanceID = nil
+                self.draft = nil
+                self.originalSnapshot = nil
+            }
+        }
+    }
+
+    private func bootstrapInstancesIfNeeded() async {
+        guard !AppEnvironment.isAppStore else { return }
+        store.startAgentServicesIfNeeded()
+        if viewModel.providerInstances.isEmpty {
+            let configs = await ProviderRegistry.shared.loadConfigs()
+            viewModel.providerInstances = configs
+            if viewModel.availableProviders.isEmpty {
+                viewModel.availableProviders = await ProviderRegistry.shared.probeAllHealth(configs: configs)
+            }
+        }
+        if selectedInstanceID == nil, let first = viewModel.providerInstances.first {
+            selectInstance(first)
+        } else if let selectedInstanceID,
+                  draft == nil,
+                  let match = viewModel.providerInstances.first(where: { $0.id == selectedInstanceID }) {
+            selectInstance(match)
+        }
+    }
+
+    // MARK: Master Sidebar
+
+    private var masterSidebar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(L("Instances (\(viewModel.providerInstances.count))", "实例 (\(viewModel.providerInstances.count))"))
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+                Spacer()
+                IconButton(
+                    symbol: "arrow.clockwise",
+                    help: L("Probe all providers & models", "刷新所有 Provider 状态与模型"),
+                    size: 11
+                ) {
+                    refreshAllProviders()
+                }
+                Menu {
+                    ForEach(T3ProviderKind.allCases) { kind in
+                        Button {
+                            addNewInstance(kind: kind)
+                        } label: {
+                            Text(kind.displayName)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus")
+                            .font(.ui(size: 10, weight: .bold))
+                        Text(L("Add", "新增"))
+                            .font(.ui(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.accent, in: Capsule())
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help(L("Add provider instance", "新增 Provider 实例"))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(viewModel.providerInstances) { instance in
+                        masterInstanceRow(instance)
+                    }
+                }
+                .padding(8)
+            }
+        }
+    }
+
+    private func masterInstanceRow(_ instance: ProviderInstanceConfig) -> some View {
+        let isSelected = selectedInstanceID == instance.id
+        let isProbing = probingInstanceIDs.contains(instance.id)
+        let status = resolvedStatus(for: instance)
+
+        return Button {
+            selectInstance(instance)
+        } label: {
+            HStack(spacing: 8) {
+                if isProbing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.55)
+                        .frame(width: 8, height: 8)
+                } else {
+                    Circle()
+                        .fill(statusDotColor(enabled: instance.isEnabled, status: status))
+                        .frame(width: 7, height: 7)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(instance.label)
+                            .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(instance.isEnabled ? Color.difText : Color.difText3)
+                            .lineLimit(1)
+                        if !instance.isEnabled {
+                            Text(L("Off", "停用"))
+                                .font(.code(8.5, weight: .semibold))
+                                .foregroundStyle(Color.difText3)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 0.5)
+                                .background(Capsule().fill(Color.difChip))
+                        }
+                    }
+                    Text(instance.kind.displayName)
+                        .font(.ui(size: 10))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 2)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? Color.difSelection.opacity(0.65) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(isSelected ? Color.difAccent.opacity(0.35) : Color.clear, lineWidth: 0.75)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: Detail Pane
+
+    @ViewBuilder
+    private var detailPane: some View {
+        if let currentDraft = draft {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        detailHeaderCard(currentDraft)
+                        healthCard(currentDraft)
+                        connectionAndBinarySection(currentDraft)
+                        providerSpecificSection(currentDraft)
+                        modelsSection(currentDraft)
+                        environmentVariablesSection(currentDraft)
+                    }
+                    .padding(18)
+                }
+
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+
+                actionFooter(currentDraft)
+            }
+        } else {
+            VStack(spacing: 8) {
+                Image(systemName: "cpu")
+                    .font(.ui(size: 28, weight: .light))
+                    .foregroundStyle(Color.difText3)
+                Text(L("Select or add a provider instance.", "请选择或添加一个 Provider 实例。"))
+                    .font(.ui(size: 12))
+                    .foregroundStyle(Color.difText3)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+
+    private func detailHeaderCard(_ currentDraft: ProviderInstanceConfig) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(currentDraft.kind.displayName)
+                    .font(.code(10, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+
+                Text(currentDraft.id)
+                    .font(.code(10.5))
+                    .foregroundStyle(Color.difText3)
+                    .textSelection(.enabled)
+                    .lineLimit(1)
+
+                Spacer()
+
+                Toggle(isOn: draftBinding(\.isEnabled, fallback: currentDraft)) {
+                    Text(currentDraft.isEnabled ? L("Enabled", "已启用") : L("Disabled", "已停用"))
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(currentDraft.isEnabled ? Color.difText : Color.difText3)
+                }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            AgentSettingsRow(title: L("Display Name", "显示名称")) {
+                TextField(currentDraft.kind.displayName, text: draftBinding(\.label, fallback: currentDraft))
+                    .textFieldStyle(.roundedBorder)
+                    .font(.ui(size: 12))
+                    .frame(width: UI.s(260))
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+
+    private func healthCard(_ currentDraft: ProviderInstanceConfig) -> some View {
+        let status = resolvedStatus(for: currentDraft)
+        let isProbing = probingInstanceIDs.contains(currentDraft.id)
+
+        return HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(statusDotColor(enabled: currentDraft.isEnabled, status: status))
+                .frame(width: 8, height: 8)
+                .padding(.top, 5)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(healthHeadline(for: currentDraft, status: status))
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                    if let status {
+                        Text(status.transportKind.rawValue.uppercased())
+                            .font(.code(9, weight: .semibold))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.difChip))
+                        if let version = status.version, !version.isEmpty {
+                            Text("v\(version)")
+                                .font(.code(9.5))
+                                .foregroundStyle(Color.difText3)
+                        }
+                    }
+                }
+                if let exe = status?.executablePath, !exe.isEmpty {
+                    Text(exe)
+                        .font(.code(10))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                if let detail = status?.detail, !detail.isEmpty {
+                    Text(detail)
+                        .font(.ui(size: 11))
+                        .foregroundStyle((status?.isInstalled == true && status?.isAuthenticated == true) ? Color.difText2 : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            Button {
+                probeHealth(for: currentDraft)
+            } label: {
+                HStack(spacing: 4) {
+                    if isProbing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.55)
+                            .frame(width: 11, height: 11)
+                    } else {
+                        Image(systemName: "stethoscope")
+                            .font(.ui(size: 10.5, weight: .semibold))
+                    }
+                    Text(L("Probe Health", "检测状态"))
+                        .font(.ui(size: 11, weight: .semibold))
+                }
+                .foregroundStyle(Color.difAccent)
+                .padding(.horizontal, 10)
+                .frame(height: UI.s(24))
+                .liquidGlassControl(.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isProbing)
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+
+    private func connectionAndBinarySection(_ currentDraft: ProviderInstanceConfig) -> some View {
+        let authOptions = relevantAuthMethods(for: currentDraft.kind, including: currentDraft.authMethod)
+        let endpointTitle = currentDraft.kind == .opencode
+            ? L("Server URL", "服务器 URL")
+            : L("Endpoint / Base URL", "Endpoint / Base URL")
+        let endpointPlaceholder = currentDraft.kind == .opencode
+            ? "http://127.0.0.1:4096"
+            : "https://..."
+        let urlTrimmed = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasInvalidURL = !urlTrimmed.isEmpty && URL(string: urlTrimmed)?.scheme == nil
+
+        return VStack(alignment: .leading, spacing: 10) {
+            AgentSettingsSectionHeader(title: L("Executable, Endpoint & Auth", "可执行路径、端点与认证"))
+
+            AgentSettingsRow(title: L("Binary Path", "可执行文件路径")) {
+                HStack(spacing: 6) {
+                    TextField(
+                        defaultBinaryPlaceholder(for: currentDraft.kind),
+                        text: Binding(
+                            get: { draft?.executablePath ?? "" },
+                            set: { draft?.executablePath = ProviderInstanceConfig.nonEmpty($0) }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.code(11))
+                    .frame(width: UI.s(188))
+
+                    Button {
+                        pickExecutable { path in
+                            draft?.executablePath = path
+                        }
+                    } label: {
+                        Text(L("Browse…", "浏览…"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    if currentDraft.executablePath != nil {
+                        Button {
+                            draft?.executablePath = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.ui(size: 11.5))
+                                .foregroundStyle(Color.difText3)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Reset to automatic", "恢复自动检测"))
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                AgentSettingsRow(title: endpointTitle) {
+                    TextField(endpointPlaceholder, text: $endpointText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                        .onChange(of: endpointText) { _, newValue in
+                            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmed.isEmpty {
+                                draft?.endpointURL = nil
+                            } else if let parsed = URL(string: trimmed), parsed.scheme != nil {
+                                draft?.endpointURL = parsed
+                            }
+                        }
+                }
+                if hasInvalidURL {
+                    Text(L("Enter a full URL including http:// or https://", "请输入包含 http:// 或 https:// 的完整 URL"))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difRemoved)
+                }
+            }
+
+            AgentSettingsRow(title: L("Auth Mode", "认证方式")) {
+                Picker("", selection: draftBinding(\.authMethod, fallback: currentDraft)) {
+                    ForEach(authOptions) { method in
+                        Text(authMethodTitle(method, for: currentDraft.kind)).tag(method)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+                .frame(width: UI.s(260))
+            }
+
+            AgentSettingsRow(title: L("Launch Arguments", "启动参数")) {
+                TextField(L("Optional extra CLI flags", "可选额外 CLI 参数"), text: $launchArgsText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.code(11))
+                    .frame(width: UI.s(260))
+                    .onChange(of: launchArgsText) { _, newValue in
+                        draft?.customArguments = Self.splitArguments(newValue)
+                    }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func providerSpecificSection(_ currentDraft: ProviderInstanceConfig) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            AgentSettingsSectionHeader(
+                title: L("\(currentDraft.kind.displayName) Settings", "\(currentDraft.kind.displayName) 专属配置")
+            )
+
+            switch currentDraft.kind {
+            case .agy:
+                AgentSettingsRow(title: L("API Key", "API Key")) {
+                    SecureField(
+                        L("Gemini / Vertex Express API key", "Gemini 或 Vertex Express API Key"),
+                        text: optionalStringBinding(\.apiKey)
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.code(11))
+                    .frame(width: UI.s(260))
+                }
+                AgentSettingsRow(title: L("GCP Project", "GCP 项目 ID")) {
+                    TextField("my-project-id", text: optionalStringBinding(\.gcpProject))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+                AgentSettingsRow(title: L("GCP Location", "GCP 区域")) {
+                    TextField("us-central1", text: optionalStringBinding(\.gcpLocation))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+                Text(L("Google account / Gemini Enterprise reuse your existing plan; API Key & Agent Platform bill to your key or GCP project.",
+                       "Google 账号与 Gemini Enterprise 复用现有订阅；API Key 与 Agent Platform 按密钥或 GCP 项目计费。"))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+            case .codex:
+                AgentSettingsRow(title: "CODEX_HOME") {
+                    directoryField(placeholder: "~/.codex", keyPath: \.isolatedHomePath)
+                }
+                AgentSettingsRow(title: L("Shadow Home", "Shadow Home 目录")) {
+                    directoryField(placeholder: "~/.codex-t3/personal", keyPath: \.shadowHomePath)
+                }
+                AgentSettingsRow(title: L("API Key (optional)", "API Key（可选）")) {
+                    SecureField("OPENAI_API_KEY", text: optionalStringBinding(\.apiKey))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+                Text(L("Shadow Home keeps auth.json isolated per account while sharing state with CODEX_HOME.",
+                       "Shadow Home 可为多账号隔离 auth.json，同时与 CODEX_HOME 共享基础配置。"))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+            case .claude:
+                AgentSettingsRow(title: "CLAUDE_CONFIG_DIR") {
+                    directoryField(placeholder: "~/.claude", keyPath: \.isolatedHomePath)
+                }
+                AgentSettingsRow(title: L("Auto-Compact Window", "自动压缩阈值 (tokens)")) {
+                    TextField(L("e.g. 300000 (100k–1M)", "如 300000 (10万–100万)"), text: $autoCompactText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                        .onChange(of: autoCompactText) { _, newValue in
+                            let digits = newValue.filter(\.isNumber)
+                            if digits != newValue {
+                                autoCompactText = digits
+                            }
+                            draft?.autoCompactWindow = digits.isEmpty ? nil : Int(digits)
+                        }
+                }
+                AgentSettingsRow(title: L("Idle Compaction", "空闲自动压缩")) {
+                    Picker("", selection: Binding(
+                        get: { Self.normalizedClaudeIdleUIValue(draft?.idleCompaction) },
+                        set: { newValue in
+                            draft?.idleCompaction = newValue.isEmpty ? nil : newValue
+                        }
+                    )) {
+                        Text(L("Use default", "使用默认")).tag("")
+                        Text(L("When you return", "返回会话时")).tag("onReturn")
+                        Text(L("Before cache expires", "缓存过期前")).tag("beforeCacheExpires")
+                        Text(L("Never", "从不")).tag("off")
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: UI.s(260))
+                }
+                AgentSettingsRow(title: L("API Key (optional)", "API Key（可选）")) {
+                    SecureField("ANTHROPIC_API_KEY", text: optionalStringBinding(\.apiKey))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+
+            case .opencode:
+                AgentSettingsRow(title: L("Server Password", "服务器密码")) {
+                    SecureField(L("Optional HTTP Basic password", "可选 HTTP Basic 密码"), text: optionalStringBinding(\.serverPassword))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+                Text(L("Leave Server URL empty to let DiffCode spawn a local OpenCode server automatically.",
+                       "若留空服务器 URL，DiffCode 将自动按需拉起本地 OpenCode 服务。"))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+            case .grok:
+                AgentSettingsRow(title: L("API Key", "API Key")) {
+                    SecureField(L("Optional Grok / xAI API key", "可选 Grok / xAI API Key"), text: optionalStringBinding(\.apiKey))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+
+            case .pi, .kiro, .fx:
+                AgentSettingsRow(title: L("API Key (optional)", "API Key（可选）")) {
+                    SecureField(L("Used when Auth Mode is API Key", "在 API Key 认证模式下使用"), text: optionalStringBinding(\.apiKey))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+
+            case .acpCustom:
+                AgentSettingsRow(title: L("ACP Source", "ACP 来源")) {
+                    GlassTextSegmentedPicker(
+                        options: [
+                            ("custom", L("Custom Command", "本地命令")),
+                            ("registry", L("ACP Registry", "ACP 注册表")),
+                        ],
+                        selection: Binding(
+                            get: {
+                                let raw = ProviderInstanceConfig.nonEmpty(draft?.acpSource)?.lowercased()
+                                return raw == "registry" ? "registry" : "custom"
+                            },
+                            set: { newValue in
+                                draft?.acpSource = newValue
+                            }
+                        ),
+                        fontSize: 11,
+                        horizontalPadding: 9,
+                        verticalPadding: 4
+                    )
+                    .frame(width: UI.s(260))
+                }
+
+                AgentSettingsRow(title: L("Registry Agent ID", "Registry Agent ID")) {
+                    HStack(spacing: 6) {
+                        TextField("e.g. devin", text: optionalStringBinding(\.acpRegistryAgentID))
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                            .frame(width: UI.s(188))
+
+                        Menu {
+                            if isLoadingRegistry {
+                                Text(L("Loading registry…", "正在加载注册表…"))
+                            } else if acpRegistryAgents.isEmpty {
+                                Button(L("Load ACP Registry…", "加载 ACP 注册表…")) {
+                                    loadACPRegistry()
+                                }
+                            } else {
+                                Button(L("Reload ACP Registry", "刷新 ACP 注册表")) {
+                                    loadACPRegistry()
+                                }
+                                Divider()
+                                ForEach(acpRegistryAgents) { agent in
+                                    Button {
+                                        draft?.acpSource = "registry"
+                                        draft?.acpRegistryAgentID = agent.id
+                                        if draft?.label == T3ProviderKind.acpCustom.displayName || draft?.label.isEmpty == true {
+                                            draft?.label = agent.name
+                                        }
+                                    } label: {
+                                        Text("\(agent.name) (\(agent.id))")
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isLoadingRegistry {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .scaleEffect(0.5)
+                                        .frame(width: 10, height: 10)
+                                }
+                                Text(L("Browse", "浏览"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .menuStyle(.borderlessButton)
+                        .task(id: currentDraft.id) {
+                            if currentDraft.kind == .acpCustom && acpRegistryAgents.isEmpty && !isLoadingRegistry {
+                                loadACPRegistry()
+                            }
+                        }
+                    }
+                }
+
+                if let registryError {
+                    Text(registryError)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difRemoved)
+                }
+
+                AgentSettingsRow(title: L("Auth Method ID", "认证方法 ID")) {
+                    TextField("auto", text: optionalStringBinding(\.acpAuthMethodID))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+            }
+        }
+    }
+
+    private func modelsSection(_ currentDraft: ProviderInstanceConfig) -> some View {
+        let fetched = fetchedModelsByInstance[currentDraft.id]
+            ?? viewModel.availableModels.filter { $0.provider == currentDraft.kind }
+        let baseDiscovered = AgentModelDisplayHelpers.baseModels(from: fetched, selectedModelID: nil)
+        let isLoading = loadingModelsInstanceID == currentDraft.id
+
+        return VStack(alignment: .leading, spacing: 10) {
+            AgentSettingsSectionHeader(title: L("Custom & Discovered Models", "自定义与已发现模型"))
+
+            HStack(spacing: 8) {
+                TextField(L("Add custom model ID (e.g. claude-sonnet-4-5)", "添加自定义模型 ID"), text: $newCustomModelID)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.code(11))
+                    .onSubmit {
+                        addCustomModelID()
+                    }
+                Button {
+                    addCustomModelID()
+                } label: {
+                    Label(L("Add Model", "添加"), systemImage: "plus")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 9)
+                        .frame(height: UI.s(23))
+                        .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+
+            if !currentDraft.customModelIDs.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(currentDraft.customModelIDs, id: \.self) { modelID in
+                            HStack(spacing: 5) {
+                                Text(modelID)
+                                    .font(.code(10.5))
+                                    .foregroundStyle(Color.difText)
+                                Button {
+                                    draft?.customModelIDs.removeAll { $0 == modelID }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.ui(size: 8.5, weight: .bold))
+                                        .foregroundStyle(Color.difText3)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Color.difSelection.opacity(0.5)))
+                            .overlay(Capsule().strokeBorder(Color.difAccent.opacity(0.3), lineWidth: 0.75))
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Text(L("Discovered models (\(baseDiscovered.count))", "已发现模型 (\(baseDiscovered.count))"))
+                    .font(.ui(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                Spacer()
+                Button {
+                    fetchModels(for: currentDraft)
+                } label: {
+                    HStack(spacing: 4) {
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.55)
+                                .frame(width: 11, height: 11)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.ui(size: 10, weight: .semibold))
+                        }
+                        Text(L("Fetch Models", "获取模型"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isLoading)
+            }
+
+            if let modelLoadError, !modelLoadError.isEmpty {
+                Text(modelLoadError)
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difRemoved)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !baseDiscovered.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(baseDiscovered) { model in
+                            HStack(spacing: 4) {
+                                Text(model.name)
+                                    .font(.ui(size: 10.5, weight: .medium))
+                                    .foregroundStyle(Color.difText2)
+                                if model.isDefault {
+                                    Text(L("default", "默认"))
+                                        .font(.code(8.5, weight: .bold))
+                                        .foregroundStyle(Color.difAccent)
+                                }
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.difChip))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func environmentVariablesSection(_ currentDraft: ProviderInstanceConfig) -> some View {
+        let sortedKeys = currentDraft.environmentOverrides.keys.sorted()
+
+        return VStack(alignment: .leading, spacing: 10) {
+            AgentSettingsSectionHeader(title: L("Environment Variables", "环境变量覆盖"))
+
+            if !sortedKeys.isEmpty {
+                VStack(spacing: 6) {
+                    ForEach(sortedKeys, id: \.self) { key in
+                        HStack(spacing: 8) {
+                            Text(key)
+                                .font(.code(11, weight: .semibold))
+                                .foregroundStyle(Color.difText)
+                                .frame(width: UI.s(150), alignment: .leading)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            TextField(
+                                "",
+                                text: Binding(
+                                    get: { draft?.environmentOverrides[key] ?? "" },
+                                    set: { draft?.environmentOverrides[key] = $0 }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                            Button {
+                                draft?.environmentOverrides.removeValue(forKey: key)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.ui(size: 11))
+                                    .foregroundStyle(Color.difRemoved)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField("KEY", text: $newEnvKey)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.code(11))
+                    .frame(width: UI.s(150))
+                TextField("VALUE", text: $newEnvValue)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.code(11))
+                Button {
+                    addEnvironmentVariable()
+                } label: {
+                    Label(L("Add", "添加"), systemImage: "plus")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 9)
+                        .frame(height: UI.s(23))
+                        .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+    }
+
+    private func actionFooter(_ currentDraft: ProviderInstanceConfig) -> some View {
+        let canRemove = viewModel.providerInstances.count > 1
+
+        return HStack(spacing: 10) {
+            Button {
+                removeInstance(id: currentDraft.id)
+            } label: {
+                Label(L("Remove Instance", "删除实例"), systemImage: "trash")
+                    .font(.ui(size: 11, weight: .medium))
+                    .foregroundStyle(canRemove ? Color.difRemoved : Color.difText3)
+                    .padding(.horizontal, 10)
+                    .frame(height: UI.s(25))
+                    .liquidGlassControl(canRemove ? .destructive : .neutral, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(!canRemove)
+            .help(canRemove ? L("Remove this provider instance", "删除当前 Provider 实例") : L("At least one provider instance must remain", "至少保留一个 Provider 实例"))
+
+            if let feedbackMessage {
+                Text(feedbackMessage)
+                    .font(.ui(size: 11))
+                    .foregroundStyle(feedbackIsError ? Color.difRemoved : Color.difAdded)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else if isDirty {
+                Text(L("Unsaved changes", "有未保存修改"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.orange)
+            }
+
+            Spacer()
+
+            if isDirty, let originalSnapshot {
+                Button {
+                    loadDraft(from: originalSnapshot)
+                    feedbackMessage = nil
+                } label: {
+                    Text(L("Revert", "还原"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .padding(.horizontal, 10)
+                        .frame(height: UI.s(25))
+                        .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                saveDraft(currentDraft)
+            } label: {
+                Text(L("Save Changes", "保存"))
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 12)
+                    .frame(height: UI.s(25))
+                    .liquidGlassControl(.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: Actions & Helpers
+
+    private func selectInstance(_ instance: ProviderInstanceConfig) {
+        selectedInstanceID = instance.id
+        loadDraft(from: instance)
+        feedbackMessage = nil
+        modelLoadError = nil
+        registryError = nil
+    }
+
+    private func loadDraft(from instance: ProviderInstanceConfig) {
+        draft = instance
+        originalSnapshot = instance
+        endpointText = instance.endpointURL?.absoluteString ?? ""
+        launchArgsText = instance.customArguments.joined(separator: " ")
+        autoCompactText = instance.autoCompactWindow.map(String.init) ?? ""
+        newCustomModelID = ""
+        newEnvKey = ""
+        newEnvValue = ""
+    }
+
+    private func normalizedForComparison(_ raw: ProviderInstanceConfig) -> ProviderInstanceConfig {
+        var copy = raw
+        copy.label = copy.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if copy.label.isEmpty { copy.label = copy.kind.displayName }
+        copy.executablePath = ProviderInstanceConfig.nonEmpty(copy.executablePath)
+        copy.isolatedHomePath = ProviderInstanceConfig.nonEmpty(copy.isolatedHomePath)
+        copy.shadowHomePath = ProviderInstanceConfig.nonEmpty(copy.shadowHomePath)
+        copy.apiKey = ProviderInstanceConfig.nonEmpty(copy.apiKey)
+        copy.gcpProject = ProviderInstanceConfig.nonEmpty(copy.gcpProject)
+        copy.gcpLocation = ProviderInstanceConfig.nonEmpty(copy.gcpLocation)
+        copy.idleCompaction = ProviderInstanceConfig.nonEmpty(copy.idleCompaction)
+        copy.serverPassword = ProviderInstanceConfig.nonEmpty(copy.serverPassword)
+        copy.acpSource = ProviderInstanceConfig.nonEmpty(copy.acpSource)
+        copy.acpRegistryAgentID = ProviderInstanceConfig.nonEmpty(copy.acpRegistryAgentID)
+        copy.acpAuthMethodID = ProviderInstanceConfig.nonEmpty(copy.acpAuthMethodID)
+        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if copy.id == draft?.id {
+            copy.endpointURL = trimmedURL.isEmpty ? nil : (URL(string: trimmedURL) ?? copy.endpointURL)
+        }
+        return copy
+    }
+
+    private func addNewInstance(kind: T3ProviderKind) {
+        let existingIDs = Set(viewModel.providerInstances.map(\.id))
+        let baseSlug = "\(kind.rawValue)-default"
+        var candidateID = baseSlug
+        var suffix = 2
+        while existingIDs.contains(candidateID) {
+            candidateID = "\(kind.rawValue)-\(suffix)"
+            suffix += 1
+        }
+        let sameKindCount = viewModel.providerInstances.filter { $0.kind == kind }.count
+        let label = sameKindCount == 0 ? kind.displayName : "\(kind.displayName) #\(sameKindCount + 1)"
+        let created = ProviderInstanceConfig(
+            id: candidateID,
+            kind: kind,
+            label: label,
+            authMethod: kind == .agy ? .oauthPersonal : .cliLogin,
+            acpSource: kind == .acpCustom ? "registry" : nil
+        )
+        saveInstanceToModelAndRegistry(created, announce: L("Added \(label)", "已新增 \(label)"))
+        selectInstance(created)
+    }
+
+    private func saveDraft(_ currentDraft: ProviderInstanceConfig) {
+        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty {
+            guard let parsed = URL(string: trimmedURL), parsed.scheme != nil else {
+                feedbackMessage = L("Invalid URL format", "URL 格式无效")
+                feedbackIsError = true
+                return
+            }
+        }
+        if currentDraft.kind == .claude, let window = currentDraft.autoCompactWindow {
+            if window < 100_000 || window > 1_000_000 {
+                feedbackMessage = L("Auto-compact window must be 100,000–1,000,000", "自动压缩阈值需在 100,000–1,000,000 之间")
+                feedbackIsError = true
+                return
+            }
+        }
+        let clean = normalizedForComparison(currentDraft)
+        saveInstanceToModelAndRegistry(clean, announce: L("Saved changes", "已保存设置"))
+        loadDraft(from: clean)
+    }
+
+    private func saveInstanceToModelAndRegistry(_ config: ProviderInstanceConfig, announce: String) {
+        if let idx = viewModel.providerInstances.firstIndex(where: { $0.id == config.id }) {
+            viewModel.providerInstances[idx] = config
+        } else {
+            viewModel.providerInstances.append(config)
+        }
+        feedbackMessage = announce
+        feedbackIsError = false
+
+        if let onSave = viewModel.onSaveProviderInstance {
+            onSave(config)
+        } else {
+            Task {
+                guard !AppEnvironment.isAppStore else { return }
+                try? await ProviderRegistry.shared.upsertConfig(config)
+                await ProviderRegistry.shared.clearModelCache(for: config.id)
+                await probeHealthAsync(for: config)
+            }
+        }
+    }
+
+    private func removeInstance(id: String) {
+        guard viewModel.providerInstances.count > 1 else { return }
+        viewModel.providerInstances.removeAll { $0.id == id }
+        viewModel.availableProviders.removeAll { $0.instanceID == id }
+        localProbedStatuses.removeValue(forKey: id)
+        if let onRemove = viewModel.onRemoveProviderInstance {
+            onRemove(id)
+        } else {
+            Task {
+                guard !AppEnvironment.isAppStore else { return }
+                try? await ProviderRegistry.shared.removeConfig(id: id)
+            }
+        }
+        if let first = viewModel.providerInstances.first {
+            selectInstance(first)
+        } else {
+            selectedInstanceID = nil
+            draft = nil
+            originalSnapshot = nil
+        }
+        feedbackMessage = L("Removed instance", "已删除实例")
+        feedbackIsError = false
+    }
+
+    private func probeHealth(for config: ProviderInstanceConfig) {
+        let clean = normalizedForComparison(config)
+        if let hook = viewModel.onProbeProviderHealth {
+            probingInstanceIDs.insert(clean.id)
+            hook(clean)
+            Task {
+                await probeHealthAsync(for: clean)
+            }
+        } else {
+            Task {
+                await probeHealthAsync(for: clean)
+            }
+        }
+    }
+
+    private func probeHealthAsync(for config: ProviderInstanceConfig) async {
+        guard !AppEnvironment.isAppStore else { return }
+        probingInstanceIDs.insert(config.id)
+        defer { probingInstanceIDs.remove(config.id) }
+        guard let driver = await ProviderRegistry.shared.driver(for: config.kind) else { return }
+        let status = await driver.probeHealth(config: config)
+        localProbedStatuses[config.id] = status
+        if let idx = viewModel.availableProviders.firstIndex(where: { $0.instanceID == config.id }) {
+            viewModel.availableProviders[idx] = status
+        } else {
+            viewModel.availableProviders.append(status)
+        }
+    }
+
+    private func refreshAllProviders() {
+        viewModel.onRefreshProviders?()
+        Task {
+            guard !AppEnvironment.isAppStore else { return }
+            let configs = viewModel.providerInstances
+            let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs)
+            viewModel.availableProviders = statuses
+            for status in statuses {
+                if let id = status.instanceID {
+                    localProbedStatuses[id] = status
+                }
+            }
+        }
+    }
+
+    private func fetchModels(for config: ProviderInstanceConfig) {
+        let clean = normalizedForComparison(config)
+        loadingModelsInstanceID = clean.id
+        modelLoadError = nil
+        viewModel.onRefreshProviders?()
+        Task {
+            defer {
+                if loadingModelsInstanceID == clean.id {
+                    loadingModelsInstanceID = nil
+                }
+            }
+            guard !AppEnvironment.isAppStore else { return }
+            do {
+                let cwd = viewModel.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                let models = try await ProviderRegistry.shared.listModels(
+                    for: clean.kind,
+                    config: clean,
+                    cwd: cwd,
+                    forceRefresh: true
+                )
+                fetchedModelsByInstance[clean.id] = models
+                let others = viewModel.availableModels.filter { $0.provider != clean.kind }
+                viewModel.availableModels = others + models
+            } catch {
+                modelLoadError = error.localizedDescription
+            }
+        }
+    }
+
+    private func loadACPRegistry() {
+        guard !AppEnvironment.isAppStore else { return }
+        isLoadingRegistry = true
+        registryError = nil
+        Task {
+            defer { isLoadingRegistry = false }
+            do {
+                let index = try await ACPRegistryClient.fetchRegistry()
+                acpRegistryAgents = index.agents.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            } catch {
+                registryError = error.localizedDescription
+            }
+        }
+    }
+
+    private func addCustomModelID() {
+        let trimmed = newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, draft != nil else { return }
+        if !(draft?.customModelIDs.contains(trimmed) ?? false) {
+            draft?.customModelIDs.append(trimmed)
+        }
+        newCustomModelID = ""
+    }
+
+    private func addEnvironmentVariable() {
+        let key = newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, draft != nil else { return }
+        draft?.environmentOverrides[key] = newEnvValue
+        newEnvKey = ""
+        newEnvValue = ""
+    }
+
+    private func pickExecutable(onPick: @escaping (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.begin { response in
+            if response == .OK, let path = panel.url?.path {
+                onPick(path)
+            }
+        }
+    }
+
+    private func pickDirectory(onPick: @escaping (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.begin { response in
+            if response == .OK, let path = panel.url?.path {
+                onPick(path)
+            }
+        }
+    }
+
+    // MARK: Bindings & Formatting Helpers
+
+    private func draftBinding<T>(_ keyPath: WritableKeyPath<ProviderInstanceConfig, T>, fallback: ProviderInstanceConfig) -> Binding<T> {
+        Binding(
+            get: { (draft ?? fallback)[keyPath: keyPath] },
+            set: { draft?[keyPath: keyPath] = $0 }
+        )
+    }
+
+    private func optionalStringBinding(_ keyPath: WritableKeyPath<ProviderInstanceConfig, String?>) -> Binding<String> {
+        Binding(
+            get: { draft?[keyPath: keyPath] ?? "" },
+            set: { draft?[keyPath: keyPath] = ProviderInstanceConfig.nonEmpty($0) }
+        )
+    }
+
+    private func directoryField(placeholder: String, keyPath: WritableKeyPath<ProviderInstanceConfig, String?>) -> some View {
+        HStack(spacing: 6) {
+            TextField(placeholder, text: optionalStringBinding(keyPath))
+                .textFieldStyle(.roundedBorder)
+                .font(.code(11))
+                .frame(width: UI.s(188))
+            Button {
+                pickDirectory { path in
+                    draft?[keyPath: keyPath] = path
+                }
+            } label: {
+                Text(L("Browse…", "浏览…"))
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.neutral, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func resolvedStatus(for config: ProviderInstanceConfig) -> ProviderHealthStatus? {
+        localProbedStatuses[config.id]
+            ?? agentSettingsHealthStatus(for: config, in: viewModel.availableProviders)
+    }
+
+    private func statusDotColor(enabled: Bool, status: ProviderHealthStatus?) -> Color {
+        guard enabled else { return Color.difText3.opacity(0.45) }
+        guard let status else { return Color.difText3.opacity(0.6) }
+        if !status.isInstalled { return .difRemoved }
+        return status.isAuthenticated ? .difAdded : .orange
+    }
+
+    private func healthHeadline(for config: ProviderInstanceConfig, status: ProviderHealthStatus?) -> String {
+        if !config.isEnabled {
+            return L("Disabled", "已停用")
+        }
+        guard let status else {
+            return L("Not probed yet", "尚未检测")
+        }
+        if !status.isInstalled {
+            return L("Not Installed", "未安装")
+        }
+        return status.isAuthenticated
+            ? L("Ready & Authenticated", "已就绪并完成认证")
+            : L("Installed · Sign-in Required", "已安装 · 需要认证")
+    }
+
+    private func defaultBinaryPlaceholder(for kind: T3ProviderKind) -> String {
+        switch kind {
+        case .agy: return "agy"
+        case .codex: return "codex"
+        case .claude: return "claude"
+        case .opencode: return "opencode"
+        case .pi: return "pi"
+        case .grok: return "grok"
+        case .kiro: return "kiro-cli"
+        case .fx: return "fx"
+        case .acpCustom: return L("Automatic / executable", "自动或自定义路径")
+        }
+    }
+
+    private func relevantAuthMethods(for kind: T3ProviderKind, including current: ProviderAuthMethod) -> [ProviderAuthMethod] {
+        var methods: [ProviderAuthMethod] = switch kind {
+        case .agy:
+            [.oauthPersonal, .oauthBusiness, .geminiApiKey, .agentPlatform]
+        default:
+            [.cliLogin, .apiKey, .none]
+        }
+        if !methods.contains(current) {
+            methods.append(current)
+        }
+        return methods
+    }
+
+    private func authMethodTitle(_ method: ProviderAuthMethod, for kind: T3ProviderKind) -> String {
+        switch method {
+        case .oauthPersonal:
+            return kind == .agy ? L("Google Account (Personal)", "Google 账号（个人）") : "OAuth Personal"
+        case .oauthBusiness:
+            return L("Gemini Enterprise (OAuth)", "Gemini Enterprise")
+        case .geminiApiKey:
+            return L("Gemini API Key", "Gemini API Key")
+        case .agentPlatform:
+            return L("Agent Platform (Vertex AI)", "Agent Platform (Vertex AI)")
+        case .apiKey:
+            return L("API Key", "API Key")
+        case .cliLogin:
+            return L("CLI Login", "CLI 登录")
+        case .none:
+            return L("None", "无认证")
+        }
+    }
+
+    private static func normalizedClaudeIdleUIValue(_ raw: String?) -> String {
+        guard let trimmed = ProviderInstanceConfig.nonEmpty(raw) else { return "" }
+        switch trimmed {
+        case "default":
+            return ""
+        case "after_return", "onReturn":
+            return "onReturn"
+        case "before_cache_expires", "beforeCacheExpires":
+            return "beforeCacheExpires"
+        case "never", "off":
+            return "off"
+        default:
+            return ""
+        }
+    }
+
+    private static func splitArguments(_ raw: String) -> [String] {
+        raw.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+}
