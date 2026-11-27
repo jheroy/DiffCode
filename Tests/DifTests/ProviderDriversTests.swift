@@ -1,0 +1,432 @@
+import XCTest
+@testable import DifKit
+
+final class ProviderDriversTests: XCTestCase {
+    private let fm = FileManager.default
+    private var tempDirs: [URL] = []
+
+    override func tearDown() async throws {
+        for dir in tempDirs {
+            try? fm.removeItem(at: dir)
+        }
+        tempDirs.removeAll()
+    }
+
+    private func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = fm.temporaryDirectory.appendingPathComponent("dif-providers-\(prefix)-\(UUID().uuidString)")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        tempDirs.append(dir)
+        return dir
+    }
+
+    private func makeExecutable(_ body: String, name: String, in dir: URL) throws -> URL {
+        let url = dir.appendingPathComponent(name)
+        try Data(body.utf8).write(to: url)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    // MARK: - Antigravity Environment Stripping & Auth Overrides
+
+    func testAntigravityEnvironmentStrippingAndAuthOverrides() throws {
+        let support = try makeTempDir("agy-support")
+        let profile = support.appendingPathComponent("profile-1")
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "GEMINI_API_KEY": "ambient-gemini-leak",
+            "GOOGLE_API_KEY": "ambient-google-leak",
+            "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/ambient-creds.json",
+            "GOOGLE_CLOUD_PROJECT": "ambient-proj",
+            "GOOGLE_CLOUD_LOCATION": "ambient-loc",
+            "GEMINI_HOME": "/tmp/ambient-home",
+            "AGY_ACP_FORCE_FILE_STORAGE": "0",
+            "SAFE_VAR": "preserved",
+        ]
+
+        // 1. oauthPersonal strips ambient Google vars and sets SSH_CONNECTION + AGY_ACP_FORCE_FILE_STORAGE=1
+        let personalCfg = ProviderInstanceConfig(id: "inst-personal", kind: .agy, authMethod: .oauthPersonal)
+        let personalEnv = AntigravityDriver.sanitizedEnvironment(
+            baseEnvironment: baseEnv,
+            config: personalCfg,
+            profileDirectory: profile
+        )
+        XCTAssertNil(personalEnv["GEMINI_API_KEY"])
+        XCTAssertNil(personalEnv["GOOGLE_API_KEY"])
+        XCTAssertNil(personalEnv["GOOGLE_APPLICATION_CREDENTIALS"])
+        XCTAssertNil(personalEnv["GOOGLE_CLOUD_PROJECT"])
+        XCTAssertNil(personalEnv["GOOGLE_CLOUD_LOCATION"])
+        XCTAssertEqual(personalEnv["GEMINI_HOME"], profile.path)
+        XCTAssertEqual(personalEnv["AGY_ACP_FORCE_FILE_STORAGE"], "1")
+        XCTAssertEqual(personalEnv["SSH_CONNECTION"], "127.0.0.1 0 127.0.0.1 0")
+        XCTAssertEqual(personalEnv["SAFE_VAR"], "preserved")
+
+        // 2. geminiApiKey injects instance override key only
+        let keyCfg = ProviderInstanceConfig(
+            id: "inst-key",
+            kind: .agy,
+            authMethod: .geminiApiKey,
+            environmentOverrides: ["GEMINI_API_KEY": "inst-secret-key"]
+        )
+        let keyEnv = AntigravityDriver.sanitizedEnvironment(
+            baseEnvironment: baseEnv,
+            config: keyCfg,
+            profileDirectory: profile
+        )
+        XCTAssertEqual(keyEnv["GEMINI_API_KEY"], "inst-secret-key")
+        XCTAssertNil(keyEnv["GOOGLE_API_KEY"])
+        XCTAssertNil(keyEnv["SSH_CONNECTION"])
+
+        // 3. oauthBusiness / agentPlatform inject GCP / GOOGLE_API_KEY overrides
+        let bizCfg = ProviderInstanceConfig(
+            id: "inst-biz",
+            kind: .agy,
+            authMethod: .oauthBusiness,
+            environmentOverrides: [
+                "GOOGLE_CLOUD_PROJECT": "my-enterprise-proj",
+                "GOOGLE_CLOUD_LOCATION": "us-central1",
+            ]
+        )
+        let bizEnv = AntigravityDriver.sanitizedEnvironment(
+            baseEnvironment: baseEnv,
+            config: bizCfg,
+            profileDirectory: profile
+        )
+        XCTAssertEqual(bizEnv["GOOGLE_CLOUD_PROJECT"], "my-enterprise-proj")
+        XCTAssertEqual(bizEnv["GOOGLE_CLOUD_LOCATION"], "us-central1")
+        XCTAssertNil(bizEnv["GEMINI_API_KEY"])
+
+        let platformCfg = ProviderInstanceConfig(
+            id: "inst-platform",
+            kind: .agy,
+            authMethod: .agentPlatform,
+            environmentOverrides: ["GOOGLE_API_KEY": "vertex-key"]
+        )
+        let platformEnv = AntigravityDriver.sanitizedEnvironment(
+            baseEnvironment: baseEnv,
+            config: platformCfg,
+            profileDirectory: profile
+        )
+        XCTAssertEqual(platformEnv["GOOGLE_API_KEY"], "vertex-key")
+        XCTAssertNil(platformEnv["GEMINI_API_KEY"])
+    }
+
+    // MARK: - Antigravity Isolated GEMINI_HOME & Symlinks
+
+    func testAntigravityIsolatedGeminiHomeSymlinkLayout() throws {
+        let root = try makeTempDir("agy-home")
+        let fakeHome = root.appendingPathComponent("home")
+        let userGemini = fakeHome.appendingPathComponent(".gemini")
+        try fm.createDirectory(at: userGemini.appendingPathComponent("config/skills/my-skill"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: userGemini.appendingPathComponent("antigravity-cli/skills/cli-skill"), withIntermediateDirectories: true)
+        try Data("# Agents".utf8).write(to: userGemini.appendingPathComponent("AGENTS.md"))
+        try Data("# Gemini".utf8).write(to: userGemini.appendingPathComponent("GEMINI.md"))
+        try Data("{}".utf8).write(to: userGemini.appendingPathComponent("config/skills.json"))
+
+        let supportDir = root.appendingPathComponent("support")
+        let driver = AntigravityDriver(baseSupportDirectory: supportDir, userHome: fakeHome.path)
+        let cfg = ProviderInstanceConfig(id: "Instance-Alpha", kind: .agy, authMethod: .oauthPersonal)
+
+        let profileDir = try driver.prepareProfile(for: cfg)
+        let expectedHash = AntigravityDriver.instanceDirectoryKey(for: "Instance-Alpha")
+        XCTAssertTrue(profileDir.path.hasSuffix("/providers/antigravity/\(expectedHash)"))
+        XCTAssertNotEqual(
+            AntigravityDriver.instanceDirectoryKey(for: "Instance-Alpha"),
+            AntigravityDriver.instanceDirectoryKey(for: "instance-alpha")
+        )
+
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: profileDir.appendingPathComponent("AGENTS.md").path), userGemini.appendingPathComponent("AGENTS.md").path)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: profileDir.appendingPathComponent("GEMINI.md").path), userGemini.appendingPathComponent("GEMINI.md").path)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: profileDir.appendingPathComponent("config/skills.json").path), userGemini.appendingPathComponent("config/skills.json").path)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: profileDir.appendingPathComponent("config/skills").path), userGemini.appendingPathComponent("config/skills").path)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: profileDir.appendingPathComponent("antigravity-cli/skills").path), userGemini.appendingPathComponent("antigravity-cli/skills").path)
+
+        let settingsData = try Data(contentsOf: profileDir.appendingPathComponent("antigravity-acp/settings.json"))
+        let settingsJSON = try JSONSerialization.jsonObject(with: settingsData) as? [String: Any]
+        let authDict = settingsJSON?["auth"] as? [String: Any]
+        XCTAssertEqual(authDict?["type"] as? String, "oauth-personal")
+    }
+
+    // MARK: - Antigravity Version Gating (>= 1.5.1) & Non-Spawning Cache
+
+    func testAntigravityVersionGatingAndNonSpawningProbeCache() async throws {
+        let dir = try makeTempDir("agy-ver")
+        let agyBin = try makeExecutable("#!/bin/sh\necho 1.5.18\n", name: "agy", in: dir)
+        let cacheURL = dir.appendingPathComponent("version-cache.json")
+
+        final class Counter: @unchecked Sendable {
+            var count = 0
+        }
+        let counter = Counter()
+
+        let driver = AntigravityDriver(
+            baseSupportDirectory: dir,
+            userHome: dir.path,
+            searchPaths: [dir.path],
+            versionCacheURL: cacheURL,
+            versionQuery: { _ in
+                counter.count += 1
+                return "1.5.18"
+            }
+        )
+
+        let cfg = ProviderInstanceConfig(id: "agy-1", kind: .agy, executablePath: agyBin.path)
+        let first = await driver.probeHealth(config: cfg)
+        XCTAssertTrue(first.isInstalled)
+        XCTAssertEqual(first.version, "1.5.18")
+        XCTAssertEqual(counter.count, 1)
+
+        // Second probe (and fresh driver instance loading persisted cache) must NOT re-spawn!
+        let driver2 = AntigravityDriver(
+            baseSupportDirectory: dir,
+            userHome: dir.path,
+            searchPaths: [dir.path],
+            versionCacheURL: cacheURL,
+            versionQuery: { _ in
+                counter.count += 1
+                return "1.5.18"
+            }
+        )
+        let second = await driver2.probeHealth(config: cfg)
+        XCTAssertEqual(second.version, "1.5.18")
+        XCTAssertEqual(counter.count, 1)
+
+        // Reject < 1.5.1
+        XCTAssertThrowsError(try AntigravityDriver.validateVersion("1.5.0"))
+        XCTAssertNoThrow(try AntigravityDriver.validateVersion("1.5.1"))
+        XCTAssertNoThrow(try AntigravityDriver.validateVersion("agy_acp_server_1.5.18"))
+    }
+
+    // MARK: - Antigravity ACP Capabilities, Sentinel, Interaction & Browser Helper
+
+    func testAntigravityCapabilitiesSentinelInteractionAndBrowserWrapper() throws {
+        // writeTextFile MUST be false in initialize
+        let initParams = AntigravityDriver.makeInitializeParams()
+        XCTAssertEqual(initParams["clientCapabilities"]?["fs"]?["readTextFile"]?.boolValue, true)
+        XCTAssertEqual(initParams["clientCapabilities"]?["fs"]?["writeTextFile"]?.boolValue, false)
+
+        // antigravity-default sentinel excluded
+        XCTAssertNil(AntigravityDriver.normalizedACPModelID("antigravity-default"))
+        XCTAssertNil(AntigravityDriver.normalizedACPModelID("  "))
+        XCTAssertEqual(AntigravityDriver.normalizedACPModelID("gemini-2.5-pro"), "gemini-2.5-pro")
+
+        // model & thought_level configOptions parsing
+        let sessionResult: JSONValue = .object([
+            "configOptions": .array([
+                .object([
+                    "id": .string("model"),
+                    "currentValue": .string("gemini-2.5-pro"),
+                    "options": .array([
+                        .object(["value": .string("antigravity-default"), "name": .string("Default")]),
+                        .object(["value": .string("gemini-2.5-pro"), "name": .string("Gemini 2.5 Pro")]),
+                    ]),
+                ]),
+                .object([
+                    "id": .string("thought_level"),
+                    "category": .string("thought_level"),
+                    "name": .string("Thinking"),
+                    "currentValue": .string("high"),
+                    "options": .array([
+                        .object(["value": .string("low"), "name": .string("Low")]),
+                        .object(["value": .string("high"), "name": .string("High")]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let models = AntigravityDriver.parseModelDescriptors(from: sessionResult)
+        XCTAssertEqual(models.count, 1)
+        XCTAssertEqual(models.first?.id, "gemini-2.5-pro")
+        XCTAssertEqual(models.first?.supportedReasoningEfforts, ["low", "high"])
+        XCTAssertEqual(models.first?.defaultReasoningEffort, "high")
+
+        // interaction_* toolCallId -> userInputRequested
+        let interactionParams: JSONValue = .object([
+            "toolCall": .object([
+                "toolCallId": .string("interaction_abc123"),
+                "title": .string("Pick target environment"),
+            ]),
+            "options": .array([
+                .object(["optionId": .string("staging"), "name": .string("Staging")]),
+                .object(["optionId": .string("prod"), "name": .string("Production")]),
+            ]),
+        ])
+        let extracted = try XCTUnwrap(AntigravityDriver.extractInteractionUserInput(from: interactionParams))
+        XCTAssertEqual(extracted.requestID, "interaction_abc123")
+        XCTAssertEqual(extracted.questions.first?.options.map(\.id), ["staging", "prod"])
+
+        // ask_question elicitation -> userInputRequested
+        let elicitParams: JSONValue = .object([
+            "mode": .string("form"),
+            "message": .string("1 question"),
+            "requestedSchema": .object([
+                "properties": .object([
+                    "framework": .object([
+                        "title": .string("Which framework?"),
+                        "enum": .array([.string("SwiftUI"), .string("AppKit")]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let elicit = try XCTUnwrap(AntigravityDriver.extractAskQuestionElicitation(from: elicitParams))
+        XCTAssertEqual(elicit.questions.first?.question, "Which framework?")
+        XCTAssertEqual(elicit.questions.first?.options.map(\.id), ["SwiftUI", "AppKit"])
+
+        // BROWSER wrapper path has no ':'
+        let tmp = try makeTempDir("agy-browser")
+        let driver = AntigravityDriver(baseSupportDirectory: tmp)
+        let capture = tmp.appendingPathComponent("captured.txt")
+        let script = try driver.makeBrowserWrapperScript(in: tmp, captureFile: capture)
+        XCTAssertFalse(script.path.contains(":"))
+        XCTAssertTrue(fm.isExecutableFile(atPath: script.path))
+    }
+
+    // MARK: - Codex, Claude, OpenCode v2, Pi, GenericACP Frame Codecs
+
+    func testCodexAppServerFrameEncodingAndDecoding() throws {
+        XCTAssertEqual(CodexDriver.appServerArguments(), ["app-server", "-c", "thread_unload_delay_secs=0"])
+
+        let turnParams = CodexDriver.makeTurnStartParams(
+            threadID: "thr_1",
+            prompt: "Refactor",
+            cwd: URL(fileURLWithPath: "/tmp/repo"),
+            interactionMode: .plan,
+            runtimeMode: .approvalRequired,
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5", reasoningEffort: "xhigh")
+        )
+        XCTAssertEqual(turnParams["threadId"]?.stringValue, "thr_1")
+        XCTAssertEqual(turnParams["effort"]?.stringValue, "xhigh")
+        XCTAssertEqual(turnParams["collaborationMode"]?["mode"]?.stringValue, "plan")
+        XCTAssertEqual(turnParams["approvalPolicy"]?.stringValue, "on-request")
+
+        let msgDeltas = CodexDriver.parseNotification(method: "item/agentMessage/delta", params: .object(["delta": .string("Hello")]))
+        XCTAssertEqual(msgDeltas, [.messageDelta("Hello")])
+
+        let thinkDeltas = CodexDriver.parseNotification(method: "item/reasoning/textDelta", params: .object(["delta": .string("Hmm")]))
+        XCTAssertEqual(thinkDeltas, [.thinkingDelta("Hmm")])
+
+        let doneDeltas = CodexDriver.parseNotification(method: "turn/completed", params: .object(["turn": .object(["status": .string("completed")])]))
+        XCTAssertEqual(doneDeltas, [.turnCompleted(stopReason: "completed")])
+    }
+
+    func testClaudeStreamJsonEncodingAndDecoding() throws {
+        let args = ClaudeDriver.buildTurnArguments(
+            resumeSessionID: "sess-42",
+            interactionMode: .default,
+            runtimeMode: .autoAcceptEdits,
+            modelSelection: ModelSelection(provider: .claude, modelID: "claude-sonnet-4-5", reasoningEffort: "high")
+        )
+        XCTAssertTrue(args.contains("--output-format"))
+        XCTAssertTrue(args.contains("stream-json"))
+        XCTAssertTrue(args.contains("--verbose"))
+        XCTAssertTrue(args.contains("--resume"))
+        XCTAssertTrue(args.contains("sess-42"))
+        XCTAssertTrue(args.contains("--effort"))
+        XCTAssertTrue(args.contains("high"))
+        XCTAssertTrue(args.contains("acceptEdits"))
+
+        var sawText = false
+        var sawThink = false
+        let partialFrame: JSONValue = .object([
+            "type": .string("stream_event"),
+            "session_id": .string("sess-42"),
+            "event": .object([
+                "type": .string("content_block_delta"),
+                "delta": .object(["type": .string("text_delta"), "text": .string("Hi")]),
+            ]),
+        ])
+        let parsed = ClaudeDriver.parseStreamFrame(partialFrame, sawPartialText: &sawText, sawPartialThinking: &sawThink)
+        XCTAssertEqual(parsed.sessionID, "sess-42")
+        XCTAssertEqual(parsed.deltas, [.messageDelta("Hi")])
+        XCTAssertTrue(sawText)
+
+        let permResp = ClaudeDriver.makePermissionControlResponse(requestID: "req-1", allow: true)
+        XCTAssertEqual(permResp["response"]?["response"]?["behavior"]?.stringValue, "allow")
+    }
+
+    func testOpenCodeV2AuthSSEAndModels() throws {
+        XCTAssertEqual(OpenCodeDriver.makeServeArguments(port: 4321), ["serve", "--hostname=127.0.0.1", "--port=4321"])
+        XCTAssertEqual(
+            OpenCodeDriver.makeBasicAuthHeader(password: "secret"),
+            "Basic " + Data("opencode:secret".utf8).base64EncodedString()
+        )
+        XCTAssertEqual(
+            OpenCodeDriver.parseListeningURL(from: "opencode server listening on http://127.0.0.1:49152\n")?.absoluteString,
+            "http://127.0.0.1:49152"
+        )
+
+        var sse = SSEFrameParser()
+        let rawSSE = Data("data: {\"type\":\"message.part.delta\",\"data\":{\"sessionID\":\"s1\",\"delta\":\"World\"}}\n\n".utf8)
+        let frames = sse.append(rawSSE)
+        XCTAssertEqual(frames.count, 1)
+        let eventJSON = try JSONValue.decode(from: Data(frames[0].data.utf8))
+        let parsed = OpenCodeDriver.parseSSEEventPayload(eventJSON)
+        XCTAssertEqual(parsed.sessionID, "s1")
+        XCTAssertEqual(parsed.deltas, [.messageDelta("World")])
+    }
+
+    func testPiRPCAndGenericACPManifest() throws {
+        let cmd = PiRPCDriver.makeCommandFrame(id: "r1", type: "set_thinking_level", payload: ["level": .string("high")])
+        XCTAssertEqual(cmd["id"]?.stringValue, "r1")
+        XCTAssertEqual(cmd["type"]?.stringValue, "set_thinking_level")
+        XCTAssertEqual(cmd["level"]?.stringValue, "high")
+
+        let piEvent: JSONValue = .object([
+            "type": .string("message_update"),
+            "assistantMessageEvent": .object(["type": .string("text_delta"), "delta": .string("Pi!")]),
+        ])
+        XCTAssertEqual(PiRPCDriver.parseEventDeltas(piEvent), [.messageDelta("Pi!")])
+
+        XCTAssertEqual(GenericACPDriver.defaultArguments(for: .kiro), ["acp", "--agent-engine=v3", "--auth-method=cli"])
+        XCTAssertEqual(GenericACPDriver.defaultArguments(for: .fx), ["acp"])
+        XCTAssertEqual(GenericACPDriver.defaultArguments(for: .grok, runtimeMode: .fullAccess), ["agent", "--always-approve", "stdio"])
+
+        let manifestJSON = """
+        {
+          "version": "1.0.0",
+          "agents": [
+            {
+              "id": "test-acp",
+              "name": "Test ACP",
+              "version": "0.1.0",
+              "description": "Test agent",
+              "icon": "https://cdn.agentclientprotocol.com/registry/v1/latest/test.svg",
+              "distribution": {
+                "npx": { "package": "@test/acp@0.1.0", "args": ["--stdio"] }
+              }
+            }
+          ]
+        }
+        """
+        let decoded = try ACPRegistryClient.decodeIndex(from: Data(manifestJSON.utf8))
+        XCTAssertEqual(decoded.agents.count, 1)
+        XCTAssertEqual(decoded.agents.first?.distribution.npx?.package, "@test/acp@0.1.0")
+    }
+
+    // MARK: - ProviderRegistry Persistence & AppStore Gating
+
+    func testProviderRegistryPersistenceAndAppStoreGating() async throws {
+        let dir = try makeTempDir("registry")
+        let storeFile = dir.appendingPathComponent("providers.json")
+        let registry = ProviderRegistry(fileURL: storeFile)
+
+        let custom = ProviderInstanceConfig(id: "custom-agy", kind: .agy, label: "Work Agy", authMethod: .oauthBusiness)
+        try await registry.upsertConfig(custom)
+
+        let reloaded = ProviderRegistry(fileURL: storeFile)
+        let loaded = await reloaded.loadConfigs()
+        XCTAssertTrue(loaded.contains(where: { $0.id == "custom-agy" && $0.authMethod == .oauthBusiness }))
+
+        let previousEdition = AppEnvironment.edition
+        AppEnvironment.edition = .appStore
+        defer { AppEnvironment.edition = previousEdition }
+
+        let statuses = await reloaded.probeAllHealth()
+        XCTAssertTrue(statuses.allSatisfy { !$0.isInstalled && !$0.isAuthenticated })
+
+        do {
+            _ = try await reloaded.listModels(for: .agy)
+            XCTFail("Expected unavailableInAppStore")
+        } catch let error as ProviderDriverError {
+            XCTAssertEqual(error, .unavailableInAppStore)
+        }
+    }
+}

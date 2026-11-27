@@ -1,0 +1,868 @@
+import Foundation
+
+// MARK: - Codex App-Server & ACP Fallback Driver
+
+/// Pure-Swift driver speaking `codex app-server -c thread_unload_delay_secs=0` JSON-RPC over stdio,
+/// with automatic fallback to `codex-acp` when configured or when `codex` is unavailable.
+final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
+    static let supportedReasoningEfforts = ["low", "medium", "high", "xhigh"]
+
+    let kind: T3ProviderKind = .codex
+    let transportKind: ProviderTransportKind = .jsonRpcStdio
+
+    private let searchPathsOverride: [String]?
+
+    init(searchPaths: [String]? = nil) {
+        self.searchPathsOverride = searchPaths
+    }
+
+    enum ResolvedExecutable: Sendable, Equatable {
+        case appServer(path: String)
+        case acp(path: String)
+
+        var path: String {
+            switch self {
+            case .appServer(let p), .acp(let p): return p
+            }
+        }
+
+        var transportKind: ProviderTransportKind {
+            switch self {
+            case .appServer: return .jsonRpcStdio
+            case .acp: return .acp
+            }
+        }
+    }
+
+    func resolveExecutable(config: ProviderInstanceConfig) -> ResolvedExecutable? {
+        guard !AppEnvironment.isAppStore else { return nil }
+        if let explicit = config.executablePath?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            guard FileManager.default.isExecutableFile(atPath: explicit) else { return nil }
+            let name = (explicit as NSString).lastPathComponent
+            return name == "codex-acp" ? .acp(path: explicit) : .appServer(path: explicit)
+        }
+        if let codexPath = LocalAgentEnvironment.resolve(executable: "codex", searchPaths: searchPathsOverride) {
+            return .appServer(path: codexPath)
+        }
+        if let acpPath = LocalAgentEnvironment.resolve(executable: "codex-acp", searchPaths: searchPathsOverride) {
+            return .acp(path: acpPath)
+        }
+        return nil
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        guard !AppEnvironment.isAppStore else {
+            return ProviderHealthStatus(
+                provider: .codex,
+                instanceID: config.id,
+                isInstalled: false,
+                isAuthenticated: false,
+                transportKind: .jsonRpcStdio,
+                activeAuthMethod: config.authMethod,
+                detail: ProviderDriverError.unavailableInAppStore.errorDescription
+            )
+        }
+        guard let resolved = resolveExecutable(config: config) else {
+            return ProviderHealthStatus(
+                provider: .codex,
+                instanceID: config.id,
+                isInstalled: false,
+                isAuthenticated: false,
+                transportKind: .jsonRpcStdio,
+                activeAuthMethod: config.authMethod,
+                detail: "Codex CLI (codex or codex-acp) was not found in PATH."
+            )
+        }
+
+        let codexHome = resolvedCodexHome(config: config)
+        let authFile = codexHome.appendingPathComponent("auth.json")
+        let hasEnvKey = !(config.environmentOverrides["OPENAI_API_KEY"] ?? "").isEmpty
+            || !(config.environmentOverrides["CODEX_API_KEY"] ?? "").isEmpty
+            || !(LocalAgentEnvironment.environment()["OPENAI_API_KEY"] ?? "").isEmpty
+        let isAuth = hasEnvKey || FileManager.default.fileExists(atPath: authFile.path)
+
+        return ProviderHealthStatus(
+            provider: .codex,
+            instanceID: config.id,
+            isInstalled: true,
+            isAuthenticated: isAuth,
+            version: nil,
+            executablePath: resolved.path,
+            transportKind: resolved.transportKind,
+            activeAuthMethod: config.authMethod,
+            detail: isAuth ? nil : "Run `codex login` or set OPENAI_API_KEY."
+        )
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] {
+        guard !AppEnvironment.isAppStore else {
+            throw ProviderDriverError.unavailableInAppStore
+        }
+        guard let resolved = resolveExecutable(config: config) else {
+            throw ProviderDriverError.notInstalled(.codex, detail: "codex not found")
+        }
+        let workDir = cwd ?? FileManager.default.temporaryDirectory
+        let env = buildEnvironment(config: config)
+        switch resolved {
+        case .acp(let acpPath):
+            let models = try await ACPTransport.listModels(
+                provider: .codex,
+                executable: acpPath,
+                cwd: workDir,
+                environment: env
+            )
+            return models.map {
+                ProviderModelDescriptor(
+                    id: $0.id,
+                    name: $0.name,
+                    provider: .codex,
+                    isDefault: $0.isDefault,
+                    supportedReasoningEfforts: Self.supportedReasoningEfforts,
+                    defaultReasoningEffort: "medium"
+                )
+            }
+        case .appServer(let exePath):
+            let cacheURL = resolvedCodexHome(config: config).appendingPathComponent("models_cache.json")
+            let models = try await CodexCLIAdapter.listModels(
+                executable: exePath,
+                cwd: workDir,
+                environment: env,
+                cacheURL: cacheURL
+            )
+            return models.map {
+                ProviderModelDescriptor(
+                    id: $0.id,
+                    name: $0.name,
+                    provider: .codex,
+                    isDefault: $0.isDefault,
+                    supportedReasoningEfforts: Self.supportedReasoningEfforts,
+                    defaultReasoningEffort: "medium"
+                )
+            }
+        }
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        guard !AppEnvironment.isAppStore else {
+            throw ProviderDriverError.unavailableInAppStore
+        }
+        guard let resolved = resolveExecutable(config: config) else {
+            throw ProviderDriverError.notInstalled(.codex, detail: "codex not found")
+        }
+        let env = buildEnvironment(config: config)
+        switch resolved {
+        case .acp(let acpPath):
+            let acpSession = GenericACPSession(
+                provider: .codex,
+                executable: acpPath,
+                arguments: config.customArguments,
+                environment: env,
+                cwd: cwd,
+                runtimeMode: runtimeMode,
+                modelSelection: modelSelection
+            )
+            try await acpSession.connect(resumeSessionID: resumeSessionID)
+            return acpSession
+        case .appServer(let exePath):
+            var args = Self.appServerArguments()
+            args.append(contentsOf: config.customArguments)
+            let session = CodexSession(
+                executable: exePath,
+                arguments: args,
+                environment: env,
+                cwd: cwd,
+                initialRuntimeMode: runtimeMode,
+                initialModelSelection: modelSelection
+            )
+            try await session.connect(resumeSessionID: resumeSessionID)
+            return session
+        }
+    }
+
+    private func resolvedCodexHome(config: ProviderInstanceConfig) -> URL {
+        if let custom = config.isolatedHomePath?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            return URL(fileURLWithPath: custom, isDirectory: true)
+        }
+        if let envHome = config.environmentOverrides["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !envHome.isEmpty {
+            return URL(fileURLWithPath: envHome, isDirectory: true)
+        }
+        return URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent(".codex"), isDirectory: true)
+    }
+
+    private func buildEnvironment(config: ProviderInstanceConfig) -> [String: String] {
+        var env = LocalAgentEnvironment.environment()
+        for (k, v) in config.environmentOverrides {
+            env[k] = v
+        }
+        if let isolated = config.isolatedHomePath?.trimmingCharacters(in: .whitespacesAndNewlines), !isolated.isEmpty {
+            env["CODEX_HOME"] = isolated
+        }
+        return env
+    }
+
+    // MARK: Pure Codex App-Server Frame Builders & Decoders (Unit-Testable)
+
+    static func appServerArguments() -> [String] {
+        ["app-server", "-c", "thread_unload_delay_secs=0"]
+    }
+
+    static func makeInitializeParams() -> JSONValue {
+        .object([
+            "clientInfo": .object([
+                "name": .string(ACPTransport.clientName),
+                "version": .string(ACPTransport.clientVersion),
+            ]),
+        ])
+    }
+
+    static func makeThreadStartParams(
+        cwd: URL,
+        model: String?,
+        runtimeMode: RuntimeMode
+    ) -> JSONValue {
+        var params: [String: JSONValue] = [
+            "cwd": .string(cwd.path),
+            "approvalPolicy": .string(approvalPolicy(for: runtimeMode)),
+            "sandbox": .string(sandboxMode(for: runtimeMode)),
+        ]
+        if let model, !model.isEmpty {
+            params["model"] = .string(model)
+        }
+        return .object(params)
+    }
+
+    static func makeTurnStartParams(
+        threadID: String,
+        prompt: String,
+        attachments: [ChatAttachment] = [],
+        cwd: URL,
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) -> JSONValue {
+        var inputItems: [JSONValue] = [
+            .object(["type": .string("text"), "text": .string(prompt)]),
+        ]
+        for att in attachments {
+            switch att.kind {
+            case .pastedText:
+                if let inline = att.inlineText, !inline.isEmpty {
+                    inputItems.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
+                }
+            case .file, .repoPath:
+                if let path = att.path {
+                    inputItems.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
+                }
+            case .image:
+                if let path = att.path {
+                    inputItems.append(.object(["type": .string("localImage"), "path": .string(path)]))
+                }
+            }
+        }
+
+        var params: [String: JSONValue] = [
+            "threadId": .string(threadID),
+            "input": .array(inputItems),
+            "cwd": .string(cwd.path),
+            "approvalPolicy": .string(approvalPolicy(for: runtimeMode)),
+            "sandboxPolicy": .object(["type": .string(sandboxPolicyType(for: runtimeMode))]),
+            "summary": .string("auto"),
+        ]
+        if let model = modelSelection?.modelID, !model.isEmpty {
+            params["model"] = .string(model)
+        }
+        let effort = normalizedReasoningEffort(modelSelection?.reasoningEffort)
+        if let effort {
+            params["effort"] = .string(effort)
+        }
+        var collabSettings: [String: JSONValue] = [:]
+        if let model = modelSelection?.modelID, !model.isEmpty {
+            collabSettings["model"] = .string(model)
+        }
+        if let effort {
+            collabSettings["reasoning_effort"] = .string(effort)
+        }
+        params["collaborationMode"] = .object([
+            "mode": .string(interactionMode == .plan ? "plan" : "default"),
+            "settings": .object(collabSettings),
+        ])
+        return .object(params)
+    }
+
+    static func makeTurnSteerParams(threadID: String, prompt: String, expectedTurnID: String? = nil) -> JSONValue {
+        var params: [String: JSONValue] = [
+            "threadId": .string(threadID),
+            "input": .array([.object(["type": .string("text"), "text": .string(prompt)])]),
+        ]
+        if let expectedTurnID, !expectedTurnID.isEmpty {
+            params["expectedTurnId"] = .string(expectedTurnID)
+        }
+        return .object(params)
+    }
+
+    static func makeTurnInterruptParams(threadID: String, turnID: String?) -> JSONValue {
+        var params: [String: JSONValue] = ["threadId": .string(threadID)]
+        if let turnID, !turnID.isEmpty {
+            params["turnId"] = .string(turnID)
+        }
+        return .object(params)
+    }
+
+    static func normalizedReasoningEffort(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              supportedReasoningEfforts.contains(trimmed) else {
+            return nil
+        }
+        return trimmed
+    }
+
+    static func approvalPolicy(for runtimeMode: RuntimeMode) -> String {
+        switch runtimeMode {
+        case .disabled, .readOnly, .autoAcceptEdits, .fullAccess:
+            return "never"
+        case .approvalRequired:
+            return "on-request"
+        }
+    }
+
+    static func sandboxMode(for runtimeMode: RuntimeMode) -> String {
+        switch runtimeMode {
+        case .disabled, .readOnly:
+            return "read-only"
+        case .approvalRequired, .autoAcceptEdits:
+            return "workspace-write"
+        case .fullAccess:
+            return "danger-full-access"
+        }
+    }
+
+    static func sandboxPolicyType(for runtimeMode: RuntimeMode) -> String {
+        switch runtimeMode {
+        case .disabled, .readOnly:
+            return "readOnly"
+        case .approvalRequired, .autoAcceptEdits:
+            return "workspaceWrite"
+        case .fullAccess:
+            return "dangerFullAccess"
+        }
+    }
+
+    static func parseNotification(method: String, params: JSONValue?) -> [ProviderStreamDelta] {
+        switch method {
+        case "item/agentMessage/delta":
+            if let delta = params?["delta"]?.stringValue {
+                return [.messageDelta(delta)]
+            }
+            return []
+        case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
+            if let delta = params?["delta"]?.stringValue {
+                return [.thinkingDelta(delta)]
+            }
+            return []
+        case "item/plan/delta":
+            if let delta = params?["delta"]?.stringValue {
+                return [.messageDelta(delta)]
+            }
+            return []
+        case "item/commandExecution/outputDelta":
+            if let itemID = params?["itemId"]?.stringValue,
+               let delta = params?["delta"]?.stringValue {
+                return [.toolCallUpdated(id: itemID, title: nil, status: .inputAvailable, input: nil, output: delta)]
+            }
+            return []
+        case "item/started", "item/completed":
+            guard let item = params?["item"],
+                  let itemType = item["type"]?.stringValue else {
+                return []
+            }
+            let itemID = item["id"]?.stringValue ?? "codex-\(UUID().uuidString)"
+            let isCompleted = method == "item/completed"
+            switch itemType {
+            case "commandExecution":
+                let cmd = item["command"]?.stringValue ?? "shell"
+                let exitCode = item["exitCode"]?.intValue
+                let output = item["aggregatedOutput"]?.compactText()
+                if isCompleted {
+                    let status: ToolCallStatus = (exitCode ?? 0) == 0 ? .outputAvailable : .outputError
+                    return [.toolCallUpdated(id: itemID, title: cmd, status: status, input: cmd, output: output)]
+                }
+                return [.toolCallStarted(id: itemID, title: cmd, kind: "execute", input: cmd, segmentKey: "execute")]
+            case "fileChange":
+                let input = item["changes"]?.compactText()
+                if isCompleted {
+                    let status: ToolCallStatus = item["status"]?.stringValue == "declined" ? .outputDenied : .outputAvailable
+                    return [.toolCallUpdated(id: itemID, title: "File changes", status: status, input: input, output: nil)]
+                }
+                return [.toolCallStarted(id: itemID, title: "File changes", kind: "edit", input: input, segmentKey: "edit")]
+            case "mcpToolCall":
+                let title = item["tool"]?.stringValue ?? item["server"]?.stringValue ?? "mcp"
+                let input = item["arguments"]?.compactText()
+                let output = (item["result"] ?? item["error"])?.compactText()
+                if isCompleted {
+                    let status: ToolCallStatus = item["error"] != nil ? .outputError : .outputAvailable
+                    return [.toolCallUpdated(id: itemID, title: title, status: status, input: input, output: output)]
+                }
+                return [.toolCallStarted(id: itemID, title: title, kind: "mcp", input: input, segmentKey: "mcp")]
+            default:
+                return []
+            }
+        case "thread/tokenUsage/updated":
+            let usageObj = params?["tokenUsage"]?["total"] ?? params?["tokenUsage"]?["last"]
+            let usage = MessageTraceUsage(
+                inputTokens: usageObj?["inputTokens"]?.intValue,
+                outputTokens: usageObj?["outputTokens"]?.intValue,
+                cachedInputTokens: usageObj?["cachedInputTokens"]?.intValue,
+                reasoningTokens: usageObj?["reasoningOutputTokens"]?.intValue,
+                totalTokens: usageObj?["totalTokens"]?.intValue,
+                contextWindowTokens: params?["tokenUsage"]?["modelContextWindow"]?.intValue
+            )
+            return [.usageUpdated(usage)]
+        case "turn/completed":
+            let status = params?["turn"]?["status"]?.stringValue
+            if status == "failed" {
+                let errMsg = params?["turn"]?["error"]?["message"]?.stringValue ?? "Turn failed"
+                return [.turnFailed(errMsg)]
+            }
+            return [.turnCompleted(stopReason: status)]
+        default:
+            return []
+        }
+    }
+
+    static func approvalDecisionString(_ decision: RuntimeRequestDecision) -> String {
+        switch decision {
+        case .allowOnce, .submitAnswers: return "accept"
+        case .allowAlways: return "acceptForSession"
+        case .denyOnce, .denyAlways: return "decline"
+        case .cancel: return "cancel"
+        }
+    }
+}
+
+// MARK: - Codex Session
+
+final class CodexSession: T3ProviderSession, @unchecked Sendable {
+    let provider: T3ProviderKind = .codex
+    private(set) var sessionID: String = ""
+
+    private let stateActor: CodexSessionActor
+
+    init(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        cwd: URL,
+        initialRuntimeMode: RuntimeMode,
+        initialModelSelection: ModelSelection?
+    ) {
+        self.stateActor = CodexSessionActor(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            cwd: cwd,
+            runtimeMode: initialRuntimeMode,
+            modelSelection: initialModelSelection
+        )
+    }
+
+    func connect(resumeSessionID: String?) async throws {
+        self.sessionID = try await stateActor.connect(resumeSessionID: resumeSessionID)
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        try await stateActor.sendPrompt(
+            prompt,
+            attachments: attachments,
+            interactionMode: interactionMode,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection,
+            onDelta: onDelta
+        )
+    }
+
+    func steer(_ prompt: String) async throws {
+        try await stateActor.steer(prompt)
+    }
+
+    func interrupt() async throws {
+        try await stateActor.interrupt()
+    }
+
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {
+        await stateActor.respondToPermission(requestID: requestID, decision: decision)
+    }
+
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {
+        await stateActor.respondToUserInput(requestID: requestID, answers: answers)
+    }
+
+    func updateModelSelection(_ selection: ModelSelection) async throws {
+        await stateActor.updateModelSelection(selection)
+    }
+
+    func close() async {
+        await stateActor.close()
+    }
+}
+
+private actor CodexSessionActor {
+    private enum PendingReply {
+        case permission(CheckedContinuation<RuntimeRequestDecision, Never>)
+        case userInput(CheckedContinuation<[String: [String]], Never>)
+    }
+
+    private let executable: String
+    private let arguments: [String]
+    private let environment: [String: String]
+    private let cwd: URL
+    private var runtimeMode: RuntimeMode
+    private var modelSelection: ModelSelection?
+    private var threadID: String?
+    private var activeTurnID: String?
+    private var rpc: JSONRPCConnection?
+    private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
+    private var turnCompletionContinuation: CheckedContinuation<String?, Error>?
+    private var pendingReplies: [String: PendingReply] = [:]
+    private var isThinking = false
+    private var thinkingStart: Date?
+
+    init(
+        executable: String,
+        arguments: [String],
+        environment: [String: String],
+        cwd: URL,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) {
+        self.executable = executable
+        self.arguments = arguments
+        self.environment = environment
+        self.cwd = cwd
+        self.runtimeMode = runtimeMode
+        self.modelSelection = modelSelection
+    }
+
+    func connect(resumeSessionID: String?) async throws -> String {
+        let process = try InteractiveLineProcess(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            workingDirectory: cwd
+        )
+        let conn = JSONRPCConnection(provider: .codex, process: process)
+        await conn.setHandlers(
+            onNotification: { [weak self] method, params in
+                await self?.handleNotification(method: method, params: params)
+            },
+            onServerRequest: { [weak self] id, method, params in
+                await self?.handleServerRequest(id: id, method: method, params: params)
+            },
+            onDisconnect: { [weak self] detail in
+                Task { await self?.handleDisconnect(detail: detail) }
+            }
+        )
+        self.rpc = conn
+
+        _ = try await conn.request(method: "initialize", params: CodexDriver.makeInitializeParams())
+        try await conn.notify(method: "initialized", params: .object([:]))
+
+        let resolvedThreadID: String
+        if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
+            let resumed = try await conn.request(
+                method: "thread/resume",
+                params: .object(["threadId": .string(resume)])
+            )
+            resolvedThreadID = resumed["thread"]?["id"]?.stringValue ?? resume
+        } else {
+            let started = try await conn.request(
+                method: "thread/start",
+                params: CodexDriver.makeThreadStartParams(
+                    cwd: cwd,
+                    model: modelSelection?.modelID,
+                    runtimeMode: runtimeMode
+                )
+            )
+            guard let tid = started["thread"]?["id"]?.stringValue, !tid.isEmpty else {
+                throw ProviderDriverError.protocolError(.codex, detail: "thread/start returned no thread.id")
+            }
+            resolvedThreadID = tid
+        }
+        self.threadID = resolvedThreadID
+        return resolvedThreadID
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        guard let rpc, let threadID else {
+            throw ProviderDriverError.sessionNotStarted(.codex)
+        }
+        self.runtimeMode = runtimeMode
+        if let modelSelection {
+            self.modelSelection = modelSelection
+        }
+        self.activeDeltaHandler = onDelta
+        self.isThinking = false
+        self.thinkingStart = nil
+        onDelta(.sessionStarted(sessionID: threadID, metadata: [:]))
+
+        let startParams = CodexDriver.makeTurnStartParams(
+            threadID: threadID,
+            prompt: prompt,
+            attachments: attachments,
+            cwd: cwd,
+            interactionMode: interactionMode,
+            runtimeMode: runtimeMode,
+            modelSelection: self.modelSelection
+        )
+        let started = try await rpc.request(method: "turn/start", params: startParams)
+        if let turnID = started["turn"]?["id"]?.stringValue {
+            self.activeTurnID = turnID
+        }
+
+        let stopReason = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
+            self.turnCompletionContinuation = cont
+        }
+        finishThinkingIfNeeded(onDelta: onDelta)
+        onDelta(.turnCompleted(stopReason: stopReason))
+        self.activeTurnID = nil
+    }
+
+    func steer(_ prompt: String) async throws {
+        guard let rpc, let threadID else {
+            throw ProviderDriverError.sessionNotStarted(.codex)
+        }
+        _ = try await rpc.request(
+            method: "turn/steer",
+            params: CodexDriver.makeTurnSteerParams(
+                threadID: threadID,
+                prompt: prompt,
+                expectedTurnID: activeTurnID
+            )
+        )
+    }
+
+    func interrupt() async throws {
+        guard let rpc, let threadID else { return }
+        _ = try? await rpc.request(
+            method: "turn/interrupt",
+            params: CodexDriver.makeTurnInterruptParams(threadID: threadID, turnID: activeTurnID)
+        )
+    }
+
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) {
+        if case .permission(let cont) = pendingReplies.removeValue(forKey: requestID) {
+            cont.resume(returning: decision)
+        }
+    }
+
+    func respondToUserInput(requestID: String, answers: [String: [String]]) {
+        if case .userInput(let cont) = pendingReplies.removeValue(forKey: requestID) {
+            cont.resume(returning: answers)
+        }
+    }
+
+    func updateModelSelection(_ selection: ModelSelection) {
+        self.modelSelection = selection
+    }
+
+    func close() async {
+        let replies = pendingReplies
+        pendingReplies.removeAll()
+        for (_, reply) in replies {
+            switch reply {
+            case .permission(let c): c.resume(returning: .cancel)
+            case .userInput(let c): c.resume(returning: [:])
+            }
+        }
+        if let cont = turnCompletionContinuation {
+            turnCompletionContinuation = nil
+            cont.resume(throwing: CancellationError())
+        }
+        await rpc?.close()
+        self.rpc = nil
+    }
+
+    private func handleDisconnect(detail: String) {
+        if let cont = turnCompletionContinuation {
+            turnCompletionContinuation = nil
+            cont.resume(throwing: ProviderDriverError.transportClosed(.codex, detail))
+        }
+    }
+
+    private func handleNotification(method: String, params: JSONValue?) {
+        if method == "turn/started", let tid = params?["turn"]?["id"]?.stringValue {
+            activeTurnID = tid
+            return
+        }
+        let deltas = CodexDriver.parseNotification(method: method, params: params)
+        for delta in deltas {
+            switch delta {
+            case .thinkingDelta:
+                if !isThinking {
+                    isThinking = true
+                    thinkingStart = Date()
+                }
+                activeDeltaHandler?(delta)
+            case .messageDelta, .toolCallStarted:
+                finishThinkingIfNeeded(onDelta: activeDeltaHandler)
+                activeDeltaHandler?(delta)
+            case .turnCompleted(let reason):
+                if let cont = turnCompletionContinuation {
+                    turnCompletionContinuation = nil
+                    cont.resume(returning: reason)
+                }
+            case .turnFailed(let message):
+                if let cont = turnCompletionContinuation {
+                    turnCompletionContinuation = nil
+                    cont.resume(throwing: ProviderDriverError.protocolError(.codex, detail: message))
+                }
+            default:
+                activeDeltaHandler?(delta)
+            }
+        }
+    }
+
+    private func finishThinkingIfNeeded(onDelta: (@Sendable (ProviderStreamDelta) -> Void)?) {
+        guard isThinking else { return }
+        isThinking = false
+        let duration = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
+        thinkingStart = nil
+        onDelta?(.thinkingFinished(durationSeconds: max(0, duration)))
+    }
+
+    private func handleServerRequest(id: JSONValue, method: String, params: JSONValue?) async -> JSONValue? {
+        switch method {
+        case "item/commandExecution/requestApproval":
+            let reqID = params?["itemId"]?.stringValue ?? "codex-cmd-\(UUID().uuidString)"
+            let cmd = params?["command"]?.stringValue
+            let reason = params?["reason"]?.stringValue
+            let decision = await requestPermissionDecision(
+                requestID: reqID,
+                title: cmd ?? "Run command",
+                kind: "execute",
+                detail: reason,
+                rawCommand: cmd,
+                targetPaths: params?["cwd"]?.stringValue.map { [$0] } ?? []
+            )
+            return .object(["decision": .string(CodexDriver.approvalDecisionString(decision))])
+
+        case "item/fileChange/requestApproval":
+            let reqID = params?["itemId"]?.stringValue ?? "codex-edit-\(UUID().uuidString)"
+            let reason = params?["reason"]?.stringValue
+            let grantRoot = params?["grantRoot"]?.stringValue
+            let decision = await requestPermissionDecision(
+                requestID: reqID,
+                title: "Apply file changes",
+                kind: "edit",
+                detail: reason,
+                rawCommand: nil,
+                targetPaths: grantRoot.map { [$0] } ?? []
+            )
+            return .object(["decision": .string(CodexDriver.approvalDecisionString(decision))])
+
+        case "item/permissions/requestApproval":
+            let reqID = params?["itemId"]?.stringValue ?? "codex-perm-\(UUID().uuidString)"
+            let decision = await requestPermissionDecision(
+                requestID: reqID,
+                title: params?["reason"]?.stringValue ?? "Grant additional permissions",
+                kind: "permissions",
+                detail: params?["permissions"]?.compactText(),
+                rawCommand: nil,
+                targetPaths: []
+            )
+            if decision == .allowOnce || decision == .allowAlways {
+                return .object([
+                    "permissions": params?["permissions"] ?? .object([:]),
+                    "scope": .string(decision == .allowAlways ? "session" : "turn"),
+                ])
+            }
+            return .object(["permissions": .object([:]), "scope": .string("turn")])
+
+        case "item/tool/requestUserInput":
+            let reqID = params?["itemId"]?.stringValue ?? "codex-input-\(UUID().uuidString)"
+            let rawQuestions = params?["questions"]?.arrayValue ?? []
+            let questions: [UserInputQuestion] = rawQuestions.compactMap { q in
+                guard let qid = q["id"]?.stringValue,
+                      let text = q["question"]?.stringValue else { return nil }
+                let opts = (q["options"]?.arrayValue ?? []).compactMap { o -> UserInputQuestion.Option? in
+                    guard let label = o["label"]?.stringValue else { return nil }
+                    return UserInputQuestion.Option(id: label, label: label, description: o["description"]?.stringValue)
+                }
+                return UserInputQuestion(
+                    id: qid,
+                    header: q["header"]?.stringValue,
+                    question: text,
+                    isMultiSelect: q["isMultiSelect"]?.boolValue ?? false,
+                    isSecret: q["isSecret"]?.boolValue ?? false,
+                    options: opts
+                )
+            }
+            activeDeltaHandler?(.userInputRequested(id: reqID, title: "Input requested", questions: questions))
+            let answers: [String: [String]] = await withCheckedContinuation { cont in
+                pendingReplies[reqID] = .userInput(cont)
+            }
+            let encodedAnswers: [String: JSONValue] = answers.mapValues { list in
+                .object(["answers": .array(list.map { .string($0) })])
+            }
+            return .object(["answers": .object(encodedAnswers)])
+
+        default:
+            return nil
+        }
+    }
+
+    private func requestPermissionDecision(
+        requestID: String,
+        title: String,
+        kind: String,
+        detail: String?,
+        rawCommand: String?,
+        targetPaths: [String]
+    ) async -> RuntimeRequestDecision {
+        switch runtimeMode {
+        case .fullAccess:
+            return .allowAlways
+        case .disabled:
+            return .denyOnce
+        case .readOnly:
+            if kind == "execute", let rawCommand,
+               ACPTransport.isReadOnlyShellCommand(rawCommand, repoRoot: cwd) {
+                return .allowOnce
+            }
+            return .denyOnce
+        case .autoAcceptEdits where kind == "edit":
+            return .allowOnce
+        case .autoAcceptEdits, .approvalRequired:
+            activeDeltaHandler?(.permissionRequested(
+                id: requestID,
+                title: title,
+                kind: kind,
+                detail: detail,
+                rawCommand: rawCommand,
+                targetPaths: targetPaths
+            ))
+            return await withCheckedContinuation { cont in
+                pendingReplies[requestID] = .permission(cont)
+            }
+        }
+    }
+}
