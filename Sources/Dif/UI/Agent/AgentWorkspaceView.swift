@@ -2,6 +2,7 @@ import AppKit
 import CoreImage
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Workspace Project Snapshot
 
@@ -63,6 +64,7 @@ final class AgentWorkspaceViewModel {
     var connectSheetToken: Int = 0
     var schedulesSheetToken: Int = 0
     var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
+    var activeImagePreview: AgentImageLightboxTarget? = nil
     var availableProviders: [ProviderHealthStatus] = []
     var providerInstances: [ProviderInstanceConfig] = []
     var availableModels: [ProviderModelDescriptor] = []
@@ -231,6 +233,13 @@ final class AgentWorkspaceViewModel {
     func aggregatedChangedFiles(for thread: AgentThreadRecord?) -> [TurnChangedFile] {
         guard let turns = thread?.turns else { return [] }
         return TurnChangedFile.mergeOrdered(turns.flatMap(\.changedFiles))
+    }
+
+    func presentImagePreview(_ attachments: [ChatAttachment], selectedID: UUID) {
+        let images = attachments.filter { $0.kind == .image }
+        guard !images.isEmpty else { return }
+        let idx = images.firstIndex(where: { $0.id == selectedID }) ?? 0
+        activeImagePreview = AgentImageLightboxTarget(attachments: images, initialIndex: idx)
     }
 
     var activeRepoOrWorktreeRoot: String? {
@@ -1447,6 +1456,9 @@ struct AgentTimelineScrollView: View {
                                         onOpenSelectionInSideChat: { quote in
                                             let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
                                             viewModel.onOpenSideChat?(targetThreadID, quote)
+                                        },
+                                        onPreviewImage: { images, selectedID in
+                                            viewModel.presentImagePreview(images, selectedID: selectedID)
                                         }
                                     )
                                     .id(turn.id)
@@ -2251,6 +2263,7 @@ struct AgentComposerPanel: View {
     @State private var fileSearchQuery = ""
     @State private var skillSearchQuery = ""
     @State private var composerFocused = false
+    @State private var isDropTargeted = false
 
     private var effectiveModelSelection: ModelSelection {
         thread?.modelSelection ?? viewModel.selectedModelSelection
@@ -2281,32 +2294,15 @@ struct AgentComposerPanel: View {
 
         return VStack(alignment: .leading, spacing: 7) {
             if !viewModel.pendingAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(viewModel.pendingAttachments) { item in
-                            HStack(spacing: 4) {
-                                Image(systemName: item.kind == .image ? "photo" : "doc.text")
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difAccent)
-                                Text(item.name)
-                                    .font(.code(10))
-                                    .foregroundStyle(Color.difText)
-                                    .lineLimit(1)
-                                Button {
-                                    viewModel.pendingAttachments.removeAll { $0.id == item.id }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.ui(size: 8.5, weight: .bold))
-                                        .foregroundStyle(Color.difText3)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(Capsule().fill(Color.difChip))
-                        }
+                AgentComposerAttachmentStrip(
+                    attachments: viewModel.pendingAttachments,
+                    onPreviewImage: { images, selectedID in
+                        viewModel.presentImagePreview(images, selectedID: selectedID)
+                    },
+                    onRemove: { id in
+                        viewModel.pendingAttachments.removeAll { $0.id == id }
                     }
-                }
+                )
             }
 
             AlmaComposerEditor(
@@ -2323,7 +2319,13 @@ struct AgentComposerPanel: View {
                     showFileInserter = false
                     showSkillInserter = false
                 },
-                onFocusChange: { composerFocused = $0 }
+                onFocusChange: { composerFocused = $0 },
+                onPasteAttachments: { outcome in
+                    let items = outcome.attachments
+                    guard !items.isEmpty else { return false }
+                    viewModel.pendingAttachments.append(contentsOf: items)
+                    return outcome.shouldConsumePaste
+                }
             )
             .frame(minHeight: UI.s(42), maxHeight: UI.s(110))
             .padding(.horizontal, 8)
@@ -2334,7 +2336,12 @@ struct AgentComposerPanel: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(composerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline, lineWidth: 1)
+                    .strokeBorder(
+                        isDropTargeted
+                            ? Color.difAccent
+                            : (composerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline),
+                        lineWidth: isDropTargeted ? 1.5 : 1
+                    )
             )
 
             HStack(spacing: 6) {
@@ -2360,6 +2367,11 @@ struct AgentComposerPanel: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
+        .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isDropTargeted) { providers in
+            AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
+                viewModel.pendingAttachments.append(contentsOf: dropped)
+            }
+        }
     }
 
     // MARK: Model & Thinking Menus (Item 1)
@@ -3154,8 +3166,10 @@ struct AgentSideChatDrawer: View {
     var isStandaloneIsland: Bool = false
 
     @State private var sideDraftText = ""
+    @State private var sidePendingAttachments: [ChatAttachment] = []
     @State private var sideFocusToken = 0
     @State private var sideComposerFocused = false
+    @State private var isSideDropTargeted = false
 
     var body: some View {
         let excerpt = (sideThread.sideChatSourceQuote ?? sideThread.title)
@@ -3261,67 +3275,99 @@ struct AgentSideChatDrawer: View {
     private var sideComposerBar: some View {
         let trimmed = sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRunning = sideThread.isRunning
-        let canSend = !trimmed.isEmpty
+        let canSend = !trimmed.isEmpty || !sidePendingAttachments.isEmpty
 
-        return HStack(alignment: .bottom, spacing: 6) {
-            AlmaComposerEditor(
-                text: $sideDraftText,
-                placeholder: L("Ask in side chat…", "在旁聊中追问…"),
-                focusToken: sideFocusToken,
-                onSubmit: {
-                    guard canSend else { return }
-                    sendSideMessage()
-                },
-                onCancel: {},
-                onFocusChange: { sideComposerFocused = $0 }
-            )
-            .frame(minHeight: UI.s(32), maxHeight: UI.s(76))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(sideComposerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline, lineWidth: 1)
-            )
+        return VStack(alignment: .leading, spacing: 6) {
+            if !sidePendingAttachments.isEmpty {
+                AgentComposerAttachmentStrip(
+                    attachments: sidePendingAttachments,
+                    onPreviewImage: { images, selectedID in
+                        viewModel.presentImagePreview(images, selectedID: selectedID)
+                    },
+                    onRemove: { id in
+                        sidePendingAttachments.removeAll { $0.id == id }
+                    }
+                )
+            }
 
-            if isRunning {
-                Button {
-                    viewModel.onInterruptRun?(sideThread.id)
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.ui(size: 10))
-                        .foregroundStyle(Color.difRemoved)
-                        .frame(width: UI.s(26), height: UI.s(26))
-                        .liquidGlassControl(.destructive, in: Capsule())
+            HStack(alignment: .bottom, spacing: 6) {
+                AlmaComposerEditor(
+                    text: $sideDraftText,
+                    placeholder: L("Ask in side chat…", "在旁聊中追问…"),
+                    focusToken: sideFocusToken,
+                    onSubmit: {
+                        guard canSend else { return }
+                        sendSideMessage()
+                    },
+                    onCancel: {},
+                    onFocusChange: { sideComposerFocused = $0 },
+                    onPasteAttachments: { outcome in
+                        let items = outcome.attachments
+                        guard !items.isEmpty else { return false }
+                        sidePendingAttachments.append(contentsOf: items)
+                        return outcome.shouldConsumePaste
+                    }
+                )
+                .frame(minHeight: UI.s(32), maxHeight: UI.s(76))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isSideDropTargeted
+                                ? Color.difAccent
+                                : (sideComposerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline),
+                            lineWidth: isSideDropTargeted ? 1.5 : 1
+                        )
+                )
+
+                if isRunning {
+                    Button {
+                        viewModel.onInterruptRun?(sideThread.id)
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.ui(size: 10))
+                            .foregroundStyle(Color.difRemoved)
+                            .frame(width: UI.s(26), height: UI.s(26))
+                            .liquidGlassControl(.destructive, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        sendSideMessage()
+                    } label: {
+                        Image(systemName: "paperplane.fill")
+                            .font(.ui(size: 10))
+                            .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
+                            .frame(width: UI.s(26), height: UI.s(26))
+                            .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .opacity(canSend ? 1 : 0.55)
                 }
-                .buttonStyle(.plain)
-            } else {
-                Button {
-                    sendSideMessage()
-                } label: {
-                    Image(systemName: "paperplane.fill")
-                        .font(.ui(size: 10))
-                        .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
-                        .frame(width: UI.s(26), height: UI.s(26))
-                        .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .opacity(canSend ? 1 : 0.55)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+        .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isSideDropTargeted) { providers in
+            AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
+                sidePendingAttachments.append(contentsOf: dropped)
+            }
+        }
     }
 
     private func sendSideMessage() {
         let text = sideDraftText
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let attachments = sidePendingAttachments
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
         sideDraftText = ""
+        sidePendingAttachments = []
         viewModel.onSendMessage?(
             sideThread.id,
             text,
-            [],
+            attachments,
             sideThread.isRunning ? .steerActive : .startImmediately
         )
     }
@@ -3393,12 +3439,40 @@ struct AlmaComposerEditor: NSViewRepresentable {
     var onSubmit: () -> Void
     var onCancel: () -> Void
     var onFocusChange: (Bool) -> Void
+    var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome) -> Bool)? = nil
 
     final class TextView: NSTextView {
         var placeholder = "" { didSet { needsDisplay = true } }
         var onSubmit: (() -> Void)?
         var onCancel: (() -> Void)?
         var onFocusChange: ((Bool) -> Void)?
+        var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome) -> Bool)?
+
+        override func paste(_ sender: Any?) {
+            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
+            if !outcome.attachments.isEmpty {
+                let consumed = onPasteAttachments?(outcome) ?? outcome.shouldConsumePaste
+                if consumed { return }
+            }
+            super.paste(sender)
+        }
+
+        override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: sender.draggingPasteboard)
+            if !outcome.attachments.isEmpty {
+                return .copy
+            }
+            return super.draggingEntered(sender)
+        }
+
+        override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: sender.draggingPasteboard)
+            if !outcome.attachments.isEmpty {
+                _ = onPasteAttachments?(outcome)
+                return true
+            }
+            return super.performDragOperation(sender)
+        }
 
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -3487,6 +3561,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.textContainer?.widthTracksTextView = true
         view.minSize = .zero
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        view.registerForDraggedTypes([.fileURL, .png, .tiff])
         scroll.documentView = view
         configure(view)
         view.string = text
@@ -3518,6 +3593,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.onSubmit = onSubmit
         view.onCancel = onCancel
         view.onFocusChange = onFocusChange
+        view.onPasteAttachments = onPasteAttachments
     }
 }
 

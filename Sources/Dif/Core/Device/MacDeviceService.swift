@@ -61,8 +61,7 @@ final class MacDeviceService {
     func captureScreenshot(windowID: CGWindowID? = nil, quality: Int = 60, maxWidth: Int = 1024) async -> ChatAttachment? {
         guard !AppEnvironment.isAppStore else { return nil }
 
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("DiffCodeScreenshots", isDirectory: true)
+        let tempDir = AgentAttachmentImageStore.defaultStorageDirectory()
         try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
 
         let id = UUID().uuidString

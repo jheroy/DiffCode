@@ -286,14 +286,37 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         return args
     }
 
-    static func makeUserInputFrame(prompt: String, sessionID: String? = nil) -> JSONValue {
+    static func makeUserInputFrame(
+        prompt: String,
+        sessionID: String? = nil,
+        attachments: [ChatAttachment] = []
+    ) -> JSONValue {
+        var contentBlocks: [JSONValue] = [
+            .object(["type": .string("text"), "text": .string(prompt)]),
+        ]
+        for att in attachments where att.kind == .image {
+            if let path = att.path,
+               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+               !data.isEmpty,
+               data.count <= 10_000_000 {
+                let mediaType = att.mimeType ?? AgentAttachmentImageStore.mimeType(
+                    forExtension: (path as NSString).pathExtension
+                )
+                contentBlocks.append(.object([
+                    "type": .string("image"),
+                    "source": .object([
+                        "type": .string("base64"),
+                        "media_type": .string(mediaType),
+                        "data": .string(data.base64EncodedString()),
+                    ]),
+                ]))
+            }
+        }
         var obj: [String: JSONValue] = [
             "type": .string("user"),
             "message": .object([
                 "role": .string("user"),
-                "content": .array([
-                    .object(["type": .string("text"), "text": .string(prompt)]),
-                ]),
+                "content": .array(contentBlocks),
             ]),
         ]
         if let sessionID, !sessionID.isEmpty {
@@ -620,7 +643,11 @@ private actor ClaudeSessionActor {
         self.activeProcess = proc
 
         let renderedPrompt = Self.renderPromptWithAttachments(prompt, attachments: attachments)
-        try proc.sendJSON(ClaudeDriver.makeUserInputFrame(prompt: renderedPrompt, sessionID: currentSessionID.isEmpty ? nil : currentSessionID))
+        try proc.sendJSON(ClaudeDriver.makeUserInputFrame(
+            prompt: renderedPrompt,
+            sessionID: currentSessionID.isEmpty ? nil : currentSessionID,
+            attachments: attachments
+        ))
 
         try await withTaskCancellationHandler {
             defer {

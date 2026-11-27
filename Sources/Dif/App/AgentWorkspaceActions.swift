@@ -1693,18 +1693,23 @@ extension AppStore {
         panel.begin { [weak self] response in
             guard response == .OK, let self else { return }
             for url in panel.urls {
-                let ext = url.pathExtension.lowercased()
-                let isImage = ["png", "jpg", "jpeg", "gif", "webp", "heic"].contains(ext)
-                let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
-                let byteSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-                let attachment = ChatAttachment(
-                    kind: isImage ? .image : .file,
-                    name: url.lastPathComponent,
-                    path: url.path,
-                    mimeType: isImage ? "image/\(ext == "jpg" ? "jpeg" : ext)" : nil,
-                    byteSize: byteSize
-                )
-                self.agentWorkspace.pendingAttachments.append(attachment)
+                if AgentAttachmentImageStore.isImageAttachmentURL(url),
+                   let persisted = AgentAttachmentImageStore.persistExistingImageFile(at: url) {
+                    self.agentWorkspace.pendingAttachments.append(persisted)
+                } else {
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+                    let byteSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                    let attachment = ChatAttachment(
+                        kind: AgentAttachmentImageStore.isImageAttachmentURL(url) ? .image : .file,
+                        name: url.lastPathComponent,
+                        path: url.path,
+                        mimeType: AgentAttachmentImageStore.isImageAttachmentURL(url)
+                            ? AgentAttachmentImageStore.mimeType(forExtension: url.pathExtension)
+                            : nil,
+                        byteSize: byteSize
+                    )
+                    self.agentWorkspace.pendingAttachments.append(attachment)
+                }
             }
         }
     }
@@ -2060,7 +2065,7 @@ extension AppStore {
         let directEndpointObjs: [JSONValue] = agentWorkspace.connectEndpoints.map { endpoint in
             .object([
                 "kind": .string(endpoint.kind == "tailscale" ? "tailnet" : "lan"),
-                "httpBaseUrl": .string(endpoint.httpBaseURL),
+                "httpBaseUrl": .string(endpoint.baseURL.absoluteString),
             ])
         }
         return .object([

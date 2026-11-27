@@ -377,6 +377,7 @@ struct AlmaThreadTurnView: View {
     var onRequestRollbackFiles: ((AgentTurnRecord, Int) -> Void)? = nil
     var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
     var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+    var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
 
     @State private var hoveringUserBubble = false
     @State private var hoveringAssistantTurn = false
@@ -801,19 +802,48 @@ struct AlmaThreadTurnView: View {
     // MARK: - User Bubble
 
     private var userBubbleRow: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-            HStack {
-                Spacer(minLength: 36)
-                VStack(alignment: .leading, spacing: 7) {
-                    if !turn.attachments.isEmpty {
-                        attachmentStrip
-                    }
+        let imageAttachments = turn.attachments.filter { $0.kind == .image }
+        let fileAttachments = turn.attachments.filter { $0.kind != .image }
+        let hasText = !turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasExpandablePrompt = (turn.fullPrompt != nil && turn.fullPrompt != turn.userMessage)
+        let showTextBubble = hasText || !fileAttachments.isEmpty || hasExpandablePrompt
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 12,
+            bottomLeadingRadius: 12,
+            bottomTrailingRadius: 12,
+            topTrailingRadius: imageAttachments.isEmpty ? 12 : 6,
+            style: .continuous
+        )
 
-                    Text(turn.userMessage)
-                        .font(.ui(size: 12.5))
-                        .foregroundStyle(Color.difText)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+        return VStack(alignment: .trailing, spacing: 5) {
+            if !imageAttachments.isEmpty {
+                HStack {
+                    Spacer(minLength: 36)
+                    AgentMessageImageGallery(
+                        attachments: imageAttachments,
+                        tightBottomCorner: showTextBubble,
+                        onPreviewImage: { selectedID in
+                            onPreviewImage?(imageAttachments, selectedID)
+                        }
+                    )
+                }
+            }
+
+            if showTextBubble {
+                HStack {
+                    Spacer(minLength: 36)
+                    VStack(alignment: .leading, spacing: 7) {
+                        if !fileAttachments.isEmpty {
+                            attachmentStrip(fileAttachments)
+                        }
+
+                        if hasText {
+                            Text(turn.userMessage)
+                                .font(.ui(size: 12.5))
+                                .foregroundStyle(Color.difText)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
 
                     if let full = turn.fullPrompt, full != turn.userMessage {
                         VStack(alignment: .leading, spacing: 5) {
@@ -853,39 +883,42 @@ struct AlmaThreadTurnView: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    bubbleShape
                         .fill(Color.difSelection.opacity(0.72))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    bubbleShape
                         .strokeBorder(Color.difAccent.opacity(0.24), lineWidth: 0.75)
                 )
                 .frame(maxWidth: 480, alignment: .trailing)
+                }
             }
 
             HStack(spacing: 6) {
                 Spacer()
                 if hoveringUserBubble || copiedUserPrompt {
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(turn.userMessage, forType: .string)
-                        copiedUserPrompt = true
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(1.3))
-                            copiedUserPrompt = false
+                    if hasText {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(turn.userMessage, forType: .string)
+                            copiedUserPrompt = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.3))
+                                copiedUserPrompt = false
+                            }
+                        } label: {
+                            Label(
+                                copiedUserPrompt ? L("Copied", "已复制") : L("Copy", "复制"),
+                                systemImage: copiedUserPrompt ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.ui(size: 10, weight: .medium))
+                            .foregroundStyle(copiedUserPrompt ? Color.difAdded : Color.difText2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.difChip))
                         }
-                    } label: {
-                        Label(
-                            copiedUserPrompt ? L("Copied", "已复制") : L("Copy", "复制"),
-                            systemImage: copiedUserPrompt ? "checkmark" : "doc.on.doc"
-                        )
-                        .font(.ui(size: 10, weight: .medium))
-                        .foregroundStyle(copiedUserPrompt ? Color.difAdded : Color.difText2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(Color.difChip))
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
 
                     if let onRewindConversation {
                         Button {
@@ -943,10 +976,10 @@ struct AlmaThreadTurnView: View {
         }
     }
 
-    private var attachmentStrip: some View {
+    private func attachmentStrip(_ attachments: [ChatAttachment]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 5) {
-                ForEach(turn.attachments) { attachment in
+                ForEach(attachments) { attachment in
                     HStack(spacing: 4) {
                         Image(systemName: symbol(for: attachment.kind))
                             .font(.ui(size: 9.5, weight: .semibold))

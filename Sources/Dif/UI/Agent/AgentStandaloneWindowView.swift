@@ -93,6 +93,15 @@ struct AgentStandaloneWindowView: View {
                 isSideChatCollapsed = false
             }
         }
+        .overlay {
+            if let previewTarget = viewModel.activeImagePreview {
+                AgentImageLightboxOverlay(
+                    target: previewTarget,
+                    onDismiss: { viewModel.activeImagePreview = nil }
+                )
+                .transition(.opacity.animation(.easeOut(duration: 0.14)))
+            }
+        }
     }
 
     // MARK: - Active Project Grouping Helper

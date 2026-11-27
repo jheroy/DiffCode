@@ -1,0 +1,1252 @@
+import AppKit
+import CryptoKit
+import ImageIO
+import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Lightbox Target
+
+/// Active image gallery target displayed inside the full-window lightbox overlay.
+struct AgentImageLightboxTarget: Identifiable, Equatable, Sendable {
+    var id: UUID = UUID()
+    var attachments: [ChatAttachment]
+    var initialIndex: Int
+
+    var clampedInitialIndex: Int {
+        guard !attachments.isEmpty else { return 0 }
+        return min(max(0, initialIndex), attachments.count - 1)
+    }
+}
+
+// MARK: - Clipboard & Durable Attachment Image Store
+
+/// Handles macOS pasteboard / drag-and-drop image extraction, lossless normalization,
+/// and durable local persistence so pasted images display inline and survive restarts.
+enum AgentAttachmentImageStore {
+    enum ClipboardPasteOutcome: Sendable, Equatable {
+        /// Clipboard was purely image(s)/media; attach and suppress default text paste.
+        case attachOnly([ChatAttachment])
+        /// Clipboard contained both HTML image(s) and prose text; attach images and still paste text.
+        case attachAlongWithText([ChatAttachment])
+        /// Normal text paste (no image attachment should be created).
+        case none
+
+        var attachments: [ChatAttachment] {
+            switch self {
+            case .attachOnly(let items), .attachAlongWithText(let items):
+                return items
+            case .none:
+                return []
+            }
+        }
+
+        var shouldConsumePaste: Bool {
+            if case .attachOnly = self { return true }
+            return false
+        }
+    }
+
+    enum RawImageDisposition: Sendable, Equatable {
+        case attachOnly
+        case attachWithText
+        case skip
+    }
+
+    static let supportedImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff", "tif",
+    ]
+
+    /// Keep normalized clipboard images comfortably below provider base64/upload caps (~4.5 MB).
+    static let maxNormalizedByteCount = 4_500_000
+    static let maxNormalizedPixelDimension = 2560
+
+    static func isImageFileExtension(_ ext: String) -> Bool {
+        supportedImageExtensions.contains(ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased())
+    }
+
+    static func isImageAttachmentURL(_ url: URL) -> Bool {
+        url.isFileURL && isImageFileExtension(url.pathExtension)
+    }
+
+    static func mimeType(forExtension ext: String) -> String {
+        switch ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "bmp": return "image/bmp"
+        case "tif", "tiff": return "image/tiff"
+        default: return "image/png"
+        }
+    }
+
+    static func defaultStorageDirectory() -> URL {
+        let env = ProcessInfo.processInfo.environment
+        let isTestEnv = env["XCTestConfigurationFilePath"] != nil || env["DIF_TEST_MODE"] != nil
+        let base: URL
+        if isTestEnv {
+            base = FileManager.default.temporaryDirectory
+                .appendingPathComponent("DiffCodeTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            base = appSupport.appendingPathComponent("DiffCode", isDirectory: true)
+        }
+        let dir = base.appendingPathComponent("agent-attachments", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Determines whether raw image data on a pasteboard is an intentional image copy vs.
+    /// incidental preview bytes attached by Finder/Keynote/spreadsheet apps.
+    static func shouldAttachRawPasteboardImage(
+        plainText: String?,
+        html: String?,
+        hasRichText: Bool,
+        hasTabularText: Bool,
+        hasURL: Bool
+    ) -> RawImageDisposition {
+        let trimmedText = plainText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if hasTabularText && !trimmedText.isEmpty {
+            return .skip
+        }
+
+        let htmlTrimmed = html?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmedText.isEmpty {
+            return .attachOnly
+        }
+        if isHTMLImageOnly(htmlTrimmed) {
+            return .attachOnly
+        }
+        if hasURL && isSingleWebOrFileURL(trimmedText) {
+            return .attachOnly
+        }
+        if !hasRichText, htmlContainsImage(htmlTrimmed) {
+            return .attachWithText
+        }
+        return .skip
+    }
+
+    private static func isHTMLImageOnly(_ html: String) -> Bool {
+        guard htmlContainsImage(html) else { return false }
+        let withoutComments = html.replacingOccurrences(of: "<!--.*?-->", with: "", options: .regularExpression)
+        let withoutTags = withoutComments.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let decoded = withoutTags
+            .replacingOccurrences(of: "&nbsp;", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return decoded.isEmpty
+    }
+
+    private static func htmlContainsImage(_ html: String) -> Bool {
+        html.range(of: "<img\\b", options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func isSingleWebOrFileURL(_ text: String) -> Bool {
+        guard !text.contains("\n"), !text.contains("\r"), !text.contains(" ") else { return false }
+        let lower = text.lowercased()
+        return lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("data:image/")
+    }
+
+    /// Reads copied file URLs or raw bitmap image data from an `NSPasteboard`, persisting a durable copy.
+    static func extractPasteboardAttachments(
+        from pasteboard: NSPasteboard,
+        destinationDirectory: URL? = nil
+    ) -> ClipboardPasteOutcome {
+        let storageDir = destinationDirectory ?? defaultStorageDirectory()
+
+        // Check file URLs first: Finder copies place an `.tiff` file icon onto the pasteboard
+        // alongside the actual URL, so handling URLs first prevents turning icons into fake images.
+        if let fileURLs = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !fileURLs.isEmpty {
+            let attachments = persistFileURLAttachments(fileURLs, storageDirectory: storageDir)
+            if !attachments.isEmpty {
+                return .attachOnly(attachments)
+            }
+            // Non-image files/directories were on the pasteboard (e.g. Finder copy of a `.swift` file);
+            // avoid mistaking Finder's icon TIFF for a pasted image.
+            return .none
+        }
+
+        let types = Set(pasteboard.types ?? [])
+        let pngType = NSPasteboard.PasteboardType.png
+        let tiffType = NSPasteboard.PasteboardType.tiff
+        let jpegType = NSPasteboard.PasteboardType("public.jpeg")
+        let webpType = NSPasteboard.PasteboardType("public.webp")
+        let gifType = NSPasteboard.PasteboardType("com.compuserve.gif")
+        let heicType = NSPasteboard.PasteboardType("public.heic")
+
+        let hasImageData = types.contains(pngType)
+            || types.contains(tiffType)
+            || types.contains(jpegType)
+            || types.contains(webpType)
+            || types.contains(gifType)
+            || types.contains(heicType)
+            || pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
+        guard hasImageData else { return .none }
+
+        let disposition = shouldAttachRawPasteboardImage(
+            plainText: pasteboard.string(forType: .string),
+            html: pasteboard.string(forType: .html),
+            hasRichText: types.contains(.rtf) || types.contains(.rtfd),
+            hasTabularText: types.contains(.tabularText)
+                || types.contains(NSPasteboard.PasteboardType("public.utf8-tab-separated-values-text")),
+            hasURL: pasteboard.data(forType: .URL) != nil
+                || pasteboard.data(forType: NSPasteboard.PasteboardType("public.url")) != nil
+        )
+        guard disposition != .skip else { return .none }
+
+        let extractedAttachment: ChatAttachment? = {
+            if let data = pasteboard.data(forType: gifType), !data.isEmpty, data.count <= 8_000_000 {
+                return persistRawImageBytes(data, ext: "gif", displayName: generatedImageName(ext: "gif"), storageDirectory: storageDir)
+            }
+            if let data = pasteboard.data(forType: webpType), !data.isEmpty, data.count <= maxNormalizedByteCount {
+                return persistRawImageBytes(data, ext: "webp", displayName: generatedImageName(ext: "webp"), storageDirectory: storageDir)
+            }
+            if let data = pasteboard.data(forType: pngType), !data.isEmpty {
+                return persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+            }
+            if let data = pasteboard.data(forType: jpegType), !data.isEmpty {
+                return persistNormalizedImageData(data, preferredExt: "jpg", displayName: generatedImageName(ext: "jpg"), storageDirectory: storageDir)
+            }
+            if let data = pasteboard.data(forType: heicType), !data.isEmpty {
+                return persistNormalizedImageData(data, preferredExt: "jpg", displayName: generatedImageName(ext: "jpg"), storageDirectory: storageDir)
+            }
+            if let data = pasteboard.data(forType: tiffType), !data.isEmpty {
+                return persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+            }
+            if let image = NSImage(pasteboard: pasteboard), let tiff = image.tiffRepresentation {
+                return persistNormalizedImageData(tiff, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+            }
+            return nil
+        }()
+
+        guard let extractedAttachment else { return .none }
+        return disposition == .attachWithText
+            ? .attachAlongWithText([extractedAttachment])
+            : .attachOnly([extractedAttachment])
+    }
+
+    static func persistFileURLAttachments(
+        _ urls: [URL],
+        storageDirectory: URL? = nil
+    ) -> [ChatAttachment] {
+        let storageDir = storageDirectory ?? defaultStorageDirectory()
+        let fm = FileManager.default
+        var results: [ChatAttachment] = []
+
+        for url in urls where url.isFileURL {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                continue
+            }
+            if isImageAttachmentURL(url) {
+                if let copied = persistExistingImageFile(at: url, storageDirectory: storageDir) {
+                    results.append(copied)
+                }
+            } else {
+                let attrs = try? fm.attributesOfItem(atPath: url.path)
+                let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                results.append(
+                    ChatAttachment(
+                        kind: .file,
+                        name: url.lastPathComponent,
+                        path: url.path,
+                        mimeType: nil,
+                        byteSize: size
+                    )
+                )
+            }
+        }
+        return results
+    }
+
+    static func persistExistingImageFile(
+        at sourceURL: URL,
+        storageDirectory: URL? = nil
+    ) -> ChatAttachment? {
+        let storageDir = storageDirectory ?? defaultStorageDirectory()
+        let fm = FileManager.default
+        try? fm.createDirectory(at: storageDir, withIntermediateDirectories: true)
+
+        let rawExt = sourceURL.pathExtension.lowercased()
+        let ext = rawExt.isEmpty ? "png" : rawExt
+        let displayName = sourceURL.lastPathComponent.isEmpty ? generatedImageName(ext: ext) : sourceURL.lastPathComponent
+
+        if let data = try? Data(contentsOf: sourceURL), !data.isEmpty {
+            if ext == "gif" && data.count <= 8_000_000 {
+                return persistRawImageBytes(data, ext: "gif", displayName: displayName, storageDirectory: storageDir)
+            }
+            if ext == "tiff" || ext == "tif" || ext == "bmp" || data.count > maxNormalizedByteCount {
+                return persistNormalizedImageData(data, preferredExt: ext == "jpg" || ext == "jpeg" ? "jpg" : "png", displayName: displayName, storageDirectory: storageDir)
+            }
+            return persistRawImageBytes(data, ext: ext, displayName: displayName, storageDirectory: storageDir)
+        }
+
+        let attrs = try? fm.attributesOfItem(atPath: sourceURL.path)
+        let byteSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+        guard byteSize > 0 else { return nil }
+        return ChatAttachment(
+            kind: .image,
+            name: displayName,
+            path: sourceURL.path,
+            mimeType: mimeType(forExtension: ext),
+            byteSize: byteSize
+        )
+    }
+
+    static func persistNormalizedImageData(
+        _ data: Data,
+        preferredExt: String,
+        displayName: String,
+        storageDirectory: URL? = nil
+    ) -> ChatAttachment? {
+        let storageDir = storageDirectory ?? defaultStorageDirectory()
+        try? FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+
+        if preferredExt == "png" || preferredExt == "jpg" || preferredExt == "jpeg",
+           data.count <= maxNormalizedByteCount,
+           isValidDecodedImage(data) {
+            // Preserve exact source format when already web-ready and within size budget,
+            // EXCEPT raw uncompressed TIFF/HEIC callers pass `preferredExt: "png"` where data is TIFF.
+            if preferredExt == "png", data.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
+                return persistRawImageBytes(data, ext: "png", displayName: displayName, storageDirectory: storageDir)
+            }
+            if (preferredExt == "jpg" || preferredExt == "jpeg"), data.starts(with: [0xFF, 0xD8, 0xFF]) {
+                return persistRawImageBytes(data, ext: "jpg", displayName: displayName, storageDirectory: storageDir)
+            }
+        }
+
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let cgImage = makeScaledCGImage(from: source, maxPixelDimension: maxNormalizedPixelDimension) else {
+            return nil
+        }
+
+        if preferredExt != "jpg" && preferredExt != "jpeg",
+           let pngData = encodeCGImage(cgImage, utType: UTType.png, properties: nil),
+           pngData.count <= maxNormalizedByteCount {
+            return persistRawImageBytes(pngData, ext: "png", displayName: displayName, storageDirectory: storageDir)
+        }
+
+        if let jpegData = encodeCGImage(cgImage, utType: UTType.jpeg, properties: [kCGImageDestinationLossyCompressionQuality: 0.86]) {
+            let finalName = replaceExtension(of: displayName, with: "jpg")
+            return persistRawImageBytes(jpegData, ext: "jpg", displayName: finalName, storageDirectory: storageDir)
+        }
+        return nil
+    }
+
+    private static func persistRawImageBytes(
+        _ data: Data,
+        ext: String,
+        displayName: String,
+        storageDirectory: URL
+    ) -> ChatAttachment? {
+        try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        let digest = SHA256.hash(data: data).prefix(6).map { String(format: "%02x", $0) }.joined()
+        let id = UUID()
+        let fileName = "\(id.uuidString.prefix(8))-\(digest).\(ext)"
+        let targetURL = storageDirectory.appendingPathComponent(fileName, isDirectory: false)
+        do {
+            try data.write(to: targetURL, options: .atomic)
+            return ChatAttachment(
+                id: id,
+                kind: .image,
+                name: displayName,
+                path: targetURL.path,
+                mimeType: mimeType(forExtension: ext),
+                byteSize: data.count
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    private static func generatedImageName(ext: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "HHmmss"
+        return "image-\(formatter.string(from: Date())).\(ext)"
+    }
+
+    private static func replaceExtension(of filename: String, with ext: String) -> String {
+        let ns = filename as NSString
+        let base = ns.deletingPathExtension
+        return base.isEmpty ? "image.\(ext)" : "\(base).\(ext)"
+    }
+
+    private static func isValidDecodedImage(_ data: Data) -> Bool {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return false }
+        return CGImageSourceGetCount(source) > 0
+    }
+
+    private static func makeScaledCGImage(from source: CGImageSource, maxPixelDimension: Int) -> CGImage? {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int else {
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        let maxSide = max(w, h)
+        if maxSide > maxPixelDimension {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxSide),
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            ?? CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    private static func encodeCGImage(
+        _ cgImage: CGImage,
+        utType: UTType,
+        properties: [CFString: Any]?
+    ) -> Data? {
+        let data = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(data, utType.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgImage, properties as CFDictionary?)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return data as Data
+    }
+
+    /// Extracts dropped file URLs or raw image payloads from SwiftUI `.onDrop` item providers.
+    @MainActor
+    static func loadDroppedAttachments(
+        from providers: [NSItemProvider],
+        destinationDirectory: URL? = nil,
+        completion: @escaping @MainActor ([ChatAttachment]) -> Void
+    ) -> Bool {
+        let storageDir = destinationDirectory ?? defaultStorageDirectory()
+        let accepted = providers.filter {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        }
+        guard !accepted.isEmpty else { return false }
+
+        Task { @MainActor in
+            var resolved: [ChatAttachment] = []
+            for provider in accepted {
+                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                   let url = await loadFileURL(from: provider) {
+                    let built = persistFileURLAttachments([url], storageDirectory: storageDir)
+                    resolved.append(contentsOf: built)
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier),
+                          let data = await loadData(from: provider, typeIdentifier: UTType.png.identifier),
+                          let att = persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir) {
+                    resolved.append(att)
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier),
+                          let data = await loadData(from: provider, typeIdentifier: UTType.tiff.identifier),
+                          let att = persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir) {
+                    resolved.append(att)
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+                          let data = await loadData(from: provider, typeIdentifier: UTType.image.identifier),
+                          let att = persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir) {
+                    resolved.append(att)
+                }
+            }
+            if !resolved.isEmpty {
+                completion(resolved)
+            }
+        }
+        return true
+    }
+
+    @MainActor
+    private static func loadFileURL(from provider: NSItemProvider) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                if let url = item as? URL {
+                    continuation.resume(returning: url)
+                } else if let data = item as? Data,
+                          let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    continuation.resume(returning: url)
+                } else if let path = item as? String {
+                    continuation.resume(returning: URL(fileURLWithPath: path))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private static func loadData(from provider: NSItemProvider, typeIdentifier: String) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+    }
+}
+
+// MARK: - Asynchronous Image Cache & Thumbnail Renderer
+
+@MainActor
+final class AgentImageThumbnailCache {
+    static let shared = AgentImageThumbnailCache()
+
+    private let thumbCache = NSCache<NSString, NSImage>()
+    private let fullCache = NSCache<NSString, NSImage>()
+
+    private init() {
+        thumbCache.countLimit = 240
+        fullCache.countLimit = 48
+    }
+
+    func cachedThumbnail(for path: String, maxPixel: Int) -> NSImage? {
+        thumbCache.object(forKey: "t:\(maxPixel):\(path)" as NSString)
+    }
+
+    func cachedFullImage(for path: String) -> NSImage? {
+        fullCache.object(forKey: "f:\(path)" as NSString)
+    }
+
+    func loadThumbnail(for path: String, maxPixel: Int) async -> NSImage? {
+        let key = "t:\(maxPixel):\(path)" as NSString
+        if let existing = thumbCache.object(forKey: key) {
+            return existing
+        }
+        let image: NSImage? = await Task.detached(priority: .userInitiated) {
+            Self.decodeImageOffMainThread(atPath: path, maxPixel: maxPixel)
+        }.value
+        if let image {
+            thumbCache.setObject(image, forKey: key)
+        }
+        return image
+    }
+
+    func loadFullImage(for path: String) async -> NSImage? {
+        let key = "f:\(path)" as NSString
+        if let existing = fullCache.object(forKey: key) {
+            return existing
+        }
+        let image: NSImage? = await Task.detached(priority: .userInitiated) {
+            Self.decodeFullImageOffMainThread(atPath: path)
+        }.value
+        if let image {
+            fullCache.setObject(image, forKey: key)
+        }
+        return image
+    }
+
+    private nonisolated static func decodeImageOffMainThread(atPath path: String, maxPixel: Int) -> NSImage? {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return NSImage(contentsOf: url)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixel),
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+        }
+        return NSImage(contentsOf: url)
+    }
+
+    private nonisolated static func decodeFullImageOffMainThread(atPath path: String) -> NSImage? {
+        let url = URL(fileURLWithPath: path)
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return NSImage(contentsOf: url)
+    }
+}
+
+/// Async thumbnail image loader backed by `AgentImageThumbnailCache`.
+struct AgentAttachmentImageContentView: View {
+    let attachment: ChatAttachment
+    var maxPixel: Int = 640
+    var fullResolution: Bool = false
+    var contentMode: ContentMode = .fill
+
+    @State private var loadedImage: NSImage?
+    @State private var didFail: Bool = false
+
+    private var pathKey: String {
+        attachment.path ?? attachment.id.uuidString
+    }
+
+    private var activeImage: NSImage? {
+        if let loadedImage { return loadedImage }
+        guard let path = attachment.path else { return nil }
+        return fullResolution
+            ? AgentImageThumbnailCache.shared.cachedFullImage(for: path)
+            : AgentImageThumbnailCache.shared.cachedThumbnail(for: path, maxPixel: maxPixel)
+    }
+
+    var body: some View {
+        Group {
+            if let nsImage = activeImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else if didFail {
+                VStack(spacing: 4) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.ui(size: 16, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                    Text(attachment.name)
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color.difPanel)
+            } else {
+                ZStack {
+                    Color.difPanel.opacity(0.65)
+                    Image(systemName: "photo")
+                        .font(.ui(size: 14, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                }
+            }
+        }
+        .task(id: "\(pathKey):\(maxPixel):\(fullResolution)") {
+            didFail = false
+            guard let path = attachment.path else {
+                didFail = true
+                return
+            }
+            if let cached = fullResolution
+                ? AgentImageThumbnailCache.shared.cachedFullImage(for: path)
+                : AgentImageThumbnailCache.shared.cachedThumbnail(for: path, maxPixel: maxPixel) {
+                loadedImage = cached
+                return
+            }
+            let decoded = fullResolution
+                ? await AgentImageThumbnailCache.shared.loadFullImage(for: path)
+                : await AgentImageThumbnailCache.shared.loadThumbnail(for: path, maxPixel: maxPixel)
+            if let decoded {
+                loadedImage = decoded
+            } else {
+                didFail = true
+            }
+        }
+    }
+}
+
+// MARK: - Composer Attachment Strip (t3code style: 64x64 visual image tiles + file chips)
+
+struct AgentComposerAttachmentStrip: View {
+    let attachments: [ChatAttachment]
+    var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
+    let onRemove: (UUID) -> Void
+
+    private var imageAttachments: [ChatAttachment] {
+        attachments.filter { $0.kind == .image }
+    }
+
+    private var fileAttachments: [ChatAttachment] {
+        attachments.filter { $0.kind != .image }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !imageAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(imageAttachments) { item in
+                            ComposerImageTile(
+                                attachment: item,
+                                onPreview: {
+                                    onPreviewImage?(imageAttachments, item.id)
+                                },
+                                onRemove: {
+                                    onRemove(item.id)
+                                }
+                            )
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            if !fileAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(fileAttachments) { item in
+                            HStack(spacing: 4) {
+                                Image(systemName: fileSymbol(for: item.kind))
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difAccent)
+                                Text(item.name)
+                                    .font(.code(10))
+                                    .foregroundStyle(Color.difText)
+                                    .lineLimit(1)
+                                Button {
+                                    onRemove(item.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.ui(size: 8.5, weight: .bold))
+                                        .foregroundStyle(Color.difText3)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3.5)
+                            .background(Capsule().fill(Color.difChip))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func fileSymbol(for kind: ChatAttachment.Kind) -> String {
+        switch kind {
+        case .image: return "photo"
+        case .file: return "doc.text"
+        case .pastedText: return "doc.on.clipboard"
+        case .repoPath: return "link"
+        }
+    }
+}
+
+private struct ComposerImageTile: View {
+    let attachment: ChatAttachment
+    let onPreview: () -> Void
+    let onRemove: () -> Void
+
+    @State private var isHovering = false
+
+    private var tileSize: CGFloat { UI.s(64) }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Button(action: onPreview) {
+                ZStack {
+                    AgentAttachmentImageContentView(
+                        attachment: attachment,
+                        maxPixel: 256,
+                        contentMode: .fill
+                    )
+                    .frame(width: tileSize, height: tileSize)
+                    .clipped()
+
+                    if isHovering {
+                        Color.black.opacity(0.18)
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(5)
+                            .background(Circle().fill(Color.black.opacity(0.45)))
+                    }
+                }
+                .frame(width: tileSize, height: tileSize)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isHovering ? Color.difAccent.opacity(0.8) : Color.difHairline,
+                            lineWidth: 1
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .help(tooltipLabel)
+
+            Button(action: onRemove) {
+                Image(systemName: "xmark")
+                    .font(.ui(size: 8.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: UI.s(17), height: UI.s(17))
+                    .background(Circle().fill(Color.black.opacity(0.68)))
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+            }
+            .buttonStyle(.plain)
+            .padding(4)
+            .opacity(isHovering ? 1 : 0.85)
+            .help(L("Remove image", "移除图片"))
+        }
+        .onHover { isHovering = $0 }
+    }
+
+    private var tooltipLabel: String {
+        guard attachment.byteSize > 0 else { return attachment.name }
+        let formatted = ByteCountFormatter.string(fromByteCount: Int64(attachment.byteSize), countStyle: .file)
+        return "\(attachment.name) · \(formatted)"
+    }
+}
+
+// MARK: - Timeline Message Image Gallery (t3code User Message Media Layout)
+
+/// Displays sent image attachments above the user bubble with `t3code`-style single image
+/// aspect framing or 2/3/4+ multi-image collage grids, plus click-to-lightbox zoom.
+struct AgentMessageImageGallery: View {
+    let attachments: [ChatAttachment]
+    var tightBottomCorner: Bool = false
+    var onPreviewImage: ((UUID) -> Void)? = nil
+
+    private var containerShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 14,
+            bottomLeadingRadius: 14,
+            bottomTrailingRadius: tightBottomCorner ? 6 : 14,
+            topTrailingRadius: 14,
+            style: .continuous
+        )
+    }
+
+    var body: some View {
+        Group {
+            if attachments.count == 1, let single = attachments.first {
+                singleImageView(single)
+            } else if attachments.count == 2 {
+                twoImageCollage
+            } else if attachments.count == 3 {
+                threeImageCollage
+            } else {
+                multiImageGrid
+            }
+        }
+        .clipShape(containerShape)
+        .overlay(
+            containerShape
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.8)
+        )
+        .overlay(
+            containerShape
+                .strokeBorder(Color.difHairline, lineWidth: 0.8)
+        )
+    }
+
+    @ViewBuilder
+    private func singleImageView(_ image: ChatAttachment) -> some View {
+        MessageGalleryTileButton(attachment: image, maxPixel: 760) {
+            AgentAttachmentImageContentView(
+                attachment: image,
+                maxPixel: 760,
+                contentMode: .fit
+            )
+            .frame(minWidth: UI.s(96), maxWidth: UI.s(330), maxHeight: UI.s(210))
+            .background(Color.difPanel.opacity(0.6))
+        } onTap: {
+            onPreviewImage?(image.id)
+        }
+    }
+
+    private var twoImageCollage: some View {
+        HStack(spacing: 2) {
+            ForEach(attachments.prefix(2)) { item in
+                collageTile(item, width: UI.s(156), height: UI.s(148))
+            }
+        }
+        .background(Color.difHairline)
+    }
+
+    private var threeImageCollage: some View {
+        HStack(spacing: 2) {
+            if let first = attachments.first {
+                collageTile(first, width: UI.s(186), height: UI.s(194))
+            }
+            VStack(spacing: 2) {
+                ForEach(Array(attachments.dropFirst().prefix(2))) { item in
+                    collageTile(item, width: UI.s(126), height: UI.s(96))
+                }
+            }
+        }
+        .background(Color.difHairline)
+    }
+
+    private var multiImageGrid: some View {
+        let items = attachments
+        let rowCount = (items.count + 1) / 2
+        return VStack(spacing: 2) {
+            ForEach(0..<rowCount, id: \.self) { row in
+                let leftIndex = row * 2
+                let rightIndex = leftIndex + 1
+                if rightIndex < items.count {
+                    HStack(spacing: 2) {
+                        collageTile(items[leftIndex], width: UI.s(156), height: UI.s(112))
+                        collageTile(items[rightIndex], width: UI.s(156), height: UI.s(112))
+                    }
+                } else {
+                    collageTile(items[leftIndex], width: UI.s(314), height: UI.s(118))
+                }
+            }
+        }
+        .background(Color.difHairline)
+    }
+
+    @ViewBuilder
+    private func collageTile(_ item: ChatAttachment, width: CGFloat, height: CGFloat) -> some View {
+        MessageGalleryTileButton(attachment: item, maxPixel: 520) {
+            AgentAttachmentImageContentView(
+                attachment: item,
+                maxPixel: 520,
+                contentMode: .fill
+            )
+            .frame(width: width, height: height)
+            .clipped()
+            .background(Color.difPanel.opacity(0.6))
+        } onTap: {
+            onPreviewImage?(item.id)
+        }
+    }
+}
+
+private struct MessageGalleryTileButton<Content: View>: View {
+    let attachment: ChatAttachment
+    let maxPixel: Int
+    @ViewBuilder let content: () -> Content
+    let onTap: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: onTap) {
+            ZStack(alignment: .bottomTrailing) {
+                content()
+
+                if isHovering {
+                    Color.black.opacity(0.08)
+                        .allowsHitTesting(false)
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.ui(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(6)
+                        .background(Circle().fill(Color.black.opacity(0.55)))
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .help(L("Click to inspect \(attachment.name)", "点击查看大图：\(attachment.name)"))
+    }
+}
+
+// MARK: - Full-Window Zoomable Lightbox Preview (`ExpandedImageDialog`)
+
+/// Full-window image lightbox matching `t3code`'s `ExpandedImageDialog` + `ZoomableImage`:
+/// supports prev/next navigation, zoom controls, drag-to-pan, Copy Image, Open File, and `Esc` dismissal.
+struct AgentImageLightboxOverlay: View {
+    let target: AgentImageLightboxTarget
+    let onDismiss: () -> Void
+
+    @State private var currentIndex: Int = 0
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @State private var dragBaseOffset: CGSize = .zero
+    @State private var copiedImage = false
+    @State private var keyMonitor: Any?
+
+    private var images: [ChatAttachment] { target.attachments }
+
+    private var currentAttachment: ChatAttachment? {
+        guard !images.isEmpty else { return nil }
+        let idx = ((currentIndex % images.count) + images.count) % images.count
+        return images[idx]
+    }
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.76)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    onDismiss()
+                }
+
+            if let attachment = currentAttachment {
+                VStack(spacing: 12) {
+                    topToolbar(for: attachment)
+
+                    Spacer(minLength: 4)
+
+                    ZStack {
+                        AgentAttachmentImageContentView(
+                            attachment: attachment,
+                            maxPixel: 2400,
+                            fullResolution: true,
+                            contentMode: .fit
+                        )
+                        .scaleEffect(zoomScale)
+                        .offset(panOffset)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+                        .gesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    guard zoomScale > 1.01 else { return }
+                                    panOffset = CGSize(
+                                        width: dragBaseOffset.width + value.translation.width,
+                                        height: dragBaseOffset.height + value.translation.height
+                                    )
+                                }
+                                .onEnded { _ in
+                                    dragBaseOffset = panOffset
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                if zoomScale > 1.05 {
+                                    resetZoom()
+                                } else {
+                                    zoomScale = 2.0
+                                }
+                            }
+                        }
+
+                        if images.count > 1 {
+                            HStack {
+                                Button {
+                                    stepImage(-1)
+                                } label: {
+                                    Image(systemName: "chevron.left")
+                                        .font(.ui(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 36, height: 36)
+                                        .background(Circle().fill(Color.black.opacity(0.55)))
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+
+                                Spacer()
+
+                                Button {
+                                    stepImage(1)
+                                } label: {
+                                    Image(systemName: "chevron.right")
+                                        .font(.ui(size: 16, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 36, height: 36)
+                                        .background(Circle().fill(Color.black.opacity(0.55)))
+                                        .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 12)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(.horizontal, 28)
+
+                    Spacer(minLength: 4)
+
+                    bottomCaptionBar(for: attachment)
+                }
+                .padding(.vertical, 20)
+            }
+        }
+        .onAppear {
+            currentIndex = target.clampedInitialIndex
+            resetZoom()
+            installKeyMonitor()
+        }
+        .onChange(of: target.id) { _, _ in
+            currentIndex = target.clampedInitialIndex
+            resetZoom()
+        }
+        .onDisappear {
+            removeKeyMonitor()
+        }
+    }
+
+    private func topToolbar(for attachment: ChatAttachment) -> some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.snappy(duration: 0.16)) {
+                        adjustZoom(-0.5)
+                    }
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .disabled(zoomScale <= 0.5)
+
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        resetZoom()
+                    }
+                } label: {
+                    Text("\(Int(round(zoomScale * 100)))%")
+                        .font(.code(11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6)
+                        .frame(height: 28)
+                }
+                .buttonStyle(.plain)
+                .help(L("Reset Zoom", "重置缩放"))
+
+                Button {
+                    withAnimation(.snappy(duration: 0.16)) {
+                        adjustZoom(0.5)
+                    }
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.plain)
+                .disabled(zoomScale >= 4.0)
+            }
+            .padding(.horizontal, 6)
+            .background(Capsule().fill(Color.white.opacity(0.14)))
+            .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
+
+            Spacer()
+
+            Button {
+                copyImageToPasteboard(attachment)
+            } label: {
+                Label(
+                    copiedImage ? L("Copied", "已复制") : L("Copy Image", "复制图片"),
+                    systemImage: copiedImage ? "checkmark" : "doc.on.doc"
+                )
+                .font(.ui(size: 11.5, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .frame(height: 28)
+                .background(Capsule().fill(Color.white.opacity(0.14)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+
+            if let path = attachment.path, FileManager.default.fileExists(atPath: path) {
+                Button {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                } label: {
+                    Label(L("Open", "打开"), systemImage: "arrow.up.right.square")
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                        .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.ui(size: 12, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(Circle().fill(Color.white.opacity(0.18)))
+                    .overlay(Circle().strokeBorder(Color.white.opacity(0.26), lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+            .help(L("Close (Esc)", "关闭 (Esc)"))
+        }
+        .padding(.horizontal, 24)
+    }
+
+    private func bottomCaptionBar(for attachment: ChatAttachment) -> some View {
+        HStack(spacing: 8) {
+            Text(attachment.name)
+                .font(.ui(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if attachment.byteSize > 0 {
+                Text("· \(ByteCountFormatter.string(fromByteCount: Int64(attachment.byteSize), countStyle: .file))")
+                    .font(.code(11))
+                    .foregroundStyle(.white.opacity(0.68))
+            }
+
+            if images.count > 1 {
+                let normalized = ((currentIndex % images.count) + images.count) % images.count
+                Text("(\(normalized + 1)/\(images.count))")
+                    .font(.code(11, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Capsule().fill(Color.black.opacity(0.45)))
+    }
+
+    private func stepImage(_ delta: Int) {
+        guard images.count > 1 else { return }
+        withAnimation(.snappy(duration: 0.16)) {
+            currentIndex = ((currentIndex + delta) % images.count + images.count) % images.count
+            resetZoom()
+        }
+    }
+
+    private func adjustZoom(_ delta: CGFloat) {
+        zoomScale = min(4.0, max(0.5, zoomScale + delta))
+        if zoomScale <= 1.01 {
+            panOffset = .zero
+            dragBaseOffset = .zero
+        }
+    }
+
+    private func resetZoom() {
+        zoomScale = 1.0
+        panOffset = .zero
+        dragBaseOffset = .zero
+    }
+
+    private func copyImageToPasteboard(_ attachment: ChatAttachment) {
+        guard let path = attachment.path, let nsImage = NSImage(contentsOfFile: path) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([nsImage])
+        copiedImage = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.3))
+            copiedImage = false
+        }
+    }
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let keyCode = event.keyCode
+            let consumed = MainActor.assumeIsolated {
+                switch keyCode {
+                case 53: // Esc
+                    onDismiss()
+                    return true
+                case 123 where images.count > 1: // Left Arrow
+                    stepImage(-1)
+                    return true
+                case 124 where images.count > 1: // Right Arrow
+                    stepImage(1)
+                    return true
+                case 24: // = / +
+                    adjustZoom(0.5)
+                    return true
+                case 27: // -
+                    adjustZoom(-0.5)
+                    return true
+                case 29: // 0
+                    resetZoom()
+                    return true
+                default:
+                    return false
+                }
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+}

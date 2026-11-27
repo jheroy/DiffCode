@@ -91,6 +91,15 @@ struct RootView: View {
                     .zIndex(10)
             }
 
+            if !AppEnvironment.isAppStore, let previewTarget = store.agentWorkspace.activeImagePreview {
+                AgentImageLightboxOverlay(
+                    target: previewTarget,
+                    onDismiss: { store.agentWorkspace.activeImagePreview = nil }
+                )
+                .transition(.opacity.animation(.easeOut(duration: 0.14)))
+                .zIndex(25)
+            }
+
             if let toast = store.toast {
                 VStack {
                     Spacer()
