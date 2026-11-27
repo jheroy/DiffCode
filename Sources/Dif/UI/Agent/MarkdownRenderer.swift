@@ -873,6 +873,7 @@ struct AlmaMarkdownView: View {
                 AlmaMarkdownSelectionOverlay(coordinator: selectionCoordinator)
             }
         }
+        .zIndex(selectionEnabled && !selectionCoordinator.selectedText.isEmpty ? 300 : 0)
     }
 
     private func syncSelectionCallbacks() {
@@ -1129,6 +1130,7 @@ private struct MarkdownCodeBlockView: View {
     @State private var copied = false
     @State private var showMermaidSource = false
     @State private var showMermaidFullscreen = false
+    @State private var mermaidViewportWidth: CGFloat = 0
 
     private var normalizedLang: String {
         lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -1145,25 +1147,33 @@ private struct MarkdownCodeBlockView: View {
     var body: some View {
         let mermaidStatus: MermaidParseStatus? = isMermaid ? MermaidDiagramParser.inspect(code) : nil
         let parsedMermaid: MermaidDiagram? = if case let .parsed(diagram) = mermaidStatus { diagram } else { nil }
+        let desiredMermaidCardWidth: CGFloat? = if let parsedMermaid, !showMermaidSource {
+            max(320, ceil(MermaidDiagramView.preferredContentSize(for: parsedMermaid, zoomScale: 1.0).width) + 24)
+        } else {
+            nil
+        }
 
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
+        let card = VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: parsedMermaid != nil ? 4 : 8) {
                 if let parsedMermaid {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
                             .font(.ui(size: 10, weight: .semibold))
                             .foregroundStyle(Color.difAccent)
                         Text("mermaid · \(parsedMermaid.kindBadge)")
                             .font(.code(10.5, weight: .semibold))
                             .foregroundStyle(Color.difText2)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 } else {
                     Text(normalizedLang.isEmpty ? "text" : normalizedLang)
                         .font(.code(10.5, weight: .semibold))
                         .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
                 }
 
-                Spacer(minLength: 8)
+                Spacer(minLength: parsedMermaid != nil ? 4 : 8)
 
                 if parsedMermaid != nil {
                     Button {
@@ -1171,14 +1181,16 @@ private struct MarkdownCodeBlockView: View {
                             showMermaidSource.toggle()
                         }
                     } label: {
-                        HStack(spacing: 4) {
+                        HStack(spacing: 3.5) {
                             Image(systemName: showMermaidSource ? "chart.bar.doc.horizontal" : "chevron.left.forwardslash.chevron.right")
-                                .font(.ui(size: 10, weight: .semibold))
+                                .font(.ui(size: 9.5, weight: .semibold))
                             Text(showMermaidSource ? L("Diagram", "图表") : L("Source", "源码"))
-                                .font(.ui(size: 10.5, weight: .medium))
+                                .font(.ui(size: 10, weight: .medium))
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(Color.difText2)
-                        .padding(.horizontal, 7)
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2.5)
                         .background(Capsule().fill(Color.difChip))
                     }
@@ -1188,57 +1200,75 @@ private struct MarkdownCodeBlockView: View {
                     Button {
                         showMermaidFullscreen = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.ui(size: 9.5, weight: .semibold))
-                            Text(L("Zoom", "放大"))
-                                .font(.ui(size: 10.5, weight: .medium))
-                        }
-                        .foregroundStyle(Color.difText2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Color.difChip))
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.ui(size: 9.5, weight: .semibold))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.difChip))
                     }
                     .buttonStyle(.plain)
                     .help(L("Fullscreen zoomable diagram preview", "全屏缩放预览"))
+                    .accessibilityLabel(L("Zoom", "放大"))
                 }
 
                 if supportsBrowserPreview {
                     Button {
                         openInBrowser()
                     } label: {
-                        HStack(spacing: 4) {
+                        if parsedMermaid != nil {
                             Image(systemName: "safari")
                                 .font(.ui(size: 10, weight: .semibold))
-                            Text(L("Open in Browser", "在浏览器打开"))
-                                .font(.ui(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.difSelection.opacity(0.7)))
+                        } else {
+                            HStack(spacing: 4) {
+                                Image(systemName: "safari")
+                                    .font(.ui(size: 10, weight: .semibold))
+                                Text(L("Open in Browser", "在浏览器打开"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.difSelection.opacity(0.7)))
                         }
-                        .foregroundStyle(Color.difAccent)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Color.difSelection.opacity(0.7)))
                     }
                     .buttonStyle(.plain)
                     .help(L("Render in default browser", "在默认浏览器中预览"))
+                    .accessibilityLabel(L("Open in Browser", "在浏览器打开"))
                 }
 
                 Button {
                     copyToPasteboard(code)
                 } label: {
-                    HStack(spacing: 4) {
+                    if parsedMermaid != nil {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.ui(size: 10, weight: .semibold))
-                        Text(copied ? L("Copied", "已复制") : L("Copy", "复制"))
-                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(copied ? Color.difAdded : Color.difText2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.difChip))
+                    } else {
+                        HStack(spacing: 4) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.ui(size: 10, weight: .semibold))
+                            Text(copied ? L("Copied", "已复制") : L("Copy", "复制"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(copied ? Color.difAdded : Color.difText2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Capsule().fill(Color.difChip))
                     }
-                    .foregroundStyle(copied ? Color.difAdded : Color.difText2)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(Color.difChip))
                 }
                 .buttonStyle(.plain)
+                .help(copied ? L("Copied", "已复制") : L("Copy", "复制"))
+                .accessibilityLabel(copied ? L("Copied", "已复制") : L("Copy", "复制"))
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, parsedMermaid != nil ? 9 : 10)
             .padding(.vertical, 6)
             .background(Color.difChip.opacity(0.65))
 
@@ -1250,9 +1280,21 @@ private struct MarkdownCodeBlockView: View {
                 ScrollView(.horizontal, showsIndicators: true) {
                     MermaidDiagramView(diagram: parsedMermaid)
                         .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .center)
+                        .frame(minWidth: max(0, mermaidViewportWidth), alignment: .center)
                 }
-                .background(Color.difWindow.opacity(0.5))
+                .background(
+                    Color.difWindow.opacity(0.5)
+                        .background(
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onChange(of: proxy.size.width, initial: true) { _, newWidth in
+                                        if abs(mermaidViewportWidth - newWidth) > 0.5 {
+                                            mermaidViewportWidth = newWidth
+                                        }
+                                    }
+                            }
+                        )
+                )
             } else {
                 if isMermaid, mermaidStatus == .incomplete {
                     HStack(spacing: 6) {
@@ -1285,6 +1327,16 @@ private struct MarkdownCodeBlockView: View {
                 .strokeBorder(Color.difHairline, lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        Group {
+            if let desiredMermaidCardWidth {
+                card
+                    .frame(maxWidth: desiredMermaidCardWidth)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                card
+            }
+        }
         .sheet(isPresented: $showMermaidFullscreen) {
             if let parsedMermaid {
                 MermaidFullscreenPreviewSheet(
@@ -1558,6 +1610,29 @@ struct AlmaInlineMarkdownText: View {
 
 // MARK: - Selection Coordinator & AppKit Selectable Text (Item 10)
 
+@MainActor
+final class AlmaActiveSelectionRegistry {
+    static let shared = AlmaActiveSelectionRegistry()
+    weak var activeCoordinator: AlmaMarkdownSelectionCoordinator?
+
+    private init() {}
+
+    func activate(_ coordinator: AlmaMarkdownSelectionCoordinator) {
+        if let previous = activeCoordinator, previous !== coordinator {
+            activeCoordinator = coordinator
+            previous.clearSelection()
+        } else {
+            activeCoordinator = coordinator
+        }
+    }
+
+    func deactivateIfActive(_ coordinator: AlmaMarkdownSelectionCoordinator) {
+        if activeCoordinator === coordinator {
+            activeCoordinator = nil
+        }
+    }
+}
+
 @Observable
 @MainActor
 final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
@@ -1566,8 +1641,19 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     var selectionVersion: Int = 0
     weak var activeTextView: NSTextView?
 
+    @ObservationIgnored weak var pillHostView: NSView?
+    @ObservationIgnored nonisolated(unsafe) private var eventMonitor: Any?
+    @ObservationIgnored private var selectionActivationID: Int = 0
+    @ObservationIgnored private var isScrollRefreshScheduled = false
+
     @ObservationIgnored var onAskSelection: ((String) -> Void)?
     @ObservationIgnored var onSideChatSelection: ((String) -> Void)?
+
+    deinit {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+        }
+    }
 
     func updateSelection(text: String, localRect: CGRect, from textView: NSTextView) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1577,6 +1663,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             }
             return
         }
+        AlmaActiveSelectionRegistry.shared.activate(self)
         if activeTextView !== textView {
             // Deselect the previously active sibling text view so only one block shows selection at a time.
             activeTextView?.setSelectedRange(NSRange(location: 0, length: 0))
@@ -1584,7 +1671,9 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         activeTextView = textView
         selectedText = trimmed
         selectionLocalRect = localRect
+        selectionActivationID &+= 1
         selectionVersion &+= 1
+        installEventMonitorIfNeeded()
     }
 
     func clearIfActive(_ textView: NSTextView) {
@@ -1593,11 +1682,16 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     func clearSelection() {
+        removeEventMonitor()
+        isScrollRefreshScheduled = false
+        pillHostView = nil
         activeTextView?.setSelectedRange(NSRange(location: 0, length: 0))
         activeTextView = nil
         selectedText = ""
         selectionLocalRect = .zero
+        selectionActivationID &+= 1
         selectionVersion &+= 1
+        AlmaActiveSelectionRegistry.shared.deactivateIfActive(self)
     }
 
     func triggerAsk() {
@@ -1612,6 +1706,101 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         guard !snippet.isEmpty else { return }
         clearSelection()
         onSideChatSelection?(snippet)
+    }
+
+    private func installEventMonitorIfNeeded() {
+        guard eventMonitor == nil else { return }
+        eventMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]
+        ) { [weak self] event in
+            guard let self else { return event }
+            return self.handleMonitoredEvent(event)
+        }
+    }
+
+    private func removeEventMonitor() {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
+    }
+
+    private func handleMonitoredEvent(_ event: NSEvent) -> NSEvent? {
+        guard !selectedText.isEmpty else {
+            removeEventMonitor()
+            return event
+        }
+
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown:
+            if let pillHostView,
+               let pillWindow = pillHostView.window,
+               event.window === pillWindow {
+                let pointInPill = pillHostView.convert(event.locationInWindow, from: nil)
+                if pillHostView.bounds.contains(pointInPill) {
+                    return event
+                }
+            }
+
+            guard let textView = activeTextView,
+                  let textWindow = textView.window,
+                  event.window === textWindow else {
+                clearSelection()
+                return event
+            }
+
+            let pointInTextView = textView.convert(event.locationInWindow, from: nil)
+            let visible = textView.visibleRect
+            let isInsideTextView = !visible.isEmpty && visible.contains(pointInTextView)
+            if !isInsideTextView {
+                clearSelection()
+            }
+            return event
+
+        case .keyDown:
+            if event.keyCode == 53, activeTextView?.hasMarkedText() != true {
+                clearSelection()
+                return nil
+            }
+            return event
+
+        case .scrollWheel:
+            guard let textView = activeTextView,
+                  let textWindow = textView.window,
+                  event.window === textWindow else {
+                return event
+            }
+            scheduleScrollRefresh()
+            return event
+
+        default:
+            return event
+        }
+    }
+
+    private func scheduleScrollRefresh() {
+        guard !isScrollRefreshScheduled else { return }
+        isScrollRefreshScheduled = true
+        let capturedActivationID = selectionActivationID
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isScrollRefreshScheduled = false
+            guard self.selectionActivationID == capturedActivationID,
+                  !self.selectedText.isEmpty,
+                  let textView = self.activeTextView,
+                  textView.window != nil else {
+                return
+            }
+            let visible = textView.visibleRect
+            let target = self.selectionLocalRect
+            let minVisibleOverlap = min(6, max(1, target.height * 0.35))
+            let intersection = visible.intersection(target)
+            if visible.isEmpty || intersection.isNull || intersection.height < minVisibleOverlap || intersection.width < 1 {
+                self.clearSelection()
+            } else {
+                self.selectionVersion &+= 1
+            }
+        }
     }
 }
 
@@ -1644,6 +1833,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var onOpenURL: ((URL) -> Void)?
         var isDraggingSelection = false
         var isUpdatingFromSwiftUI = false
+        var lastAppliedSignature: Coordinator.RenderSignature?
+        private var isPublishScheduled = false
 
         override func scrollWheel(with event: NSEvent) {
             nextResponder?.scrollWheel(with: event)
@@ -1675,14 +1866,20 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         override func resignFirstResponder() -> Bool {
+            let capturedVersion = selectionCoordinator?.selectionVersion
             let resigned = super.resignFirstResponder()
             if resigned {
-                // Defer slightly so floating overlay pill button clicks fire before selection clears.
+                // Defer slightly so floating overlay pill button clicks fire before selection clears,
+                // and verify selectionVersion didn't advance (e.g. a new selection replaced it).
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
-                    guard let self else { return }
-                    if self.window?.firstResponder !== self {
-                        self.selectionCoordinator?.clearIfActive(self)
+                    guard let self,
+                          self.window?.firstResponder !== self,
+                          let coordinator = self.selectionCoordinator,
+                          coordinator.activeTextView === self,
+                          coordinator.selectionVersion == capturedVersion else {
+                        return
                     }
+                    coordinator.clearIfActive(self)
                 }
             }
             return resigned
@@ -1751,36 +1948,53 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         func publishSelectionIfNeeded() {
             guard !isUpdatingFromSwiftUI, !isDraggingSelection else { return }
-            let range = selectedRange()
-            guard range.length > 0 else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.selectionCoordinator?.clearIfActive(self)
-                }
-                return
-            }
-            let rawSelected = (string as NSString).substring(with: range)
-            guard !rawSelected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.selectionCoordinator?.clearIfActive(self)
-                }
-                return
-            }
-            let rect = boundingRectForSelectedRange(range)
+            guard !isPublishScheduled else { return }
+            isPublishScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                self.isPublishScheduled = false
+                guard !self.isUpdatingFromSwiftUI, !self.isDraggingSelection else { return }
+                let range = self.selectedRange()
+                guard range.length > 0 else {
+                    self.selectionCoordinator?.clearIfActive(self)
+                    return
+                }
+                let rawSelected = (self.string as NSString).substring(with: range)
+                guard !rawSelected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    self.selectionCoordinator?.clearIfActive(self)
+                    return
+                }
+                let rect = self.boundingRectForSelectedRange(range)
                 self.selectionCoordinator?.updateSelection(text: rawSelected, localRect: rect, from: self)
             }
         }
 
         private func boundingRectForSelectedRange(_ charRange: NSRange) -> CGRect {
             guard let layoutManager, let textContainer else {
-                return CGRect(x: 0, y: 0, width: bounds.width, height: 18)
+                return CGRect(x: 0, y: 0, width: max(1, bounds.width), height: 18)
+            }
+            if bounds.width > 0, abs(textContainer.containerSize.width - bounds.width) > 0.5 {
+                textContainer.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
             }
             layoutManager.ensureLayout(for: textContainer)
             let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+            if glyphRange.length > 0 {
+                layoutManager.ensureLayout(forGlyphRange: glyphRange)
+            }
             var rect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            if (rect.isEmpty || rect.width <= 0 || rect.height <= 0), glyphRange.length > 0 {
+                rect = layoutManager.lineFragmentUsedRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+            }
+            if (rect.isEmpty || rect.width <= 0 || rect.height <= 0), layoutManager.numberOfGlyphs > 0 {
+                let clampedIdx = min(max(0, glyphRange.location), layoutManager.numberOfGlyphs - 1)
+                rect = layoutManager.lineFragmentRect(forGlyphAt: clampedIdx, effectiveRange: nil)
+            }
+            if rect.isEmpty || rect.width <= 0 || rect.height <= 0 {
+                let used = layoutManager.usedRect(for: textContainer)
+                rect = (used.width > 0 && used.height > 0)
+                    ? used
+                    : CGRect(x: 0, y: 0, width: max(1, bounds.width), height: 18)
+            }
             rect.origin.x += textContainerOrigin.x
             rect.origin.y += textContainerOrigin.y
             return rect
@@ -1798,6 +2012,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             let rawFallbackText: String
             let fontSize: CGFloat
             let weightRaw: String
+            let color: Color
             let colorScheme: ColorScheme
             let uiScale: CGFloat
             let codeFontFamily: String?
@@ -1807,17 +2022,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             self.parent = parent
         }
 
-        func attributedString(for parent: AlmaSelectableMarkdownText, colorScheme: ColorScheme) -> NSAttributedString {
-            let sig = RenderSignature(
+        func makeSignature(for parent: AlmaSelectableMarkdownText, colorScheme: ColorScheme) -> RenderSignature {
+            RenderSignature(
                 linkedMarkdown: parent.linkedMarkdown,
                 rawFallbackText: parent.rawFallbackText,
                 fontSize: parent.fontSize,
                 weightRaw: "\(parent.weight)",
+                color: parent.color,
                 colorScheme: colorScheme,
                 uiScale: UI.scale,
                 codeFontFamily: Settings.shared.codeFontFamily
             )
-            if sig == cachedSignature {
+        }
+
+        func attributedString(for parent: AlmaSelectableMarkdownText, signature: RenderSignature) -> NSAttributedString {
+            if signature == cachedSignature {
                 return cachedAttributed
             }
             let built = Self.buildAttributedString(
@@ -1827,7 +2046,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 weight: parent.weight,
                 color: parent.color
             )
-            cachedSignature = sig
+            cachedSignature = signature
             cachedAttributed = built
             return built
         }
@@ -1950,8 +2169,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand,
         ]
-        let attr = context.coordinator.attributedString(for: self, colorScheme: colorScheme)
+        let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
+        let attr = context.coordinator.attributedString(for: self, signature: sig)
         tv.textStorage?.setAttributedString(attr)
+        tv.lastAppliedSignature = sig
         return tv
     }
 
@@ -1959,20 +2180,23 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         context.coordinator.parent = self
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
-        let attr = context.coordinator.attributedString(for: self, colorScheme: colorScheme)
-        if nsView.textStorage?.string != attr.string || nsView.attributedString() != attr {
+        let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
+        if nsView.lastAppliedSignature != sig {
+            let attr = context.coordinator.attributedString(for: self, signature: sig)
             nsView.isUpdatingFromSwiftUI = true
             let prevSelection = nsView.selectedRange()
             nsView.textStorage?.setAttributedString(attr)
             if prevSelection.length > 0 && prevSelection.location + prevSelection.length <= attr.length {
                 nsView.setSelectedRange(prevSelection)
             }
+            nsView.lastAppliedSignature = sig
             nsView.isUpdatingFromSwiftUI = false
         }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableTextView, context: Context) -> CGSize? {
-        let attr = context.coordinator.attributedString(for: self, colorScheme: colorScheme)
+        let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
+        let attr = context.coordinator.attributedString(for: self, signature: sig)
         let targetWidth: CGFloat? = if let w = proposal.width, w.isFinite, w > 0 { w } else { nil }
         return MarkdownAttributedMeasurer.measure(attr, maxWidth: targetWidth)
     }
@@ -2010,7 +2234,13 @@ private enum MarkdownAttributedMeasurer {
 private struct AlmaMarkdownSelectionOverlay: View {
     var coordinator: AlmaMarkdownSelectionCoordinator
 
-    @State private var anchorPoint: CGPoint? = nil
+    private struct ResolvedAnchor: Equatable {
+        let rect: CGRect
+        let visibleTopY: CGFloat
+    }
+
+    @State private var resolvedAnchor: ResolvedAnchor? = nil
+    @State private var pillSize: CGSize = CGSize(width: 232, height: 28)
 
     var body: some View {
         GeometryReader { proxy in
@@ -2018,17 +2248,24 @@ private struct AlmaMarkdownSelectionOverlay: View {
                 AlmaSelectionCoordinateBridge(
                     coordinator: coordinator,
                     selectionVersion: coordinator.selectionVersion,
-                    onResolveRect: { resolved in
-                        anchorPoint = CGPoint(x: resolved.midX, y: resolved.minY)
+                    onResolveRect: { resolved, visibleTopY in
+                        let next = ResolvedAnchor(rect: resolved, visibleTopY: visibleTopY)
+                        if resolvedAnchor != next {
+                            resolvedAnchor = next
+                        }
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(false)
 
-                if let anchor = anchorPoint {
-                    let pillW: CGFloat = 232
-                    let clampedX = max(4, min(max(4, proxy.size.width - pillW - 4), anchor.x - pillW * 0.5))
-                    let yPos = anchor.y > 40 ? anchor.y - 34 : anchor.y + 22
+                if let anchor = resolvedAnchor {
+                    let pillW = pillSize.width > 0 ? pillSize.width : 232
+                    let pillH = pillSize.height > 0 ? pillSize.height : 28
+                    let clampedX = max(4, min(max(4, proxy.size.width - pillW - 4), anchor.rect.midX - pillW * 0.5))
+                    let clearanceAbove = anchor.rect.minY - anchor.visibleTopY
+                    let yPos = clearanceAbove < 38
+                        ? anchor.rect.maxY + 6
+                        : anchor.rect.minY - max(34, pillH + 6)
 
                     HStack(spacing: 4) {
                         if coordinator.onAskSelection != nil {
@@ -2076,9 +2313,21 @@ private struct AlmaMarkdownSelectionOverlay: View {
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
                     .background(
-                        Capsule()
-                            .fill(Color.difElevated)
-                            .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                        ZStack {
+                            Capsule()
+                                .fill(Color.difElevated)
+                                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                            GeometryReader { pillProxy in
+                                Color.clear
+                                    .onChange(of: pillProxy.size, initial: true) { _, newSize in
+                                        if abs(pillSize.width - newSize.width) > 0.5 || abs(pillSize.height - newSize.height) > 0.5 {
+                                            pillSize = newSize
+                                        }
+                                    }
+                            }
+                            AlmaSelectionPillHostBridge(coordinator: coordinator)
+                                .allowsHitTesting(false)
+                        }
                     )
                     .overlay(
                         Capsule()
@@ -2089,34 +2338,113 @@ private struct AlmaMarkdownSelectionOverlay: View {
                 }
             }
         }
-        .zIndex(100)
+        .zIndex(300)
+    }
+}
+
+private struct AlmaSelectionPillHostBridge: NSViewRepresentable {
+    let coordinator: AlmaMarkdownSelectionCoordinator
+
+    final class HostView: NSView {
+        weak var coordinator: AlmaMarkdownSelectionCoordinator?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                coordinator?.pillHostView = self
+            } else if coordinator?.pillHostView === self {
+                coordinator?.pillHostView = nil
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        let view = HostView()
+        view.coordinator = coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: HostView, context: Context) {
+        nsView.coordinator = coordinator
+        if nsView.window != nil {
+            coordinator.pillHostView = nsView
+        }
     }
 }
 
 private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
     let coordinator: AlmaMarkdownSelectionCoordinator
     let selectionVersion: Int
-    let onResolveRect: (CGRect) -> Void
+    let onResolveRect: (CGRect, CGFloat) -> Void
 
     final class FlippedPassthroughView: NSView {
+        weak var coordinator: AlmaMarkdownSelectionCoordinator?
+        var onResolveRect: ((CGRect, CGFloat) -> Void)?
+        private var pendingResolve = false
+
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            scheduleResolveIfReady()
+        }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            scheduleResolveIfReady()
+        }
+
+        override func layout() {
+            super.layout()
+            scheduleResolveIfReady()
+        }
+
+        func scheduleResolveIfReady() {
+            guard window != nil, bounds.width > 0 else { return }
+            guard !pendingResolve else { return }
+            pendingResolve = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingResolve = false
+                self.resolveNow()
+            }
+        }
+
+        private func resolveNow() {
+            guard let window,
+                  bounds.width > 0,
+                  let coordinator,
+                  !coordinator.selectedText.isEmpty,
+                  let source = coordinator.activeTextView,
+                  source.window === window else {
+                return
+            }
+            let converted = convert(coordinator.selectionLocalRect, from: source)
+            let visibleTopY: CGFloat
+            if let clipView = source.enclosingScrollView?.contentView {
+                let clipInOverlay = convert(clipView.bounds, from: clipView)
+                visibleTopY = max(0, clipInOverlay.minY)
+            } else {
+                visibleTopY = 0
+            }
+            onResolveRect?(converted, visibleTopY)
+        }
     }
 
     func makeNSView(context: Context) -> FlippedPassthroughView {
-        FlippedPassthroughView()
+        let view = FlippedPassthroughView()
+        view.coordinator = coordinator
+        view.onResolveRect = onResolveRect
+        return view
     }
 
     func updateNSView(_ nsView: FlippedPassthroughView, context: Context) {
         _ = selectionVersion
-        guard let source = coordinator.activeTextView,
-              nsView.window != nil,
-              source.window === nsView.window else {
-            return
-        }
-        let converted = nsView.convert(coordinator.selectionLocalRect, from: source)
-        DispatchQueue.main.async {
-            onResolveRect(converted)
-        }
+        nsView.coordinator = coordinator
+        nsView.onResolveRect = onResolveRect
+        nsView.scheduleResolveIfReady()
     }
 }

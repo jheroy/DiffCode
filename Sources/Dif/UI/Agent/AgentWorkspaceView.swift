@@ -100,6 +100,7 @@ final class AgentWorkspaceViewModel {
     var onSelectThread: ((UUID) -> Void)?
     var onCreateThread: ((AgentThreadOrigin) -> Void)?
     var onCreateWorktreeAndThread: ((UUID?) -> Void)?
+    var onCreateThreadInProject: ((UUID, Bool) -> Void)?
     var onSelectProject: ((UUID) -> Void)?
     var onForkThread: ((UUID) -> Void)?
     var onPinThread: ((UUID, Bool) -> Void)?
@@ -1327,7 +1328,7 @@ struct AgentQueuedMessagesStrip: View {
 
 // MARK: - Composer Panel & Context Meter
 
-/// IME-safe composer with separated Model / Thinking Strength menus, Persona picker, and Context Usage % meter.
+/// IME-safe composer with separated Model / Thinking Strength menus, Persona picker, and Context Remaining ring + popover.
 struct AgentComposerPanel: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let thread: AgentThreadRecord?
@@ -1335,6 +1336,7 @@ struct AgentComposerPanel: View {
 
     @State private var showFileInserter = false
     @State private var showSkillInserter = false
+    @State private var showContextPopover = false
     @State private var fileSearchQuery = ""
     @State private var skillSearchQuery = ""
     @State private var composerFocused = false
@@ -1440,10 +1442,10 @@ struct AgentComposerPanel: View {
 
                 Spacer(minLength: 4)
 
+                contextMeterIconButton
+
                 actionButtons(isRunning: isRunning, canSend: canSend)
             }
-
-            contextUsageMeterRow
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -1950,51 +1952,215 @@ struct AgentComposerPanel: View {
         return nil
     }
 
-    private var contextUsageMeterRow: some View {
+    private var contextMeterIconButton: some View {
         let usage = resolvedContextUsage
+        let remainingFraction = usage.map { max(0.0, min(1.0, 1.0 - $0.fraction)) }
         let ringColor: Color = {
-            guard let fraction = usage?.fraction else { return Color.difText3.opacity(0.5) }
-            if fraction > 0.85 { return .difRemoved }
-            if fraction >= 0.60 { return .orange }
+            guard let remainingFraction else { return Color.difText3.opacity(0.35) }
+            if remainingFraction < 0.15 { return .difRemoved }
+            if remainingFraction < 0.40 { return .orange }
             return .difAdded
         }()
+        let trackColor: Color = {
+            guard let remainingFraction else { return Color.difText3.opacity(0.32) }
+            return remainingFraction == 0 ? Color.difRemoved.opacity(0.42) : Color.difHairline
+        }()
+        let helpText: String = {
+            if let usage, let remainingFraction {
+                let remainingPct = String(format: "%.1f%%", remainingFraction * 100)
+                let remainingTokens = formatTokenCount(max(0, usage.limit - usage.used))
+                let limitLabel = formatTokenCount(usage.limit)
+                return L(
+                    "Context remaining: \(remainingPct) (\(remainingTokens) left of \(limitLabel))",
+                    "剩余上下文 \(remainingPct)（剩余 \(remainingTokens) / 共 \(limitLabel)）"
+                )
+            }
+            return L(
+                "Context remaining (waiting for first turn usage)",
+                "剩余上下文（等待首轮用量数据）"
+            )
+        }()
 
-        return HStack(spacing: 6) {
+        return Button {
+            showContextPopover.toggle()
+        } label: {
             ZStack {
                 Circle()
-                    .stroke(Color.difHairline, lineWidth: 2)
-                if let usage {
+                    .stroke(trackColor, lineWidth: 2)
+                if let remainingFraction, remainingFraction > 0 {
                     Circle()
-                        .trim(from: 0, to: CGFloat(min(1, max(0, usage.fraction))))
+                        .trim(from: 0, to: CGFloat(remainingFraction))
                         .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                 }
             }
-            .frame(width: 11, height: 11)
+            .frame(width: 12, height: 12)
+            .frame(width: UI.s(22), height: UI.s(22))
+            .liquidGlassControl(.neutral, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .popover(isPresented: $showContextPopover, arrowEdge: .top) {
+            contextUsagePopover(
+                usage: usage,
+                remainingFraction: remainingFraction,
+                ringColor: remainingFraction == nil ? Color.difText3 : ringColor
+            )
+        }
+    }
 
-            if let usage {
-                let percentText = String(format: "%.1f%%", usage.fraction * 100)
-                let usedLabel = formatTokenCount(usage.used)
-                let limitLabel = formatTokenCount(usage.limit)
-                Text(L("Context \(percentText) (\(usedLabel) / \(limitLabel))", "上下文 \(percentText) (\(usedLabel) / \(limitLabel))"))
-                    .font(.code(10, weight: .medium))
-                    .foregroundStyle(usage.fraction > 0.85 ? Color.difRemoved : (usage.fraction >= 0.60 ? Color.orange : Color.difText2))
-            } else {
-                Text(L("Waiting for first turn usage", "等待首轮用量数据"))
-                    .font(.ui(size: 10))
-                    .foregroundStyle(Color.difText3)
+    private func contextUsagePopover(
+        usage: (used: Int, limit: Int, fraction: Double)?,
+        remainingFraction: Double?,
+        ringColor: Color
+    ) -> some View {
+        let sel = effectiveModelSelection
+        let modelLabel: String = {
+            if let modelID = sel.modelID,
+               let desc = viewModel.availableModels.first(where: { $0.id == modelID }) {
+                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
+            }
+            if let modelID = sel.modelID {
+                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(modelID))"
+            }
+            return sel.provider.displayName
+        }()
+        let personaLabel = viewModel.activePersona?.name ?? L("Default (SOUL)", "默认人设")
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                ZStack {
+                    Circle()
+                        .stroke(Color.difHairline, lineWidth: 2.2)
+                    if let remainingFraction, remainingFraction > 0 {
+                        Circle()
+                            .trim(from: 0, to: CGFloat(remainingFraction))
+                            .stroke(ringColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
+                }
+                .frame(width: 14, height: 14)
+
+                Text(L("Context Window", "上下文窗口"))
+                    .font(.ui(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+
+                Spacer()
+
+                if let remainingFraction {
+                    Text(L("\(String(format: "%.1f%%", remainingFraction * 100)) left",
+                           "剩余 \(String(format: "%.1f%%", remainingFraction * 100))"))
+                        .font(.code(10.5, weight: .semibold))
+                        .foregroundStyle(ringColor)
+                }
             }
 
-            Spacer()
+            if let usage, let remainingFraction {
+                let usedFraction = max(0.0, min(1.0, usage.fraction))
+                let remainingTokens = max(0, usage.limit - usage.used)
 
-            if let persona = viewModel.activePersona, !persona.isDefault {
-                Text(persona.name)
-                    .font(.ui(size: 9.5, weight: .medium))
-                    .foregroundStyle(Color.difText3)
-                    .lineLimit(1)
+                VStack(alignment: .leading, spacing: 6) {
+                    GeometryReader { barGeo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.difHairline)
+                            Capsule()
+                                .fill(ringColor)
+                                .frame(width: max(0, barGeo.size.width * CGFloat(remainingFraction)))
+                        }
+                    }
+                    .frame(height: 6)
+
+                    HStack {
+                        Text(L("Remaining \(String(format: "%.1f%%", remainingFraction * 100))",
+                               "剩余 \(String(format: "%.1f%%", remainingFraction * 100))"))
+                            .font(.code(10, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                        Spacer()
+                        Text(L("Used \(String(format: "%.1f%%", usedFraction * 100))",
+                               "已用 \(String(format: "%.1f%%", usedFraction * 100))"))
+                            .font(.code(10, weight: .medium))
+                            .foregroundStyle(Color.difText3)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    contextMetricColumn(
+                        title: L("Remaining", "剩余"),
+                        value: formatTokenCount(remainingTokens),
+                        valueColor: ringColor
+                    )
+                    contextMetricColumn(
+                        title: L("Used", "已用"),
+                        value: formatTokenCount(usage.used),
+                        valueColor: Color.difText
+                    )
+                    contextMetricColumn(
+                        title: L("Limit", "上限"),
+                        value: formatTokenCount(usage.limit),
+                        valueColor: Color.difText2
+                    )
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(L("Waiting for first turn usage", "等待首轮用量数据"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                    Text(L("Send a message to inspect live remaining tokens, used context, and window limit.",
+                           "发送首条消息后，将在此显示实时剩余 Token、已用上下文与窗口上限。"))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
+            }
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(L("Model", "模型"))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                    Spacer()
+                    Text(modelLabel)
+                        .font(.code(10.5, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                HStack(spacing: 6) {
+                    Text(L("Persona", "人设"))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                    Spacer()
+                    Text(personaLabel)
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
             }
         }
-        .padding(.top, 1)
+        .padding(12)
+        .frame(width: 270)
+    }
+
+    private func contextMetricColumn(title: String, value: String, valueColor: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.ui(size: 9.5))
+                .foregroundStyle(Color.difText3)
+            Text(value)
+                .font(.code(11.5, weight: .semibold))
+                .foregroundStyle(valueColor)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func formatTokenCount(_ count: Int) -> String {
@@ -2067,6 +2233,7 @@ struct AgentSideChatDrawer: View {
     let sideThread: AgentThreadRecord
     let isCompact: Bool
     @Binding var isCollapsed: Bool
+    var isStandaloneIsland: Bool = false
 
     @State private var sideDraftText = ""
     @State private var sideFocusToken = 0
@@ -2138,7 +2305,7 @@ struct AgentSideChatDrawer: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Color.difPanel)
+            .background(isStandaloneIsland ? Color.clear : Color.difPanel)
 
             if !isCompact || !isCollapsed {
                 Rectangle().fill(Color.difHairline).frame(height: 1)
@@ -2170,7 +2337,7 @@ struct AgentSideChatDrawer: View {
                 sideComposerBar
             }
         }
-        .background(Color.difWindow)
+        .background(isStandaloneIsland ? Color.clear : Color.difWindow)
     }
 
     private var sideComposerBar: some View {

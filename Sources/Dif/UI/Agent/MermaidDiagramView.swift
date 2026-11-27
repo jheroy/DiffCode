@@ -1984,32 +1984,55 @@ struct MermaidDiagramView: View {
     let diagram: MermaidDiagram
     var zoomScale: CGFloat = 1.0
 
+    @ViewBuilder
     var body: some View {
+        if let graphLayout = Self.graphLayout(for: diagram) {
+            MermaidGraphCanvasView(layout: graphLayout, zoomScale: zoomScale)
+        } else {
+            switch diagram {
+            case .sequence(let sequence):
+                MermaidSequenceCanvasView(diagram: sequence, zoomScale: zoomScale)
+            case .pie(let pie):
+                MermaidPieCanvasView(chart: pie, zoomScale: zoomScale)
+            case .flowchart, .state, .classDiagram, .erDiagram:
+                EmptyView()
+            }
+        }
+    }
+
+    private static func graphLayout(for diagram: MermaidDiagram) -> GraphLayoutResult? {
         switch diagram {
         case .flowchart(let flowchart):
-            MermaidGraphCanvasView(
-                layout: MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12),
-                zoomScale: zoomScale
-            )
+            return MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12)
         case .state(let stateDiagram):
-            MermaidGraphCanvasView(
-                layout: MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12),
-                zoomScale: zoomScale
-            )
+            return MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12)
         case .classDiagram(let classDiagram):
-            MermaidGraphCanvasView(
-                layout: MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5),
-                zoomScale: zoomScale
-            )
+            return MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5)
         case .erDiagram(let erDiagram):
-            MermaidGraphCanvasView(
-                layout: MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5),
-                zoomScale: zoomScale
+            return MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5)
+        case .sequence, .pie:
+            return nil
+        }
+    }
+
+    static func preferredContentSize(for diagram: MermaidDiagram, zoomScale: CGFloat = 1.0) -> CGSize {
+        if let graphLayout = graphLayout(for: diagram) {
+            return CGSize(
+                width: ceil(graphLayout.canvasSize.width * zoomScale),
+                height: ceil(graphLayout.canvasSize.height * zoomScale)
             )
+        }
+        switch diagram {
         case .sequence(let sequence):
-            MermaidSequenceCanvasView(diagram: sequence, zoomScale: zoomScale)
+            let computed = MermaidSequenceCanvasView.computeLayout(for: sequence)
+            return CGSize(
+                width: ceil(computed.size.width * zoomScale),
+                height: ceil(computed.size.height * zoomScale)
+            )
         case .pie(let pie):
-            MermaidPieCanvasView(chart: pie, zoomScale: zoomScale)
+            return MermaidPieCanvasView.preferredSize(for: pie, zoomScale: zoomScale)
+        case .flowchart, .state, .classDiagram, .erDiagram:
+            return .zero
         }
     }
 }
@@ -2341,13 +2364,13 @@ private struct MermaidGraphCanvasView: View {
 
 // MARK: - Sequence Diagram Canvas
 
-private struct MermaidSequenceCanvasView: View {
+fileprivate struct MermaidSequenceCanvasView: View {
     let diagram: MermaidSequenceDiagram
     let zoomScale: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private struct FlattenedRow {
+    fileprivate struct FlattenedRow {
         enum Kind {
             case message(number: Int?, fromIdx: Int, toIdx: Int, text: String, isDashed: Bool, hasArrow: Bool)
             case note(position: MermaidNotePosition, participantIndices: [Int], text: String)
@@ -2357,7 +2380,7 @@ private struct MermaidSequenceCanvasView: View {
         var height: CGFloat
     }
 
-    private struct BlockFrame {
+    fileprivate struct BlockFrame {
         var kind: MermaidSequenceBlockKind
         var label: String
         var rect: CGRect
@@ -2365,7 +2388,7 @@ private struct MermaidSequenceCanvasView: View {
     }
 
     var body: some View {
-        let computed = computeLayout()
+        let computed = Self.computeLayout(for: diagram)
         let scaledSize = CGSize(
             width: ceil(computed.size.width * zoomScale),
             height: ceil(computed.size.height * zoomScale)
@@ -2542,7 +2565,7 @@ private struct MermaidSequenceCanvasView: View {
         context.fill(head, with: .color(color))
     }
 
-    private struct LayoutData {
+    fileprivate struct LayoutData {
         var columnXs: [CGFloat]
         var columnWidths: [CGFloat]
         var headerTopY: CGFloat
@@ -2553,7 +2576,7 @@ private struct MermaidSequenceCanvasView: View {
         var size: CGSize
     }
 
-    private func computeLayout() -> LayoutData {
+    static func computeLayout(for diagram: MermaidSequenceDiagram) -> LayoutData {
         let pIndex = Dictionary(uniqueKeysWithValues: diagram.participants.enumerated().map { ($1.id, $0) })
         let titleFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         let msgFont = NSFont.systemFont(ofSize: 11, weight: .medium)
@@ -2702,11 +2725,57 @@ private struct MermaidSequenceCanvasView: View {
 
 // MARK: - Pie Chart Canvas
 
-private struct MermaidPieCanvasView: View {
+fileprivate struct MermaidPieCanvasView: View {
     let chart: MermaidPieChart
     let zoomScale: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+
+    private enum Metrics {
+        static let radius: CGFloat = 68
+        static let canvasPad: CGFloat = 8
+        static let hSpacing: CGFloat = 20
+        static let vSpacing: CGFloat = 10
+        static let legendMinWidth: CGFloat = 140
+        static let legendMaxWidth: CGFloat = 210
+        static let legendRowSpacing: CGFloat = 6
+        static let legendItemSpacing: CGFloat = 7
+        static let swatchSize: CGFloat = 10
+        static let outerPadding: CGFloat = 14
+        static let titleFontSize: CGFloat = 12.5
+        static let labelFontSize: CGFloat = 11.5
+        static let valueFontSize: CGFloat = 10.5
+    }
+
+    static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0) -> CGSize {
+        let diameter = Metrics.radius * 2 * zoomScale
+        let canvasSide = diameter + Metrics.canvasPad
+        let legendWidth = chart.slices.isEmpty
+            ? Metrics.legendMinWidth * zoomScale
+            : Metrics.legendMaxWidth * zoomScale
+        let hStackWidth = canvasSide + Metrics.hSpacing * zoomScale + legendWidth
+
+        var titleWidth: CGFloat = 0
+        var titleHeight: CGFloat = 0
+        if let title = chart.title, !title.isEmpty {
+            let titleFont = NSFont.systemFont(ofSize: Metrics.titleFontSize * zoomScale, weight: .semibold)
+            titleWidth = ceil((title as NSString).size(withAttributes: [.font: titleFont]).width)
+            titleHeight = ceil(titleFont.ascender - titleFont.descender + titleFont.leading + 2) + Metrics.vSpacing * zoomScale
+        }
+
+        let rowFont = NSFont.systemFont(ofSize: Metrics.labelFontSize * zoomScale, weight: .medium)
+        let rowHeight = max(Metrics.swatchSize * zoomScale, ceil(rowFont.ascender - rowFont.descender + rowFont.leading + 2))
+        let legendHeight: CGFloat = chart.slices.isEmpty
+            ? 0
+            : CGFloat(chart.slices.count) * rowHeight + CGFloat(max(0, chart.slices.count - 1)) * (Metrics.legendRowSpacing * zoomScale)
+
+        let contentWidth = max(hStackWidth, titleWidth)
+        let contentHeight = titleHeight + max(canvasSide, legendHeight)
+        return CGSize(
+            width: ceil(contentWidth + Metrics.outerPadding * 2 * zoomScale),
+            height: ceil(contentHeight + Metrics.outerPadding * 2 * zoomScale)
+        )
+    }
 
     private static let slicePalette: [Color] = [
         .difAccent,
@@ -2721,18 +2790,18 @@ private struct MermaidPieCanvasView: View {
 
     var body: some View {
         let total = chart.slices.reduce(0) { $0 + $1.value }
-        let radius: CGFloat = 68 * zoomScale
+        let radius: CGFloat = Metrics.radius * zoomScale
         let diameter = radius * 2
-        let legendWidth: CGFloat = 210 * zoomScale
+        let legendWidth: CGFloat = Metrics.legendMaxWidth * zoomScale
 
-        VStack(alignment: .leading, spacing: 10 * zoomScale) {
+        VStack(alignment: .leading, spacing: Metrics.vSpacing * zoomScale) {
             if let title = chart.title, !title.isEmpty {
                 Text(title)
-                    .font(.ui(size: 12.5 * zoomScale, weight: .semibold))
+                    .font(.ui(size: Metrics.titleFontSize * zoomScale, weight: .semibold))
                     .foregroundStyle(Color.difText)
             }
 
-            HStack(alignment: .center, spacing: 20 * zoomScale) {
+            HStack(alignment: .center, spacing: Metrics.hSpacing * zoomScale) {
                 Canvas { context, size in
                     _ = colorScheme
                     let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
@@ -2754,32 +2823,32 @@ private struct MermaidPieCanvasView: View {
                         startAngle = endAngle
                     }
                 }
-                .frame(width: diameter + 8, height: diameter + 8)
+                .frame(width: diameter + Metrics.canvasPad, height: diameter + Metrics.canvasPad)
 
-                VStack(alignment: .leading, spacing: 6 * zoomScale) {
+                VStack(alignment: .leading, spacing: Metrics.legendRowSpacing * zoomScale) {
                     ForEach(Array(chart.slices.enumerated()), id: \.offset) { index, slice in
                         let pct = total > 0 ? (slice.value / total) * 100 : 0
-                        HStack(spacing: 7 * zoomScale) {
+                        HStack(spacing: Metrics.legendItemSpacing * zoomScale) {
                             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                                 .fill(Self.slicePalette[index % Self.slicePalette.count])
-                                .frame(width: 10 * zoomScale, height: 10 * zoomScale)
+                                .frame(width: Metrics.swatchSize * zoomScale, height: Metrics.swatchSize * zoomScale)
                             Text(slice.label)
-                                .font(.ui(size: 11.5 * zoomScale, weight: .medium))
+                                .font(.ui(size: Metrics.labelFontSize * zoomScale, weight: .medium))
                                 .foregroundStyle(Color.difText)
                                 .lineLimit(1)
                             Spacer(minLength: 6)
                             Text(chart.showData
                                  ? String(format: "%.0f%% (%.4g)", pct, slice.value)
                                  : String(format: "%.0f%%", pct))
-                                .font(.code(10.5 * zoomScale))
+                                .font(.code(Metrics.valueFontSize * zoomScale))
                                 .foregroundStyle(Color.difText2)
                         }
                     }
                 }
-                .frame(minWidth: 140 * zoomScale, maxWidth: legendWidth)
+                .frame(minWidth: Metrics.legendMinWidth * zoomScale, maxWidth: legendWidth)
             }
         }
-        .padding(14 * zoomScale)
+        .padding(Metrics.outerPadding * zoomScale)
     }
 }
 
