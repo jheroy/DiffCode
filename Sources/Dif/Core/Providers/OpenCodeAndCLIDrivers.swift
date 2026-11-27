@@ -356,11 +356,14 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         case "session.step.ended":
             if let tokens = data["tokens"] {
                 let usage = MessageTraceUsage(
-                    inputTokens: tokens["input"]?.intValue,
-                    outputTokens: tokens["output"]?.intValue,
-                    cachedInputTokens: tokens["cache"]?["read"]?.intValue,
-                    cacheWriteInputTokens: tokens["cache"]?["write"]?.intValue,
-                    reasoningTokens: tokens["reasoning"]?.intValue
+                    inputTokens: tokens["input"]?.intValue ?? tokens["inputTokens"]?.intValue,
+                    outputTokens: tokens["output"]?.intValue ?? tokens["outputTokens"]?.intValue,
+                    cachedInputTokens: tokens["cache"]?["read"]?.intValue ?? tokens["cachedReadTokens"]?.intValue,
+                    cacheWriteInputTokens: tokens["cache"]?["write"]?.intValue ?? tokens["cachedWriteTokens"]?.intValue,
+                    reasoningTokens: tokens["reasoning"]?.intValue ?? tokens["thoughtTokens"]?.intValue,
+                    totalTokens: tokens["total"]?.intValue ?? tokens["totalTokens"]?.intValue,
+                    contextWindowTokens: data["size"]?.intValue ?? data["contextWindow"]?.intValue ?? tokens["size"]?.intValue ?? tokens["contextWindow"]?.intValue,
+                    usedContextTokens: data["used"]?.intValue ?? tokens["used"]?.intValue
                 )
                 return (sid, [.usageUpdated(usage)])
             }
@@ -902,8 +905,18 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
             guard !id.isEmpty else { return [] }
             let isErr = frame["isError"]?.boolValue ?? false
             return [.toolCallUpdated(id: id, title: frame["toolName"]?.stringValue, status: isErr ? .outputError : .outputAvailable, input: nil, output: frame["result"]?.compactText())]
+        case "turn_end", "message_end":
+            if let usage = AntigravityDriver.parseUsage(from: frame["usage"] ?? frame["message"]?["usage"]) {
+                return [.usageUpdated(usage)]
+            }
+            return []
         case "agent_end":
-            return [.turnCompleted(stopReason: "end_turn")]
+            var deltas: [ProviderStreamDelta] = []
+            if let usage = AntigravityDriver.parseUsage(from: frame["usage"]) {
+                deltas.append(.usageUpdated(usage))
+            }
+            deltas.append(.turnCompleted(stopReason: "end_turn"))
+            return deltas
         default:
             return []
         }
@@ -1621,6 +1634,9 @@ private actor GenericACPSessionActor {
                 await self?.interrupt()
                 await self?.drainPendingPermissions()
             }
+        }
+        if let usage = AntigravityDriver.parseUsage(from: resp["usage"]) {
+            onDelta(.usageUpdated(usage))
         }
         onDelta(.turnCompleted(stopReason: resp["stopReason"]?.stringValue))
     }

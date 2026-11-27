@@ -161,6 +161,58 @@ final class AutomationAndSkillsTests: XCTestCase {
         XCTAssertTrue(preamble.contains("diffcode://open?path="))
     }
 
+    func testAlmaPersonasBuiltInAndLocalDiscovery() async throws {
+        let root = try makeTempDir()
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let fakeRepo = root.appendingPathComponent("repo", isDirectory: true)
+
+        let almaConfigDir = fakeHome.appendingPathComponent(".config/alma", isDirectory: true)
+        try FileManager.default.createDirectory(at: almaConfigDir, withIntermediateDirectories: true)
+        try Data("# Alma Soul\nStay sharp and concise.\n".utf8).write(to: almaConfigDir.appendingPathComponent("SOUL.md"))
+
+        let userPersonasDir = fakeHome.appendingPathComponent(".diffcode/personas", isDirectory: true)
+        try FileManager.default.createDirectory(at: userPersonasDir, withIntermediateDirectories: true)
+        let securityPersona = """
+        ---
+        name: "Security Reviewer"
+        summary: "Audit auth boundaries and command injection risks."
+        ---
+
+        Check every trust boundary.
+        """
+        try Data(securityPersona.utf8).write(to: userPersonasDir.appendingPathComponent("security-reviewer.md"))
+
+        let repoPersonasDir = fakeRepo.appendingPathComponent(".diffcode/personas", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoPersonasDir, withIntermediateDirectories: true)
+        try Data("# Swift Expert\nEnforce StrictConcurrency.\n".utf8).write(to: repoPersonasDir.appendingPathComponent("swift-expert.md"))
+
+        let registry = SkillRegistry(userHome: fakeHome.path)
+        let personas = await registry.listPersonas(repoRootPath: fakeRepo.path)
+        let ids = Set(personas.map(\.id))
+
+        XCTAssertTrue(Set(["soul-engineer", "developer", "architect", "researcher"]).isSubset(of: ids))
+        XCTAssertTrue(ids.contains("alma-soul"))
+        XCTAssertTrue(ids.contains("security-reviewer"))
+        XCTAssertTrue(ids.contains("swift-expert"))
+
+        let defaultPersona = await registry.persona(id: nil, repoRootPath: fakeRepo.path)
+        XCTAssertEqual(defaultPersona?.id, "soul-engineer")
+        XCTAssertEqual(defaultPersona?.isDefault, true)
+
+        let customSec = personas.first(where: { $0.id == "security-reviewer" })
+        XCTAssertEqual(customSec?.name, "Security Reviewer")
+        XCTAssertEqual(customSec?.summary, "Audit auth boundaries and command injection risks.")
+
+        let combinedPrompt = await registry.personaPrompt(
+            personaID: "soul-engineer",
+            activeSkillNames: ["global-output-style"],
+            provider: .codex,
+            repoRootPath: fakeRepo.path
+        )
+        XCTAssertTrue(combinedPrompt.contains("Alma Coding Partner"))
+        XCTAssertTrue(combinedPrompt.contains("diffcode://open?path="))
+    }
+
     // MARK: - PlanWeaveStore DAG & 3-Cycle Review Limit
 
     func testPlanWeaveDAGUnlockingAndMaxReviewCycles() async throws {

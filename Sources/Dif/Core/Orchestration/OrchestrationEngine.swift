@@ -79,6 +79,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var task: Task<Void, Never>
         var wasInterruptedByUser: Bool = false
         var thinkingStartedAt: Date?
+        var firstTokenAt: Date?
         var toolCallStartTimes: [String: Date] = [:]
         var reportedStopReason: String?
         var reportedFailure: String?
@@ -242,6 +243,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.settledOverride = settled ? .settled : .active
                 if settled {
                     record.settledAt = now
+                    record.hasUnread = false
                 } else {
                     record.unsettledAt = now
                 }
@@ -743,22 +745,31 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         try await checkpointService.rollback(checkpoint: snapshot)
 
+        let refreshedTargetFiles: [TurnChangedFile] = filesOnly
+            ? await checkpointService.changedFiles(from: snapshot, to: nil)
+            : []
+
         if !filesOnly, let oldSession = activeSessions.removeValue(forKey: threadID) {
             await oldSession.close()
         }
 
         guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> [UUID] in
             var removedTurnIDs: [UUID] = []
+            guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+                throw OrchestrationError.turnNotFound(turnID)
+            }
             if !filesOnly {
-                guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else {
-                    throw OrchestrationError.turnNotFound(turnID)
-                }
                 removedTurnIDs = record.turns[idx...].map(\.id)
                 record.turns = Array(record.turns[..<idx])
                 record.latestTurnStatus = record.turns.last?.status
                 record.isRunning = false
                 record.queuedMessages.removeAll()
                 record.providerSessionID = nil
+            } else {
+                record.turns[idx].changedFiles = refreshedTargetFiles
+                for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
+                    record.turns[afterIdx].changedFiles = []
+                }
             }
             record.updatedAt = Date()
             return removedTurnIDs
@@ -788,12 +799,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> [UUID] in
-            guard let cutIndex = record.turns.firstIndex(where: { $0.id == upToTurnID }) else {
+            guard let idx = record.turns.firstIndex(where: { $0.id == upToTurnID }) else {
                 throw OrchestrationError.turnNotFound(upToTurnID)
             }
-            let dropStart = record.turns.index(after: cutIndex)
-            let removedTurnIDs = Array(record.turns[dropStart...].map(\.id))
-            record.turns = Array(record.turns[...cutIndex])
+            let removedTurnIDs = Array(record.turns[idx...].map(\.id))
+            record.turns = Array(record.turns[..<idx])
             record.latestTurnStatus = record.turns.last?.status
             record.isRunning = false
             record.queuedMessages.removeAll()
@@ -830,9 +840,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let turnID = UUID()
 
         var checkpointID: UUID?
+        var capturedSnapshot: CheckpointSnapshot?
         if let repoRoot = await Git.repositoryRoot(for: workingDirectory),
            let snapshot = try? await checkpointService.capture(threadID: threadID, turnID: turnID, repoRoot: repoRoot) {
             checkpointID = snapshot.id
+            capturedSnapshot = snapshot
         }
 
         guard activeRuns[threadID] == nil else {
@@ -842,10 +854,26 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.threadBusy(threadID)
         }
 
+        var frozenPrevTurnID: UUID?
+        var frozenPrevFiles: [TurnChangedFile] = []
+        if let prevTurn = existingRecord.turns.last,
+           let capturedSnapshot,
+           let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurn.id) {
+            frozenPrevTurnID = prevTurn.id
+            frozenPrevFiles = await checkpointService.changedFiles(from: prevSnapshot, to: capturedSnapshot)
+        }
+
         let capturedCheckpointID = checkpointID
+        let capturedFrozenPrevTurnID = frozenPrevTurnID
+        let capturedFrozenPrevFiles = frozenPrevFiles
         guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, String?) in
             guard !record.isRunning else {
                 throw OrchestrationError.threadBusy(threadID)
+            }
+            let now = Date()
+            if let frozenID = capturedFrozenPrevTurnID,
+               let prevIdx = record.turns.lastIndex(where: { $0.id == frozenID }) {
+                record.turns[prevIdx].changedFiles = capturedFrozenPrevFiles
             }
             let turn = AgentTurnRecord(
                 id: turnID,
@@ -855,12 +883,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 runtimeMode: record.runtimeMode,
                 modelSelection: effectiveModelSelection,
                 checkpointID: capturedCheckpointID,
-                status: .running
+                status: .running,
+                startedAt: now
             )
             record.turns.append(turn)
             record.isRunning = true
             record.latestTurnStatus = .running
-            record.updatedAt = Date()
+            record.settledOverride = .active
+            record.unsettledAt = now
+            record.updatedAt = now
             return (turn, record.providerSessionID)
         }) else {
             throw OrchestrationError.threadNotFound(threadID)
@@ -996,6 +1027,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     private struct DeltaMutationResult: Sendable {
         var nextThinkingStartedAt: Date?
+        var firstTokenAt: Date?
         var startedToolID: String?
         var startedToolAt: Date?
         var reportedStopReason: String?
@@ -1009,6 +1041,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     private func applyDelta(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID) async {
         let initialThinkingStartedAt = activeRuns[threadID]?.thinkingStartedAt
+        let initialFirstTokenAt = activeRuns[threadID]?.firstTokenAt
         let toolStartTimes = activeRuns[threadID]?.toolCallStartTimes ?? [:]
         let existingStopReason = activeRuns[threadID]?.reportedStopReason
 
@@ -1019,6 +1052,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             var turn = record.turns[turnIdx]
             var result = DeltaMutationResult(
                 nextThinkingStartedAt: initialThinkingStartedAt,
+                firstTokenAt: initialFirstTokenAt,
                 reportedStopReason: existingStopReason
             )
 
@@ -1030,8 +1064,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
 
             case .thinkingDelta(let chunk):
+                let now = Date()
+                if result.firstTokenAt == nil {
+                    result.firstTokenAt = now
+                    var trace = turn.trace ?? MessageTraceUsage()
+                    if trace.firstTokenLatencyMs == nil {
+                        trace.firstTokenLatencyMs = max(0, Int(now.timeIntervalSince(turn.startedAt) * 1000))
+                        turn.trace = trace
+                    }
+                }
                 if result.nextThinkingStartedAt == nil {
-                    result.nextThinkingStartedAt = Date()
+                    result.nextThinkingStartedAt = now
                 }
                 turn.thinkingText.append(chunk)
                 if let lastIdx = turn.items.indices.last,
@@ -1051,6 +1094,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 Self.finalizeOpenThinkingItem(in: &turn, durationSeconds: duration)
 
             case .messageDelta(let chunk):
+                let now = Date()
+                if result.firstTokenAt == nil {
+                    result.firstTokenAt = now
+                    var trace = turn.trace ?? MessageTraceUsage()
+                    if trace.firstTokenLatencyMs == nil {
+                        trace.firstTokenLatencyMs = max(0, Int(now.timeIntervalSince(turn.startedAt) * 1000))
+                        turn.trace = trace
+                    }
+                }
                 Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
                 turn.assistantMarkdown.append(chunk)
                 if let lastIdx = turn.items.indices.last,
@@ -1145,6 +1197,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 ))
                 turn.status = .waitingApproval
                 record.latestTurnStatus = .waitingApproval
+                record.settledOverride = .active
+                record.unsettledAt = Date()
                 result.pendingKindToRegister = .permission
                 result.openedRequestID = id
                 result.openedRequestTitle = title
@@ -1166,18 +1220,37 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 ))
                 turn.status = .waitingApproval
                 record.latestTurnStatus = .waitingApproval
+                record.settledOverride = .active
+                record.unsettledAt = Date()
                 result.pendingKindToRegister = .userInput
                 result.openedRequestID = id
                 result.openedRequestTitle = resolvedTitle
                 result.openedRequestQuestions = questions
 
-            case .usageUpdated(let usage):
-                var merged = usage
-                if merged.toolCallsCount == 0 {
+            case .usageUpdated(let incoming):
+                var merged = turn.trace ?? MessageTraceUsage()
+                if let v = incoming.inputTokens { merged.inputTokens = v }
+                if let v = incoming.outputTokens { merged.outputTokens = v }
+                if let v = incoming.cachedInputTokens { merged.cachedInputTokens = v }
+                if let v = incoming.cacheWriteInputTokens { merged.cacheWriteInputTokens = v }
+                if let v = incoming.reasoningTokens { merged.reasoningTokens = v }
+                if let v = incoming.totalTokens { merged.totalTokens = v }
+                if let v = incoming.contextWindowTokens { merged.contextWindowTokens = v }
+                if let v = incoming.usedContextTokens { merged.usedContextTokens = v }
+                if let v = incoming.durationMs { merged.durationMs = v }
+                if let v = incoming.firstTokenLatencyMs { merged.firstTokenLatencyMs = v }
+                if incoming.toolCallsCount > 0 {
+                    merged.toolCallsCount = incoming.toolCallsCount
+                } else if merged.toolCallsCount == 0 {
                     merged.toolCallsCount = Self.countToolCalls(in: turn.items)
                 }
-                if merged.stopReason == nil {
-                    merged.stopReason = turn.trace?.stopReason ?? existingStopReason
+                if incoming.stepsCount > 0 {
+                    merged.stepsCount = incoming.stepsCount
+                }
+                if let v = incoming.stopReason {
+                    merged.stopReason = v
+                } else if merged.stopReason == nil {
+                    merged.stopReason = existingStopReason
                 }
                 turn.trace = merged
 
@@ -1206,6 +1279,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         if var run = activeRuns[threadID], run.turnID == turnID {
             run.thinkingStartedAt = effect.nextThinkingStartedAt
+            run.firstTokenAt = effect.firstTokenAt
             if let startedID = effect.startedToolID, let startedAt = effect.startedToolAt {
                 run.toolCallStartTimes[startedID] = startedAt
             }
@@ -1254,12 +1328,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         initialStatus: AgentTurnStatus,
         thrownFailureMessage: String?
     ) async {
+        let computedChangedFiles: [TurnChangedFile]
+        if let snap = await checkpointService.snapshot(threadID: threadID, turnID: turnID) {
+            computedChangedFiles = await checkpointService.changedFiles(from: snap, to: nil)
+        } else {
+            computedChangedFiles = []
+        }
+
         let run = activeRuns.removeValue(forKey: threadID)
         let wasInterrupted = run?.wasInterruptedByUser == true
         cancelPendingRequests(for: threadID, decision: .cancel)
         pruneResolvedRequests(for: threadID)
 
         let capturedThinkingStartedAt = run?.thinkingStartedAt
+        let capturedFirstTokenAt = run?.firstTokenAt
         let capturedReportedFailure = run?.reportedFailure
         let capturedReportedStopReason = run?.reportedStopReason
 
@@ -1289,20 +1371,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             let finishedAt = Date()
             turn.finishedAt = finishedAt
             turn.status = resolvedStatus
+            turn.changedFiles = computedChangedFiles
 
+            let computedTTFT = capturedFirstTokenAt.map { max(0, Int($0.timeIntervalSince(turn.startedAt) * 1000)) }
             let toolCallsCount = Self.countToolCalls(in: turn.items)
             let elapsedMs = max(0, Int(finishedAt.timeIntervalSince(turn.startedAt) * 1000))
             if var trace = turn.trace {
                 if trace.toolCallsCount == 0 { trace.toolCallsCount = toolCallsCount }
                 if trace.durationMs == nil { trace.durationMs = elapsedMs }
                 if trace.stopReason == nil { trace.stopReason = capturedReportedStopReason }
+                if trace.firstTokenLatencyMs == nil { trace.firstTokenLatencyMs = computedTTFT }
                 turn.trace = trace
-            } else if toolCallsCount > 0 || capturedReportedStopReason != nil {
+            } else if toolCallsCount > 0 || capturedReportedStopReason != nil || computedTTFT != nil {
                 turn.trace = MessageTraceUsage(
                     toolCallsCount: toolCallsCount,
                     stepsCount: max(1, toolCallsCount),
                     durationMs: elapsedMs,
-                    stopReason: capturedReportedStopReason
+                    stopReason: capturedReportedStopReason,
+                    firstTokenLatencyMs: computedTTFT
                 )
             }
 
@@ -1310,6 +1396,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.isRunning = false
             record.latestTurnStatus = resolvedStatus
             record.hasUnread = true
+            if resolvedStatus.isFailed {
+                record.settledOverride = .active
+                record.unsettledAt = finishedAt
+            }
             record.updatedAt = finishedAt
 
             // Automatically dequeue the next queued follow-up message only when the turn finished cleanly without user interruption.

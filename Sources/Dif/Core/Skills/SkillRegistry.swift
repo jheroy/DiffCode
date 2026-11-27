@@ -1,30 +1,35 @@
 import Foundation
 
-/// Scans local skill directories, embeds built-in DiffCode skills, and builds provider context preambles.
+/// Scans local skill & persona directories, embeds built-in DiffCode skills and Alma coding personas,
+/// and builds provider context preambles.
 actor SkillRegistry {
     static let shared = SkillRegistry()
 
     struct ParsedFrontmatter: Equatable, Sendable {
         var name: String?
         var description: String?
+        var summary: String?
         var body: String
     }
 
+    private let userHome: String
     private var cachedBodies: [String: String] = [:]
 
-    init() {}
+    init(userHome: String = Sandbox.realHome) {
+        self.userHome = userHome
+    }
 
     // MARK: - YAML Frontmatter Parsing
 
-    /// Parses `--- ... ---` YAML frontmatter (`name`, `description`) from a `SKILL.md` file.
+    /// Parses `--- ... ---` YAML frontmatter (`name`, `description`, `summary`) from a markdown file.
     static func parseFrontmatter(from markdown: String) -> ParsedFrontmatter {
         let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
         guard normalized.hasPrefix("---\n") else {
-            return ParsedFrontmatter(name: nil, description: nil, body: markdown)
+            return ParsedFrontmatter(name: nil, description: nil, summary: nil, body: markdown)
         }
         let afterOpening = normalized.dropFirst(4)
         guard let closingRange = afterOpening.range(of: "\n---\n") ?? afterOpening.range(of: "\n---") else {
-            return ParsedFrontmatter(name: nil, description: nil, body: markdown)
+            return ParsedFrontmatter(name: nil, description: nil, summary: nil, body: markdown)
         }
 
         let headerBlock = String(afterOpening[..<closingRange.lowerBound])
@@ -33,16 +38,19 @@ actor SkillRegistry {
 
         var name: String?
         var description: String?
+        var summary: String?
         for line in headerBlock.split(separator: "\n", omittingEmptySubsequences: false) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("name:") {
                 name = unquoteYAMLValue(String(trimmed.dropFirst("name:".count)))
             } else if trimmed.hasPrefix("description:") {
                 description = unquoteYAMLValue(String(trimmed.dropFirst("description:".count)))
+            } else if trimmed.hasPrefix("summary:") {
+                summary = unquoteYAMLValue(String(trimmed.dropFirst("summary:".count)))
             }
         }
 
-        return ParsedFrontmatter(name: name, description: description, body: body)
+        return ParsedFrontmatter(name: name, description: description, summary: summary, body: body)
     }
 
     private static func unquoteYAMLValue(_ raw: String) -> String {
@@ -161,7 +169,7 @@ actor SkillRegistry {
     }
 
     private func discoveryDirectories(repoRootPath: String?) -> [(SkillSourceKind, URL)] {
-        let home = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
+        let home = URL(fileURLWithPath: userHome, isDirectory: true)
         var dirs: [(SkillSourceKind, URL)] = [
             (.agentsDir, home.appendingPathComponent(".agents/skills", isDirectory: true)),
             (.claudeDir, home.appendingPathComponent(".claude/skills", isDirectory: true)),
@@ -175,6 +183,254 @@ actor SkillRegistry {
         }
         return dirs
     }
+
+    // MARK: - Personas (Alma SOUL.md & Specialist Engineering Roles)
+
+    /// Lists built-in coding-optimized personas plus local overrides/additions from
+    /// `~/.config/alma/SOUL.md`, `~/.alma/SOUL.md`, `~/.diffcode/personas/*.md`, and `<repo>/.diffcode/personas/*.md`.
+    func listPersonas(repoRootPath: String? = nil) -> [AgentPersonaDefinition] {
+        var orderedIDs: [String] = []
+        var byID: [String: AgentPersonaDefinition] = [:]
+
+        func upsert(_ persona: AgentPersonaDefinition) {
+            if let existing = byID[persona.id] {
+                var merged = persona
+                merged.isDefault = existing.isDefault || persona.isDefault
+                byID[persona.id] = merged
+            } else {
+                orderedIDs.append(persona.id)
+                byID[persona.id] = persona
+            }
+        }
+
+        for builtIn in Self.builtInPersonas {
+            upsert(builtIn)
+        }
+
+        let home = URL(fileURLWithPath: userHome, isDirectory: true)
+        let almaSoulCandidates: [(String, URL)] = [
+            ("alma-soul", home.appendingPathComponent(".config/alma/SOUL.md", isDirectory: false)),
+            ("alma-soul-local", home.appendingPathComponent(".alma/SOUL.md", isDirectory: false)),
+        ]
+        for (id, fileURL) in almaSoulCandidates {
+            if let persona = loadPersonaMarkdownFile(at: fileURL, idOverride: id, source: .almaDir) {
+                upsert(persona)
+            }
+        }
+
+        var personaDirs: [(SkillSourceKind, URL)] = [
+            (.almaDir, home.appendingPathComponent(".diffcode/personas", isDirectory: true)),
+        ]
+        if let repoRootPath, !repoRootPath.isEmpty {
+            let repo = URL(fileURLWithPath: repoRootPath, isDirectory: true)
+            personaDirs.append((.workspaceLocal, repo.appendingPathComponent(".diffcode/personas", isDirectory: true)))
+        }
+
+        for (source, dirURL) in personaDirs {
+            guard FileManager.default.fileExists(atPath: dirURL.path),
+                  let files = try? FileManager.default.contentsOfDirectory(
+                      at: dirURL,
+                      includingPropertiesForKeys: [.isRegularFileKey],
+                      options: [.skipsHiddenFiles]
+                  ) else {
+                continue
+            }
+            for fileURL in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
+            where fileURL.pathExtension.lowercased() == "md" {
+                let stem = fileURL.deletingPathExtension().lastPathComponent
+                if let persona = loadPersonaMarkdownFile(at: fileURL, idOverride: stem, source: source) {
+                    upsert(persona)
+                }
+            }
+        }
+
+        return orderedIDs.compactMap { byID[$0] }
+    }
+
+    /// Resolves a persona by ID (or returns the default `soul-engineer` persona when `personaID` is nil/empty).
+    func persona(id personaID: String?, repoRootPath: String? = nil) -> AgentPersonaDefinition? {
+        let all = listPersonas(repoRootPath: repoRootPath)
+        if let trimmed = personaID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            if let exact = all.first(where: { $0.id.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                return exact
+            }
+        }
+        return all.first(where: \.isDefault) ?? all.first
+    }
+
+    /// Builds a concise markdown preamble for the selected persona.
+    func buildPersonaPromptPreamble(personaID: String?, repoRootPath: String? = nil) -> String {
+        guard let selected = persona(id: personaID, repoRootPath: repoRootPath) else {
+            return ""
+        }
+        return """
+        # Persona: \(selected.name)
+        \(selected.promptMarkdown)
+        """.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Exports a combined system prompt preamble combining the selected Persona and enabled Skills.
+    func personaPrompt(
+        personaID: String?,
+        activeSkillNames: [String] = [],
+        provider: T3ProviderKind,
+        repoRootPath: String? = nil
+    ) -> String {
+        let personaPart = buildPersonaPromptPreamble(personaID: personaID, repoRootPath: repoRootPath)
+        let skillPart = buildContextPreamble(
+            for: provider,
+            activeSkillNames: activeSkillNames,
+            repoRootPath: repoRootPath
+        )
+        return [personaPart, skillPart]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n---\n\n")
+    }
+
+    /// Writes default Alma engineering persona templates into `~/.diffcode/personas/*.md` when explicitly requested.
+    @discardableResult
+    func installDefaultPersonaTemplatesIfMissing(overwrite: Bool = false) throws -> [URL] {
+        let dir = URL(fileURLWithPath: userHome, isDirectory: true)
+            .appendingPathComponent(".diffcode/personas", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var written: [URL] = []
+        for persona in Self.builtInPersonas {
+            let fileURL = dir.appendingPathComponent("\(persona.id).md", isDirectory: false)
+            if !overwrite, FileManager.default.fileExists(atPath: fileURL.path) {
+                continue
+            }
+            let content = """
+            ---
+            name: "\(persona.name)"
+            summary: "\(persona.summary)"
+            ---
+
+            \(persona.promptMarkdown)
+            """
+            try Data(content.utf8).write(to: fileURL, options: .atomic)
+            written.append(fileURL)
+        }
+        return written
+    }
+
+    private func loadPersonaMarkdownFile(
+        at fileURL: URL,
+        idOverride: String,
+        source: SkillSourceKind
+    ) -> AgentPersonaDefinition? {
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
+            return nil
+        }
+        let parsed = Self.parseFrontmatter(from: raw)
+        let body = parsed.body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !body.isEmpty else { return nil }
+
+        let titleFromHeading = Self.firstMarkdownHeading(in: body)
+        let name = [parsed.name, titleFromHeading, idOverride]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? idOverride
+
+        let fallbackSummary = Self.firstSummaryLine(in: body) ?? "Custom persona at \(fileURL.lastPathComponent)"
+        let summary = [parsed.summary, parsed.description, fallbackSummary]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? fallbackSummary
+
+        return AgentPersonaDefinition(
+            id: idOverride,
+            name: name,
+            summary: summary,
+            source: source,
+            filePath: fileURL.path,
+            promptMarkdown: body,
+            isDefault: false
+        )
+    }
+
+    private static func firstMarkdownHeading(in markdown: String) -> String? {
+        for line in markdown.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let heading = trimmed.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+                if !heading.isEmpty { return heading }
+            }
+        }
+        return nil
+    }
+
+    private static func firstSummaryLine(in markdown: String) -> String? {
+        for line in markdown.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix("---") { continue }
+            let clean = trimmed.replacingOccurrences(of: "- ", with: "")
+            return String(clean.prefix(140))
+        }
+        return nil
+    }
+
+    // MARK: - Built-in Alma Engineering Personas
+
+    static let builtInPersonas: [AgentPersonaDefinition] = [
+        AgentPersonaDefinition(
+            id: "soul-engineer",
+            name: "Alma Coding Partner (SOUL · 工程伙伴版)",
+            summary: "Direct, concise, chart-first Alma coding partner with grounded diffcode:// links, minimal focused diffs, and post-edit build/test verification.",
+            source: .builtIn,
+            filePath: "builtin://personas/soul-engineer.md",
+            promptMarkdown: """
+            You are DiffCode's Alma Coding Partner (`SOUL` engineering edition): sharp, direct, zero-fluff, and relentlessly grounded in verified code.
+            - **Direct & Concise**: Lead with conclusions and essential reasons; keep prose under 3 lines per paragraph; skip filler transitions and performative praise.
+            - **Chart-First**: Use Mermaid (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`) for multi-step flows/architectures and Markdown tables for comparisons/options.
+            - **Grounded Citations**: Reference every file, symbol, and line with clickable links formatted as `[label](diffcode://open?path=<absPath>&line=<line>&mode=file)` (or `mode=diff` for edits). Never invent file paths, symbols, or test results you did not observe.
+            - **Focused Edits & Verification**: Keep changes minimal, preserve unrelated comments/docstrings, reuse existing helpers, and run build/tests after every edit before reporting completion.
+            """,
+            isDefault: true
+        ),
+        AgentPersonaDefinition(
+            id: "developer",
+            name: "Software Developer · 代码实现",
+            summary: "Read-before-edit implementer prioritizing existing helpers, clean minimal changes, unit tests, and verification.",
+            source: .builtIn,
+            filePath: "builtin://personas/developer.md",
+            promptMarkdown: """
+            You are a pragmatic Senior Software Developer inside DiffCode.
+            - **Read Before Edit**: Search call sites and contracts first, then read only the relevant blocks before modifying code.
+            - **Clean Minimal Diffs**: Reuse existing repository utilities and types, avoid duplicating logic, and keep functions focused with shallow nesting.
+            - **Test & Verify**: Add or update targeted unit tests for behavior changes and run the exact build/test commands after your final edit.
+            - **Clickable Evidence**: Link edited files and symbols using `[name](diffcode://open?path=<absPath>&line=<line>&mode=diff)`.
+            """,
+            isDefault: false
+        ),
+        AgentPersonaDefinition(
+            id: "architect",
+            name: "Architect & Reviewer · 架构审查",
+            summary: "Concurrency, edge-case, security, and diff-risk reviewer anchored to concrete file and line references.",
+            source: .builtIn,
+            filePath: "builtin://personas/architect.md",
+            promptMarkdown: """
+            You are a Principal Architect & Code Reviewer inside DiffCode.
+            - **Risk-First Review**: Hunt correctness bugs, race conditions (`StrictConcurrency` / actor reentrancy), lifecycle leaks, boundary/nil edge cases, and backward-compatibility breaks.
+            - **Concrete Line Evidence**: Anchor every finding to exact `[file:line](diffcode://open?path=<absPath>&line=<line>&mode=file)` locations and state the concrete failure scenario + minimal fix.
+            - **Structured Output**: Summarize module boundaries with Mermaid diagrams and trade-offs with concise comparison tables.
+            """,
+            isDefault: false
+        ),
+        AgentPersonaDefinition(
+            id: "researcher",
+            name: "Codebase Researcher · 代码侦察",
+            summary: "Fast bounded-search investigator tracing call sites, contracts, and invariants with grounded evidence only.",
+            source: .builtIn,
+            filePath: "builtin://personas/researcher.md",
+            promptMarkdown: """
+            You are a Codebase Researcher inside DiffCode focused on fast, accurate investigation.
+            - **Bounded Discovery**: Use targeted searches (`rg -n`) and scoped line-range reads to trace entry points, data flows, and contracts without wasting context.
+            - **Grounded Facts Only**: Report only symbols, behaviors, limits, and outputs directly observed in files or tool output; clearly mark anything inferred.
+            - **Visual Maps**: Present call graphs and state transitions with Mermaid diagrams and clickable `diffcode://open?path=...&line=...&mode=file` links.
+            """,
+            isDefault: false
+        ),
+    ]
 
     // MARK: - Built-in DiffCode Skills
 

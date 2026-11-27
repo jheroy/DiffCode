@@ -1277,13 +1277,26 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         if !sessionID.isEmpty, models.contains(where: { !$0.supportedReasoningEfforts.isEmpty }) || sessionResult["configOptions"] != nil {
             var enriched: [ProviderModelDescriptor] = []
             for model in models where model.id != Self.defaultModelSentinel {
-                if let setResp = try? await rpc.request(
+                var setResp: JSONValue?
+                if let resp = try? await rpc.request(
+                    method: "session/set_config_option",
+                    params: .object([
+                        "sessionId": .string(sessionID),
+                        "configId": .string("model"),
+                        "value": .string(model.id),
+                    ])
+                ) {
+                    setResp = resp
+                } else if let resp = try? await rpc.request(
                     method: "session/set_model",
                     params: .object([
                         "sessionId": .string(sessionID),
                         "modelId": .string(model.id),
                     ])
-                ), let updatedOpts = setResp["configOptions"] {
+                ) {
+                    setResp = resp
+                }
+                if let updatedOpts = setResp?["configOptions"] {
                     await collector.record(configOptions: updatedOpts)
                 }
                 let latestOpts = await collector.latestConfigOptions
@@ -1296,7 +1309,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 enriched.append(copy)
             }
             if !enriched.isEmpty {
-                models = enriched
+                models = ProviderRegistry.normalizeBaseModels(enriched)
             }
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]))
         }
@@ -1418,13 +1431,48 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     static func parseModelDescriptors(from sessionResult: JSONValue) -> [ProviderModelDescriptor] {
-        var descriptors: [ProviderModelDescriptor] = []
-        var seen: Set<String> = []
         let thinkingOption = parseThinkingOption(from: sessionResult["configOptions"])
         let thinkingChoices = thinkingOption?.choices.map(\.value) ?? []
         let defaultThinking = thinkingOption?.currentValue ?? thinkingOption?.choices.first(where: \.isDefault)?.value
 
-        if let available = sessionResult["models"]?["availableModels"]?.arrayValue {
+        let available = sessionResult["models"]?["availableModels"]?.arrayValue ?? []
+        var contextWindowByBaseID: [String: Int] = [:]
+        for item in available {
+            guard let rawID = item["modelId"]?.stringValue ?? item["id"]?.stringValue, !rawID.isEmpty else { continue }
+            if let ctx = extractContextWindow(from: item) {
+                let baseID = ProviderRegistry.stripEffortSuffix(id: rawID, name: rawID).baseID
+                contextWindowByBaseID[rawID] = ctx
+                contextWindowByBaseID[baseID] = contextWindowByBaseID[baseID] ?? ctx
+            }
+        }
+
+        // Prefer `configOptions` (`id == "model"`) FIRST since `agy acp` returns clean base models there,
+        // whereas `models.availableModels` may return cartesian `<model>-<effort>` variants.
+        var descriptors: [ProviderModelDescriptor] = []
+        var seen: Set<String> = []
+        if let configOptions = sessionResult["configOptions"]?.arrayValue {
+            for option in configOptions {
+                let optID = option["id"]?.stringValue ?? option["category"]?.stringValue
+                guard optID == "model" else { continue }
+                let currentValue = option["currentValue"]?.stringValue
+                for choice in flattenConfigChoices(option["options"], currentValue: currentValue) {
+                    guard choice.value != defaultModelSentinel, seen.insert(choice.value).inserted else { continue }
+                    let stripped = ProviderRegistry.stripEffortSuffix(id: choice.value, name: choice.label)
+                    descriptors.append(ProviderModelDescriptor(
+                        id: choice.value,
+                        name: choice.label,
+                        provider: .agy,
+                        isDefault: choice.isDefault,
+                        supportedReasoningEfforts: thinkingChoices,
+                        defaultReasoningEffort: defaultThinking,
+                        options: thinkingOption.map { [$0] } ?? [],
+                        contextWindow: contextWindowByBaseID[choice.value] ?? contextWindowByBaseID[stripped.baseID]
+                    ))
+                }
+            }
+        }
+
+        if descriptors.isEmpty {
             let currentID = sessionResult["models"]?["currentModelId"]?.stringValue
             for item in available {
                 guard let id = item["modelId"]?.stringValue ?? item["id"]?.stringValue,
@@ -1439,31 +1487,21 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     isDefault: id == currentID,
                     supportedReasoningEfforts: thinkingChoices,
                     defaultReasoningEffort: defaultThinking,
-                    options: thinkingOption.map { [$0] } ?? []
+                    options: thinkingOption.map { [$0] } ?? [],
+                    contextWindow: extractContextWindow(from: item)
                 ))
             }
         }
 
-        if descriptors.isEmpty, let configOptions = sessionResult["configOptions"]?.arrayValue {
-            for option in configOptions {
-                let optID = option["id"]?.stringValue ?? option["category"]?.stringValue
-                guard optID == "model" else { continue }
-                let currentValue = option["currentValue"]?.stringValue
-                for choice in flattenConfigChoices(option["options"], currentValue: currentValue) {
-                    guard choice.value != defaultModelSentinel, seen.insert(choice.value).inserted else { continue }
-                    descriptors.append(ProviderModelDescriptor(
-                        id: choice.value,
-                        name: choice.label,
-                        provider: .agy,
-                        isDefault: choice.isDefault,
-                        supportedReasoningEfforts: thinkingChoices,
-                        defaultReasoningEffort: defaultThinking,
-                        options: thinkingOption.map { [$0] } ?? []
-                    ))
-                }
-            }
-        }
-        return descriptors
+        return ProviderRegistry.normalizeBaseModels(descriptors)
+    }
+
+    private static func extractContextWindow(from obj: JSONValue) -> Int? {
+        obj["contextWindow"]?.intValue
+            ?? obj["contextWindowTokens"]?.intValue
+            ?? obj["maxContextTokens"]?.intValue
+            ?? obj["contextLength"]?.intValue
+            ?? obj["limit"]?["context"]?.intValue
     }
 
     private static func flattenConfigChoices(_ rawOptions: JSONValue?, currentValue: String?) -> [ProviderOptionChoice] {
@@ -1609,19 +1647,57 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 return [.toolCallUpdated(id: id, title: title.isEmpty ? nil : title, status: status, input: input, output: output)]
             }
         case "usage_update":
-            let usage = MessageTraceUsage(
-                inputTokens: update["inputTokens"]?.intValue ?? update["usage"]?["inputTokens"]?.intValue,
-                outputTokens: update["outputTokens"]?.intValue ?? update["usage"]?["outputTokens"]?.intValue,
-                cachedInputTokens: update["cachedReadTokens"]?.intValue ?? update["usage"]?["cachedReadTokens"]?.intValue,
-                cacheWriteInputTokens: update["cachedWriteTokens"]?.intValue ?? update["usage"]?["cachedWriteTokens"]?.intValue,
-                reasoningTokens: update["thoughtTokens"]?.intValue ?? update["usage"]?["thoughtTokens"]?.intValue,
-                totalTokens: update["totalTokens"]?.intValue ?? update["usage"]?["totalTokens"]?.intValue,
-                contextWindowTokens: update["contextWindow"]?.intValue
-            )
-            return [.usageUpdated(usage)]
+            if let usage = parseUsage(from: update) {
+                return [.usageUpdated(usage)]
+            }
+            return []
         default:
             return []
         }
+    }
+
+    static func parseUsage(from raw: JSONValue?) -> MessageTraceUsage? {
+        guard let raw, !raw.isNull else { return nil }
+        let nested = raw["usage"]
+
+        func intField(_ keys: [String]) -> Int? {
+            for key in keys {
+                if let val = raw[key]?.intValue { return val }
+                if let val = nested?[key]?.intValue { return val }
+            }
+            return nil
+        }
+
+        let inputTokens = intField(["inputTokens", "input_tokens"])
+        let outputTokens = intField(["outputTokens", "output_tokens"])
+        let cachedInputTokens = intField(["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens"])
+        let cacheWriteInputTokens = intField(["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"])
+        let reasoningTokens = intField(["thoughtTokens", "reasoningTokens", "thought_tokens", "reasoning_tokens", "reasoningOutputTokens"])
+        let totalTokens = intField(["totalTokens", "total_tokens"])
+        let contextWindowTokens = intField(["size", "contextWindow", "contextWindowTokens", "context_window", "context_window_tokens", "modelContextWindow"])
+        let usedContextTokens = intField(["used", "usedContextTokens", "used_context_tokens"])
+
+        guard inputTokens != nil
+            || outputTokens != nil
+            || cachedInputTokens != nil
+            || cacheWriteInputTokens != nil
+            || reasoningTokens != nil
+            || totalTokens != nil
+            || contextWindowTokens != nil
+            || usedContextTokens != nil else {
+            return nil
+        }
+
+        return MessageTraceUsage(
+            inputTokens: inputTokens,
+            outputTokens: outputTokens,
+            cachedInputTokens: cachedInputTokens,
+            cacheWriteInputTokens: cacheWriteInputTokens,
+            reasoningTokens: reasoningTokens,
+            totalTokens: totalTokens,
+            contextWindowTokens: contextWindowTokens,
+            usedContextTokens: usedContextTokens
+        )
     }
 
     private static func mapACPToolStatus(_ raw: String?) -> ToolCallStatus {
@@ -1881,6 +1957,9 @@ private actor AntigravitySessionActor {
             }
         }
         finishThinkingIfNeeded(onDelta: onDelta)
+        if let usage = AntigravityDriver.parseUsage(from: response["usage"]) {
+            onDelta(.usageUpdated(usage))
+        }
         let stopReason = response["stopReason"]?.stringValue
         onDelta(.turnCompleted(stopReason: stopReason))
     }
@@ -1956,14 +2035,10 @@ private actor AntigravitySessionActor {
     }
 
     private func applyModelSelection(_ selection: ModelSelection, on rpc: JSONRPCConnection, sessionID: String) async throws {
+        let effort = selection.reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let modelID = AntigravityDriver.normalizedACPModelID(selection.modelID) {
             do {
                 _ = try await rpc.request(
-                    method: "session/set_model",
-                    params: .object(["sessionId": .string(sessionID), "modelId": .string(modelID)])
-                )
-            } catch {
-                _ = try? await rpc.request(
                     method: "session/set_config_option",
                     params: .object([
                         "sessionId": .string(sessionID),
@@ -1971,9 +2046,26 @@ private actor AntigravitySessionActor {
                         "value": .string(modelID),
                     ])
                 )
+            } catch {
+                do {
+                    _ = try await rpc.request(
+                        method: "session/set_model",
+                        params: .object(["sessionId": .string(sessionID), "modelId": .string(modelID)])
+                    )
+                } catch {
+                    if let effort, !effort.isEmpty {
+                        _ = try? await rpc.request(
+                            method: "session/set_model",
+                            params: .object([
+                                "sessionId": .string(sessionID),
+                                "modelId": .string("\(modelID)-\(effort.lowercased())"),
+                            ])
+                        )
+                    }
+                }
             }
         }
-        if let effort = selection.reasoningEffort, !effort.isEmpty {
+        if let effort, !effort.isEmpty {
             _ = try? await rpc.request(
                 method: "session/set_config_option",
                 params: .object([
@@ -1984,6 +2076,12 @@ private actor AntigravitySessionActor {
             )
         }
         for opt in selection.options {
+            if opt.optionID == "model", AntigravityDriver.normalizedACPModelID(selection.modelID) != nil {
+                continue
+            }
+            if opt.optionID == "thought_level", let effort, !effort.isEmpty {
+                continue
+            }
             _ = try? await rpc.request(
                 method: "session/set_config_option",
                 params: .object([

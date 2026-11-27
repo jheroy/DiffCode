@@ -429,4 +429,170 @@ final class ProviderDriversTests: XCTestCase {
             XCTAssertEqual(error, .unavailableInAppStore)
         }
     }
+
+    // MARK: - Model Effort Stripping & Usage/Context Window Parsing
+
+    func testAntigravityConfigOptionsPreferredAndEffortNormalization() async throws {
+        // 1. When configOptions (`id == "model"`) is present, prefer it over cartesian `availableModels`
+        let mixedResult: JSONValue = .object([
+            "configOptions": .array([
+                .object([
+                    "id": .string("model"),
+                    "currentValue": .string("gemini-4-neon"),
+                    "options": .array([
+                        .object(["value": .string("antigravity-default"), "name": .string("Default")]),
+                        .object(["value": .string("gemini-4-neon"), "name": .string("Gemini 4 Neon")]),
+                        .object(["value": .string("claude-opus-5-5"), "name": .string("Claude Opus 5.5")]),
+                    ]),
+                ]),
+                .object([
+                    "id": .string("thought_level"),
+                    "category": .string("thought_level"),
+                    "currentValue": .string("medium"),
+                    "options": .array([
+                        .object(["value": .string("low"), "name": .string("Low")]),
+                        .object(["value": .string("medium"), "name": .string("Medium")]),
+                        .object(["value": .string("high"), "name": .string("High")]),
+                    ]),
+                ]),
+            ]),
+            "models": .object([
+                "currentModelId": .string("gemini-4-neon-high"),
+                "availableModels": .array([
+                    .object(["modelId": .string("gemini-4-neon-low"), "name": .string("Gemini 4 Neon (Low)")]),
+                    .object(["modelId": .string("gemini-4-neon-high"), "name": .string("Gemini 4 Neon (High)"), "contextWindow": .int(1_048_576)]),
+                    .object(["modelId": .string("claude-opus-5-5-xhigh"), "name": .string("Claude Opus 5.5 (XHigh)")]),
+                ]),
+            ]),
+        ])
+        let preferred = AntigravityDriver.parseModelDescriptors(from: mixedResult)
+        XCTAssertEqual(preferred.map(\.id), ["gemini-4-neon", "claude-opus-5-5"])
+        XCTAssertEqual(preferred.map(\.name), ["Gemini 4 Neon", "Claude Opus 5.5"])
+        XCTAssertEqual(preferred.first?.supportedReasoningEfforts, ["low", "medium", "high"])
+        XCTAssertEqual(preferred.first?.contextWindow, 1_048_576)
+
+        // 2. Fallback to `availableModels` strips effort suffixes and preserves non-effort variants like `(Neon)`/`(Carbon)`
+        let fallbackResult: JSONValue = .object([
+            "models": .object([
+                "currentModelId": .string("gemini-4-neon-high"),
+                "availableModels": .array([
+                    .object(["modelId": .string("gemini-4-neon-low"), "name": .string("Gemini 4 Neon (Low)")]),
+                    .object(["modelId": .string("gemini-4-neon-medium"), "name": .string("Gemini 4 Neon (Medium)")]),
+                    .object(["modelId": .string("gemini-4-neon-high"), "name": .string("Gemini 4 Neon (High)")]),
+                    .object(["modelId": .string("orchestrator-neon"), "name": .string("Orchestrator (Neon)")]),
+                    .object(["modelId": .string("orchestrator-carbon"), "name": .string("Orchestrator (Carbon)")]),
+                    .object(["modelId": .string("orchestrator-argon"), "name": .string("Orchestrator (Argon)")]),
+                ]),
+            ]),
+        ])
+        let deduplicated = AntigravityDriver.parseModelDescriptors(from: fallbackResult)
+        XCTAssertEqual(deduplicated.map(\.id), ["gemini-4-neon", "orchestrator-neon", "orchestrator-carbon", "orchestrator-argon"])
+        XCTAssertEqual(deduplicated.first?.name, "Gemini 4 Neon")
+        XCTAssertEqual(deduplicated.first?.supportedReasoningEfforts, ["low", "medium", "high"])
+        XCTAssertEqual(deduplicated.first?.defaultReasoningEffort, "high")
+        XCTAssertEqual(deduplicated[1].name, "Orchestrator (Neon)")
+        XCTAssertEqual(deduplicated[2].name, "Orchestrator (Carbon)")
+        XCTAssertEqual(deduplicated[3].name, "Orchestrator (Argon)")
+
+        // 3. ProviderRegistry.listModels normalizes models across any provider
+        let dir = try makeTempDir("norm-registry")
+        let mockDriver = StaticModelsMockDriver(models: [
+            ProviderModelDescriptor(id: "gpt-5-low", name: "GPT-5 (Low)", provider: .codex),
+            ProviderModelDescriptor(id: "gpt-5-xhigh", name: "GPT-5 (XHigh)", provider: .codex, isDefault: true),
+            ProviderModelDescriptor(id: "orchestrator-neon", name: "Orchestrator (Neon)", provider: .codex),
+        ])
+        let registry = ProviderRegistry(
+            fileURL: dir.appendingPathComponent("providers.json"),
+            drivers: [.codex: mockDriver]
+        )
+        let listed = try await registry.listModels(for: .codex)
+        XCTAssertEqual(listed.map(\.id), ["gpt-5", "orchestrator-neon"])
+        XCTAssertEqual(listed.first?.supportedReasoningEfforts, ["low", "xhigh"])
+        XCTAssertEqual(listed.first?.defaultReasoningEffort, "xhigh")
+        XCTAssertEqual(listed.first?.contextWindow, 200_000)
+        XCTAssertEqual(listed.last?.name, "Orchestrator (Neon)")
+    }
+
+    func testAntigravityUsageUpdateAndPromptResultUsageParsing() throws {
+        // Live `usage_update` with `used` and `size`
+        let usageUpdateParams: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("usage_update"),
+                "used": .int(9811),
+                "size": .int(1_048_576),
+            ]),
+        ])
+        let updateDeltas = AntigravityDriver.parseSessionUpdate(usageUpdateParams)
+        XCTAssertEqual(updateDeltas.count, 1)
+        if case .usageUpdated(let usage) = updateDeltas.first {
+            XCTAssertEqual(usage.usedContextTokens, 9811)
+            XCTAssertEqual(usage.contextWindowTokens, 1_048_576)
+        } else {
+            XCTFail("Expected usageUpdated delta")
+        }
+
+        // `session/prompt` response["usage"] payload
+        let promptUsage = try XCTUnwrap(AntigravityDriver.parseUsage(from: .object([
+            "inputTokens": .int(12_000),
+            "outputTokens": .int(420),
+            "cachedReadTokens": .int(8_000),
+            "cachedWriteTokens": .int(250),
+            "thoughtTokens": .int(180),
+            "totalTokens": .int(12_420),
+        ])))
+        XCTAssertEqual(promptUsage.inputTokens, 12_000)
+        XCTAssertEqual(promptUsage.outputTokens, 420)
+        XCTAssertEqual(promptUsage.cachedInputTokens, 8_000)
+        XCTAssertEqual(promptUsage.cacheWriteInputTokens, 250)
+        XCTAssertEqual(promptUsage.reasoningTokens, 180)
+        XCTAssertEqual(promptUsage.totalTokens, 12_420)
+
+        // Snake-case usage payload (e.g., Pi / ACP fallback)
+        let piDeltas = PiRPCDriver.parseEventDeltas(.object([
+            "type": .string("agent_end"),
+            "usage": .object([
+                "input_tokens": .int(500),
+                "output_tokens": .int(120),
+                "used": .int(620),
+                "size": .int(200_000),
+            ]),
+        ]))
+        XCTAssertEqual(piDeltas.count, 2)
+        if case .usageUpdated(let piUsage) = piDeltas.first {
+            XCTAssertEqual(piUsage.inputTokens, 500)
+            XCTAssertEqual(piUsage.outputTokens, 120)
+            XCTAssertEqual(piUsage.usedContextTokens, 620)
+            XCTAssertEqual(piUsage.contextWindowTokens, 200_000)
+        } else {
+            XCTFail("Expected Pi usageUpdated delta")
+        }
+    }
+}
+
+private final class StaticModelsMockDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind = .codex
+    let transportKind: ProviderTransportKind = .jsonRpcStdio
+    let models: [ProviderModelDescriptor]
+
+    init(models: [ProviderModelDescriptor]) {
+        self.models = models
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] {
+        models
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        throw ProviderDriverError.notInstalled(kind, detail: "mock")
+    }
 }

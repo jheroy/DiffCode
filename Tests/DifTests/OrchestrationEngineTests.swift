@@ -546,6 +546,170 @@ final class OrchestrationEngineTests: XCTestCase {
         }
     }
 
+    // MARK: - Telemetry Merge, TTFT, Settled State, Rewind & ChangedFiles
+
+    func testFirstTokenLatencyAndUsageMergePreservesContextWindow() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.customUsageSequence = [
+            MessageTraceUsage(contextWindowTokens: 1_048_576, usedContextTokens: 9_811),
+            MessageTraceUsage(inputTokens: 9_000, outputTokens: 500, cachedInputTokens: 6_000, totalTokens: 9_500),
+        ]
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Telemetry Merge",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-neon"),
+            runtimeMode: .readOnly,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Check telemetry",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+
+        let rawFinalThread = await engine.thread(id: thread.id)
+        let finalThread = try XCTUnwrap(rawFinalThread)
+        let trace = try XCTUnwrap(finalThread.turns.first?.trace)
+        XCTAssertNotNil(trace.firstTokenLatencyMs)
+        XCTAssertEqual(trace.usedContextTokens, 9_811)
+        XCTAssertEqual(trace.contextWindowTokens, 1_048_576)
+        XCTAssertEqual(trace.inputTokens, 9_000)
+        XCTAssertEqual(trace.outputTokens, 500)
+        XCTAssertEqual(trace.cachedInputTokens, 6_000)
+        XCTAssertEqual(trace.totalTokens, 9_500)
+        let ctxUsage = try XCTUnwrap(finalThread.latestContextUsage)
+        XCTAssertEqual(ctxUsage.used, 9_811)
+        XCTAssertEqual(ctxUsage.limit, 1_048_576)
+    }
+
+    func testSetThreadSettledAutoUnsettleAndPersona() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let created = try await engine.execute(.createThread(
+            id: nil,
+            title: "Settle Test",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .readOnly,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(created)
+
+        _ = try await engine.execute(.setThreadPersona(threadID: thread.id, personaID: "architect"))
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1", attachments: [], mode: .startImmediately))
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+
+        // Even while unread, settling clears hasUnread and marks thread settled.
+        let rawSettled = try await engine.execute(.setThreadSettled(threadID: thread.id, settled: true))
+        let settled = try XCTUnwrap(rawSettled)
+        XCTAssertTrue(settled.isSettled)
+        XCTAssertFalse(settled.hasUnread)
+        XCTAssertNotNil(settled.settledAt)
+        XCTAssertEqual(settled.personaID, "architect")
+
+        // Starting a new turn automatically unsettles the thread.
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2", attachments: [], mode: .startImmediately))
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+        let rawAfterTurn2 = await engine.thread(id: thread.id)
+        let afterTurn2 = try XCTUnwrap(rawAfterTurn2)
+        XCTAssertEqual(afterTurn2.settledOverride, .active)
+        XCTAssertFalse(afterTurn2.isSettled)
+        XCTAssertNotNil(afterTurn2.unsettledAt)
+    }
+
+    func testRewindThreadConversationOnlyAndChangedFilesStats() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.onSendMutation = { [repoDir = self.repoDir!] prompt in
+            if prompt == "Turn 1 mutation" {
+                try Data("let version = 2\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+                try Data("agent created 1\n".utf8).write(to: repoDir.appendingPathComponent("agent1.txt"))
+            } else if prompt == "Turn 2 mutation" {
+                try Data("let version = 3\n".utf8).write(to: repoDir.appendingPathComponent("src/App.swift"))
+                try Data("agent created 2\nline two\n".utf8).write(to: repoDir.appendingPathComponent("agent2.txt"))
+            }
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, checkpoints, engine) = makeEngine(driver: driver)
+
+        let rawCreated = try await engine.execute(.createThread(
+            id: nil,
+            title: "Rewind & ChangedFiles",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawCreated)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 1 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+
+        let rawAfterTurn1 = await engine.thread(id: thread.id)
+        let afterTurn1 = try XCTUnwrap(rawAfterTurn1)
+        let turn1Files = afterTurn1.turns[0].changedFiles
+        XCTAssertEqual(Set(turn1Files.map(\.path)), ["agent1.txt", "src/App.swift"])
+        let turn1Untracked = try XCTUnwrap(turn1Files.first(where: { $0.path == "agent1.txt" }))
+        XCTAssertTrue(turn1Untracked.isUntracked)
+        XCTAssertEqual(turn1Untracked.statusCode, "A")
+        XCTAssertEqual(turn1Untracked.additions, 1)
+
+        _ = try await engine.execute(.dispatchMessage(threadID: thread.id, text: "Turn 2 mutation", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: thread.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let rawAfterTurn2 = await engine.thread(id: thread.id)
+        let afterTurn2 = try XCTUnwrap(rawAfterTurn2)
+        let turn1Frozen = afterTurn2.turns[0].changedFiles
+        XCTAssertNotNil(turn1Frozen.first(where: { $0.path == "src/App.swift" })?.toTreeOID)
+        let turn2Files = afterTurn2.turns[1].changedFiles
+        XCTAssertEqual(Set(turn2Files.map(\.path)), ["agent2.txt", "src/App.swift"])
+        let turn2Untracked = try XCTUnwrap(turn2Files.first(where: { $0.path == "agent2.txt" }))
+        XCTAssertEqual(turn2Untracked.additions, 2)
+
+        // Aggregate changed files across both turns against Turn 1's snapshot
+        let rawSnap1 = await checkpoints.snapshot(threadID: thread.id, turnID: afterTurn2.turns[0].id)
+        let snap1 = try XCTUnwrap(rawSnap1)
+        let aggregate = await checkpoints.computeAggregateChangedFiles(
+            for: afterTurn2.turns,
+            snapshotsByTurnID: [afterTurn2.turns[0].id: snap1],
+            repoRoot: repoDir
+        )
+        XCTAssertEqual(Set(aggregate.map(\.path)), ["agent1.txt", "agent2.txt", "src/App.swift"])
+
+        // Conversation-only rewind to Turn 2 removes Turn 2 from thread without touching disk files!
+        let turn2ID = afterTurn2.turns[1].id
+        let rawRewound = try await engine.execute(.rewindThread(threadID: thread.id, upToTurnID: turn2ID))
+        let rewound = try XCTUnwrap(rawRewound)
+        XCTAssertEqual(rewound.turns.count, 1)
+        XCTAssertNil(rewound.providerSessionID)
+        XCTAssertTrue(rewound.queuedMessages.isEmpty)
+        let deletedTurn2Snapshot = await checkpoints.snapshot(threadID: thread.id, turnID: turn2ID)
+        XCTAssertNil(deletedTurn2Snapshot)
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 3\n")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("agent2.txt").path))
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(
@@ -611,6 +775,7 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
     var emitPermissionRequest = false
     weak var engineBridge: OrchestrationEngine?
     var onSendMutation: (@Sendable (String) throws -> Void)?
+    var customUsageSequence: [MessageTraceUsage]?
 
     init(provider: T3ProviderKind) {
         self.provider = provider
@@ -691,7 +856,13 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
 
         onDelta(.toolCallUpdated(id: "tool-1", title: nil, status: .outputAvailable, input: nil, output: "ok"))
         onDelta(.messageDelta("Reply to \(prompt)"))
-        onDelta(.usageUpdated(MessageTraceUsage(inputTokens: 100, outputTokens: 25, toolCallsCount: 1, stepsCount: 1)))
+        if let customUsageSequence {
+            for usage in customUsageSequence {
+                onDelta(.usageUpdated(usage))
+            }
+        } else {
+            onDelta(.usageUpdated(MessageTraceUsage(inputTokens: 100, outputTokens: 25, toolCallsCount: 1, stepsCount: 1)))
+        }
         onDelta(.turnCompleted(stopReason: "end_turn"))
     }
 

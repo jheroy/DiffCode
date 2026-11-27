@@ -195,11 +195,132 @@ actor ProviderRegistry {
         guard let drv = drivers[cfg.kind] else {
             throw ProviderDriverError.notInstalled(cfg.kind, detail: "Driver not registered")
         }
-        let models = try await drv.listModels(config: cfg, cwd: cwd)
+        let rawModels = try await drv.listModels(config: cfg, cwd: cwd)
+        let models = Self.normalizeBaseModels(rawModels)
         if !models.isEmpty {
             modelCache[cacheKey] = models
         }
         return models
+    }
+
+    // MARK: Model Normalization & Context Window Defaults
+
+    static let effortKeywords: Set<String> = ["low", "medium", "high", "xhigh", "max"]
+
+    /// Strips a trailing reasoning-effort suffix (e.g. `-high` / `(High)`) from a model ID and display name,
+    /// while preserving non-effort variant names such as `Orchestrator (Neon)` or `Orchestrator (Carbon)`.
+    static func stripEffortSuffix(id: String, name: String) -> (baseID: String, baseName: String, extractedEffort: String?) {
+        var baseID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        var baseName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        var extractedEffort: String?
+
+        // Check parenthesized or dashed display-name suffix first, e.g. "Gemini 4 Neon (High)" or "Gemini 4 Neon - High"
+        let lowerName = baseName.lowercased()
+        for keyword in effortKeywords {
+            let parenSuffix = " (\(keyword))"
+            let dashSuffix = " - \(keyword)"
+            if lowerName.hasSuffix(parenSuffix), baseName.count > parenSuffix.count {
+                baseName = String(baseName.dropLast(parenSuffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                extractedEffort = keyword
+                break
+            }
+            if lowerName.hasSuffix(dashSuffix), baseName.count > dashSuffix.count {
+                baseName = String(baseName.dropLast(dashSuffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                extractedEffort = keyword
+                break
+            }
+        }
+
+        // Check trailing `-<effort>` or ` (<effort>)` on model ID
+        let lowerID = baseID.lowercased()
+        for keyword in effortKeywords {
+            let idDashSuffix = "-\(keyword)"
+            let idParenSuffix = " (\(keyword))"
+            if lowerID.hasSuffix(idDashSuffix), baseID.count > idDashSuffix.count {
+                // Guard against genuine model family names like `qwen-max` ("Qwen Max") unless display name also indicates an effort tag or matches ID.
+                let isAmbiguousMax = keyword == "max"
+                    && extractedEffort == nil
+                    && lowerName.hasSuffix(" max")
+                    && !lowerName.hasSuffix("(\(keyword))")
+                    && !lowerName.hasSuffix("- \(keyword)")
+                if !isAmbiguousMax {
+                    baseID = String(baseID.dropLast(idDashSuffix.count))
+                    extractedEffort = extractedEffort ?? keyword
+                    break
+                }
+            }
+            if lowerID.hasSuffix(idParenSuffix), baseID.count > idParenSuffix.count {
+                baseID = String(baseID.dropLast(idParenSuffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                extractedEffort = extractedEffort ?? keyword
+                break
+            }
+        }
+
+        if baseName.isEmpty {
+            baseName = baseID
+        }
+        return (baseID, baseName, extractedEffort)
+    }
+
+    /// Deduplicates effort-suffixed model variants into clean base `ProviderModelDescriptor` entries,
+    /// aggregating `supportedReasoningEfforts` and preserving non-effort variant models.
+    static func normalizeBaseModels(_ rawModels: [ProviderModelDescriptor]) -> [ProviderModelDescriptor] {
+        var orderedIDs: [String] = []
+        var mergedByID: [String: ProviderModelDescriptor] = [:]
+
+        for raw in rawModels {
+            let stripped = stripEffortSuffix(id: raw.id, name: raw.name)
+            let key = stripped.baseID
+            var incomingEfforts = raw.supportedReasoningEfforts
+            if let extracted = stripped.extractedEffort, !incomingEfforts.contains(extracted) {
+                incomingEfforts.append(extracted)
+            }
+            let inferredDefaultEffort = raw.defaultReasoningEffort ?? (raw.isDefault ? stripped.extractedEffort : nil)
+
+            if var existing = mergedByID[key] {
+                existing.isDefault = existing.isDefault || raw.isDefault
+                for effort in incomingEfforts where !existing.supportedReasoningEfforts.contains(effort) {
+                    existing.supportedReasoningEfforts.append(effort)
+                }
+                if existing.defaultReasoningEffort == nil {
+                    existing.defaultReasoningEffort = inferredDefaultEffort
+                }
+                if existing.options.isEmpty && !raw.options.isEmpty {
+                    existing.options = raw.options
+                }
+                if existing.contextWindow == nil {
+                    existing.contextWindow = raw.contextWindow
+                }
+                mergedByID[key] = existing
+            } else {
+                orderedIDs.append(key)
+                let ctx = raw.contextWindow ?? defaultContextWindow(for: raw.provider, modelID: key)
+                mergedByID[key] = ProviderModelDescriptor(
+                    id: key,
+                    name: stripped.baseName,
+                    provider: raw.provider,
+                    isDefault: raw.isDefault,
+                    supportedReasoningEfforts: incomingEfforts,
+                    defaultReasoningEffort: inferredDefaultEffort,
+                    options: raw.options,
+                    contextWindow: ctx
+                )
+            }
+        }
+
+        return orderedIDs.compactMap { mergedByID[$0] }
+    }
+
+    static func defaultContextWindow(for provider: T3ProviderKind, modelID: String?) -> Int? {
+        let lower = (modelID ?? "").lowercased()
+        if lower.contains("claude") { return 200_000 }
+        if lower.contains("gemini") { return 1_048_576 }
+        switch provider {
+        case .agy: return 1_048_576
+        case .claude: return 200_000
+        case .codex: return 200_000
+        default: return nil
+        }
     }
 
     func clearModelCache(for instanceID: String? = nil) {

@@ -182,6 +182,174 @@ actor CheckpointService {
         try? FileManager.default.removeItem(at: dir)
     }
 
+    func untrackedFiles(for checkpoint: CheckpointSnapshot) -> [String] {
+        loadUntrackedManifest(for: checkpoint).untrackedFiles
+    }
+
+    /// Computes per-file diff statistics between `fromOID` and `toOID` (or the live working tree when `toOID == nil`),
+    /// including newly created non-ignored untracked files when `toOID == nil`.
+    func changedFiles(
+        fromOID: String,
+        toOID: String?,
+        untrackedBefore: [String],
+        repoRoot: URL
+    ) async -> [TurnChangedFile] {
+        guard !fromOID.isEmpty,
+              let resolvedRoot = await Git.repositoryRoot(for: repoRoot) else {
+            return []
+        }
+
+        var nameStatusArgs = ["diff", "--name-status", "-z", "-M", fromOID]
+        var numstatArgs = ["diff", "--numstat", "-z", "-M", fromOID]
+        if let toOID, !toOID.isEmpty {
+            nameStatusArgs.append(toOID)
+            numstatArgs.append(toOID)
+        }
+
+        let nameStatusData = (try? await Git.run(nameStatusArgs, in: resolvedRoot)) ?? Data()
+        let numstatData = (try? await Git.run(numstatArgs, in: resolvedRoot)) ?? Data()
+
+        let statusEntries = Self.parseNameStatusNullSeparated(nameStatusData)
+        let statEntries = Self.parseNumstatNullSeparated(numstatData)
+
+        var results: [TurnChangedFile] = []
+        var seenPaths: Set<String> = []
+
+        for entry in statusEntries {
+            guard seenPaths.insert(entry.path).inserted else { continue }
+            let counts = statEntries[entry.path]
+            results.append(TurnChangedFile(
+                path: entry.path,
+                oldPath: entry.oldPath ?? counts?.oldPath,
+                statusCode: entry.statusCode,
+                additions: counts?.additions ?? 0,
+                deletions: counts?.deletions ?? 0,
+                fromTreeOID: fromOID,
+                toTreeOID: toOID,
+                isUntracked: false
+            ))
+        }
+
+        // Include any numstat entries not emitted by name-status (defensive fallback).
+        for (path, counts) in statEntries where !seenPaths.contains(path) {
+            seenPaths.insert(path)
+            results.append(TurnChangedFile(
+                path: path,
+                oldPath: counts.oldPath,
+                statusCode: counts.oldPath == nil ? "M" : "R",
+                additions: counts.additions,
+                deletions: counts.deletions,
+                fromTreeOID: fromOID,
+                toTreeOID: toOID,
+                isUntracked: false
+            ))
+        }
+
+        if toOID == nil {
+            let currentUntracked = (try? await listUntrackedPaths(in: resolvedRoot)) ?? []
+            let beforeSet = Set(untrackedBefore)
+            for path in currentUntracked where !beforeSet.contains(path) && !seenPaths.contains(path) {
+                seenPaths.insert(path)
+                let fileURL = resolvedRoot.appendingPathComponent(path, isDirectory: false)
+                let lineCount = Self.countTextLines(at: fileURL)
+                results.append(TurnChangedFile(
+                    path: path,
+                    oldPath: nil,
+                    statusCode: "A",
+                    additions: lineCount,
+                    deletions: 0,
+                    fromTreeOID: fromOID,
+                    toTreeOID: nil,
+                    isUntracked: true
+                ))
+            }
+        }
+
+        return results.sorted { $0.path < $1.path }
+    }
+
+    /// Computes changed files between `prevSnapshot` and `nextSnapshot` (or live working tree when `nextSnapshot == nil`).
+    func changedFiles(
+        from prevSnapshot: CheckpointSnapshot,
+        to nextSnapshot: CheckpointSnapshot?
+    ) async -> [TurnChangedFile] {
+        guard let fromOID = prevSnapshot.treeOID, !fromOID.isEmpty else { return [] }
+        let repoRoot = URL(fileURLWithPath: prevSnapshot.repoRootPath, isDirectory: true)
+        let prevUntracked = untrackedFiles(for: prevSnapshot)
+
+        guard let nextSnapshot, let toOID = nextSnapshot.treeOID, !toOID.isEmpty else {
+            return await changedFiles(
+                fromOID: fromOID,
+                toOID: nil,
+                untrackedBefore: prevUntracked,
+                repoRoot: repoRoot
+            )
+        }
+
+        var files = await changedFiles(
+            fromOID: fromOID,
+            toOID: toOID,
+            untrackedBefore: prevUntracked,
+            repoRoot: repoRoot
+        )
+        let nextUntracked = untrackedFiles(for: nextSnapshot)
+        let prevSet = Set(prevUntracked)
+        var seen = Set(files.map(\.path))
+        let backupRoot = checkpointDirectory(threadID: nextSnapshot.threadID, turnID: nextSnapshot.turnID)
+            .appendingPathComponent("untracked", isDirectory: true)
+
+        for path in nextUntracked where !prevSet.contains(path) && !seen.contains(path) {
+            seen.insert(path)
+            let backupURL = backupRoot.appendingPathComponent(path, isDirectory: false)
+            let liveURL = repoRoot.appendingPathComponent(path, isDirectory: false)
+            let lineCount = FileManager.default.fileExists(atPath: backupURL.path)
+                ? Self.countTextLines(at: backupURL)
+                : Self.countTextLines(at: liveURL)
+            files.append(TurnChangedFile(
+                path: path,
+                oldPath: nil,
+                statusCode: "A",
+                additions: lineCount,
+                deletions: 0,
+                fromTreeOID: fromOID,
+                toTreeOID: toOID,
+                isUntracked: true
+            ))
+        }
+        return files.sorted { $0.path < $1.path }
+    }
+
+    /// Computes the net changed files across an ordered list of turns using the earliest available checkpoint
+    /// against the live working tree, falling back to deduplicated per-turn records when snapshots are absent.
+    func computeAggregateChangedFiles(
+        for turns: [AgentTurnRecord],
+        snapshotsByTurnID: [UUID: CheckpointSnapshot],
+        repoRoot: URL
+    ) async -> [TurnChangedFile] {
+        for turn in turns {
+            if let snap = snapshotsByTurnID[turn.id],
+               let fromOID = snap.treeOID, !fromOID.isEmpty {
+                return await changedFiles(
+                    fromOID: fromOID,
+                    toOID: nil,
+                    untrackedBefore: untrackedFiles(for: snap),
+                    repoRoot: repoRoot
+                )
+            }
+        }
+        var byPath: [String: TurnChangedFile] = [:]
+        var orderedPaths: [String] = []
+        for turn in turns {
+            for file in turn.changedFiles {
+                if byPath[file.path] == nil {
+                    orderedPaths.append(file.path)
+                }
+                byPath[file.path] = file
+            }
+        }
+        return orderedPaths.compactMap { byPath[$0] }.sorted { $0.path < $1.path }
+    }
+
     // MARK: - Private Helpers
 
     private func checkpointDirectory(threadID: UUID, turnID: UUID) -> URL {
@@ -313,6 +481,90 @@ actor CheckpointService {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
+    }
+
+    private struct ParsedNameStatusEntry {
+        var statusCode: String
+        var path: String
+        var oldPath: String?
+    }
+
+    private static func parseNameStatusNullSeparated(_ data: Data) -> [ParsedNameStatusEntry] {
+        let tokens = data.split(separator: 0, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+        var entries: [ParsedNameStatusEntry] = []
+        var i = 0
+        while i < tokens.count {
+            let rawStatus = tokens[i]
+            i += 1
+            if rawStatus.isEmpty { continue }
+            let code = String(rawStatus.prefix(1)).uppercased()
+            if code == "R" || code == "C" {
+                guard i + 1 < tokens.count else { break }
+                let oldPath = tokens[i]
+                let newPath = tokens[i + 1]
+                i += 2
+                guard !newPath.isEmpty else { continue }
+                entries.append(ParsedNameStatusEntry(
+                    statusCode: code == "R" ? "R" : "A",
+                    path: newPath,
+                    oldPath: code == "R" ? oldPath : nil
+                ))
+            } else {
+                guard i < tokens.count else { break }
+                let path = tokens[i]
+                i += 1
+                guard !path.isEmpty else { continue }
+                entries.append(ParsedNameStatusEntry(statusCode: code, path: path, oldPath: nil))
+            }
+        }
+        return entries
+    }
+
+    private static func parseNumstatNullSeparated(_ data: Data) -> [String: (additions: Int, deletions: Int, oldPath: String?)] {
+        let tokens = data.split(separator: 0, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+        var map: [String: (additions: Int, deletions: Int, oldPath: String?)] = [:]
+        var i = 0
+        while i < tokens.count {
+            let token = tokens[i]
+            i += 1
+            if token.isEmpty { continue }
+            let parts = token.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3 else { continue }
+            let adds = Int(parts[0]) ?? 0
+            let dels = Int(parts[1]) ?? 0
+            let pathPart = String(parts[2])
+            if pathPart.isEmpty {
+                guard i + 1 < tokens.count else { break }
+                let oldPath = tokens[i]
+                let newPath = tokens[i + 1]
+                i += 2
+                if !newPath.isEmpty {
+                    map[newPath] = (adds, dels, oldPath)
+                }
+            } else {
+                map[pathPart] = (adds, dels, nil)
+            }
+        }
+        return map
+    }
+
+    private static func countTextLines(at url: URL) -> Int {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = attrs[.size] as? NSNumber,
+              fileSize.intValue <= 5 * 1024 * 1024,
+              let data = try? Data(contentsOf: url),
+              !data.contains(0),
+              let text = String(data: data, encoding: .utf8),
+              !text.isEmpty else {
+            return 0
+        }
+        var lines = text.reduce(0) { $0 + ($1 == "\n" ? 1 : 0) }
+        if !text.hasSuffix("\n") {
+            lines += 1
+        }
+        return lines
     }
 }
 

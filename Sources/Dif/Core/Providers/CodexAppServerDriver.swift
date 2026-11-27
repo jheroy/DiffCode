@@ -413,14 +413,16 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 return []
             }
         case "thread/tokenUsage/updated":
-            let usageObj = params?["tokenUsage"]?["total"] ?? params?["tokenUsage"]?["last"]
+            let tokenUsage = params?["tokenUsage"]
+            let usageObj = tokenUsage?["total"] ?? tokenUsage?["last"]
             let usage = MessageTraceUsage(
                 inputTokens: usageObj?["inputTokens"]?.intValue,
                 outputTokens: usageObj?["outputTokens"]?.intValue,
                 cachedInputTokens: usageObj?["cachedInputTokens"]?.intValue,
                 reasoningTokens: usageObj?["reasoningOutputTokens"]?.intValue,
                 totalTokens: usageObj?["totalTokens"]?.intValue,
-                contextWindowTokens: params?["tokenUsage"]?["modelContextWindow"]?.intValue
+                contextWindowTokens: tokenUsage?["modelContextWindow"]?.intValue ?? tokenUsage?["size"]?.intValue,
+                usedContextTokens: tokenUsage?["used"]?.intValue ?? usageObj?["used"]?.intValue
             )
             return [.usageUpdated(usage)]
         case "turn/completed":

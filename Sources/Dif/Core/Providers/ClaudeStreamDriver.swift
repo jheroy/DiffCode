@@ -389,13 +389,23 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         case "result":
             let usageObj = frame["usage"]
             if let usageObj, !usageObj.isNull {
+                let modelUsageCtx = frame["modelUsage"]?.objectValue?.values.first?["contextWindow"]?.intValue
+                let ctxWindow = modelUsageCtx
+                    ?? frame["contextWindow"]?.intValue
+                    ?? frame["context_window"]?.intValue
+                    ?? usageObj["size"]?.intValue
+                    ?? usageObj["contextWindow"]?.intValue
                 let usage = MessageTraceUsage(
-                    inputTokens: usageObj["input_tokens"]?.intValue,
-                    outputTokens: usageObj["output_tokens"]?.intValue,
-                    cachedInputTokens: usageObj["cache_read_input_tokens"]?.intValue,
-                    cacheWriteInputTokens: usageObj["cache_creation_input_tokens"]?.intValue,
+                    inputTokens: usageObj["input_tokens"]?.intValue ?? usageObj["inputTokens"]?.intValue,
+                    outputTokens: usageObj["output_tokens"]?.intValue ?? usageObj["outputTokens"]?.intValue,
+                    cachedInputTokens: usageObj["cache_read_input_tokens"]?.intValue ?? usageObj["cachedReadTokens"]?.intValue,
+                    cacheWriteInputTokens: usageObj["cache_creation_input_tokens"]?.intValue ?? usageObj["cachedWriteTokens"]?.intValue,
+                    reasoningTokens: usageObj["reasoning_tokens"]?.intValue ?? usageObj["thoughtTokens"]?.intValue,
+                    totalTokens: usageObj["total_tokens"]?.intValue ?? usageObj["totalTokens"]?.intValue,
+                    contextWindowTokens: ctxWindow,
                     durationMs: frame["duration_ms"]?.intValue,
-                    stopReason: frame["subtype"]?.stringValue
+                    stopReason: frame["subtype"]?.stringValue,
+                    usedContextTokens: usageObj["used"]?.intValue ?? frame["used"]?.intValue
                 )
                 deltas.append(.usageUpdated(usage))
             }
