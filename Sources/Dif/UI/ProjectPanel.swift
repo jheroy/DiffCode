@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Middle column: a project's local changes, AI change groups, or its commit log.
+/// Middle column: a project's local changes, AI change groups, commit log, or repository files.
 struct ProjectPanel: View {
     @Bindable var project: Project
     @Namespace private var tabNamespace
@@ -22,8 +22,8 @@ struct ProjectPanel: View {
             case .log:
                 LogPanel(project: project)
                     .transition(.opacity)
-            case .threads:
-                ProjectThreadsPanel(project: project)
+            case .files:
+                ProjectFilesTabPanel(project: project)
                     .transition(.opacity)
             }
         }
@@ -32,7 +32,22 @@ struct ProjectPanel: View {
     }
 }
 
-/// Top tab bar (`Changes` / `Groups` / `Log`) + toolbar buttons + hairline, rendered inside the top island card.
+/// Middle-column panel for `ProjectTab.files`: repository file tree inside a glass island card.
+struct ProjectFilesTabPanel: View {
+    @Bindable var project: Project
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ProjectTabsHeader(project: project)
+            FileTreePanel(project: project)
+                .id(project.id)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .islandCard(background: .difPanel)
+    }
+}
+
+/// Top tab bar (`Changes` / `Groups` / `Log` / `Files`) + toolbar buttons + hairline, rendered inside the top island card.
 struct ProjectTabsHeader: View {
     @Bindable var project: Project
     @Environment(AppStore.self) private var store
@@ -99,23 +114,14 @@ struct ProjectTabsHeader: View {
                 isHovering: isHovering
             ))
         })
-        if !AppEnvironment.isAppStore {
-            let repoRoot = project.worktreeOf.flatMap { store.project($0)?.url.path } ?? project.url.path
-            let unsettledCount = store.agentWorkspace.threads(
-                forProjectID: project.id,
-                projectPath: project.url.path,
-                repoRootPath: repoRoot,
-                includeLinkedWorktrees: false
-            ).filter { !$0.isSettled }.count
-            tabOptions.append(.init(.threads, help: "\(L("Threads", "会话")) (⌘7)") { isSelected, isHovering in
-                AnyView(tabLabel(
-                    title: L("Threads", "会话"),
-                    count: unsettledCount,
-                    isSelected: isSelected,
-                    isHovering: isHovering
-                ))
-            })
-        }
+        tabOptions.append(.init(.files, help: "\(L("Files", "文件")) (⌘7)") { isSelected, isHovering in
+            AnyView(tabLabel(
+                title: L("Files", "文件"),
+                count: nil,
+                isSelected: isSelected,
+                isHovering: isHovering
+            ))
+        })
 
         return HStack(spacing: 4) {
             GlassSegmentedControl(

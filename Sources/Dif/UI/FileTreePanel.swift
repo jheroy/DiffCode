@@ -8,7 +8,7 @@ final class TreeScrollState {
     var topIndex = 0
 }
 
-/// The project's files as a tree, in the sidebar under the project list. Built to stay readable in a narrow column:
+/// The project's files as a tree, shown in the middle column's Files tab. Built to stay readable in a narrow column:
 /// single-child directory chains share a row, indentation tightens as the tree gets deeper,
 /// folders are a chevron and a name with no second icon, and a path bar says where the top row lives.
 struct FileTreePanel: View {
@@ -22,7 +22,7 @@ struct FileTreePanel: View {
         let _ = project.treeVersion
         let rows = project.treeRows()
         let filtering = isFiltering
-        let indent = Self.indent(for: rows, width: store.settings.sidebarWidth)
+        let indent = Self.indent(for: rows, width: store.settings.listWidth)
         let guide = filtering ? nil : activeGuide(in: rows)
         let onScreen = store.viewer.request.flatMap { $0.root == project.url ? TreeRow.fileID($0.path) : nil }
         VStack(spacing: 0) {

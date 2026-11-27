@@ -1,8 +1,8 @@
 import Foundation
 import Observation
 
-/// What the list column shows. The file tree lives in the sidebar and is always there.
-enum ProjectTab: String { case changes, groups, log, threads }
+/// What the middle list column shows: local changes, AI change groups, commit log, or the repository file tree.
+enum ProjectTab: String { case changes, groups, log, files }
 
 /// The Changes tab comparing the working tree with another commit or branch instead of HEAD:
 /// everything that changed since then, committed or not, as when reviewing what an agent did.
@@ -63,7 +63,7 @@ final class Project: Identifiable {
     @ObservationIgnored var worktreesStamp: Date??
 
     var tab: ProjectTab = .changes
-    /// Tracks whether the user explicitly picked a tab so automatic empty-tree `.threads` switching never overrides user choice.
+    /// Tracks whether the user explicitly chose a tab for this project.
     @ObservationIgnored var hasUserChosenTab = false
 
     // Local changes
@@ -1372,11 +1372,15 @@ final class Project: Identifiable {
         logTabMRU.removeAll()
         let activeTab = state.activeTabID.flatMap { targetID in restored.first { $0.id == targetID } } ?? restored[0]
         applyLogTabToLive(activeTab)
-        if let rawTab = state.activeProjectTab,
-           let restoredTab = ProjectTab(rawValue: rawTab),
-           !(AppEnvironment.isAppStore && (restoredTab == .groups || restoredTab == .threads)) {
-            tab = restoredTab
-            if restoredTab != .changes {
+        if let rawTab = state.activeProjectTab {
+            let decoded = ProjectTab(rawValue: rawTab)
+            let resolved: ProjectTab = if let decoded, !(AppEnvironment.isAppStore && decoded == .groups) {
+                decoded
+            } else {
+                .changes
+            }
+            tab = resolved
+            if resolved != .changes {
                 hasUserChosenTab = true
             }
         }
