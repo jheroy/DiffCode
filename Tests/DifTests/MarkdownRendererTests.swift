@@ -431,5 +431,144 @@ final class MarkdownRendererTests: XCTestCase {
             DispatchQueue.main.async { cont.resume() }
         }
         XCTAssertEqual(coordinator.selectedText, "Hello DiffCode selectable markdown")
+        coordinator.clearSelection()
+    }
+
+    func testMermaidPreferredContentSizeAcrossDiagramKinds() throws {
+        let smallFlow = try XCTUnwrap(MermaidDiagramParser.parse("""
+        flowchart LR
+            A[In] --> B[Out]
+        """))
+        let wideFlow = try XCTUnwrap(MermaidDiagramParser.parse("""
+        flowchart LR
+            A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta] --> E[Epsilon]
+        """))
+        let smallSize = MermaidDiagramView.preferredContentSize(for: smallFlow)
+        let wideSize = MermaidDiagramView.preferredContentSize(for: wideFlow)
+        let zoomedSmallSize = MermaidDiagramView.preferredContentSize(for: smallFlow, zoomScale: 2.0)
+
+        XCTAssertGreaterThan(smallSize.width, 0)
+        XCTAssertGreaterThan(smallSize.height, 0)
+        XCTAssertGreaterThan(wideSize.width, smallSize.width)
+        XCTAssertEqual(zoomedSmallSize.width, smallSize.width * 2, accuracy: 1.0)
+        XCTAssertEqual(zoomedSmallSize.height, smallSize.height * 2, accuracy: 1.0)
+
+        let seqShort = try XCTUnwrap(MermaidDiagramParser.parse("""
+        sequenceDiagram
+            A->>B: ping
+        """))
+        let seqWide = try XCTUnwrap(MermaidDiagramParser.parse("""
+        sequenceDiagram
+            participant Client
+            participant Gateway
+            participant Auth
+            participant Database
+            Client->>Gateway: Authenticate request
+            Gateway->>Auth: Verify session token
+            Auth->>Database: Query user record
+        """))
+        let seqShortSize = MermaidDiagramView.preferredContentSize(for: seqShort)
+        let seqWideSize = MermaidDiagramView.preferredContentSize(for: seqWide)
+        XCTAssertGreaterThan(seqShortSize.width, 0)
+        XCTAssertGreaterThan(seqWideSize.width, seqShortSize.width)
+
+        let stateDiagram = try XCTUnwrap(MermaidDiagramParser.parse("""
+        stateDiagram-v2
+            [*] --> Idle
+            Idle --> Active : start
+        """))
+        let classDiagram = try XCTUnwrap(MermaidDiagramParser.parse("""
+        classDiagram
+            class Store {
+                +reload()
+            }
+        """))
+        let erDiagram = try XCTUnwrap(MermaidDiagramParser.parse("""
+        erDiagram
+            USER ||--o{ SESSION : owns
+        """))
+        XCTAssertGreaterThan(MermaidDiagramView.preferredContentSize(for: stateDiagram).width, 0)
+        XCTAssertGreaterThan(MermaidDiagramView.preferredContentSize(for: classDiagram).width, 0)
+        XCTAssertGreaterThan(MermaidDiagramView.preferredContentSize(for: erDiagram).width, 0)
+
+        let pieNoTitle = try XCTUnwrap(MermaidDiagramParser.parse("""
+        pie
+            "Swift" : 70
+            "Shell" : 30
+        """))
+        let pieTitled = try XCTUnwrap(MermaidDiagramParser.parse("""
+        pie showData
+            title Language Breakdown
+            "Swift" : 70
+            "Shell" : 30
+        """))
+        let pieNoTitleSize = MermaidDiagramView.preferredContentSize(for: pieNoTitle)
+        let pieTitledSize = MermaidDiagramView.preferredContentSize(for: pieTitled)
+        XCTAssertGreaterThan(pieNoTitleSize.width, 300)
+        XCTAssertGreaterThan(pieTitledSize.height, pieNoTitleSize.height)
+    }
+
+    @MainActor
+    func testSelectionCoordinatorExclusivityVersionAndClearLifecycle() async throws {
+        AlmaActiveSelectionRegistry.shared.activeCoordinator?.clearSelection()
+
+        let c1 = AlmaMarkdownSelectionCoordinator()
+        let c2 = AlmaMarkdownSelectionCoordinator()
+        let tv1 = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        let tv2 = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        tv1.string = "First paragraph selection"
+        tv2.string = "Second paragraph selection"
+        tv1.selectionCoordinator = c1
+        tv2.selectionCoordinator = c2
+
+        tv1.setSelectedRange(NSRange(location: 0, length: 5))
+        c1.updateSelection(text: "First", localRect: CGRect(x: 0, y: 0, width: 42, height: 16), from: tv1)
+        XCTAssertEqual(c1.selectedText, "First")
+        XCTAssertEqual(c1.selectionVersion, 1)
+        XCTAssertTrue(c1.activeTextView === tv1)
+        XCTAssertTrue(AlmaActiveSelectionRegistry.shared.activeCoordinator === c1)
+
+        // Updating selection in the same coordinator bumps version; clearIfActive on a non-active view is ignored.
+        c1.updateSelection(text: "First paragraph", localRect: CGRect(x: 0, y: 0, width: 110, height: 16), from: tv1)
+        XCTAssertEqual(c1.selectionVersion, 2)
+        c1.clearIfActive(tv2)
+        XCTAssertEqual(c1.selectedText, "First paragraph")
+        XCTAssertEqual(c1.selectionVersion, 2)
+
+        // Activating a second coordinator clears the first one and deselects tv1 immediately.
+        tv2.setSelectedRange(NSRange(location: 0, length: 6))
+        c2.updateSelection(text: "Second", localRect: CGRect(x: 0, y: 0, width: 52, height: 16), from: tv2)
+        XCTAssertEqual(c1.selectedText, "")
+        XCTAssertNil(c1.activeTextView)
+        XCTAssertEqual(c1.selectionVersion, 3)
+        XCTAssertEqual(tv1.selectedRange().length, 0)
+        XCTAssertEqual(c2.selectedText, "Second")
+        XCTAssertEqual(c2.selectionVersion, 1)
+        XCTAssertTrue(AlmaActiveSelectionRegistry.shared.activeCoordinator === c2)
+
+        // Delayed resignFirstResponder clear from an older selectionVersion must not wipe a newer selection.
+        _ = tv2.resignFirstResponder()
+        c2.updateSelection(text: "Second paragraph", localRect: CGRect(x: 0, y: 0, width: 120, height: 16), from: tv2)
+        XCTAssertEqual(c2.selectionVersion, 2)
+        try await Task.sleep(for: .milliseconds(240))
+        XCTAssertEqual(c2.selectedText, "Second paragraph")
+        XCTAssertEqual(c2.selectionVersion, 2)
+
+        // Triggering Ask delivers trimmed snippet, clears selection, and relinquishes registry ownership.
+        var askedSnippet: String?
+        c2.onAskSelection = { askedSnippet = $0 }
+        c2.triggerAsk()
+        XCTAssertEqual(askedSnippet, "Second paragraph")
+        XCTAssertEqual(c2.selectedText, "")
+        XCTAssertNil(c2.activeTextView)
+        XCTAssertEqual(c2.selectionVersion, 3)
+        XCTAssertNil(AlmaActiveSelectionRegistry.shared.activeCoordinator)
+
+        // Whitespace-only update clears an active selection on that same text view.
+        c1.updateSelection(text: "Keep", localRect: CGRect(x: 0, y: 0, width: 32, height: 16), from: tv1)
+        XCTAssertEqual(c1.selectedText, "Keep")
+        c1.updateSelection(text: "  \n ", localRect: .zero, from: tv1)
+        XCTAssertEqual(c1.selectedText, "")
+        XCTAssertNil(AlmaActiveSelectionRegistry.shared.activeCoordinator)
     }
 }
