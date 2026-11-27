@@ -1758,7 +1758,11 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             return event
 
         case .keyDown:
-            if event.keyCode == 53, activeTextView?.hasMarkedText() != true {
+            if let textView = activeTextView,
+               let textWindow = textView.window,
+               event.window === textWindow,
+               event.keyCode == 53,
+               !textView.hasMarkedText() {
                 clearSelection()
                 return nil
             }

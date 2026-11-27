@@ -1894,6 +1894,8 @@ struct AgentTimelineTurnMinimapOverlay: View {
                         hoveredTurnIndex = idx
                         onJumpToTurn(idx)
                     }
+                    isHoveringRail = false
+                    scheduleHoverDismissIfNeeded()
                 }
             )
             .padding(.trailing, 6)
@@ -2378,15 +2380,27 @@ struct AgentComposerPanel: View {
 
     private var providerAndModelMenu: some View {
         let sel = effectiveModelSelection
+        let enabledInstances = viewModel.providerInstances.filter(\.isEnabled)
+        let activeInstanceName: String? = {
+            if let instanceID = sel.instanceID,
+               let match = viewModel.providerInstances.first(where: { $0.id == instanceID && $0.kind == sel.provider }) {
+                let sameKindCount = enabledInstances.filter { $0.kind == sel.provider }.count
+                if sameKindCount > 1 || match.label.caseInsensitiveCompare(sel.provider.displayName) != .orderedSame {
+                    return match.label
+                }
+            }
+            return nil
+        }()
+        let providerLabel = activeInstanceName ?? sel.provider.displayName
         let titleText: String = {
             if let modelID = sel.modelID,
-               let desc = viewModel.availableModels.first(where: { $0.id == modelID }) {
-                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
+               let desc = viewModel.availableModels.first(where: { $0.id == modelID && $0.provider == sel.provider }) {
+                return "\(providerLabel) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
             }
             if let modelID = sel.modelID {
-                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(modelID))"
+                return "\(providerLabel) · \(AgentModelDisplayHelpers.cleanBaseModelName(modelID))"
             }
-            return sel.provider.displayName
+            return providerLabel
         }()
 
         return Menu {
@@ -2405,50 +2419,103 @@ struct AgentComposerPanel: View {
             Divider()
 
             ForEach(T3ProviderKind.allCases) { kind in
+                let kindInstances = enabledInstances.filter { $0.kind == kind }
                 let rawModels = viewModel.availableModels.filter { $0.provider == kind }
                 let models = AgentModelDisplayHelpers.baseModels(from: rawModels, selectedModelID: sel.modelID)
                 let health = viewModel.availableProviders.first(where: { $0.provider == kind })
-                if models.isEmpty {
-                    Button {
-                        var next = ModelSelection(
-                            provider: kind,
-                            instanceID: sel.instanceID,
-                            modelID: nil,
-                            reasoningEffort: sel.reasoningEffort,
-                            options: sel.options
-                        )
-                        if kind != sel.provider {
-                            next.instanceID = nil
-                            next.options = []
-                        }
-                        applyModelSelection(next)
-                    } label: {
-                        HStack {
-                            Text(kind.displayName)
-                            if let health, !health.isInstalled {
-                                Text(L("(Not installed)", "(未安装)"))
-                            }
-                            if sel.provider == kind && sel.modelID == nil {
-                                Image(systemName: "checkmark")
+
+                if kindInstances.count > 1 {
+                    Menu(kind.displayName) {
+                        ForEach(kindInstances) { instance in
+                            let instModels = mergedModels(for: instance, baseModels: models, selectedModelID: sel.modelID)
+                            let isSelectedInstance = sel.provider == kind && sel.instanceID == instance.id
+                            if instModels.isEmpty {
+                                Button {
+                                    applyModelSelection(ModelSelection(
+                                        provider: kind,
+                                        instanceID: instance.id,
+                                        modelID: nil,
+                                        reasoningEffort: sel.reasoningEffort,
+                                        options: sel.provider == kind ? sel.options : []
+                                    ))
+                                } label: {
+                                    HStack {
+                                        Text(instance.label)
+                                        if isSelectedInstance && sel.modelID == nil {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            } else {
+                                Menu(instance.label) {
+                                    ForEach(instModels) { model in
+                                        Button {
+                                            var updated = AgentModelDisplayHelpers.selectionPreservingEffort(
+                                                for: model,
+                                                provider: kind,
+                                                previous: sel,
+                                                previousDescriptor: activeDescriptor
+                                            )
+                                            updated.instanceID = instance.id
+                                            applyModelSelection(updated)
+                                        } label: {
+                                            HStack {
+                                                Text(model.name)
+                                                if isSelectedInstance && isModelMatch(model, selectedID: sel.modelID) {
+                                                    Image(systemName: "checkmark")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 } else {
-                    Menu(kind.displayName) {
-                        ForEach(models) { model in
-                            Button {
-                                let updated = AgentModelDisplayHelpers.selectionPreservingEffort(
-                                    for: model,
-                                    provider: kind,
-                                    previous: sel,
-                                    previousDescriptor: activeDescriptor
-                                )
-                                applyModelSelection(updated)
-                            } label: {
-                                HStack {
-                                    Text(model.name)
-                                    if sel.provider == kind && isModelMatch(model, selectedID: sel.modelID) {
-                                        Image(systemName: "checkmark")
+                    let singleInstance = kindInstances.first
+                    let instModels = singleInstance.map { mergedModels(for: $0, baseModels: models, selectedModelID: sel.modelID) } ?? models
+                    if instModels.isEmpty {
+                        Button {
+                            var next = ModelSelection(
+                                provider: kind,
+                                instanceID: singleInstance?.id,
+                                modelID: nil,
+                                reasoningEffort: sel.reasoningEffort,
+                                options: sel.provider == kind ? sel.options : []
+                            )
+                            if kind != sel.provider {
+                                next.options = []
+                            }
+                            applyModelSelection(next)
+                        } label: {
+                            HStack {
+                                Text(singleInstance?.label ?? kind.displayName)
+                                if let health, !health.isInstalled {
+                                    Text(L("(Not installed)", "(未安装)"))
+                                }
+                                if sel.provider == kind && sel.modelID == nil {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    } else {
+                        Menu(singleInstance?.label ?? kind.displayName) {
+                            ForEach(instModels) { model in
+                                Button {
+                                    var updated = AgentModelDisplayHelpers.selectionPreservingEffort(
+                                        for: model,
+                                        provider: kind,
+                                        previous: sel,
+                                        previousDescriptor: activeDescriptor
+                                    )
+                                    updated.instanceID = singleInstance?.id
+                                    applyModelSelection(updated)
+                                } label: {
+                                    HStack {
+                                        Text(model.name)
+                                        if sel.provider == kind && isModelMatch(model, selectedID: sel.modelID) {
+                                            Image(systemName: "checkmark")
+                                        }
                                     }
                                 }
                             }
@@ -3134,6 +3201,26 @@ struct AgentComposerPanel: View {
         viewModel.onUpdateModelSelection?(thread?.id, selection)
     }
 
+    private func mergedModels(
+        for instance: ProviderInstanceConfig,
+        baseModels: [ProviderModelDescriptor],
+        selectedModelID: String?
+    ) -> [ProviderModelDescriptor] {
+        var result = baseModels
+        var existingIDs = Set(baseModels.map(\.id))
+        for rawCustom in instance.customModelIDs {
+            let trimmed = rawCustom.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, existingIDs.insert(trimmed).inserted else { continue }
+            result.append(ProviderModelDescriptor(
+                id: trimmed,
+                name: trimmed,
+                provider: instance.kind,
+                supportedReasoningEfforts: []
+            ))
+        }
+        return AgentModelDisplayHelpers.baseModels(from: result, selectedModelID: selectedModelID)
+    }
+
     private func runtimeModeLabel(_ mode: RuntimeMode) -> String {
         switch mode {
         case .disabled: return L("No Tools", "禁用工具")
@@ -3458,8 +3545,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
 
         override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: sender.draggingPasteboard)
-            if !outcome.attachments.isEmpty {
+            if AgentAttachmentImageStore.canExtractAttachments(from: sender.draggingPasteboard) {
                 return .copy
             }
             return super.draggingEntered(sender)
@@ -3467,11 +3553,11 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: sender.draggingPasteboard)
-            if !outcome.attachments.isEmpty {
-                _ = onPasteAttachments?(outcome)
-                return true
+            guard !outcome.attachments.isEmpty, let onPasteAttachments else {
+                return super.performDragOperation(sender)
             }
-            return super.performDragOperation(sender)
+            _ = onPasteAttachments(outcome)
+            return true
         }
 
         override func keyDown(with event: NSEvent) {

@@ -560,6 +560,26 @@ struct AgentSettingsPanel: View {
             || tcc.localNetwork == .denied
     }
 
+    private func loadModelsIfMissing(for kind: T3ProviderKind) {
+        guard !AppEnvironment.isAppStore else { return }
+        if !viewModel.availableModels.contains(where: { $0.provider == kind }) {
+            Task {
+                let cwd = viewModel.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                let config = viewModel.providerInstances.first(where: { $0.kind == kind && $0.isEnabled })
+                if let models = try? await ProviderRegistry.shared.listModels(
+                    for: kind,
+                    config: config,
+                    cwd: cwd,
+                    forceRefresh: false
+                ), !models.isEmpty {
+                    let others = viewModel.availableModels.filter { $0.provider != kind }
+                    viewModel.availableModels = others + models
+                }
+            }
+        }
+        viewModel.onRefreshProviders?()
+    }
+
     // MARK: 1. Defaults Section
 
     private var defaultsSection: some View {
@@ -612,7 +632,7 @@ struct AgentSettingsPanel: View {
                                     if viewModel.selectedThread == nil {
                                         viewModel.selectedModelSelection = settings.defaultAgentModelSelection
                                     }
-                                    viewModel.onRefreshProviders?()
+                                    loadModelsIfMissing(for: kind)
                                 } label: {
                                     HStack {
                                         Text(kind.displayName)
@@ -632,7 +652,7 @@ struct AgentSettingsPanel: View {
                                         if viewModel.selectedThread == nil {
                                             viewModel.selectedModelSelection = settings.defaultAgentModelSelection
                                         }
-                                        viewModel.onRefreshProviders?()
+                                        loadModelsIfMissing(for: kind)
                                     } label: {
                                         Text("\(kind.displayName) (\(L("disabled/unconfigured", "未启用")))")
                                     }
@@ -2972,16 +2992,8 @@ struct ProvidersSettingsPanel: View {
 
     private func probeHealth(for config: ProviderInstanceConfig) {
         let clean = normalizedForComparison(config)
-        if let hook = viewModel.onProbeProviderHealth {
-            probingInstanceIDs.insert(clean.id)
-            hook(clean)
-            Task {
-                await probeHealthAsync(for: clean)
-            }
-        } else {
-            Task {
-                await probeHealthAsync(for: clean)
-            }
+        Task {
+            await probeHealthAsync(for: clean)
         }
     }
 
@@ -2997,14 +3009,25 @@ struct ProvidersSettingsPanel: View {
         } else {
             viewModel.availableProviders.append(status)
         }
+        let cwd = viewModel.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let models = try? await ProviderRegistry.shared.listModels(
+            for: config.kind,
+            config: config,
+            cwd: cwd,
+            forceRefresh: true
+        ), !models.isEmpty {
+            fetchedModelsByInstance[config.id] = models
+            let others = viewModel.availableModels.filter { $0.provider != config.kind }
+            viewModel.availableModels = others + models
+        }
     }
 
     private func refreshAllProviders() {
-        viewModel.onRefreshProviders?()
         Task {
             guard !AppEnvironment.isAppStore else { return }
-            let configs = viewModel.providerInstances
+            let configs = await ProviderRegistry.shared.loadConfigs()
             let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs)
+            viewModel.providerInstances = configs
             viewModel.availableProviders = statuses
             for status in statuses {
                 if let id = status.instanceID {
@@ -3018,7 +3041,6 @@ struct ProvidersSettingsPanel: View {
         let clean = normalizedForComparison(config)
         loadingModelsInstanceID = clean.id
         modelLoadError = nil
-        viewModel.onRefreshProviders?()
         Task {
             defer {
                 if loadingModelsInstanceID == clean.id {

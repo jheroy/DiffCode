@@ -149,6 +149,40 @@ enum AgentAttachmentImageStore {
         return lower.hasPrefix("https://") || lower.hasPrefix("http://") || lower.hasPrefix("data:image/")
     }
 
+    /// Non-mutating check used during drag-hover so we never write files to disk before an actual drop.
+    static func canExtractAttachments(from pasteboard: NSPasteboard) -> Bool {
+        if let fileURLs = pasteboard.readObjects(
+            forClasses: [NSURL.self],
+            options: [.urlReadingFileURLsOnly: true]
+        ) as? [URL], !fileURLs.isEmpty {
+            let fm = FileManager.default
+            return fileURLs.contains { url in
+                var isDir: ObjCBool = false
+                return fm.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+            }
+        }
+
+        let types = Set(pasteboard.types ?? [])
+        let hasImageData = types.contains(.png)
+            || types.contains(.tiff)
+            || types.contains(NSPasteboard.PasteboardType("public.jpeg"))
+            || types.contains(NSPasteboard.PasteboardType("public.webp"))
+            || types.contains(NSPasteboard.PasteboardType("com.compuserve.gif"))
+            || types.contains(NSPasteboard.PasteboardType("public.heic"))
+            || pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
+        guard hasImageData else { return false }
+
+        return shouldAttachRawPasteboardImage(
+            plainText: pasteboard.string(forType: .string),
+            html: pasteboard.string(forType: .html),
+            hasRichText: types.contains(.rtf) || types.contains(.rtfd),
+            hasTabularText: types.contains(.tabularText)
+                || types.contains(NSPasteboard.PasteboardType("public.utf8-tab-separated-values-text")),
+            hasURL: pasteboard.data(forType: .URL) != nil
+                || pasteboard.data(forType: NSPasteboard.PasteboardType("public.url")) != nil
+        ) != .skip
+    }
+
     /// Reads copied file URLs or raw bitmap image data from an `NSPasteboard`, persisting a durable copy.
     static func extractPasteboardAttachments(
         from pasteboard: NSPasteboard,
@@ -945,7 +979,8 @@ struct AgentImageLightboxOverlay: View {
     @State private var panOffset: CGSize = .zero
     @State private var dragBaseOffset: CGSize = .zero
     @State private var copiedImage = false
-    @State private var keyMonitor: Any?
+    @State private var hostWindow: NSWindow?
+    @State private var keyMonitorBox = LightboxKeyMonitorBox()
 
     private var images: [ChatAttachment] { target.attachments }
 
@@ -1044,14 +1079,27 @@ struct AgentImageLightboxOverlay: View {
                 .padding(.vertical, 20)
             }
         }
+        .background(
+            LightboxWindowBridge { win in
+                if hostWindow !== win {
+                    hostWindow = win
+                }
+                updateKeyHandler()
+            }
+        )
         .onAppear {
             currentIndex = target.clampedInitialIndex
             resetZoom()
+            updateKeyHandler()
             installKeyMonitor()
         }
         .onChange(of: target.id) { _, _ in
             currentIndex = target.clampedInitialIndex
             resetZoom()
+            updateKeyHandler()
+        }
+        .onChange(of: currentIndex) { _, _ in
+            updateKeyHandler()
         }
         .onDisappear {
             removeKeyMonitor()
@@ -1211,42 +1259,96 @@ struct AgentImageLightboxOverlay: View {
         }
     }
 
+    private func updateKeyHandler() {
+        let count = images.count
+        let windowRef = hostWindow
+        keyMonitorBox.onKeyDown = { [onDismiss] event in
+            let expectedWindow = windowRef ?? NSApp.keyWindow
+            guard let expectedWindow, event.window === expectedWindow else {
+                return false
+            }
+            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            switch event.keyCode {
+            case 53 where mods.isEmpty: // Esc
+                onDismiss()
+                return true
+            case 123 where mods.isEmpty && count > 1: // Left Arrow
+                stepImage(-1)
+                return true
+            case 124 where mods.isEmpty && count > 1: // Right Arrow
+                stepImage(1)
+                return true
+            case 24 where mods.isEmpty || mods == .shift || mods == .command: // = / +
+                adjustZoom(0.5)
+                return true
+            case 27 where mods.isEmpty || mods == .command: // -
+                adjustZoom(-0.5)
+                return true
+            case 29 where mods.isEmpty || mods == .command: // 0
+                resetZoom()
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     private func installKeyMonitor() {
         removeKeyMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let keyCode = event.keyCode
+        let box = keyMonitorBox
+        box.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             let consumed = MainActor.assumeIsolated {
-                switch keyCode {
-                case 53: // Esc
-                    onDismiss()
-                    return true
-                case 123 where images.count > 1: // Left Arrow
-                    stepImage(-1)
-                    return true
-                case 124 where images.count > 1: // Right Arrow
-                    stepImage(1)
-                    return true
-                case 24: // = / +
-                    adjustZoom(0.5)
-                    return true
-                case 27: // -
-                    adjustZoom(-0.5)
-                    return true
-                case 29: // 0
-                    resetZoom()
-                    return true
-                default:
-                    return false
-                }
+                box.handle(event)
             }
             return consumed ? nil : event
         }
     }
 
     private func removeKeyMonitor() {
-        if let monitor = keyMonitor {
+        keyMonitorBox.removeMonitor()
+    }
+}
+
+@MainActor
+private final class LightboxKeyMonitorBox {
+    var monitor: Any?
+    var onKeyDown: ((NSEvent) -> Bool)?
+
+    func handle(_ event: NSEvent) -> Bool {
+        onKeyDown?(event) ?? false
+    }
+
+    func removeMonitor() {
+        if let monitor {
             NSEvent.removeMonitor(monitor)
-            keyMonitor = nil
+            self.monitor = nil
         }
+    }
+}
+
+private struct LightboxWindowBridge: NSViewRepresentable {
+    let onWindowAttached: @MainActor (NSWindow?) -> Void
+
+    final class ProbeView: NSView {
+        var onWindowAttached: (@MainActor (NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window, window.firstResponder is NSTextView {
+                window.makeFirstResponder(nil)
+            }
+            onWindowAttached?(window)
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.onWindowAttached = onWindowAttached
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.onWindowAttached = onWindowAttached
+        nsView.onWindowAttached?(nsView.window)
     }
 }

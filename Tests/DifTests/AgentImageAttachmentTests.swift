@@ -199,4 +199,26 @@ final class AgentImageAttachmentTests: XCTestCase {
         XCTAssertEqual(content[1]["source"]?["media_type"]?.stringValue, "image/png")
         XCTAssertFalse((content[1]["source"]?["data"]?.stringValue ?? "").isEmpty)
     }
+
+    func testCanExtractAttachmentsPreChecksWithoutWritingFiles() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeDir = dir.appendingPathComponent("store", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        // Pure text clipboard -> false
+        pb.clearContents()
+        pb.setString("plain text", forType: .string)
+        XCTAssertFalse(AgentAttachmentImageStore.canExtractAttachments(from: pb))
+
+        // PNG clipboard -> true, and writes nothing to storeDir
+        pb.clearContents()
+        pb.setData(try makeSamplePNGData(width: 16, height: 16), forType: .png)
+        XCTAssertTrue(AgentAttachmentImageStore.canExtractAttachments(from: pb))
+        let existing = try FileManager.default.contentsOfDirectory(atPath: storeDir.path)
+        XCTAssertTrue(existing.isEmpty)
+    }
 }

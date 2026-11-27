@@ -91,7 +91,9 @@ struct RootView: View {
                     .zIndex(10)
             }
 
-            if !AppEnvironment.isAppStore, let previewTarget = store.agentWorkspace.activeImagePreview {
+            if !AppEnvironment.isAppStore,
+               store.agentWorkspace.layoutMode != .detachedWindow,
+               let previewTarget = store.agentWorkspace.activeImagePreview {
                 AgentImageLightboxOverlay(
                     target: previewTarget,
                     onDismiss: { store.agentWorkspace.activeImagePreview = nil }

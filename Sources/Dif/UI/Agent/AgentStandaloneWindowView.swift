@@ -94,7 +94,8 @@ struct AgentStandaloneWindowView: View {
             }
         }
         .overlay {
-            if let previewTarget = viewModel.activeImagePreview {
+            if viewModel.layoutMode == .detachedWindow,
+               let previewTarget = viewModel.activeImagePreview {
                 AgentImageLightboxOverlay(
                     target: previewTarget,
                     onDismiss: { viewModel.activeImagePreview = nil }

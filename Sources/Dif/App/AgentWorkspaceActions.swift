@@ -16,7 +16,8 @@ final class AgentServicesCoordinator {
     var activeConnectPort: UInt16 = 0
     var hasStarted = false
     var callbacksWired = false
-    var titleGenerationInFlight: Set<UUID> = []
+    var titleGenerationEpochByThread: [UUID: Int] = [:]
+    var titleGenerationTaskByThread: [UUID: Task<Void, Never>] = [:]
 
     init(settings: Settings) {
         let relayConfig = settings.relayConfiguration
@@ -461,16 +462,15 @@ extension AppStore {
                let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
                !thread.hasCustomTitle,
                (thread.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(thread.title)) {
-                Task { [weak self, weak coordinator] in
-                    await self?.generateAndApplyThreadTitle(
-                        threadID: threadID,
-                        userMessage: thread.turns.first?.userMessage ?? turn.userMessage,
-                        assistantPreview: turn.assistantMarkdown,
-                        previousTitle: thread.title,
-                        forceEvenIfCustom: false,
-                        coordinator: coordinator
-                    )
-                }
+                scheduleThreadTitleGeneration(
+                    threadID: threadID,
+                    userMessage: thread.turns.first?.userMessage ?? turn.userMessage,
+                    assistantPreview: turn.assistantMarkdown,
+                    previousTitle: thread.title,
+                    attachmentNames: thread.turns.first?.attachments.map(\.name) ?? turn.attachments.map(\.name),
+                    forceEvenIfCustom: false,
+                    coordinator: coordinator
+                )
             }
         case .runtimeRequestOpened(let threadID, let turnID, let requestID, let title, let detail, let questions):
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
@@ -1357,21 +1357,52 @@ extension AppStore {
             )
             if shouldAutoTitle {
                 let attachmentNames = attachments.map(\.name)
-                Task { [weak self, weak coordinator] in
-                    await self?.generateAndApplyThreadTitle(
-                        threadID: activeThread.id,
-                        userMessage: text,
-                        assistantPreview: nil,
-                        previousTitle: nil,
-                        attachmentNames: attachmentNames,
-                        forceEvenIfCustom: false,
-                        coordinator: coordinator
-                    )
-                }
+                scheduleThreadTitleGeneration(
+                    threadID: activeThread.id,
+                    userMessage: text,
+                    assistantPreview: nil,
+                    previousTitle: nil,
+                    attachmentNames: attachmentNames,
+                    forceEvenIfCustom: false,
+                    coordinator: coordinator
+                )
             }
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    private func scheduleThreadTitleGeneration(
+        threadID: UUID,
+        userMessage: String,
+        assistantPreview: String?,
+        previousTitle: String?,
+        attachmentNames: [String] = [],
+        forceEvenIfCustom: Bool,
+        coordinator: AgentServicesCoordinator
+    ) {
+        coordinator.titleGenerationTaskByThread[threadID]?.cancel()
+        let nextEpoch = (coordinator.titleGenerationEpochByThread[threadID] ?? 0) + 1
+        coordinator.titleGenerationEpochByThread[threadID] = nextEpoch
+        let task = Task { [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            defer {
+                if coordinator.titleGenerationEpochByThread[threadID] == nextEpoch {
+                    coordinator.titleGenerationTaskByThread.removeValue(forKey: threadID)
+                }
+            }
+            await self.generateAndApplyThreadTitle(
+                threadID: threadID,
+                userMessage: userMessage,
+                assistantPreview: assistantPreview,
+                previousTitle: previousTitle,
+                attachmentNames: attachmentNames,
+                forceEvenIfCustom: forceEvenIfCustom,
+                expectedEpoch: nextEpoch,
+                coordinator: coordinator
+            )
+        }
+        coordinator.titleGenerationTaskByThread[threadID] = task
     }
 
     private func generateAndApplyThreadTitle(
@@ -1381,17 +1412,19 @@ extension AppStore {
         previousTitle: String?,
         attachmentNames: [String] = [],
         forceEvenIfCustom: Bool,
+        expectedEpoch: Int,
         coordinator: AgentServicesCoordinator?
     ) async {
         guard !AppEnvironment.isAppStore,
               let coordinator,
-              !coordinator.titleGenerationInFlight.contains(threadID) else {
+              !Task.isCancelled,
+              coordinator.titleGenerationEpochByThread[threadID] == expectedEpoch else {
             return
         }
-        coordinator.titleGenerationInFlight.insert(threadID)
-        defer { coordinator.titleGenerationInFlight.remove(threadID) }
 
-        guard let snapshot = await coordinator.orchestration.thread(id: threadID) else { return }
+        guard let snapshot = await coordinator.orchestration.thread(id: threadID),
+              !Task.isCancelled,
+              coordinator.titleGenerationEpochByThread[threadID] == expectedEpoch else { return }
         if !forceEvenIfCustom && snapshot.hasCustomTitle {
             return
         }
@@ -1417,7 +1450,9 @@ extension AppStore {
             cwd: workingDir
         )
 
-        guard let latest = await coordinator.orchestration.thread(id: threadID) else { return }
+        guard !Task.isCancelled,
+              coordinator.titleGenerationEpochByThread[threadID] == expectedEpoch,
+              let latest = await coordinator.orchestration.thread(id: threadID) else { return }
         if !forceEvenIfCustom && latest.hasCustomTitle {
             return
         }
@@ -1450,17 +1485,23 @@ extension AppStore {
     ) async {
         guard let thread = await coordinator.orchestration.thread(id: threadID) else { return }
         let userContext = thread.turns.map(\.userMessage).joined(separator: "\n\n")
-        guard !userContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let attachmentNames = thread.turns.flatMap { $0.attachments.map(\.name) }
+        guard !userContext.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachmentNames.isEmpty else {
             showToast(L("Send a message first before regenerating a title", "请先发送一条消息再生成标题"))
             return
         }
         let assistantPreview = thread.turns.last?.assistantMarkdown
+        coordinator.titleGenerationTaskByThread[threadID]?.cancel()
+        let nextEpoch = (coordinator.titleGenerationEpochByThread[threadID] ?? 0) + 1
+        coordinator.titleGenerationEpochByThread[threadID] = nextEpoch
         await generateAndApplyThreadTitle(
             threadID: threadID,
             userMessage: userContext,
             assistantPreview: assistantPreview,
             previousTitle: AgentThreadRecord.isPlaceholderTitle(thread.title) ? nil : thread.title,
+            attachmentNames: attachmentNames,
             forceEvenIfCustom: true,
+            expectedEpoch: nextEpoch,
             coordinator: coordinator
         )
     }
@@ -1632,7 +1673,12 @@ extension AppStore {
         let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs)
         agentWorkspace.providerInstances = configs
         agentWorkspace.availableProviders = statuses
-        await refreshModels(for: agentWorkspace.selectedModelSelection.provider)
+        let selectedProvider = agentWorkspace.selectedModelSelection.provider
+        let defaultProvider = T3ProviderKind(rawValue: settings.defaultAgentProviderRaw) ?? .agy
+        await refreshModels(for: selectedProvider)
+        if defaultProvider != selectedProvider {
+            await refreshModels(for: defaultProvider)
+        }
     }
 
     private func refreshModels(for provider: T3ProviderKind) async {
