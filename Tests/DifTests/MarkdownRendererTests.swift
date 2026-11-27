@@ -223,4 +223,169 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(rewritten.contains("https://example.com/file.swift:42"))
         XCTAssertTrue(rewritten.contains("[already](diffcode://open?path=file.swift)"))
     }
+
+    // MARK: - Mermaid Parser Tests
+
+    func testMermaidFlowchartQuotedChineseLabelsShapesSubgraphsAndEdges() {
+        let source = """
+        flowchart LR
+            subgraph Core["核心链路 (Core)"]
+                A([客户端请求]) --> B{鉴权校验?}
+                B -->|通过| C["业务服务 (ucenter)"]
+                B -. "失败重试" .-> D[(Redis 缓存)]
+                C ==> E((完成))
+            end
+            C --> F["审计日志"] --> E
+        """
+
+        guard case let .flowchart(chart)? = MermaidDiagramParser.parse(source) else {
+            return XCTFail("Expected parsed flowchart")
+        }
+
+        XCTAssertEqual(chart.direction, .lr)
+        XCTAssertEqual(chart.subgraphs.count, 1)
+        XCTAssertEqual(chart.subgraphs[0].id, "Core")
+        XCTAssertEqual(chart.subgraphs[0].title, "核心链路 (Core)")
+        XCTAssertEqual(Set(chart.subgraphs[0].nodeIDs), Set(["A", "B", "C", "D", "E"]))
+
+        let byID = Dictionary(uniqueKeysWithValues: chart.nodes.map { ($0.id, $0) })
+        XCTAssertEqual(byID["A"]?.shape, .stadium)
+        XCTAssertEqual(byID["A"]?.label, "客户端请求")
+        XCTAssertEqual(byID["B"]?.shape, .diamond)
+        XCTAssertEqual(byID["B"]?.label, "鉴权校验?")
+        XCTAssertEqual(byID["C"]?.shape, .rect)
+        XCTAssertEqual(byID["C"]?.label, "业务服务 (ucenter)")
+        XCTAssertEqual(byID["D"]?.shape, .database)
+        XCTAssertEqual(byID["E"]?.shape, .circle)
+        XCTAssertEqual(byID["F"]?.label, "审计日志")
+
+        XCTAssertEqual(chart.edges.count, 6)
+        XCTAssertEqual(chart.edges[1], MermaidFlowEdge(from: "B", to: "C", label: "通过", style: .solid, hasArrow: true))
+        XCTAssertEqual(chart.edges[2], MermaidFlowEdge(from: "B", to: "D", label: "失败重试", style: .dashed, hasArrow: true))
+        XCTAssertEqual(chart.edges[3], MermaidFlowEdge(from: "C", to: "E", label: nil, style: .thick, hasArrow: true))
+        XCTAssertEqual(chart.edges[4], MermaidFlowEdge(from: "C", to: "F", label: nil, style: .solid, hasArrow: true))
+        XCTAssertEqual(chart.edges[5], MermaidFlowEdge(from: "F", to: "E", label: nil, style: .solid, hasArrow: true))
+    }
+
+    func testMermaidSequenceDiagramWithAltElseNotesAndParticipants() {
+        let source = """
+        sequenceDiagram
+            autonumber
+            actor User as 用户
+            participant API as "Gateway (API)"
+            User->>API: 发起登录请求
+            Note over User,API: TLS 1.3 加密通道
+            alt Token 有效
+                API-->>User: 200 OK
+            else Token 过期
+                API-->>User: 401 Unauthorized
+            end
+        """
+
+        guard case let .sequence(seq)? = MermaidDiagramParser.parse(source) else {
+            return XCTFail("Expected parsed sequence diagram")
+        }
+
+        XCTAssertTrue(seq.autonumber)
+        XCTAssertEqual(seq.participants.count, 2)
+        XCTAssertEqual(seq.participants[0], MermaidSequenceParticipant(id: "User", alias: "用户", isActor: true))
+        XCTAssertEqual(seq.participants[1], MermaidSequenceParticipant(id: "API", alias: "Gateway (API)", isActor: false))
+        XCTAssertEqual(seq.elements.count, 3)
+
+        XCTAssertEqual(seq.elements[0], .message(from: "User", to: "API", text: "发起登录请求", isDashed: false, hasArrow: true))
+        XCTAssertEqual(seq.elements[1], .note(position: .over, participants: ["User", "API"], text: "TLS 1.3 加密通道"))
+
+        guard case let .block(kind, label, sections) = seq.elements[2] else {
+            return XCTFail("Expected alt block")
+        }
+        XCTAssertEqual(kind, .alt)
+        XCTAssertEqual(label, "Token 有效")
+        XCTAssertEqual(sections.count, 2)
+        XCTAssertNil(sections[0].label)
+        XCTAssertEqual(sections[0].elements, [.message(from: "API", to: "User", text: "200 OK", isDashed: true, hasArrow: true)])
+        XCTAssertEqual(sections[1].label, "Token 过期")
+        XCTAssertEqual(sections[1].elements, [.message(from: "API", to: "User", text: "401 Unauthorized", isDashed: true, hasArrow: true)])
+    }
+
+    func testMermaidStateDiagramV2() {
+        let source = """
+        stateDiagram-v2
+            direction LR
+            [*] --> Idle
+            Idle --> Running : start()
+            Running --> Done : finish
+            Done --> [*]
+        """
+
+        guard case let .state(state)? = MermaidDiagramParser.parse(source) else {
+            return XCTFail("Expected parsed stateDiagram-v2")
+        }
+
+        XCTAssertEqual(state.flowchart.direction, .lr)
+        let byID = Dictionary(uniqueKeysWithValues: state.flowchart.nodes.map { ($0.id, $0) })
+        XCTAssertEqual(byID["__start__"]?.isStartTerminal, true)
+        XCTAssertEqual(byID["__end__"]?.isEndTerminal, true)
+        XCTAssertEqual(state.flowchart.edges.count, 4)
+        XCTAssertEqual(state.flowchart.edges[1].label, "start()")
+    }
+
+    func testMermaidPieChart() {
+        let source = """
+        pie showData
+            title 语言占比
+            "Swift" : 65
+            "TypeScript" : 25
+            "Shell" : 10
+        """
+
+        guard case let .pie(pie)? = MermaidDiagramParser.parse(source) else {
+            return XCTFail("Expected parsed pie chart")
+        }
+
+        XCTAssertTrue(pie.showData)
+        XCTAssertEqual(pie.title, "语言占比")
+        XCTAssertEqual(pie.slices.count, 3)
+        XCTAssertEqual(pie.slices[0], MermaidPieSlice(label: "Swift", value: 65))
+        XCTAssertEqual(pie.slices[1], MermaidPieSlice(label: "TypeScript", value: 25))
+        XCTAssertEqual(pie.slices[2], MermaidPieSlice(label: "Shell", value: 10))
+    }
+
+    func testMermaidIncompleteStreamingAndUnsupportedResilience() {
+        // Empty or header-only streaming fence -> incomplete
+        XCTAssertEqual(MermaidDiagramParser.inspect(""), .incomplete)
+        XCTAssertEqual(MermaidDiagramParser.inspect("flowchart LR"), .incomplete)
+        XCTAssertNil(MermaidDiagramParser.parse("sequenceDiagram"))
+
+        // Unclosed quote mid-stream -> incomplete (no flickering partial diagram)
+        let partialQuoted = """
+        flowchart TD
+            A["正在输入
+        """
+        XCTAssertEqual(MermaidDiagramParser.inspect(partialQuoted), .incomplete)
+
+        // Unclosed subgraph mid-stream -> incomplete
+        let partialSubgraph = """
+        flowchart TD
+            subgraph Core
+                A --> B
+        """
+        XCTAssertEqual(MermaidDiagramParser.inspect(partialSubgraph), .incomplete)
+
+        // Unclosed alt block mid-stream -> incomplete
+        let partialSequence = """
+        sequenceDiagram
+            alt Ok
+                A->>B: ping
+        """
+        XCTAssertEqual(MermaidDiagramParser.inspect(partialSequence), .incomplete)
+
+        // Unsupported diagram type -> .unsupported, not crash
+        let gantt = """
+        gantt
+            title Roadmap
+            Task A :a1, 2026-01-01, 3d
+        """
+        XCTAssertEqual(MermaidDiagramParser.inspect(gantt), .unsupported("gantt"))
+        XCTAssertNil(MermaidDiagramParser.parse(gantt))
+    }
 }
