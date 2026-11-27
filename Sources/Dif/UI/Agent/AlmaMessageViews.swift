@@ -1,12 +1,158 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Path Normalization Helper
+
+/// Shortens relative `../../../` chains and absolute repo/home paths for clean UI presentation.
+enum AlmaPathFormatter {
+    private static let pathTokenRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"(?:(?:\.\./)+|(?<![A-Za-z0-9_:/])/)[^\s"'`,;)}\]<>]+"#)
+    }()
+
+    static func shortenPaths(in text: String, repoRootPath: String?) -> String {
+        guard !text.isEmpty else { return text }
+        guard text.contains("/") else { return text }
+        guard let regex = pathTokenRegex else { return text }
+
+        let nsText = text as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+        let matches = regex.matches(in: text, options: [], range: fullRange)
+        guard !matches.isEmpty else { return text }
+
+        let mutable = NSMutableString(string: text)
+        for match in matches.reversed() {
+            let tokenRange = match.range
+            let rawToken = nsText.substring(with: tokenRange)
+            if shouldSkipURLToken(in: nsText, tokenRange: tokenRange, token: rawToken) {
+                continue
+            }
+            let shortened = shortenSinglePath(rawToken, repoRootPath: repoRootPath)
+            if shortened != rawToken {
+                mutable.replaceCharacters(in: tokenRange, with: shortened)
+            }
+        }
+        return mutable as String
+    }
+
+    static func shortenSinglePath(_ rawPath: String, repoRootPath: String?) -> String {
+        var path = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !path.isEmpty else { return rawPath }
+
+        // Strip leading `../` chains first so we never show ugly `../../../` paths.
+        var hadParentTraversal = false
+        while path.hasPrefix("../") {
+            hadParentTraversal = true
+            path.removeFirst(3)
+        }
+        if path == ".." {
+            return "."
+        }
+        if hadParentTraversal {
+            if path.isEmpty { return "." }
+            // Check if the remainder looks like a rooted macOS path missing its leading slash.
+            let rootedPrefixes = ["Users/", "Volumes/", "private/", "tmp/", "var/", "opt/", "etc/", "Library/", "System/", "Applications/"]
+            if rootedPrefixes.contains(where: { path.hasPrefix($0) }) {
+                path = "/" + path
+            } else {
+                path = normalizeRelativeSegments(path)
+                return stripRepoPrefixIfPresent(path, repoRootPath: repoRootPath) ?? path
+            }
+        }
+
+        if path.hasPrefix("/") {
+            let standardized = URL(fileURLWithPath: path).standardized.path
+            if let relative = stripRepoPrefixIfPresent(standardized, repoRootPath: repoRootPath) {
+                return relative
+            }
+            let homeDir = URL(fileURLWithPath: NSHomeDirectory()).standardized.path
+            if standardized == homeDir {
+                return "~"
+            }
+            if standardized.hasPrefix(homeDir + "/") {
+                return "~/" + standardized.dropFirst(homeDir.count + 1)
+            }
+            return standardized
+        }
+
+        if path.contains("/../") || path.contains("/./") || path.hasPrefix("./") {
+            let normalized = normalizeRelativeSegments(path)
+            return stripRepoPrefixIfPresent(normalized, repoRootPath: repoRootPath) ?? normalized
+        }
+
+        return path
+    }
+
+    private static func shouldSkipURLToken(in text: NSString, tokenRange: NSRange, token: String) -> Bool {
+        if token.contains("://") { return true }
+        let lookbackStart = max(0, tokenRange.location - 24)
+        let prefixRange = NSRange(location: lookbackStart, length: tokenRange.location - lookbackStart)
+        let prefix = text.substring(with: prefixRange)
+        // Skip paths inside URLs like `https://host/a/b` or `diffcode://open?path=...`.
+        if let schemeRange = prefix.range(of: "://", options: .backwards) {
+            let afterScheme = prefix[schemeRange.upperBound...]
+            if !afterScheme.contains(where: { $0.isWhitespace }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripRepoPrefixIfPresent(_ path: String, repoRootPath: String?) -> String? {
+        guard let repoRootPath, !repoRootPath.isEmpty else { return nil }
+        let candidates = [
+            URL(fileURLWithPath: repoRootPath).standardized.path,
+            URL(fileURLWithPath: repoRootPath).resolvingSymlinksInPath().standardized.path
+        ]
+        for root in candidates where !root.isEmpty && root != "/" {
+            if path == root {
+                return "."
+            }
+            if path.hasPrefix(root + "/") {
+                return String(path.dropFirst(root.count + 1))
+            }
+        }
+        return nil
+    }
+
+    private static func normalizeRelativeSegments(_ path: String) -> String {
+        var stack: [String] = []
+        for component in path.split(separator: "/", omittingEmptySubsequences: false).map(String.init) {
+            if component.isEmpty || component == "." {
+                continue
+            }
+            if component == ".." {
+                if !stack.isEmpty {
+                    stack.removeLast()
+                }
+            } else {
+                stack.append(component)
+            }
+        }
+        return stack.isEmpty ? "." : stack.joined(separator: "/")
+    }
+}
+
 // MARK: - Timeline Grouping Helper
 
 /// Grouped timeline unit inside an assistant turn.
 enum AlmaTimelineSegment: Identifiable {
     case item(AgentTurnItem)
+    case activityGroup(id: String, steps: [ActivityStep])
     case toolGroup(id: String, entries: [ToolCallEntry])
+
+    enum ActivityStep: Identifiable, Hashable {
+        case thinking(itemID: UUID, text: String, durationSeconds: TimeInterval?)
+        case toolCall(ToolCallEntry)
+
+        var id: String {
+            switch self {
+            case .thinking(let itemID, _, _):
+                return "think-\(itemID.uuidString)"
+            case .toolCall(let entry):
+                return "tool-\(entry.id)"
+            }
+        }
+    }
 
     struct ToolCallEntry: Identifiable, Hashable {
         var itemID: UUID
@@ -20,31 +166,78 @@ enum AlmaTimelineSegment: Identifiable {
         var durationMs: Int?
 
         var id: String { "\(itemID.uuidString)-\(callID)" }
+
+        var isRunning: Bool {
+            status == .inputStreaming || status == .inputAvailable
+        }
+
+        var isWaitingApproval: Bool {
+            status == .permissionRequested || status == .approvalRequested
+        }
     }
 
     var id: String {
         switch self {
         case .item(let item): return item.id.uuidString
+        case .activityGroup(let id, _): return id
         case .toolGroup(let id, _): return id
         }
     }
 
-    /// Groups consecutive `.toolCall` items sharing `segmentKey` (or adjacent calls when `segmentKey` is nil/matching).
+    /// Groups consecutive completed `.thinking` and/or `.toolCall` steps into compact stacked activity bars,
+    /// while keeping active streaming/running items and approval requests separated outside the collapsed stack.
     static func group(_ items: [AgentTurnItem]) -> [AlmaTimelineSegment] {
-        var segments: [AlmaTimelineSegment] = []
-        var pendingCalls: [ToolCallEntry] = []
-        var activeSegmentKey: String? = nil
+        // Collect pending runtimeRequest IDs & normalized titles so we avoid redundant double-nested approval cards.
+        var pendingRequestIDs = Set<String>()
+        var pendingRequestTitles = Set<String>()
+        for item in items {
+            if case let .runtimeRequest(requestID, title, _, _, resolution) = item.kind, resolution == nil {
+                pendingRequestIDs.insert(requestID)
+                let normalized = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !normalized.isEmpty {
+                    pendingRequestTitles.insert(normalized)
+                }
+            }
+        }
 
-        func flushPendingCalls() {
-            guard !pendingCalls.isEmpty else { return }
-            let groupID = "tool-group-\(pendingCalls[0].itemID.uuidString)"
-            segments.append(.toolGroup(id: groupID, entries: pendingCalls))
-            pendingCalls.removeAll()
-            activeSegmentKey = nil
+        var segments: [AlmaTimelineSegment] = []
+        var pendingSteps: [ActivityStep] = []
+        var pendingItems: [AgentTurnItem] = []
+
+        func flushPendingSteps() {
+            guard !pendingSteps.isEmpty else { return }
+            if pendingSteps.count == 1, case .thinking = pendingSteps[0], let loneItem = pendingItems.first {
+                // Keep a lone completed thinking item as the lightweight AlmaThinkingBlockView pill.
+                segments.append(.item(loneItem))
+            } else {
+                let firstID: String
+                switch pendingSteps[0] {
+                case .thinking(let itemID, _, _): firstID = itemID.uuidString
+                case .toolCall(let entry): firstID = entry.itemID.uuidString
+                }
+                segments.append(.activityGroup(id: "activity-group-\(firstID)", steps: pendingSteps))
+            }
+            pendingSteps.removeAll()
+            pendingItems.removeAll()
         }
 
         for item in items {
-            if case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs) = item.kind {
+            switch item.kind {
+            case let .thinking(text, isStreaming, durationSeconds):
+                if isStreaming {
+                    // Active streaming thinking stays separated & expanded below completed steps.
+                    flushPendingSteps()
+                    segments.append(.item(item))
+                } else {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty && (durationSeconds ?? 0) < 0.5 {
+                        continue
+                    }
+                    pendingSteps.append(.thinking(itemID: item.id, text: text, durationSeconds: durationSeconds))
+                    pendingItems.append(item)
+                }
+
+            case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
                 let entry = ToolCallEntry(
                     itemID: item.id,
                     callID: callID,
@@ -56,23 +249,29 @@ enum AlmaTimelineSegment: Identifiable {
                     segmentKey: segmentKey,
                     durationMs: durationMs
                 )
-                if pendingCalls.isEmpty {
-                    activeSegmentKey = segmentKey
-                    pendingCalls.append(entry)
-                } else if activeSegmentKey == segmentKey || segmentKey == nil || activeSegmentKey == nil {
-                    if activeSegmentKey == nil { activeSegmentKey = segmentKey }
-                    pendingCalls.append(entry)
+                if entry.isWaitingApproval {
+                    let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if pendingRequestIDs.contains(callID) || (!normalizedTitle.isEmpty && pendingRequestTitles.contains(normalizedTitle)) {
+                        // Avoid redundant double-nesting alongside its pending AlmaRuntimeRequestCard.
+                        continue
+                    }
+                    flushPendingSteps()
+                    segments.append(.item(item))
+                } else if entry.isRunning {
+                    // Active running tool stays separated & expanded outside/below the completed stack.
+                    flushPendingSteps()
+                    segments.append(.item(item))
                 } else {
-                    flushPendingCalls()
-                    activeSegmentKey = segmentKey
-                    pendingCalls.append(entry)
+                    pendingSteps.append(.toolCall(entry))
+                    pendingItems.append(item)
                 }
-            } else {
-                flushPendingCalls()
+
+            default:
+                flushPendingSteps()
                 segments.append(.item(item))
             }
         }
-        flushPendingCalls()
+        flushPendingSteps()
         return segments
     }
 }
@@ -87,10 +286,19 @@ struct AlmaThreadTurnView: View {
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
     var onRollback: ((UUID, Bool) -> Void)? = nil
+    var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
+    var onRewindConversation: ((UUID) -> Void)? = nil
+    var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
+    var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
+    var onOpenSelectionInSideChat: ((String) -> Void)? = nil
 
     @State private var hoveringUserBubble = false
+    @State private var hoveringAssistantTurn = false
     @State private var showFullPrompt = false
     @State private var copiedUserPrompt = false
+    @State private var copiedAssistantReply = false
+    @State private var changedFilesExpanded = true
+    @State private var showRollbackFilesSheet = false
 
     private var segments: [AlmaTimelineSegment] {
         AlmaTimelineSegment.group(turn.items)
@@ -110,6 +318,24 @@ struct AlmaThreadTurnView: View {
         }
     }
 
+    private var canOfferFileRollback: Bool {
+        !turn.changedFiles.isEmpty
+            && turn.checkpointID != nil
+            && (onConfirmRollbackFiles != nil || onRollback != nil)
+    }
+
+    private var assistantPlainTextForActions: String {
+        let structured = turn.items.compactMap { item -> String? in
+            if case .markdown(let text) = item.kind {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }.joined(separator: "\n\n")
+        if !structured.isEmpty { return structured }
+        return turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             userBubbleRow
@@ -125,6 +351,13 @@ struct AlmaThreadTurnView: View {
 
                 ForEach(segments) { segment in
                     switch segment {
+                    case .activityGroup(_, let steps):
+                        AlmaActivityGroupView(
+                            steps: steps,
+                            repoRootPath: repoRootPath,
+                            fallbackThinkingDuration: turn.thinkingDurationSeconds
+                        )
+
                     case .toolGroup(_, let entries):
                         AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
 
@@ -134,6 +367,7 @@ struct AlmaThreadTurnView: View {
                 }
 
                 if !hasStructuredMarkdown && !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    // MERGE-WIRE: p2-mermaid adds onAskSelection / onSideChatSelection on AlmaMarkdownView
                     AlmaMarkdownView(
                         markdown: turn.assistantMarkdown,
                         repoRootPath: repoRootPath,
@@ -155,6 +389,14 @@ struct AlmaThreadTurnView: View {
                     errorBanner(errorMessage)
                 }
 
+                if !turn.changedFiles.isEmpty {
+                    changedFilesStrip
+                }
+
+                if !turn.status.isActive && !assistantPlainTextForActions.isEmpty {
+                    assistantActionBar
+                }
+
                 if turn.trace != nil || !turn.status.isActive {
                     AlmaMessageTraceFooter(
                         status: turn.status,
@@ -165,6 +407,25 @@ struct AlmaThreadTurnView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .onHover { hovering in
+                withAnimation(.easeInOut(duration: 0.12)) {
+                    hoveringAssistantTurn = hovering
+                }
+            }
+        }
+        .sheet(isPresented: $showRollbackFilesSheet) {
+            AlmaRollbackFilesSheet(
+                turnNumber: turnNumber,
+                files: turn.changedFiles,
+                onOpenFileDiff: onOpenChangedFileDiff,
+                onConfirm: { rollbackConversationToo in
+                    if let onConfirmRollbackFiles {
+                        onConfirmRollbackFiles(turn.id, turn.changedFiles, rollbackConversationToo)
+                    } else if let onRollback {
+                        onRollback(turn.id, !rollbackConversationToo)
+                    }
+                }
+            )
         }
     }
 
@@ -178,11 +439,23 @@ struct AlmaThreadTurnView: View {
                 durationSeconds: durationSeconds ?? turn.thinkingDurationSeconds
             )
 
-        case .toolCall:
-            EmptyView()
+        case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
+            let entry = AlmaTimelineSegment.ToolCallEntry(
+                itemID: item.id,
+                callID: callID,
+                title: title,
+                kind: kind,
+                input: input,
+                output: output,
+                status: status,
+                segmentKey: segmentKey,
+                durationMs: durationMs
+            )
+            AlmaActiveOperationCard(entry: entry, repoRootPath: repoRootPath)
 
         case let .markdown(text):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // MERGE-WIRE: p2-mermaid adds onAskSelection / onSideChatSelection on AlmaMarkdownView
                 AlmaMarkdownView(
                     markdown: text,
                     repoRootPath: repoRootPath,
@@ -195,7 +468,7 @@ struct AlmaThreadTurnView: View {
                 Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
                     .font(.ui(size: 10.5))
                     .foregroundStyle(isError ? Color.difRemoved : Color.difText3)
-                Text(text)
+                Text(AlmaPathFormatter.shortenPaths(in: text, repoRootPath: repoRootPath))
                     .font(.code(10.5))
                     .foregroundStyle(isError ? Color.difRemoved : Color.difText2)
                     .textSelection(.enabled)
@@ -214,6 +487,7 @@ struct AlmaThreadTurnView: View {
                 detail: detail,
                 questions: questions,
                 resolution: resolution,
+                repoRootPath: repoRootPath,
                 onResolve: { res in
                     onResolveRuntimeRequest?(requestID, res)
                 }
@@ -222,6 +496,192 @@ struct AlmaThreadTurnView: View {
         case let .error(message):
             errorBanner(message)
         }
+    }
+
+    // MARK: - Assistant Quick Action / Selection Bar
+
+    @ViewBuilder
+    private var assistantActionBar: some View {
+        let showActions = hoveringAssistantTurn || copiedAssistantReply
+        if onAskSelectionInCurrentThread != nil || onOpenSelectionInSideChat != nil || showActions {
+            HStack(spacing: 6) {
+                if showActions || onAskSelectionInCurrentThread != nil || onOpenSelectionInSideChat != nil {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(assistantPlainTextForActions, forType: .string)
+                        copiedAssistantReply = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.3))
+                            copiedAssistantReply = false
+                        }
+                    } label: {
+                        Label(
+                            copiedAssistantReply ? L("Copied", "已复制") : L("Copy", "复制"),
+                            systemImage: copiedAssistantReply ? "checkmark" : "doc.on.doc"
+                        )
+                        .font(.ui(size: 10, weight: .medium))
+                        .foregroundStyle(copiedAssistantReply ? Color.difAdded : Color.difText2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.difChip.opacity(0.7)))
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(showActions ? 1.0 : 0.72)
+
+                    if let onAskSelectionInCurrentThread {
+                        Button {
+                            onAskSelectionInCurrentThread(selectionExcerpt())
+                        } label: {
+                            Label(L("Quote & Ask", "引用提问"), systemImage: "quote.bubble")
+                                .font(.ui(size: 10, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.difChip.opacity(0.7)))
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(showActions ? 1.0 : 0.78)
+                    }
+
+                    if let onOpenSelectionInSideChat {
+                        Button {
+                            onOpenSelectionInSideChat(selectionExcerpt())
+                        } label: {
+                            Label(L("Side Chat", "旁聊"), systemImage: "bubble.left.and.bubble.right")
+                                .font(.ui(size: 10, weight: .medium))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.difAccent.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
+                        .opacity(showActions ? 1.0 : 0.85)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private func selectionExcerpt() -> String {
+        let trimmed = assistantPlainTextForActions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count <= 280 { return trimmed }
+        return String(trimmed.prefix(280)) + "…"
+    }
+
+    // MARK: - Per-Turn Changed Files Strip
+
+    private var changedFilesStrip: some View {
+        let totalAdd = turn.changedFiles.reduce(0) { $0 + $1.additions }
+        let totalDel = turn.changedFiles.reduce(0) { $0 + $1.deletions }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.snappy(duration: 0.16)) {
+                    changedFilesExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.badge.gearshape")
+                        .font(.ui(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+
+                    Text(L("Modified \(turn.changedFiles.count) files", "修改了 \(turn.changedFiles.count) 个文件"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+
+                    if totalAdd > 0 || totalDel > 0 {
+                        HStack(spacing: 3) {
+                            if totalAdd > 0 {
+                                Text("+\(totalAdd)")
+                                    .font(.code(10, weight: .semibold))
+                                    .foregroundStyle(Color.difAdded)
+                            }
+                            if totalDel > 0 {
+                                Text("-\(totalDel)")
+                                    .font(.code(10, weight: .semibold))
+                                    .foregroundStyle(Color.difRemoved)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Image(systemName: changedFilesExpanded ? "chevron.down" : "chevron.right")
+                        .font(.ui(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.difPanel.opacity(0.7))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if changedFilesExpanded {
+                AlmaWrapLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                    ForEach(turn.changedFiles) { file in
+                        changedFileChip(file)
+                    }
+                }
+            }
+        }
+    }
+
+    private func changedFileChip(_ file: TurnChangedFile) -> some View {
+        let name = URL(fileURLWithPath: file.path).lastPathComponent
+        let statusColor: Color = switch file.statusCode.uppercased() {
+        case "A": .difAdded
+        case "D": .difRemoved
+        case "R": Color(nsColor: Palette.status(.renamed))
+        default: .difAccent
+        }
+
+        return Button {
+            onOpenChangedFileDiff?(file)
+        } label: {
+            HStack(spacing: 5) {
+                Text(file.statusCode.uppercased())
+                    .font(.code(9.5, weight: .bold))
+                    .foregroundStyle(statusColor)
+
+                Text(name)
+                    .font(.code(10.5, weight: .medium))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+
+                if file.additions > 0 {
+                    Text("+\(file.additions)")
+                        .font(.code(9.5, weight: .semibold))
+                        .foregroundStyle(Color.difAdded)
+                }
+                if file.deletions > 0 {
+                    Text("-\(file.deletions)")
+                        .font(.code(9.5, weight: .semibold))
+                        .foregroundStyle(Color.difRemoved)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color.difChip.opacity(0.68))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.difHairline, lineWidth: 0.6)
+            )
+        }
+        .buttonStyle(.plain)
+        .help(file.path)
     }
 
     // MARK: - User Bubble
@@ -313,12 +773,12 @@ struct AlmaThreadTurnView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if let onRollback, turn.checkpointID != nil {
+                    if let onRewindConversation {
                         Button {
-                            onRollback(turn.id, true)
+                            onRewindConversation(turn.id)
                         } label: {
                             Label(
-                                L("Rollback files to before this turn", "回滚文件到此轮之前"),
+                                L("Rewind Chat", "回滚会话"),
                                 systemImage: "arrow.uturn.backward"
                             )
                             .font(.ui(size: 10, weight: .medium))
@@ -328,35 +788,33 @@ struct AlmaThreadTurnView: View {
                             .background(Capsule().fill(Color.difChip))
                         }
                         .buttonStyle(.plain)
-                        .help(L("Restore git working tree files to the pre-turn checkpoint", "将工作区文件恢复到此轮开始前的检查点"))
-
-                        Menu {
-                            Button {
-                                onRollback(turn.id, true)
-                            } label: {
-                                Label(L("Rollback files only", "仅回滚文件"), systemImage: "doc.badge.arrow.up")
-                            }
-                            Button(role: .destructive) {
-                                onRollback(turn.id, false)
-                            } label: {
-                                Label(L("Rollback conversation & files", "同时回滚对话和文件"), systemImage: "arrow.uturn.backward.circle")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis")
-                                .font(.ui(size: 10, weight: .bold))
-                                .foregroundStyle(Color.difText2)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(Capsule().fill(Color.difChip))
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
+                        .help(L("Rewind conversation to this turn without modifying files on disk", "仅回滚对话到此轮，不修改磁盘上的文件"))
                     }
-                } else {
-                    Text("#\(turnNumber)")
-                        .font(.code(9.5))
-                        .foregroundStyle(Color.difText3)
+
+                    if canOfferFileRollback {
+                        Button {
+                            showRollbackFilesSheet = true
+                        } label: {
+                            Label(
+                                L("Rollback Files…", "回滚文件…"),
+                                systemImage: "doc.badge.arrow.up"
+                            )
+                            .font(.ui(size: 10, weight: .medium))
+                            .foregroundStyle(Color.difRemoved)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.difRemoved.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Inspect modified files and confirm rolling back workspace files to before this turn", "预览修改的文件并确认是否恢复到本轮开始前的状态"))
+                    }
                 }
+
+                // Always display turn number and sent timestamp without requiring hover.
+                Text("#\(turnNumber) · \(formatClockTime(turn.startedAt))")
+                    .font(.code(9.5))
+                    .foregroundStyle(Color.difText3)
+                    .help(formatFullDateTime(turn.startedAt))
             }
             .frame(height: UI.s(20))
         }
@@ -438,15 +896,247 @@ struct AlmaThreadTurnView: View {
     }
 }
 
+// MARK: - Stacked Activity Group Bar (Mixed Thinking + Tools)
+
+/// Alma-style stacked circular icon summary bar folding consecutive completed thinking and tool-call steps.
+struct AlmaActivityGroupView: View {
+    let steps: [AlmaTimelineSegment.ActivityStep]
+    var repoRootPath: String? = nil
+    var fallbackThinkingDuration: TimeInterval? = nil
+
+    @State private var expanded = false
+
+    private var toolEntries: [AlmaTimelineSegment.ToolCallEntry] {
+        steps.compactMap {
+            if case .toolCall(let entry) = $0 { return entry }
+            return nil
+        }
+    }
+
+    private var thinkingCount: Int {
+        steps.reduce(0) { count, step in
+            if case .thinking = step { return count + 1 }
+            return count
+        }
+    }
+
+    private var totalThinkingSeconds: TimeInterval {
+        var total: TimeInterval = 0
+        for step in steps {
+            if case .thinking(_, _, let duration) = step {
+                total += duration ?? 0
+            }
+        }
+        if total <= 0, thinkingCount == 1, let fallbackThinkingDuration {
+            return fallbackThinkingDuration
+        }
+        return total
+    }
+
+    private var totalToolDurationMs: Int? {
+        let sum = toolEntries.compactMap(\.durationMs).reduce(0, +)
+        return sum > 0 ? sum : nil
+    }
+
+    private var hasFailure: Bool {
+        toolEntries.contains {
+            $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
+        }
+    }
+
+    private var summaryText: String {
+        let toolCount = toolEntries.count
+        if thinkingCount > 0 && toolCount > 0 {
+            if totalThinkingSeconds >= 0.5 {
+                let sec = Int(totalThinkingSeconds.rounded())
+                let toolPhrase = toolCount == 1 ? L("1 tool", "1 个工具") : L("\(toolCount) tools", "\(toolCount) 个工具")
+                return L("Thought \(sec)s · Used \(toolPhrase)", "思考了 \(sec)s · 用了 \(toolPhrase)")
+            }
+            let toolPhrase = toolCount == 1 ? L("1 tool", "1 个工具") : L("\(toolCount) tools", "\(toolCount) 个工具")
+            return L("Thought · Used \(toolPhrase)", "思考 · 用了 \(toolPhrase)")
+        }
+        if toolCount == 1, let single = toolEntries.first {
+            return AlmaPathFormatter.shortenPaths(in: single.title, repoRootPath: repoRootPath)
+        }
+        if toolCount > 1 {
+            return L("Used \(toolCount) tools", "用了 \(toolCount) 个工具")
+        }
+        return L("Thought \(thinkingCount) steps", "思考了 \(thinkingCount) 段")
+    }
+
+    private var badgeSteps: [AlmaTimelineSegment.ActivityStep] {
+        Array(steps.prefix(7))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.snappy(duration: 0.16)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    // Stacked overlapping circular badges (spacing: -6) matching Alma's activity bar.
+                    HStack(spacing: -6) {
+                        ForEach(Array(badgeSteps.enumerated()), id: \.element.id) { idx, step in
+                            stepBadge(for: step)
+                                .zIndex(Double(badgeSteps.count - idx))
+                        }
+                    }
+
+                    Text(summaryText)
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    if steps.count > badgeSteps.count {
+                        Text("+\(steps.count - badgeSteps.count)")
+                            .font(.code(9.5, weight: .semibold))
+                            .foregroundStyle(Color.difText3)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.difChip))
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let ms = totalToolDurationMs {
+                        Text(formatDurationMs(ms))
+                            .font(.code(10))
+                            .foregroundStyle(Color.difText3)
+                    }
+
+                    if hasFailure {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .font(.ui(size: 11))
+                            .foregroundStyle(Color.difRemoved)
+                    }
+
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.ui(size: 9, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.difPanel)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(hasFailure ? Color.difRemoved.opacity(0.32) : Color.difHairline, lineWidth: 0.85)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(steps) { step in
+                        switch step {
+                        case let .thinking(_, text, duration):
+                            AlmaThinkingBlockView(
+                                text: text,
+                                isStreaming: false,
+                                durationSeconds: duration ?? fallbackThinkingDuration
+                            )
+                        case .toolCall(let entry):
+                            AlmaToolEntryRow(entry: entry, repoRootPath: repoRootPath)
+                        }
+                    }
+                }
+                .padding(8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.difPanel.opacity(0.6))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                )
+            }
+        }
+    }
+
+    private func stepBadge(for step: AlmaTimelineSegment.ActivityStep) -> some View {
+        let (symbol, tint) = iconAndTint(for: step)
+        return ZStack {
+            Circle()
+                .fill(Color.difPanel)
+            Circle()
+                .fill(tint.opacity(0.16))
+            Image(systemName: symbol)
+                .font(.ui(size: 9.5, weight: .semibold))
+                .foregroundStyle(tint)
+        }
+        .frame(width: 20, height: 20)
+        .overlay(
+            Circle()
+                .strokeBorder(Color.difWindow, lineWidth: 1.5)
+        )
+    }
+
+    private func iconAndTint(for step: AlmaTimelineSegment.ActivityStep) -> (String, Color) {
+        switch step {
+        case .thinking:
+            return ("brain", .difAccent)
+        case .toolCall(let entry):
+            if entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied {
+                return (almaToolSymbol(kind: entry.kind, title: entry.title), .difRemoved)
+            }
+            let sym = almaToolSymbol(kind: entry.kind, title: entry.title)
+            let tint: Color = switch sym {
+            case "terminal": .orange
+            case "pencil.line": .difAdded
+            case "magnifyingglass": .difAccent
+            case "globe": Color(nsColor: Palette.status(.renamed))
+            default: .difText2
+            }
+            return (sym, tint)
+        }
+    }
+}
+
+private func almaToolSymbol(kind: String?, title: String) -> String {
+    switch kind?.lowercased() {
+    case "read", "view": return "doc.text"
+    case "search", "grep", "glob", "find": return "magnifyingglass"
+    case "execute", "bash", "shell", "command", "run": return "terminal"
+    case "edit", "write", "delete", "move", "patch": return "pencil.line"
+    case "fetch", "web", "browser": return "globe"
+    default: break
+    }
+    let lower = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.hasPrefix("read ") || lower.hasPrefix("view ") || lower.contains("read_file") {
+        return "doc.text"
+    }
+    if lower.hasPrefix("grep") || lower.hasPrefix("search") || lower.hasPrefix("find") || lower.hasPrefix("glob") {
+        return "magnifyingglass"
+    }
+    if lower.hasPrefix("bash") || lower.hasPrefix("run ") || lower.hasPrefix("exec") || lower.contains("command") || lower.hasPrefix("sh ") {
+        return "terminal"
+    }
+    if lower.hasPrefix("edit") || lower.hasPrefix("write") || lower.hasPrefix("create ") || lower.hasPrefix("delete ") {
+        return "pencil.line"
+    }
+    if lower.hasPrefix("fetch") || lower.hasPrefix("web") || lower.contains("http") {
+        return "globe"
+    }
+    return "wrench.and.screwdriver"
+}
+
 // MARK: - Thinking Block
 
-/// Collapsible reasoning block matching Alma's shimmer-while-streaming and duration summary.
+/// Collapsible reasoning block with shimmer-while-streaming, auto-expand/auto-scroll during active streaming,
+/// and smooth auto-collapse on completion unless pinned open by the user.
 struct AlmaThinkingBlockView: View {
     let text: String
     let isStreaming: Bool
     let durationSeconds: TimeInterval?
 
     @State private var expanded = false
+    @State private var userPinnedOpen = false
     @State private var shimmerPhase: CGFloat = -0.6
 
     private var headerTitle: String {
@@ -461,11 +1151,14 @@ struct AlmaThinkingBlockView: View {
     }
 
     var body: some View {
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(.snappy(duration: 0.16)) {
                     expanded.toggle()
                 }
+                userPinnedOpen = expanded
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "brain")
@@ -502,27 +1195,64 @@ struct AlmaThinkingBlockView: View {
             }
             .buttonStyle(.plain)
             .onAppear {
-                if isStreaming { startShimmer() }
+                if isStreaming {
+                    expanded = true
+                    userPinnedOpen = false
+                    startShimmer()
+                }
             }
             .onChange(of: isStreaming) { _, active in
-                if active { startShimmer() }
+                if active {
+                    startShimmer()
+                    userPinnedOpen = false
+                    withAnimation(.snappy(duration: 0.18)) {
+                        expanded = true
+                    }
+                } else if !userPinnedOpen {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        expanded = false
+                    }
+                }
             }
 
-            if expanded && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(text)
-                    .font(.ui(size: 11.5))
-                    .foregroundStyle(Color.difText2)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
+            if expanded && !trimmedText.isEmpty {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(text)
+                                .font(.ui(size: 11.5))
+                                .foregroundStyle(Color.difText2)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id("thinking-stream-bottom")
+                        }
+                        .padding(10)
+                    }
+                    .frame(maxHeight: 220)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(Color.difChip.opacity(0.5))
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                            .strokeBorder(isStreaming ? Color.difAccent.opacity(0.32) : Color.difHairline, lineWidth: 0.75)
                     )
+                    .onAppear {
+                        if isStreaming {
+                            proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: text) { _, _ in
+                        if isStreaming {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -531,6 +1261,168 @@ struct AlmaThinkingBlockView: View {
         shimmerPhase = -0.6
         withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
             shimmerPhase = 0.8
+        }
+    }
+}
+
+// MARK: - Active Operation Card (Separated While Streaming/Running)
+
+/// Expanded live card for an actively running tool call kept outside the completed activity stack until it finishes.
+struct AlmaActiveOperationCard: View {
+    let entry: AlmaTimelineSegment.ToolCallEntry
+    var repoRootPath: String? = nil
+
+    @State private var expanded = true
+    @State private var userPinnedOpen = false
+
+    private var shortenedTitle: String {
+        AlmaPathFormatter.shortenPaths(in: entry.title, repoRootPath: repoRootPath)
+    }
+
+    private var shortenedInput: String? {
+        guard let input = entry.input, !input.isEmpty else { return nil }
+        return AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRootPath)
+    }
+
+    private var shortenedOutput: String? {
+        guard let output = entry.output, !output.isEmpty else { return nil }
+        return AlmaPathFormatter.shortenPaths(in: output, repoRootPath: repoRootPath)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.snappy(duration: 0.16)) {
+                    expanded.toggle()
+                }
+                userPinnedOpen = expanded
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: almaToolSymbol(kind: entry.kind, title: entry.title))
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(entry.isRunning ? Color.orange : Color.difAccent)
+
+                    Text(shortenedTitle)
+                        .font(.code(11.5, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let kind = entry.kind, !kind.isEmpty {
+                        Text(kind)
+                            .font(.code(9.5))
+                            .foregroundStyle(Color.difText3)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.difChip))
+                    }
+
+                    Spacer(minLength: 6)
+
+                    if let ms = entry.durationMs {
+                        Text(formatDurationMs(ms))
+                            .font(.code(10))
+                            .foregroundStyle(Color.difText3)
+                    }
+
+                    AlmaToolStatusBadge(status: entry.status)
+
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.ui(size: 9, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded && (shortenedInput != nil || shortenedOutput != nil) {
+                Rectangle()
+                    .fill(Color.difHairline)
+                    .frame(height: 0.75)
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let input = shortenedInput {
+                                Text(L("Input", "输入"))
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                                Text(input)
+                                    .font(.code(10.5))
+                                    .foregroundStyle(Color.difText2)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(6)
+                                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difWindow.opacity(0.65)))
+                            }
+                            if let output = shortenedOutput {
+                                Text(L("Output", "输出"))
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                                Text(output)
+                                    .font(.code(10.5))
+                                    .foregroundStyle(Color.difText)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(6)
+                                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difWindow.opacity(0.85)))
+                            }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("active-op-bottom")
+                        }
+                        .padding(8)
+                    }
+                    .frame(maxHeight: 220)
+                    .onAppear {
+                        if entry.isRunning {
+                            proxy.scrollTo("active-op-bottom", anchor: .bottom)
+                        }
+                    }
+                    .onChange(of: entry.output) { _, _ in
+                        if entry.isRunning {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                proxy.scrollTo("active-op-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .onChange(of: entry.input) { _, _ in
+                        if entry.isRunning {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                proxy.scrollTo("active-op-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.difPanel)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(entry.isRunning ? Color.orange.opacity(0.38) : Color.difHairline, lineWidth: 1)
+        )
+        .onAppear {
+            if entry.isRunning {
+                expanded = true
+                userPinnedOpen = false
+            }
+        }
+        .onChange(of: entry.isRunning) { _, running in
+            if running {
+                userPinnedOpen = false
+                withAnimation(.snappy(duration: 0.18)) {
+                    expanded = true
+                }
+            } else if !userPinnedOpen {
+                withAnimation(.snappy(duration: 0.18)) {
+                    expanded = false
+                }
+            }
         }
     }
 }
@@ -562,7 +1454,7 @@ struct AlmaToolGroupView: View {
 
     private var summaryTitle: String {
         if entries.count == 1, let first = entries.first {
-            return first.title
+            return AlmaPathFormatter.shortenPaths(in: first.title, repoRootPath: repoRootPath)
         }
         let running = entries.filter { $0.status == .inputStreaming || $0.status == .inputAvailable }.count
         if running > 0 {
@@ -584,7 +1476,7 @@ struct AlmaToolGroupView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: entries.count == 1 ? icon(for: entries[0].kind) : "wrench.and.screwdriver")
+                    Image(systemName: entries.count == 1 ? almaToolSymbol(kind: entries[0].kind, title: entries[0].title) : "wrench.and.screwdriver")
                         .font(.ui(size: 11, weight: .semibold))
                         .foregroundStyle(Color.difAccent)
 
@@ -657,17 +1549,6 @@ struct AlmaToolGroupView: View {
             return Color.difHairline
         }
     }
-
-    private func icon(for kind: String?) -> String {
-        switch kind?.lowercased() {
-        case "read": return "doc.text"
-        case "search", "grep", "glob": return "magnifyingglass"
-        case "execute", "bash", "shell", "command": return "terminal"
-        case "edit", "write", "delete", "move": return "pencil.line"
-        case "fetch", "web": return "globe"
-        default: return "wrench.and.screwdriver"
-        }
-    }
 }
 
 private struct AlmaToolEntryRow: View {
@@ -675,21 +1556,41 @@ private struct AlmaToolEntryRow: View {
     let repoRootPath: String?
 
     @State private var showDetail = false
+    @State private var userPinnedOpen = false
+
+    private var shortenedTitle: String {
+        AlmaPathFormatter.shortenPaths(in: entry.title, repoRootPath: repoRootPath)
+    }
+
+    private var shortenedInput: String? {
+        guard let input = entry.input, !input.isEmpty else { return nil }
+        return AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRootPath)
+    }
+
+    private var shortenedOutput: String? {
+        guard let output = entry.output, !output.isEmpty else { return nil }
+        return AlmaPathFormatter.shortenPaths(in: output, repoRootPath: repoRootPath)
+    }
 
     private var hasPayload: Bool {
-        !(entry.input?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
+        shortenedInput != nil || shortenedOutput != nil
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             Button {
-                guard hasPayload else { return }
+                guard hasPayload || entry.isRunning else { return }
                 withAnimation(.snappy(duration: 0.14)) {
                     showDetail.toggle()
                 }
+                userPinnedOpen = showDetail
             } label: {
                 HStack(spacing: 6) {
-                    Text(entry.title)
+                    Image(systemName: almaToolSymbol(kind: entry.kind, title: entry.title))
+                        .font(.ui(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+
+                    Text(shortenedTitle)
                         .font(.code(11, weight: .medium))
                         .foregroundStyle(Color.difText)
                         .lineLimit(1)
@@ -727,46 +1628,79 @@ private struct AlmaToolEntryRow: View {
             }
             .buttonStyle(.plain)
 
-            if showDetail {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let input = entry.input, !input.isEmpty {
-                        Text(L("Input", "输入"))
-                            .font(.ui(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.difText3)
-                        ScrollView(.horizontal, showsIndicators: true) {
-                            Text(input)
-                                .font(.code(10.5))
-                                .foregroundStyle(Color.difText2)
-                                .textSelection(.enabled)
+            if showDetail && hasPayload {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let input = shortenedInput {
+                                Text(L("Input", "输入"))
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                                Text(input)
+                                    .font(.code(10.5))
+                                    .foregroundStyle(Color.difText2)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(6)
+                                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difWindow.opacity(0.65)))
+                            }
+                            if let output = shortenedOutput {
+                                Text(L("Output", "输出"))
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                                Text(output)
+                                    .font(.code(10.5))
+                                    .foregroundStyle(Color.difText)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(6)
+                                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difWindow.opacity(0.85)))
+                            }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("tool-row-bottom")
                         }
-                        .padding(6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difWindow.opacity(0.65)))
+                        .padding(.horizontal, 8)
+                        .padding(.bottom, 6)
                     }
-                    if let output = entry.output, !output.isEmpty {
-                        Text(L("Output", "输出"))
-                            .font(.ui(size: 9.5, weight: .semibold))
-                            .foregroundStyle(Color.difText3)
-                        ScrollView {
-                            Text(output)
-                                .font(.code(10.5))
-                                .foregroundStyle(Color.difText)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxHeight: 220)
+                    .onAppear {
+                        if entry.isRunning {
+                            proxy.scrollTo("tool-row-bottom", anchor: .bottom)
                         }
-                        .frame(maxHeight: 200)
-                        .padding(6)
-                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difWindow.opacity(0.85)))
+                    }
+                    .onChange(of: entry.output) { _, _ in
+                        if entry.isRunning {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                proxy.scrollTo("tool-row-bottom", anchor: .bottom)
+                            }
+                        }
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 6)
             }
         }
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(Color.difChip.opacity(0.55))
         )
+        .onAppear {
+            if entry.isRunning {
+                showDetail = true
+                userPinnedOpen = false
+            }
+        }
+        .onChange(of: entry.isRunning) { _, running in
+            if running {
+                userPinnedOpen = false
+                withAnimation(.snappy(duration: 0.18)) {
+                    showDetail = true
+                }
+            } else if !userPinnedOpen {
+                withAnimation(.snappy(duration: 0.18)) {
+                    showDetail = false
+                }
+            }
+        }
     }
 }
 
@@ -826,41 +1760,57 @@ struct AlmaToolStatusBadge: View {
 // MARK: - Interactive Approval & Elicitation Card
 
 /// Inline card for runtime permission requests and `ask_question` multi-option / free-text forms.
+/// Pending requests stay expanded with decision buttons; resolved requests collapse by default into a compact single line.
 struct AlmaRuntimeRequestCard: View {
     let requestID: String
     let title: String
     let detail: String?
     let questions: [UserInputQuestion]
     let resolution: RuntimeRequestResolution?
+    var repoRootPath: String? = nil
     let onResolve: (RuntimeRequestResolution) -> Void
 
     @State private var selectedOptions: [String: Set<String>] = [:]
     @State private var freeTextAnswers: [String: String] = [:]
+    @State private var expandedResolved = false
+
+    private var normalizedTitle: String {
+        AlmaPathFormatter.shortenPaths(in: title, repoRootPath: repoRootPath)
+    }
+
+    private var normalizedDetail: String? {
+        guard let detail, !detail.isEmpty else { return nil }
+        return AlmaPathFormatter.shortenPaths(in: detail, repoRootPath: repoRootPath)
+    }
 
     var body: some View {
+        if let resolution {
+            resolvedCompactCard(resolution)
+        } else {
+            pendingExpandedCard
+        }
+    }
+
+    private var pendingExpandedCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 7) {
                 Image(systemName: questions.isEmpty ? "hand.raised.fill" : "questionmark.bubble.fill")
                     .font(.ui(size: 12.5, weight: .semibold))
-                    .foregroundStyle(resolution == nil ? Color.orange : Color.difAdded)
-                Text(title)
+                    .foregroundStyle(Color.orange)
+                Text(normalizedTitle)
                     .font(.ui(size: 12, weight: .semibold))
                     .foregroundStyle(Color.difText)
                 Spacer(minLength: 8)
-                if let resolution {
-                    resolutionBadge(resolution)
-                } else {
-                    Text(L("Action Required", "需要确认"))
-                        .font(.ui(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.orange)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(Color.orange.opacity(0.15)))
-                }
+                Text(L("Action Required", "需要确认"))
+                    .font(.ui(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.orange)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.orange.opacity(0.15)))
             }
 
-            if let detail, !detail.isEmpty {
-                Text(detail)
+            if let detailText = normalizedDetail {
+                Text(detailText)
                     .font(.code(11))
                     .foregroundStyle(Color.difText2)
                     .textSelection(.enabled)
@@ -872,9 +1822,7 @@ struct AlmaRuntimeRequestCard: View {
                     )
             }
 
-            if let resolution {
-                resolvedSummary(resolution)
-            } else if questions.isEmpty {
+            if questions.isEmpty {
                 HStack(spacing: 8) {
                     Button {
                         onResolve(RuntimeRequestResolution(decision: .allowOnce))
@@ -923,7 +1871,95 @@ struct AlmaRuntimeRequestCard: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(resolution == nil ? Color.orange.opacity(0.45) : Color.difHairline, lineWidth: 1)
+                .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+        )
+    }
+
+    private func resolvedCompactCard(_ resolution: RuntimeRequestResolution) -> some View {
+        let hasExpandableContent = normalizedDetail != nil || !resolution.answers.isEmpty
+        let iconName: String = switch resolution.decision {
+        case .allowOnce, .allowAlways, .submitAnswers:
+            questions.isEmpty ? "checkmark.shield.fill" : "questionmark.bubble.fill"
+        case .denyOnce, .denyAlways:
+            "hand.raised.slash.fill"
+        case .cancel:
+            "hand.raised"
+        }
+        let iconColor: Color = switch resolution.decision {
+        case .allowOnce, .allowAlways, .submitAnswers: .difAdded
+        case .denyOnce, .denyAlways: .difRemoved
+        case .cancel: .difText3
+        }
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard hasExpandableContent else { return }
+                withAnimation(.snappy(duration: 0.16)) {
+                    expandedResolved.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: iconName)
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(iconColor)
+
+                    Text(normalizedTitle)
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 6)
+
+                    resolutionBadge(resolution)
+
+                    if hasExpandableContent {
+                        Image(systemName: "chevron.right")
+                            .font(.ui(size: 8.5, weight: .bold))
+                            .foregroundStyle(Color.difText3)
+                            .rotationEffect(.degrees(expandedResolved ? 90 : 0))
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expandedResolved && hasExpandableContent {
+                Rectangle()
+                    .fill(Color.difHairline)
+                    .frame(height: 0.75)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    resolvedSummary(resolution)
+
+                    if let detailText = normalizedDetail {
+                        ScrollView {
+                            Text(detailText)
+                                .font(.code(10.5))
+                                .foregroundStyle(Color.difText2)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 160)
+                        .padding(7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.difChip.opacity(0.55))
+                        )
+                    }
+                }
+                .padding(8)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.difPanel.opacity(0.75))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.difHairline, lineWidth: 0.75)
         )
     }
 
@@ -1103,7 +2139,7 @@ struct AlmaRuntimeRequestCard: View {
 
 // MARK: - Message Trace & Token Footer
 
-/// Compact collapsible trace bar displaying tokens, cache hit rate, tool count, duration, and terminal status.
+/// Compact collapsible trace bar displaying status, completion time, tokens, cache hit %, TTFT, tool count, and duration.
 struct AlmaMessageTraceFooter: View {
     let status: AgentTurnStatus
     let trace: MessageTraceUsage?
@@ -1120,6 +2156,17 @@ struct AlmaMessageTraceFooter: View {
         return nil
     }
 
+    private var cacheDisplayValue: String? {
+        guard let trace else { return nil }
+        if let hitRate = trace.cacheHitRate, (trace.cachedInputTokens ?? 0) > 0 {
+            return "\(Int((hitRate * 100).rounded()))%"
+        }
+        if let cached = trace.cachedInputTokens, cached > 0 {
+            return formatTokenCount(cached)
+        }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -1128,30 +2175,41 @@ struct AlmaMessageTraceFooter: View {
                     expanded.toggle()
                 }
             } label: {
-                HStack(spacing: 8) {
-                    statusChip
+                HStack(alignment: .center, spacing: 6) {
+                    AlmaWrapLayout(horizontalSpacing: 8, verticalSpacing: 4) {
+                        statusChip
 
-                    if let trace {
-                        if let input = trace.inputTokens {
-                            metricPill(label: "in", value: formatTokenCount(input))
+                        if !status.isActive, let finishedAt {
+                            Text(formatClockTime(finishedAt))
+                                .font(.code(9.5))
+                                .foregroundStyle(Color.difText3)
+                                .help(formatFullDateTime(finishedAt))
                         }
-                        if let cached = trace.cachedInputTokens, cached > 0 {
-                            let hitText = trace.cacheHitRate.map { "\(Int(($0 * 100).rounded()))%" } ?? formatTokenCount(cached)
-                            metricPill(label: "cache", value: hitText, tint: .difAdded)
-                        }
-                        if let output = trace.outputTokens {
-                            metricPill(label: "out", value: formatTokenCount(output))
-                        }
-                        if let reasoning = trace.reasoningTokens, reasoning > 0 {
-                            metricPill(label: "think", value: formatTokenCount(reasoning))
-                        }
-                        if trace.toolCallsCount > 0 {
-                            metricPill(label: "tools", value: "\(trace.toolCallsCount)")
-                        }
-                    }
 
-                    if let ms = computedDurationMs {
-                        metricPill(label: "time", value: formatDurationMs(ms))
+                        if let trace {
+                            if let input = trace.inputTokens {
+                                metricPill(label: "in", value: formatTokenCount(input))
+                            }
+                            if let output = trace.outputTokens {
+                                metricPill(label: "out", value: formatTokenCount(output))
+                            }
+                            if let cacheValue = cacheDisplayValue {
+                                metricPill(label: "cache", value: cacheValue, tint: .difAdded)
+                            }
+                            if let ttft = trace.firstTokenLatencyMs, ttft >= 0 {
+                                metricPill(label: "TTFT", value: formatLatencySeconds(ttft))
+                            }
+                            if let reasoning = trace.reasoningTokens, reasoning > 0 {
+                                metricPill(label: "think", value: formatTokenCount(reasoning))
+                            }
+                            if trace.toolCallsCount > 0 {
+                                metricPill(label: "tools", value: "\(trace.toolCallsCount)")
+                            }
+                        }
+
+                        if let ms = computedDurationMs {
+                            metricPill(label: "time", value: formatDurationMs(ms))
+                        }
                     }
 
                     Spacer(minLength: 4)
@@ -1164,7 +2222,7 @@ struct AlmaMessageTraceFooter: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.vertical, 4.5)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color.difChip.opacity(0.38))
@@ -1184,10 +2242,20 @@ struct AlmaMessageTraceFooter: View {
                     if let v = trace.outputTokens { detailCell("Output Tokens", formatTokenCount(v)) }
                     if let v = trace.reasoningTokens { detailCell("Reasoning Tokens", formatTokenCount(v)) }
                     if let v = trace.totalTokens { detailCell("Total Tokens", formatTokenCount(v)) }
-                    if let v = trace.contextWindowTokens { detailCell("Context Window", formatTokenCount(v)) }
+                    if let ttft = trace.firstTokenLatencyMs, ttft >= 0 {
+                        detailCell("First Token (TTFT)", formatLatencySeconds(ttft))
+                    }
+                    if let used = trace.effectiveUsedContextTokens, let limit = trace.contextWindowTokens, limit > 0 {
+                        let pct = trace.contextUsageFraction.map { String(format: " (%.1f%%)", $0 * 100) } ?? ""
+                        detailCell("Context Used / Window", "\(formatTokenCount(used)) / \(formatTokenCount(limit))\(pct)")
+                    } else if let v = trace.contextWindowTokens {
+                        detailCell("Context Window", formatTokenCount(v))
+                    }
                     detailCell("Tool Calls", "\(trace.toolCallsCount)")
                     if trace.stepsCount > 0 { detailCell("Steps", "\(trace.stepsCount)") }
                     if let ms = computedDurationMs { detailCell("Duration", formatDurationMs(ms)) }
+                    detailCell("Started", formatClockTime(startedAt))
+                    if let finishedAt { detailCell("Finished", formatClockTime(finishedAt)) }
                     if let reason = trace.stopReason, !reason.isEmpty { detailCell("Stop Reason", reason) }
                 }
                 .padding(8)
@@ -1243,6 +2311,56 @@ struct AlmaMessageTraceFooter: View {
     }
 }
 
+// MARK: - Wrapping Flow Layout
+
+/// Lightweight flow layout wrapping telemetry pills and changed-file chips cleanly in narrow panes.
+private struct AlmaWrapLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var rowWidth: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if rowWidth > 0 && rowWidth + horizontalSpacing + size.width > maxWidth {
+                totalHeight += rowHeight + verticalSpacing
+                maxRowWidth = max(maxRowWidth, rowWidth)
+                rowWidth = size.width
+                rowHeight = size.height
+            } else {
+                rowWidth = rowWidth == 0 ? size.width : rowWidth + horizontalSpacing + size.width
+                rowHeight = max(rowHeight, size.height)
+            }
+        }
+        totalHeight += rowHeight
+        maxRowWidth = max(maxRowWidth, rowWidth)
+        return CGSize(width: maxWidth.isFinite ? max(maxRowWidth, min(maxWidth, maxRowWidth)) : maxRowWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
 // MARK: - Shared Indicators & Formatting
 
 /// Animated 2x2 dot grid matching Alma's active working indicator.
@@ -1274,6 +2392,27 @@ struct AlmaWorkingDotGrid: View {
             .fill(lit ? Color.difAccent : Color.difText3.opacity(0.35))
             .frame(width: 2.5, height: 2.5)
     }
+}
+
+private func formatClockTime(_ date: Date) -> String {
+    let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+    return String(format: "%02d:%02d:%02d", comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0)
+}
+
+private func formatFullDateTime(_ date: Date) -> String {
+    let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+    return String(
+        format: "%04d-%02d-%02d %02d:%02d:%02d",
+        comps.year ?? 0, comps.month ?? 0, comps.day ?? 0,
+        comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0
+    )
+}
+
+private func formatLatencySeconds(_ ms: Int) -> String {
+    if ms >= 60_000 {
+        return formatDurationMs(ms)
+    }
+    return String(format: "%.2fs", Double(ms) / 1000.0)
 }
 
 private func formatDurationMs(_ ms: Int) -> String {
