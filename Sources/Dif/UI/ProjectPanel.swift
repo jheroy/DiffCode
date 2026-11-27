@@ -22,6 +22,9 @@ struct ProjectPanel: View {
             case .log:
                 LogPanel(project: project)
                     .transition(.opacity)
+            case .threads:
+                ProjectThreadsPanel(project: project)
+                    .transition(.opacity)
             }
         }
         .environment(\.projectTabNamespace, tabNamespace)
@@ -96,6 +99,23 @@ struct ProjectTabsHeader: View {
                 isHovering: isHovering
             ))
         })
+        if !AppEnvironment.isAppStore {
+            let repoRoot = project.worktreeOf.flatMap { store.project($0)?.url.path } ?? project.url.path
+            let unsettledCount = store.agentWorkspace.threads(
+                forProjectID: project.id,
+                projectPath: project.url.path,
+                repoRootPath: repoRoot,
+                includeLinkedWorktrees: false
+            ).filter { !$0.isSettled }.count
+            tabOptions.append(.init(.threads, help: "\(L("Threads", "会话")) (⌘7)") { isSelected, isHovering in
+                AnyView(tabLabel(
+                    title: L("Threads", "会话"),
+                    count: unsettledCount,
+                    isSelected: isSelected,
+                    isHovering: isHovering
+                ))
+            })
+        }
 
         return HStack(spacing: 4) {
             GlassSegmentedControl(
@@ -129,7 +149,7 @@ struct ProjectTabsHeader: View {
                     if buttons == .all, project.tab == .changes {
                         IconButton(symbol: "tray.full", help: L("Stashes…", "Stash 列表…"), size: 11.5) { store.showStashes() }
                     }
-                    if buttons == .all, project.tab != .groups || project.activeAIGroupSession != nil {
+                    if buttons == .all, (project.tab == .changes || project.tab == .log || (project.tab == .groups && project.activeAIGroupSession != nil)) {
                         IconButton(symbol: store.settings.flatList ? "list.bullet" : "list.bullet.indent",
                                    help: L("Toggle Tree / Flat List", "切换 目录树 / 平铺列表"), size: 12) {
                             store.settings.flatList.toggle()

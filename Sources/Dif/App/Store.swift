@@ -211,6 +211,8 @@ final class AppStore {
         applyLSPIdleTimeout()
         agentPaneVisible = AppEnvironment.isAppStore ? false : settings.agentPaneVisible
         agentWorkspace.selectedModelSelection = settings.defaultAgentModelSelection
+        agentWorkspace.layoutMode = AppEnvironment.isAppStore ? .rightPane : settings.agentLayoutMode
+        agentWorkspace.selectedPersonaID = settings.defaultAgentPersonaID ?? "soul-engineer"
     }
 
     func applyLSPIdleTimeout() {
@@ -823,6 +825,7 @@ final class AppStore {
             syncViewer()
         }
         persistProjects()
+        syncAgentWorkspaceContext()
     }
 
     // MARK: The projects as a tree
@@ -862,6 +865,7 @@ final class AppStore {
         guard let to = projects.firstIndex(where: { $0.id == other.id }) else { return }
         projects.insert(project, at: delta < 0 ? to : to + 1)
         persistProjects()
+        syncAgentWorkspaceContext()
     }
 
     /// The changes in the repositories and work trees folded away under a collapsed project, to count with its own
@@ -883,6 +887,7 @@ final class AppStore {
         }
         updateDormancy()
         persistProjects()
+        syncAgentWorkspaceContext()
     }
 
     // MARK: Linked work trees
@@ -1028,6 +1033,16 @@ final class AppStore {
             openThreeWayMerge(in: project, automatic: true)
         }
         project.lastConflictSignature = currentSig
+        if !AppEnvironment.isAppStore,
+           project.hasLoaded,
+           project.errorMessage == nil,
+           !project.hasUserChosenTab,
+           project.comparison == nil,
+           project.changes.isEmpty,
+           project.tab == .changes {
+            project.tab = .threads
+        }
+        syncAgentWorkspaceContext()
         guard project.id == selectedProjectID else { return }
         if sidebarVisible { project.loadTree() }
         syncViewer()
@@ -1208,6 +1223,11 @@ final class AppStore {
             let resolved = resolvedRequest(request)
             syncGroupHunkFilter(nil, for: resolved)
             viewer.open(resolved)
+        case .threads:
+            if viewer.request?.root != project.url {
+                viewer.highlightedGroupHunks = nil
+                viewer.clear()
+            }
         }
     }
 
@@ -1334,7 +1354,8 @@ final class AppStore {
 
     func setTab(_ tab: ProjectTab) {
         guard let project = currentProject else { return }
-        let targetTab: ProjectTab = (AppEnvironment.isAppStore && tab == .groups) ? .changes : tab
+        let targetTab: ProjectTab = (AppEnvironment.isAppStore && (tab == .groups || tab == .threads)) ? .changes : tab
+        project.hasUserChosenTab = true
         let wasExternal = externalRequest != nil
         exitExternalFileMode()
         if !listVisible { listVisible = true }
@@ -1345,7 +1366,9 @@ final class AppStore {
             syncViewer()
             schedulePersistLogState(for: project)
         }
-        focusList()
+        if targetTab != .threads {
+            focusList()
+        }
     }
 
     /// Moves to the next/previous file in the active list. Returns false at either end.
@@ -1403,6 +1426,8 @@ final class AppStore {
             for id in ChangeTree.ancestors(of: target.path, in: project.commitCollapsed) { project.commitCollapsed.remove(id) }
             project.selectedCommitFileID = ChangeRow.fileID(target.path)
             commitFileSelectionChanged(project)
+        case .threads:
+            return false
         }
         return true
     }
@@ -1709,9 +1734,9 @@ final class AppStore {
         (window?.firstResponder as? KeyCatcher.CatcherView)?.identifier?.rawValue
     }
 
-    /// ⌘0 / ⌘8 / ⌘9: show that tool window, or hide the list if it is already showing it.
+    /// ⌘0 / ⌘7 / ⌘8 / ⌘9: show that tool window, or hide the list if it is already showing it.
     func toggleTab(_ tab: ProjectTab) {
-        if AppEnvironment.isAppStore && tab == .groups { return }
+        if AppEnvironment.isAppStore && (tab == .groups || tab == .threads) { return }
         guard let project = currentProject else { return }
         if listVisible, project.tab == tab {
             // As in the IDE: the first press brings the keyboard to the tool window, the next one hides it.

@@ -710,6 +710,66 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("agent2.txt").path))
     }
 
+    // MARK: - Context Envelope & SideChat Inheritance
+
+    func testPromptContextEnvelopeAndSideChatInheritance() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let rawParent = try await engine.execute(.createThread(
+            id: nil,
+            title: "Parent",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-2.5-pro"),
+            runtimeMode: .autoAcceptEdits,
+            interactionMode: .default
+        ))
+        let parent = try XCTUnwrap(rawParent)
+        _ = try await engine.execute(.setThreadPersona(threadID: parent.id, personaID: "architect"))
+
+        let wrapped = AgentPromptContextEnvelope.wrap(
+            context: "# Persona: Architect\nVerify diffs.",
+            userMessage: "Check Store.swift"
+        )
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: parent.id,
+            text: wrapped,
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await engine.thread(id: parent.id)?.isRunning == false }
+
+        let rawUpdatedParent = await engine.thread(id: parent.id)
+        let updatedParent = try XCTUnwrap(rawUpdatedParent)
+        let turn = try XCTUnwrap(updatedParent.turns.first)
+        XCTAssertEqual(turn.userMessage, "Check Store.swift")
+        XCTAssertFalse(turn.userMessage.contains(AgentPromptContextEnvelope.startTag))
+        let fullPrompt = try XCTUnwrap(turn.fullPrompt)
+        XCTAssertTrue(fullPrompt.contains("# Persona: Architect"))
+        XCTAssertTrue(fullPrompt.contains("Check Store.swift"))
+        XCTAssertFalse(fullPrompt.contains(AgentPromptContextEnvelope.startTag))
+        XCTAssertFalse(fullPrompt.contains(AgentPromptContextEnvelope.endTag))
+        let sent = await session.startedPrompts
+        XCTAssertEqual(sent.first, fullPrompt)
+
+        let side = try await engine.createSideChatThread(
+            parentThreadID: parent.id,
+            quote: "func syncViewer()",
+            personaID: nil
+        )
+        XCTAssertEqual(side.origin, .sideChat)
+        XCTAssertEqual(side.parentThreadID, parent.id)
+        XCTAssertEqual(side.sideChatSourceQuote, "func syncViewer()")
+        XCTAssertEqual(side.repoRootPath, repoDir.path)
+        XCTAssertEqual(side.worktreePath, repoDir.path)
+        XCTAssertEqual(side.modelSelection, parent.modelSelection)
+        XCTAssertEqual(side.personaID, "architect")
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

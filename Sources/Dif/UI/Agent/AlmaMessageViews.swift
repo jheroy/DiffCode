@@ -367,11 +367,12 @@ struct AlmaThreadTurnView: View {
                 }
 
                 if !hasStructuredMarkdown && !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    // MERGE-WIRE: p2-mermaid adds onAskSelection / onSideChatSelection on AlmaMarkdownView
                     AlmaMarkdownView(
                         markdown: turn.assistantMarkdown,
                         repoRootPath: repoRootPath,
-                        onOpenURL: onOpenURL
+                        onOpenURL: onOpenURL,
+                        onAskSelection: onAskSelectionInCurrentThread,
+                        onSideChatSelection: onOpenSelectionInSideChat
                     )
                 }
 
@@ -455,11 +456,12 @@ struct AlmaThreadTurnView: View {
 
         case let .markdown(text):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                // MERGE-WIRE: p2-mermaid adds onAskSelection / onSideChatSelection on AlmaMarkdownView
                 AlmaMarkdownView(
                     markdown: text,
                     repoRootPath: repoRootPath,
-                    onOpenURL: onOpenURL
+                    onOpenURL: onOpenURL,
+                    onAskSelection: onAskSelectionInCurrentThread,
+                    onSideChatSelection: onOpenSelectionInSideChat
                 )
             }
 

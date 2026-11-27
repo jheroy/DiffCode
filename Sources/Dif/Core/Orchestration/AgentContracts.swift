@@ -806,6 +806,43 @@ enum AgentWorkspaceLayoutMode: String, CaseIterable, Codable, Hashable, Sendable
     var id: String { rawValue }
 }
 
+/// Encodes and extracts hidden injected persona/skill/side-chat context from dispatched user prompts.
+enum AgentPromptContextEnvelope {
+    static let startTag = "<!--DIFFCODE_CONTEXT-->"
+    static let endTag = "<!--/DIFFCODE_CONTEXT-->"
+
+    /// Wraps hidden `context` ahead of `userMessage` using marker tags stripped by `OrchestrationEngine`.
+    static func wrap(context: String, userMessage: String) -> String {
+        let trimmedContext = context.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedContext.isEmpty else { return userMessage }
+        return "\(startTag)\n\(trimmedContext)\n\(endTag)\n\(userMessage)"
+    }
+
+    /// Splits an enveloped prompt into clean display `userMessage` and marker-free `fullPrompt` for provider execution.
+    static func extract(from rawText: String) -> (userMessage: String, fullPrompt: String?) {
+        guard rawText.hasPrefix(startTag) else {
+            return (rawText, nil)
+        }
+        let afterStart = rawText.index(rawText.startIndex, offsetBy: startTag.count)
+        guard let endRange = rawText.range(of: endTag, range: afterStart..<rawText.endIndex) else {
+            return (rawText, nil)
+        }
+        let context = String(rawText[afterStart..<endRange.lowerBound])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var userPart = String(rawText[endRange.upperBound...])
+        if userPart.hasPrefix("\r\n") {
+            userPart.removeFirst(2)
+        } else if userPart.hasPrefix("\n") || userPart.hasPrefix("\r") {
+            userPart.removeFirst(1)
+        }
+        guard !context.isEmpty else {
+            return (userPart, nil)
+        }
+        let fullPrompt = userPart.isEmpty ? context : "\(context)\n\n---\n\n\(userPart)"
+        return (userPart, fullPrompt)
+    }
+}
+
 /// Persistent thread aggregate combining provider session state, turns, queue, and DiffCode project/worktree links.
 struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: UUID

@@ -9,6 +9,7 @@ final class AgentServicesCoordinator {
     let relayService: CloudRelayAndNotifyService
     let orchestration: OrchestrationEngine
     var httpServer: ConnectHTTPServer?
+    var detachedWindowController: AgentDetachedWindowController?
     var eventStreamTask: Task<Void, Never>?
     var keepAwakeToken: UUID?
     var wasAnyTurnActive = false
@@ -61,6 +62,12 @@ extension AppStore {
         agentWorkspace.relayConfig = settings.relayConfiguration
         agentWorkspace.directNotifyConfigs = settings.directNotifyConfigs
         agentWorkspace.selectedModelSelection = settings.defaultAgentModelSelection
+        agentWorkspace.layoutMode = settings.agentLayoutMode
+        agentWorkspace.selectedPersonaID = settings.defaultAgentPersonaID ?? "soul-engineer"
+
+        if agentPaneVisible && settings.agentLayoutMode == .detachedWindow {
+            openDetachedAgentWindow(coordinator: coordinator)
+        }
 
         Task { [weak self, weak coordinator] in
             guard let self, let coordinator else { return }
@@ -94,6 +101,8 @@ extension AppStore {
         MacDeviceService.shared.endAllKeepAwake()
         MacDeviceService.shared.setDockBadge(nil)
 
+        coordinator.detachedWindowController?.closeProgrammatically()
+        coordinator.detachedWindowController = nil
         let server = coordinator.httpServer
         coordinator.httpServer = nil
         coordinator.activeConnectPort = 0
@@ -115,19 +124,29 @@ extension AppStore {
         return agentWorkspace.threads.filter(\.isRunning)
     }
 
-    // MARK: - Pane & Command Helpers
+    // MARK: - Pane, Layout & Command Helpers
 
     func toggleAgentPane(autoCollapseListIfNeeded: Bool = true) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
         withAnimation(.snappy(duration: 0.2)) {
             agentPaneVisible.toggle()
-            if agentPaneVisible, autoCollapseListIfNeeded, shouldAutoCollapseListForAgentPane() {
+            if agentPaneVisible,
+               settings.agentLayoutMode == .rightPane,
+               autoCollapseListIfNeeded,
+               shouldAutoCollapseListForAgentPane() {
                 listVisible = false
             }
         }
         settings.agentPaneVisible = agentPaneVisible
         settings.save()
+        if settings.agentLayoutMode == .detachedWindow {
+            if agentPaneVisible {
+                openDetachedAgentWindow()
+            } else {
+                closeDetachedAgentWindow()
+            }
+        }
         if agentPaneVisible {
             syncAgentWorkspaceContext()
             refreshAgentWorkspaceFiles()
@@ -135,23 +154,181 @@ extension AppStore {
         }
     }
 
-    func createAgentThreadAndOpenPane(origin: AgentThreadOrigin = .chat) {
+    /// Shows the Agent Workspace using the currently configured layout mode (opening the detached window when needed).
+    func openAgentWorkspace(autoCollapseListIfNeeded: Bool = false) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
         if !agentPaneVisible {
-            toggleAgentPane()
+            withAnimation(.snappy(duration: 0.2)) {
+                agentPaneVisible = true
+                if settings.agentLayoutMode == .rightPane,
+                   autoCollapseListIfNeeded,
+                   shouldAutoCollapseListForAgentPane() {
+                    listVisible = false
+                }
+            }
+            settings.agentPaneVisible = true
+            settings.save()
         }
+        if settings.agentLayoutMode == .detachedWindow {
+            openDetachedAgentWindow()
+        }
+        syncAgentWorkspaceContext()
+        refreshAgentWorkspaceFiles()
+        markSelectedAgentThreadRead()
+    }
+
+    /// Persists `mode` and transitions between `.rightPane`, `.replaceViewer`, and `.detachedWindow`.
+    func setAgentLayoutMode(_ mode: AgentWorkspaceLayoutMode) {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        settings.agentLayoutMode = mode
+        agentWorkspace.layoutMode = mode
+        if !agentPaneVisible {
+            agentPaneVisible = true
+            settings.agentPaneVisible = true
+        }
+        settings.save()
+        if mode == .detachedWindow {
+            openDetachedAgentWindow()
+        } else {
+            closeDetachedAgentWindow()
+            window?.makeKeyAndOrderFront(nil)
+        }
+        syncAgentWorkspaceContext()
+        refreshAgentWorkspaceFiles()
+        markSelectedAgentThreadRead()
+    }
+
+    func openDetachedAgentWindow(coordinator existingCoordinator: AgentServicesCoordinator? = nil) {
+        guard !AppEnvironment.isAppStore,
+              let coordinator = existingCoordinator ?? agentServices else { return }
+        if coordinator.detachedWindowController == nil {
+            coordinator.detachedWindowController = AgentDetachedWindowController(store: self)
+        }
+        coordinator.detachedWindowController?.showAndFocus()
+    }
+
+    func closeDetachedAgentWindow() {
+        agentServices?.detachedWindowController?.closeProgrammatically()
+    }
+
+    func handleDetachedAgentWindowClosedByUser() {
+        settings.agentLayoutMode = .rightPane
+        agentWorkspace.layoutMode = .rightPane
+        agentPaneVisible = false
+        settings.agentPaneVisible = false
+        settings.save()
+    }
+
+    func createAgentThreadAndOpenPane(origin: AgentThreadOrigin = .chat) {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        openAgentWorkspace(autoCollapseListIfNeeded: true)
         Task { [weak self] in
             await self?.createAgentThread(origin: origin)
         }
     }
 
+    /// Creates a new Agent thread bound to `project`, optionally provisioning a fresh sibling Git worktree first.
+    func createAgentThread(in project: Project, createNewWorktree: Bool) {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        if !createNewWorktree {
+            if selectedProjectID != project.id {
+                select(project)
+            }
+            openAgentWorkspace(autoCollapseListIfNeeded: true)
+            Task { [weak self] in
+                await self?.createAgentThread(origin: .chat, project: project)
+                self?.agentWorkspace.composerFocusToken += 1
+            }
+            return
+        }
+
+        guard !project.needsAccess, !gitMissing else { return }
+        let ownerProject = project.worktreeOf.flatMap { self.project($0) } ?? (project.worktreeOf == nil ? project : nil)
+
+        let perform: @MainActor () async -> Void = { [weak self] in
+            guard let self else { return }
+            let mainURL: URL
+            if let ownerProject {
+                mainURL = ownerProject.url
+            } else {
+                mainURL = (await Git.mainWorktreeRoot(for: project.url)) ?? project.url
+            }
+            let mainProject = ownerProject ?? self.projects.first {
+                LSPURI.canonicalFileURL($0.url).path == LSPURI.canonicalFileURL(mainURL).path
+            }
+
+            let rawSlug = Git.worktreeSlug(for: mainURL.lastPathComponent).lowercased()
+            let slug = rawSlug.isEmpty ? "repo" : String(rawSlug.prefix(24))
+            let stamp = Self.worktreeTimestampString()
+            var branchName = "agent-\(slug)-\(stamp)"
+            var destination = Git.defaultWorktreeURL(for: mainURL, branch: branchName)
+            var suffix = 1
+            while FileManager.default.fileExists(atPath: destination.path) {
+                suffix += 1
+                branchName = "agent-\(slug)-\(stamp)-\(suffix)"
+                destination = Git.defaultWorktreeURL(for: mainURL, branch: branchName)
+            }
+
+            let parentDir = destination.deletingLastPathComponent()
+            if FolderAccess.shared.isNeeded, !FolderAccess.shared.covers(parentDir.path) {
+                let granted = await self.requestWorktreeFolderAccess(parentDir)
+                guard granted else {
+                    self.showToast(L(
+                        "Folder access is needed to create the work tree there",
+                        "需要授权访问该文件夹才能在那里创建工作树"
+                    ))
+                    return
+                }
+            }
+
+            do {
+                try await Git.addWorktree(
+                    in: mainURL,
+                    at: destination,
+                    branch: branchName,
+                    createBranch: true,
+                    baseRef: nil
+                )
+                let createdProject = await self.registerCreatedWorktree(at: destination, under: mainProject)
+                self.openAgentWorkspace(autoCollapseListIfNeeded: true)
+                _ = await self.createAgentThread(
+                    origin: .chat,
+                    project: createdProject,
+                    repoRootPathOverride: mainURL.path,
+                    worktreePathOverride: destination.path
+                )
+                self.agentWorkspace.composerFocusToken += 1
+                self.showToast(L(
+                    "Created worktree & thread (\(destination.lastPathComponent))",
+                    "已创建 Worktree 与会话（\(destination.lastPathComponent)）"
+                ))
+            } catch {
+                self.showFailure(L("Could not create worktree thread", "无法创建 Worktree 会话"), error)
+            }
+        }
+
+        if let activityTarget = ownerProject ?? (projects.contains(where: { $0.id == project.id }) ? project : nil) {
+            runActivity(L("Creating worktree thread…", "正在创建 Worktree 会话…"), in: activityTarget, perform)
+        } else {
+            Task { @MainActor in await perform() }
+        }
+    }
+
+    private static func worktreeTimestampString() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MMdd-HHmmss"
+        return formatter.string(from: Date())
+    }
+
     func openAgentConnectSheet() {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
-        if !agentPaneVisible {
-            toggleAgentPane()
-        }
+        openAgentWorkspace(autoCollapseListIfNeeded: true)
         agentWorkspace.connectSheetToken += 1
         refreshConnectState()
     }
@@ -159,18 +336,28 @@ extension AppStore {
     func openAgentSchedulesSheet() {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
-        if !agentPaneVisible {
-            toggleAgentPane()
-        }
+        openAgentWorkspace(autoCollapseListIfNeeded: true)
         agentWorkspace.schedulesSheetToken += 1
         Task { [weak self] in
             await self?.refreshSchedulesSkillsAndTCC()
         }
     }
 
-    /// Synchronizes active DiffCode project/worktree context onto `agentWorkspace`.
+    /// Synchronizes active DiffCode project/worktree context and full project list snapshot onto `agentWorkspace`.
     func syncAgentWorkspaceContext() {
         guard !AppEnvironment.isAppStore else { return }
+        agentWorkspace.activeProjectID = currentProject?.id
+        agentWorkspace.projectsSnapshot = projects.map { proj in
+            WorkspaceProjectItem(
+                id: proj.id,
+                name: proj.name,
+                branch: proj.branchLabel,
+                path: proj.url.path,
+                isWorktree: proj.worktreeOf != nil,
+                parentID: proj.worktreeOf,
+                changesCount: proj.changes.count
+            )
+        }
         if let project = currentProject {
             agentWorkspace.activeWorktreePath = project.url.path
             if let parentID = project.worktreeOf,
@@ -219,7 +406,7 @@ extension AppStore {
         switch event {
         case .threadSnapshot(let record), .threadCreated(let record), .threadUpdated(let record):
             upsertThreadInViewModel(record)
-            if case .threadCreated = event {
+            if case .threadCreated = event, record.origin != .sideChat {
                 agentWorkspace.selectedThreadID = record.id
             }
         case .threadDeleted(let threadID):
@@ -501,10 +688,34 @@ extension AppStore {
             self.toggleAgentPane(autoCollapseListIfNeeded: false)
         }
 
+        agentWorkspace.onChangeLayoutMode = { [weak self] mode in
+            self?.setAgentLayoutMode(mode)
+        }
+
+        agentWorkspace.onSelectProject = { [weak self] projectID in
+            guard let self, let project = self.project(projectID) else { return }
+            self.select(project)
+        }
+
+        agentWorkspace.onCreateWorktreeAndThread = { [weak self] projectID in
+            guard let self else { return }
+            let target = projectID.flatMap { self.project($0) } ?? self.currentProject
+            guard let target else {
+                self.showToast(L("Select a repository first", "请先选择一个仓库"))
+                return
+            }
+            self.createAgentThread(in: target, createNewWorktree: true)
+        }
+
         agentWorkspace.onSelectThread = { [weak self] threadID in
-            self?.agentWorkspace.selectedThreadID = threadID
-            self?.markAgentThreadRead(threadID)
-            self?.refreshAgentWorkspaceFiles()
+            guard let self else { return }
+            self.agentWorkspace.selectedThreadID = threadID
+            if let side = self.agentWorkspace.activeSideChatThread,
+               side.parentThreadID != threadID {
+                self.agentWorkspace.activeSideChatThreadID = nil
+            }
+            self.markAgentThreadRead(threadID)
+            self.refreshAgentWorkspaceFiles()
         }
 
         agentWorkspace.onCreateThread = { [weak self] origin in
@@ -537,9 +748,34 @@ extension AppStore {
             }
         }
 
-        agentWorkspace.onDeleteThread = { [weak coordinator] threadID in
-            Task { [weak coordinator] in
+        agentWorkspace.onDeleteThread = { [weak self, weak coordinator] threadID in
+            Task { [weak self, weak coordinator] in
                 _ = try? await coordinator?.orchestration.execute(.deleteThread(threadID: threadID))
+                if self?.agentWorkspace.activeSideChatThreadID == threadID {
+                    self?.agentWorkspace.activeSideChatThreadID = nil
+                }
+            }
+        }
+
+        agentWorkspace.onSetThreadSettled = { [weak coordinator] threadID, settled in
+            guard let coordinator else { return }
+            Task {
+                _ = try? await coordinator.orchestration.execute(.setThreadSettled(threadID: threadID, settled: settled))
+            }
+        }
+
+        agentWorkspace.onSetThreadPersona = { [weak self, weak coordinator] threadID, personaID in
+            guard let self else { return }
+            let trimmed = personaID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolved = (trimmed?.isEmpty == false) ? trimmed : nil
+            self.settings.defaultAgentPersonaID = resolved
+            self.settings.save()
+            self.agentWorkspace.selectedPersonaID = resolved
+                ?? self.agentWorkspace.availablePersonas.first(where: \.isDefault)?.id
+                ?? "soul-engineer"
+            guard let threadID, let coordinator else { return }
+            Task {
+                _ = try? await coordinator.orchestration.execute(.setThreadPersona(threadID: threadID, personaID: resolved))
             }
         }
 
@@ -597,21 +833,73 @@ extension AppStore {
                         .rollbackCheckpoint(threadID: threadID, turnID: turnID, filesOnly: filesOnly)
                     )
                     guard let self else { return }
-                    let thread = await coordinator.orchestration.thread(id: threadID)
-                    let targetPath = thread?.worktreePath ?? thread?.repoRootPath
-                    if let targetPath,
-                       let project = self.matchingOpenProject(forPath: targetPath) {
-                        await project.refreshAndWait()
-                        self.viewer.reloadIfStale(base: project.status.headOID)
-                    } else if let current = self.currentProject {
-                        await current.refreshAndWait()
-                        self.viewer.reloadIfStale(base: current.status.headOID)
-                    }
+                    await self.refreshProjectAfterCheckpointRestore(threadID: threadID, coordinator: coordinator)
                     self.showToast(L("Checkpoint restored", "已回滚检查点"))
                 } catch {
                     self?.showToast(error.localizedDescription)
                 }
             }
+        }
+
+        agentWorkspace.onRewindThread = { [weak self, weak coordinator] threadID, turnID in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                do {
+                    _ = try await coordinator.orchestration.execute(
+                        .rewindThread(threadID: threadID, upToTurnID: turnID)
+                    )
+                    self?.showToast(L("Conversation rewound", "已回滚对话（文件未改动）"))
+                } catch {
+                    self?.showToast(error.localizedDescription)
+                }
+            }
+        }
+
+        agentWorkspace.onRollbackTurnFiles = { [weak self, weak coordinator] threadID, turnID, filesOnly in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                do {
+                    _ = try await coordinator.orchestration.execute(
+                        .rollbackCheckpoint(threadID: threadID, turnID: turnID, filesOnly: filesOnly)
+                    )
+                    guard let self else { return }
+                    await self.refreshProjectAfterCheckpointRestore(threadID: threadID, coordinator: coordinator)
+                    self.showToast(
+                        filesOnly
+                            ? L("Restored files to pre-turn checkpoint", "已恢复文件到此轮开始前状态")
+                            : L("Restored files and rewound conversation", "已恢复文件并回滚对话")
+                    )
+                } catch {
+                    self?.showToast(error.localizedDescription)
+                }
+            }
+        }
+
+        agentWorkspace.onOpenTurnChangedFileDiff = { [weak self] file in
+            self?.openTurnChangedFileDiff(file)
+        }
+
+        agentWorkspace.onOpenSideChat = { [weak self, weak coordinator] parentThreadID, quote in
+            guard let self, let coordinator else { return }
+            Task { [weak self] in
+                do {
+                    let persona = self?.agentWorkspace.selectedPersonaID ?? self?.settings.defaultAgentPersonaID
+                    let sideThread = try await coordinator.orchestration.createSideChatThread(
+                        parentThreadID: parentThreadID,
+                        quote: quote,
+                        personaID: persona
+                    )
+                    guard let self else { return }
+                    self.upsertThreadInViewModel(sideThread)
+                    self.agentWorkspace.activeSideChatThreadID = sideThread.id
+                } catch {
+                    self?.showToast(error.localizedDescription)
+                }
+            }
+        }
+
+        agentWorkspace.onBringBackSideChat = { [weak self] sideThreadID in
+            self?.bringBackSideChat(sideThreadID)
         }
 
         agentWorkspace.onEditQueuedMessage = { [weak coordinator] threadID, messageID, text in
@@ -844,25 +1132,56 @@ extension AppStore {
 
     // MARK: - Thread & Messaging Execution
 
-    private func createAgentThread(origin: AgentThreadOrigin, id: UUID? = nil, title: String? = nil) async -> AgentThreadRecord? {
+    @discardableResult
+    private func createAgentThread(
+        origin: AgentThreadOrigin,
+        id: UUID? = nil,
+        title: String? = nil,
+        project: Project? = nil,
+        repoRootPathOverride: String? = nil,
+        worktreePathOverride: String? = nil
+    ) async -> AgentThreadRecord? {
         guard let coordinator = agentServices else { return nil }
         syncAgentWorkspaceContext()
+        let boundProject = project ?? currentProject
+        let resolvedWorktree = worktreePathOverride ?? boundProject?.url.path ?? agentWorkspace.activeWorktreePath
+        let resolvedRepoRoot = repoRootPathOverride ?? {
+            if let boundProject {
+                if let parentID = boundProject.worktreeOf,
+                   let mainProject = projects.first(where: { $0.id == parentID }) {
+                    return mainProject.url.path
+                }
+                return boundProject.url.path
+            }
+            return agentWorkspace.activeRepoRootPath
+        }()
         let selection = agentWorkspace.selectedModelSelection
-        let record = try? await coordinator.orchestration.execute(.createThread(
+        guard var record = try? await coordinator.orchestration.execute(.createThread(
             id: id,
             title: title,
             origin: origin,
-            projectID: currentProject?.id,
-            repoRootPath: agentWorkspace.activeRepoRootPath,
-            worktreePath: agentWorkspace.activeWorktreePath,
+            projectID: boundProject?.id,
+            repoRootPath: resolvedRepoRoot,
+            worktreePath: resolvedWorktree,
             modelSelection: selection,
             runtimeMode: agentWorkspace.selectedRuntimeMode,
             interactionMode: agentWorkspace.selectedInteractionMode
-        ))
-        if let record {
-            upsertThreadInViewModel(record)
+        )) else {
+            return nil
+        }
+        let defaultPersona = agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID
+        if let defaultPersona, !defaultPersona.isEmpty, record.personaID != defaultPersona {
+            if let updated = try? await coordinator.orchestration.execute(
+                .setThreadPersona(threadID: record.id, personaID: defaultPersona)
+            ) {
+                record = updated
+            }
+        }
+        upsertThreadInViewModel(record)
+        if record.origin != .sideChat {
             agentWorkspace.selectedThreadID = record.id
         }
+        refreshAgentWorkspaceFiles()
         return record
     }
 
@@ -883,8 +1202,8 @@ extension AppStore {
 
         let enrichedPrompt = await injectSkillContextIfNeeded(
             prompt: text,
-            provider: activeThread.modelSelection.provider,
-            repoRootPath: activeThread.worktreePath ?? activeThread.repoRootPath
+            thread: activeThread,
+            coordinator: coordinator
         )
 
         do {
@@ -898,14 +1217,16 @@ extension AppStore {
 
     private func injectSkillContextIfNeeded(
         prompt: String,
-        provider: T3ProviderKind,
-        repoRootPath: String?
+        thread: AgentThreadRecord,
+        coordinator: AgentServicesCoordinator
     ) async -> String {
-        guard provider != .agy else { return prompt }
+        let provider = thread.modelSelection.provider
+        let repoRootPath = thread.worktreePath ?? thread.repoRootPath
+        let isFirstTurn = thread.turns.isEmpty
+
         let disabled = Set(settings.disabledSkillIDs)
         let allSkills = await SkillRegistry.shared.listSkills(repoRootPath: repoRootPath)
         let enabledSkills = allSkills.filter { !disabled.contains($0.id) }
-        guard !enabledSkills.isEmpty else { return prompt }
 
         let slashTokens: [String] = prompt
             .split(whereSeparator: \.isWhitespace)
@@ -914,23 +1235,121 @@ extension AppStore {
                 return String(token.dropFirst()).lowercased()
             }
 
-        var selectedNames: [String] = enabledSkills
-            .filter { $0.source == .builtIn }
-            .map(\.name)
+        var selectedNames: [String] = []
+        if isFirstTurn {
+            selectedNames = enabledSkills
+                .filter { $0.source == .builtIn }
+                .map(\.name)
+        }
         for skill in enabledSkills where slashTokens.contains(skill.name.lowercased()) {
             if !selectedNames.contains(skill.name) {
                 selectedNames.append(skill.name)
             }
         }
-        guard !selectedNames.isEmpty else { return prompt }
 
-        let preamble = await SkillRegistry.shared.buildContextPreamble(
-            for: provider,
-            activeSkillNames: selectedNames,
-            repoRootPath: repoRootPath
-        )
-        guard !preamble.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return prompt }
-        return "\(preamble)\n---\n\(prompt)"
+        var contextSections: [String] = []
+
+        if isFirstTurn {
+            let personaID = thread.personaID ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID ?? "soul-engineer"
+            let personaPreamble = await SkillRegistry.shared.buildPersonaPromptPreamble(
+                personaID: personaID,
+                repoRootPath: repoRootPath
+            )
+            if !personaPreamble.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                contextSections.append(personaPreamble)
+            }
+
+            if thread.origin == .sideChat {
+                let sideContext = await buildSideChatParentContext(for: thread, coordinator: coordinator)
+                if !sideContext.isEmpty {
+                    contextSections.append(sideContext)
+                }
+            }
+        }
+
+        if !selectedNames.isEmpty {
+            let skillPreamble = await SkillRegistry.shared.buildContextPreamble(
+                for: provider,
+                activeSkillNames: selectedNames,
+                repoRootPath: repoRootPath
+            )
+            if !skillPreamble.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                contextSections.append(skillPreamble)
+            }
+        }
+
+        guard !contextSections.isEmpty else { return prompt }
+        let combinedContext = contextSections.joined(separator: "\n\n---\n\n")
+        return AgentPromptContextEnvelope.wrap(context: combinedContext, userMessage: prompt)
+    }
+
+    private func buildSideChatParentContext(
+        for sideThread: AgentThreadRecord,
+        coordinator: AgentServicesCoordinator
+    ) async -> String {
+        var lines: [String] = ["# Side Chat Context"]
+        if let quote = sideThread.sideChatSourceQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !quote.isEmpty {
+            lines.append("Focused excerpt from parent thread:")
+            lines.append("```")
+            lines.append(String(quote.prefix(1200)))
+            lines.append("```")
+        }
+        if let parentID = sideThread.parentThreadID,
+           let parent = await coordinator.orchestration.thread(id: parentID) {
+            let recentTurns = parent.turns.suffix(3)
+            if !recentTurns.isEmpty {
+                lines.append("Recent parent conversation summary (\(parent.title)):")
+                for turn in recentTurns {
+                    let q = String(turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines).prefix(220))
+                    let a = String(turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).prefix(320))
+                    if !q.isEmpty { lines.append("- User: \(q)") }
+                    if !a.isEmpty { lines.append("  Assistant: \(a)") }
+                }
+            }
+        }
+        return lines.count > 1 ? lines.joined(separator: "\n") : ""
+    }
+
+    private func bringBackSideChat(_ sideThreadID: UUID) {
+        guard let sideThread = agentWorkspace.threads.first(where: { $0.id == sideThreadID }) else { return }
+        let excerptSource = (sideThread.sideChatSourceQuote ?? sideThread.title)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortExcerpt = excerptSource.count > 72 ? String(excerptSource.prefix(72)) + "…" : excerptSource
+
+        var blockLines: [String] = []
+        if !shortExcerpt.isEmpty {
+            blockLines.append("> **Side Chat** (*\(shortExcerpt)*):")
+        } else {
+            blockLines.append("> **Side Chat Summary**:")
+        }
+        for turn in sideThread.turns {
+            let q = turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty {
+                let singleQ = q.replacingOccurrences(of: "\n", with: " ")
+                blockLines.append("> **Q:** \(singleQ)")
+            }
+            let a = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !a.isEmpty {
+                let quotedA = a
+                    .split(separator: "\n", omittingEmptySubsequences: false)
+                    .map { "> \($0)" }
+                blockLines.append("> **A:**")
+                blockLines.append(contentsOf: quotedA)
+            }
+        }
+        let summary = blockLines.joined(separator: "\n") + "\n\n"
+        if agentWorkspace.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            agentWorkspace.draftText = summary
+        } else {
+            agentWorkspace.draftText += "\n\n" + summary
+        }
+        agentWorkspace.activeSideChatThreadID = nil
+        if let parentID = sideThread.parentThreadID {
+            agentWorkspace.selectedThreadID = parentID
+        }
+        agentWorkspace.composerFocusToken += 1
     }
 
     private func markSelectedAgentThreadRead() {
@@ -980,6 +1399,15 @@ extension AppStore {
             list[idx].isEnabled = !disabled.contains(list[idx].id)
         }
         agentWorkspace.discoveredSkills = list
+
+        let personas = await SkillRegistry.shared.listPersonas(repoRootPath: repo)
+        agentWorkspace.availablePersonas = personas
+        if let saved = settings.defaultAgentPersonaID,
+           personas.contains(where: { $0.id == saved }) {
+            agentWorkspace.selectedPersonaID = saved
+        } else {
+            agentWorkspace.selectedPersonaID = personas.first(where: \.isDefault)?.id ?? "soul-engineer"
+        }
     }
 
     private func refreshAgentWorkspaceFiles() {
@@ -1410,6 +1838,130 @@ extension AppStore {
     func matchingOpenProject(forPath path: String) -> Project? {
         let canonical = LSPURI.canonicalFileURL(URL(fileURLWithPath: path, isDirectory: true)).path
         return projects.first { LSPURI.canonicalFileURL($0.url).path == canonical }
+    }
+
+    private func refreshProjectAfterCheckpointRestore(threadID: UUID, coordinator: AgentServicesCoordinator) async {
+        let thread = await coordinator.orchestration.thread(id: threadID)
+        let targetPath = thread?.worktreePath ?? thread?.repoRootPath
+        if let targetPath,
+           let project = matchingOpenProject(forPath: targetPath) {
+            await project.refreshAndWait()
+            viewer.reloadIfStale(base: project.status.headOID)
+        } else if let current = currentProject {
+            await current.refreshAndWait()
+            viewer.reloadIfStale(base: current.status.headOID)
+        }
+    }
+
+    /// Builds a scoped `DiffRequest` for a turn or session `TurnChangedFile` (`fromTreeOID` -> `toTreeOID` or live working tree).
+    nonisolated static func turnChangedFileDiffRequest(
+        for file: TurnChangedFile,
+        repoRoot: URL,
+        ignoreWhitespace: Bool = false
+    ) -> DiffRequest {
+        let kind: FileChange.Kind = {
+            if file.isUntracked { return .untracked }
+            switch file.statusCode.uppercased() {
+            case "A": return .added
+            case "D": return .deleted
+            case "R": return .renamed
+            default: return .modified
+            }
+        }()
+        let source: DiffRequest.Source = {
+            if let toOID = file.toTreeOID, !toOID.isEmpty, !file.isUntracked {
+                return .commit(hash: toOID, parent: file.fromTreeOID)
+            }
+            let base = (file.fromTreeOID?.isEmpty == false) ? file.fromTreeOID! : "HEAD"
+            return .worktree(base: base)
+        }()
+        return DiffRequest(
+            root: repoRoot,
+            path: file.path,
+            oldPath: file.oldPath,
+            kind: kind,
+            source: source,
+            ignoreWhitespace: ignoreWhitespace
+        )
+    }
+
+    /// Opens a turn or session changed file's scoped diff inside DiffCode's main `ViewerPanel`.
+    func openTurnChangedFileDiff(_ file: TurnChangedFile) {
+        guard let rootPath = agentWorkspace.activeRepoOrWorktreeRoot ?? currentProject?.url.path,
+              !rootPath.isEmpty else {
+            return
+        }
+        let repoURL = URL(fileURLWithPath: rootPath, isDirectory: true)
+        if let matched = matchingOpenProject(forPath: rootPath), selectedProjectID != matched.id {
+            select(matched)
+        }
+        let raw = Self.turnChangedFileDiffRequest(
+            for: file,
+            repoRoot: repoURL,
+            ignoreWhitespace: settings.ignoreWhitespace
+        )
+        externalRequest = resolvedRequest(raw)
+        syncViewer()
+
+        if settings.agentLayoutMode == .replaceViewer {
+            setAgentLayoutMode(.rightPane)
+        } else if settings.agentLayoutMode == .detachedWindow {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        viewer.focusCanvas()
+    }
+}
+
+/// Hosts `AgentStandaloneWindowView` in a dedicated 3-column desktop window when `agentLayoutMode == .detachedWindow`.
+@MainActor
+final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate {
+    private weak var store: AppStore?
+    private var isProgrammaticClose = false
+
+    init(store: AppStore) {
+        self.store = store
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = L("Agent Workspace", "Agent 工作台")
+        window.titleVisibility = .visible
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 920, height: 620)
+        window.setFrameAutosaveName("DifAgentWorkspaceWindow")
+        window.center()
+        window.contentViewController = NSHostingController(
+            rootView: AgentStandaloneWindowView(viewModel: store.agentWorkspace)
+        )
+        super.init(window: window)
+        window.delegate = self
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func showAndFocus() {
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func closeProgrammatically() {
+        guard let window, window.isVisible else { return }
+        isProgrammaticClose = true
+        window.close()
+        isProgrammaticClose = false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !isProgrammaticClose else { return }
+        store?.handleDetachedAgentWindowClosedByUser()
     }
 }
 

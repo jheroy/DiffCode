@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// What the list column shows. The file tree lives in the sidebar and is always there.
-enum ProjectTab: String { case changes, groups, log }
+enum ProjectTab: String { case changes, groups, log, threads }
 
 /// The Changes tab comparing the working tree with another commit or branch instead of HEAD:
 /// everything that changed since then, committed or not, as when reviewing what an agent did.
@@ -63,6 +63,8 @@ final class Project: Identifiable {
     @ObservationIgnored var worktreesStamp: Date??
 
     var tab: ProjectTab = .changes
+    /// Tracks whether the user explicitly picked a tab so automatic empty-tree `.threads` switching never overrides user choice.
+    @ObservationIgnored var hasUserChosenTab = false
 
     // Local changes
     var selectedChangeID: String?
@@ -1372,8 +1374,11 @@ final class Project: Identifiable {
         applyLogTabToLive(activeTab)
         if let rawTab = state.activeProjectTab,
            let restoredTab = ProjectTab(rawValue: rawTab),
-           !(AppEnvironment.isAppStore && restoredTab == .groups) {
+           !(AppEnvironment.isAppStore && (restoredTab == .groups || restoredTab == .threads)) {
             tab = restoredTab
+            if restoredTab != .changes {
+                hasUserChosenTab = true
+            }
         }
     }
 

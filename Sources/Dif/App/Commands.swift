@@ -119,6 +119,8 @@ extension AppStore {
                        key: "1", modifiers: .command) { [weak self] in self?.toggleFileTree() },
             AppCommand(id: "view.changes", title: L("Local Changes", "本地变更"), symbol: "list.bullet.indent", group: .view,
                        key: "0", modifiers: .command) { [weak self] in self?.toggleTab(.changes) },
+            AppCommand(id: "view.threads", title: L("Agent Threads", "Agent 会话"), symbol: "bubble.left.and.sparkles", group: .view,
+                       key: "7", modifiers: .command) { [weak self] in self?.toggleTab(.threads) },
             AppCommand(id: "view.groups", title: L("AI Change Groups", "AI 变更分组"), symbol: "sparkles.rectangle.stack", group: .view,
                        key: "8", modifiers: .command) { [weak self] in self?.toggleTab(.groups) },
             AppCommand(id: "view.log", title: L("Git Log", "提交历史"), symbol: "clock.arrow.circlepath", group: .view,
@@ -129,6 +131,12 @@ extension AppStore {
                        group: .view, key: "i", modifiers: [.command, .option], separatorBefore: true) { [weak self] in self?.toggleAgentPane() },
             AppCommand(id: "agent.newThread", title: L("New Agent Thread", "新建 Agent 会话"), symbol: "plus.bubble",
                        group: .view) { [weak self] in self?.createAgentThreadAndOpenPane() },
+            AppCommand(id: "agent.layoutRightPane", title: L("Agent Layout: Right Sidebar", "Agent 布局：右侧边栏"), symbol: "sidebar.right",
+                       group: .view) { [weak self] in self?.setAgentLayoutMode(.rightPane) },
+            AppCommand(id: "agent.layoutReplaceViewer", title: L("Agent Layout: Center Stage", "Agent 布局：主视图居中"), symbol: "rectangle.inset.filled",
+                       group: .view) { [weak self] in self?.setAgentLayoutMode(.replaceViewer) },
+            AppCommand(id: "agent.layoutDetachedWindow", title: L("Agent Layout: Detached Window", "Agent 布局：独立新窗口"), symbol: "macwindow.on.rectangle",
+                       group: .view) { [weak self] in self?.setAgentLayoutMode(.detachedWindow) },
             AppCommand(id: "agent.connect", title: L("T3 Connect & Notifications…", "T3 Connect 与通知…"), symbol: "qrcode",
                        group: .view) { [weak self] in self?.openAgentConnectSheet() },
             AppCommand(id: "view.maximize", title: L("Hide All Tool Windows", "隐藏所有工具栏"), symbol: "arrow.up.left.and.arrow.down.right",
@@ -348,7 +356,19 @@ extension AppStore {
         ]
         .filter { AppEnvironment.hasTerminal || ($0.group != .terminal && $0.id != "view.terminal") }
         .filter { AppEnvironment.hasLSP || ($0.id != "nav.back" && $0.id != "nav.forward" && $0.id != "nav.implementation" && $0.id != "nav.typeDefinition") }
-        .filter { !AppEnvironment.isAppStore || ($0.id != "view.groups" && $0.id != "ai.reviewChanges" && $0.id != "view.agent" && $0.id != "agent.newThread" && $0.id != "agent.connect") }
+        .filter {
+            !AppEnvironment.isAppStore || ![
+                "view.threads",
+                "view.groups",
+                "ai.reviewChanges",
+                "view.agent",
+                "agent.newThread",
+                "agent.layoutRightPane",
+                "agent.layoutReplaceViewer",
+                "agent.layoutDetachedWindow",
+                "agent.connect",
+            ].contains($0.id)
+        }
         + editionCommands
     }
 

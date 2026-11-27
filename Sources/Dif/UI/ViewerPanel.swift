@@ -451,9 +451,17 @@ private struct TerminalToggle: View {
     }
 }
 
-/// Shows and hides the Alma-inspired multi-turn Agent Workspace pane (Direct edition only).
+/// Shows and hides the Alma-inspired multi-turn Agent Workspace pane (Direct edition only), with quick layout switching.
 private struct AgentPaneToggle: View {
     @Environment(AppStore.self) private var store
+
+    private var layoutLabel: String {
+        switch store.settings.agentLayoutMode {
+        case .rightPane: return L("Right Sidebar", "右侧边栏")
+        case .replaceViewer: return L("Center Stage", "主视图居中")
+        case .detachedWindow: return L("Detached Window", "独立新窗口")
+        }
+    }
 
     var body: some View {
         let threads = store.agentWorkspace.threads
@@ -463,12 +471,44 @@ private struct AgentPaneToggle: View {
         IconButton(
             symbol: "bubble.left.and.sparkles",
             help: store.agentPaneVisible
-                ? L("Hide Agent Workspace (⌥⌘I)", "隐藏 Agent 工作区 (⌥⌘I)")
-                : L("Show Agent Workspace (⌥⌘I)", "显示 Agent 工作区 (⌥⌘I)"),
+                ? L("Hide Agent Workspace (⌥⌘I) · Layout: \(layoutLabel) (Right-click to switch)", "隐藏 Agent 工作区 (⌥⌘I) · 布局：\(layoutLabel)（右键切换布局）")
+                : L("Show Agent Workspace (⌥⌘I) · Layout: \(layoutLabel) (Right-click to switch)", "显示 Agent 工作区 (⌥⌘I) · 布局：\(layoutLabel)（右键切换布局）"),
             isActive: store.agentPaneVisible,
             size: 12.5
         ) {
             store.toggleAgentPane()
+        }
+        .contextMenu {
+            Button {
+                store.createAgentThreadAndOpenPane()
+            } label: {
+                Label(L("New Agent Thread", "新建 Agent 会话"), systemImage: "plus.bubble")
+            }
+            Divider()
+            Button {
+                store.setAgentLayoutMode(.rightPane)
+            } label: {
+                Label(
+                    L("Right Sidebar", "右侧边栏") + (store.settings.agentLayoutMode == .rightPane ? " ✓" : ""),
+                    systemImage: "sidebar.right"
+                )
+            }
+            Button {
+                store.setAgentLayoutMode(.replaceViewer)
+            } label: {
+                Label(
+                    L("Center Stage (Replace Diff)", "主视图居中（替换 Diff 区）") + (store.settings.agentLayoutMode == .replaceViewer ? " ✓" : ""),
+                    systemImage: "rectangle.inset.filled"
+                )
+            }
+            Button {
+                store.setAgentLayoutMode(.detachedWindow)
+            } label: {
+                Label(
+                    L("Detached Window", "独立新窗口") + (store.settings.agentLayoutMode == .detachedWindow ? " ✓" : ""),
+                    systemImage: "macwindow.on.rectangle"
+                )
+            }
         }
         .overlay(alignment: .topTrailing) {
             if !store.agentPaneVisible && (hasRunning || hasWaiting || hasUnread) {

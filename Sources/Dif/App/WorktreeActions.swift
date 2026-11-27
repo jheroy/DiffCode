@@ -149,7 +149,8 @@ extension AppStore {
     }
 
     /// Expands the parent repository, refreshes its work tree list, and selects the newly created work tree.
-    private func registerCreatedWorktree(at destination: URL, under mainProject: Project?) async {
+    @discardableResult
+    func registerCreatedWorktree(at destination: URL, under mainProject: Project?) async -> Project? {
         let targetKey = Self.canonicalPath(destination)
         if let mainProject, projects.contains(where: { $0.id == mainProject.id }) {
             collapsedProjects.remove(mainProject.url.path)
@@ -160,7 +161,7 @@ extension AppStore {
             for _ in 0..<50 {
                 if let created = projects.first(where: { Self.canonicalPath($0.url) == targetKey }) {
                     select(created)
-                    return
+                    return created
                 }
                 try? await Task.sleep(for: .milliseconds(30))
             }
@@ -168,9 +169,10 @@ extension AppStore {
         // Fallback when the main repository isn't listed (e.g. a standalone linked work tree) or hasn't loaded yet.
         if let existing = projects.first(where: { Self.canonicalPath($0.url) == targetKey }) {
             select(existing)
-        } else {
-            addProjects([destination])
+            return existing
         }
+        addProjects([destination])
+        return projects.first(where: { Self.canonicalPath($0.url) == targetKey })
     }
 
     /// Asks for confirmation before removing a linked work tree from Git and deleting its folder from disk.
@@ -544,7 +546,7 @@ extension AppStore {
         }
     }
 
-    private func requestWorktreeFolderAccess(_ folder: URL) async -> Bool {
+    func requestWorktreeFolderAccess(_ folder: URL) async -> Bool {
         await withCheckedContinuation { continuation in
             FolderAccess.shared.requestAccess(
                 to: folder,

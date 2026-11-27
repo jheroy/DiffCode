@@ -284,6 +284,9 @@ private struct ProjectRow: View {
             Spacer(minLength: 4)
             if hovering, !project.needsAccess, !store.gitMissing {
                 RowRemoteActions(project: project)
+                if !AppEnvironment.isAppStore {
+                    RowNewAgentSessionMenu(project: project)
+                }
             }
             if store.terminals.hasSessions(project) {
                 // A terminal is open here; orange once it rings for attention (an agent waiting on you).
@@ -327,6 +330,15 @@ private struct ProjectRow: View {
               : (project.worktreeOf != nil ? L("Work tree", "工作树") + " · " + project.url.path : project.url.path))
         .contextMenu {
             if !project.needsAccess, !store.gitMissing {
+                if !AppEnvironment.isAppStore {
+                    Button(L("New Thread Here", "在此新建会话")) {
+                        store.createAgentThread(in: project, createNewWorktree: false)
+                    }
+                    Button(L("New Worktree & Thread", "新建 Worktree 并启动会话")) {
+                        store.createAgentThread(in: project, createNewWorktree: true)
+                    }
+                    Divider()
+                }
                 Button(L("New Branch…", "新建分支…")) { store.newBranch(in: project) }
                 Button(L("New Tag…", "新建标签…")) { store.newTag(in: project) }
                 Button(L("New Worktree…", "新建工作树…")) { store.presentNewWorktree(for: project) }
@@ -402,6 +414,39 @@ private struct RowRemoteActions: View {
                 : L("Push to \(upstream)", "推送到 \(upstream)")
         }
         return ahead > 0 ? L("Push (\(ahead) ahead)", "推送（领先 \(ahead) 个提交）") : L("Push", "推送")
+    }
+}
+
+/// Compact `+` menu shown on hover in a project/worktree row to start a new Agent thread here or in a fresh worktree.
+private struct RowNewAgentSessionMenu: View {
+    let project: Project
+    @Environment(AppStore.self) private var store
+    @State private var hovering = false
+
+    var body: some View {
+        Menu {
+            Button {
+                store.createAgentThread(in: project, createNewWorktree: false)
+            } label: {
+                Label(L("New Thread Here", "在此新建会话"), systemImage: "plus.bubble")
+            }
+
+            Button {
+                store.createAgentThread(in: project, createNewWorktree: true)
+            } label: {
+                Label(L("New Worktree & Thread", "新建 Worktree 并启动会话"), systemImage: "arrow.triangle.branch")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.ui(size: 10.5, weight: .semibold))
+                .foregroundStyle(hovering ? Color.difAccent : Color.difText2)
+                .frame(width: UI.s(20), height: UI.s(20))
+                .liquidGlassControl(hovering ? .accent : .hover, in: Circle(), isVisible: hovering)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .onHover { hovering = $0 }
+        .help(L("New Agent Session", "新建 Agent 会话"))
     }
 }
 

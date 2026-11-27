@@ -232,6 +232,7 @@ final class Settings {
     // MARK: Agent Workspace, Connect & Skills (Direct edition only)
     var agentPaneVisible: Bool
     var agentPaneWidth: Double
+    var agentLayoutMode: AgentWorkspaceLayoutMode
     var connectAutoStart: Bool
     var connectPort: Int
     var relayConfigJSON: String
@@ -240,6 +241,7 @@ final class Settings {
     var defaultAgentProviderRaw: String
     var defaultAgentModelID: String?
     var defaultAgentThoughtLevel: String?
+    var defaultAgentPersonaID: String?
 
     var relayConfiguration: RelayConfiguration {
         get {
@@ -527,9 +529,13 @@ final class Settings {
             commitMessageFormat = Self.defaultCommitMessageFormat
         }
         projectsHeight = (defaults.object(forKey: "projectsHeight") as? Double).map { max(0, $0) }
-        agentPaneVisible = defaults.bool(forKey: "agentPaneVisible")
+        agentPaneVisible = AppEnvironment.isAppStore ? false : defaults.bool(forKey: "agentPaneVisible")
         let paneWidth = defaults.object(forKey: "agentPaneWidth") as? Double ?? 420
         agentPaneWidth = min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, paneWidth))
+        let rawLayoutMode = defaults.string(forKey: "agentLayoutMode") ?? ""
+        agentLayoutMode = AppEnvironment.isAppStore
+            ? .rightPane
+            : (AgentWorkspaceLayoutMode(rawValue: rawLayoutMode) ?? .rightPane)
         connectAutoStart = defaults.bool(forKey: "connectAutoStart")
         let savedPort = defaults.object(forKey: "connectPort") as? Int ?? 0
         connectPort = min(65535, max(0, savedPort))
@@ -540,6 +546,7 @@ final class Settings {
         defaultAgentProviderRaw = T3ProviderKind(rawValue: rawProvider)?.rawValue ?? T3ProviderKind.agy.rawValue
         defaultAgentModelID = defaults.string(forKey: "defaultAgentModelID").flatMap { $0.isEmpty ? nil : $0 }
         defaultAgentThoughtLevel = defaults.string(forKey: "defaultAgentThoughtLevel").flatMap { $0.isEmpty ? nil : $0 }
+        defaultAgentPersonaID = defaults.string(forKey: "defaultAgentPersonaID").flatMap { $0.isEmpty ? nil : $0 }
     }
 
     func save() {
@@ -595,6 +602,7 @@ final class Settings {
         defaults.set(projectsHeight, forKey: "projectsHeight")  // nil removes the key
         defaults.set(agentPaneVisible, forKey: "agentPaneVisible")
         defaults.set(min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, agentPaneWidth)), forKey: "agentPaneWidth")
+        defaults.set(agentLayoutMode.rawValue, forKey: "agentLayoutMode")
         defaults.set(connectAutoStart, forKey: "connectAutoStart")
         defaults.set(min(65535, max(0, connectPort)), forKey: "connectPort")
         defaults.set(relayConfigJSON, forKey: "relayConfigJSON")
@@ -603,6 +611,7 @@ final class Settings {
         defaults.set(defaultAgentProviderRaw, forKey: "defaultAgentProviderRaw")
         defaults.set(defaultAgentModelID, forKey: "defaultAgentModelID")
         defaults.set(defaultAgentThoughtLevel, forKey: "defaultAgentThoughtLevel")
+        defaults.set(defaultAgentPersonaID, forKey: "defaultAgentPersonaID")
         // Not the language: it is written when chosen, so that quitting never puts back a stale one over a
         // choice made since in System Settings.
     }

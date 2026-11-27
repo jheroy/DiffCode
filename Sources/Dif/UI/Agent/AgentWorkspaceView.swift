@@ -164,6 +164,37 @@ final class AgentWorkspaceViewModel {
         visibleThreads.filter { $0.origin != .sideChat && $0.isSettled }
     }
 
+    /// Returns visible main threads scoped to a DiffCode project/worktree, optionally including linked worktrees under the same repo root.
+    func threads(
+        forProjectID projectID: UUID,
+        projectPath: String,
+        repoRootPath: String?,
+        includeLinkedWorktrees: Bool
+    ) -> [AgentThreadRecord] {
+        let canonicalProject = Self.canonicalPath(projectPath)
+        let canonicalRepoRoot = repoRootPath.map(Self.canonicalPath) ?? canonicalProject
+        return visibleThreads.filter { thread in
+            guard thread.origin != .sideChat else { return false }
+            if thread.projectID == projectID { return true }
+            if let wt = thread.worktreePath, Self.canonicalPath(wt) == canonicalProject {
+                return true
+            }
+            if includeLinkedWorktrees {
+                if let repo = thread.repoRootPath, Self.canonicalPath(repo) == canonicalRepoRoot {
+                    return true
+                }
+                if let wt = thread.worktreePath, Self.canonicalPath(wt) == canonicalRepoRoot {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    private static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
     var selectedThread: AgentThreadRecord? {
         if let selectedThreadID, let match = threads.first(where: { $0.id == selectedThreadID }) {
             return match
@@ -965,6 +996,17 @@ struct AgentTimelineScrollView: View {
         "Ask about this diff, edit code in a worktree, or type @file / /skill to inject context.",
         "可针对当前 diff 提问、在 worktree 中协同修改代码，或输入 @file / /skill 快速注入上下文。"
     )
+    var onAskSelectionOverride: ((String) -> Void)? = nil
+
+    static func formatSelectionQuote(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let quoted = trimmed
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .map { "> \($0)" }
+            .joined(separator: "\n")
+        return quoted + "\n\n"
+    }
 
     @State private var isNearBottom = true
     @State private var scrollToBottomToken = 0
@@ -1011,7 +1053,6 @@ struct AgentTimelineScrollView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 18) {
                             ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
-                                // TODO(impl-app-shell): wire rewind / rollback-files / diff / side-chat closures once p2-timeline merges.
                                 AlmaThreadTurnView(
                                     turn: turn,
                                     turnNumber: index + 1,
@@ -1022,6 +1063,38 @@ struct AgentTimelineScrollView: View {
                                     },
                                     onRollback: { turnID, filesOnly in
                                         viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
+                                    },
+                                    onOpenChangedFileDiff: { file in
+                                        viewModel.onOpenTurnChangedFileDiff?(file)
+                                    },
+                                    onRewindConversation: { turnID in
+                                        viewModel.onRewindThread?(thread.id, turnID)
+                                    },
+                                    onConfirmRollbackFiles: { turnID, _, rollbackConversationToo in
+                                        let filesOnly = !rollbackConversationToo
+                                        if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
+                                            onRollbackTurnFiles(thread.id, turnID, filesOnly)
+                                        } else {
+                                            viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
+                                        }
+                                    },
+                                    onAskSelectionInCurrentThread: { quote in
+                                        if let onAskSelectionOverride {
+                                            onAskSelectionOverride(quote)
+                                            return
+                                        }
+                                        let formatted = Self.formatSelectionQuote(quote)
+                                        guard !formatted.isEmpty else { return }
+                                        if viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                            viewModel.draftText = formatted
+                                        } else {
+                                            viewModel.draftText += "\n\n" + formatted
+                                        }
+                                        viewModel.composerFocusToken += 1
+                                    },
+                                    onOpenSelectionInSideChat: { quote in
+                                        let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+                                        viewModel.onOpenSideChat?(targetThreadID, quote)
                                     }
                                 )
                             }
@@ -1161,7 +1234,7 @@ struct AgentQueuedMessagesStrip: View {
                         }
                         .buttonStyle(.plain)
                     } else {
-                        Text(item.text)
+                        Text(AgentPromptContextEnvelope.extract(from: item.text).userMessage)
                             .font(.ui(size: 11))
                             .foregroundStyle(Color.difText)
                             .lineLimit(1)
@@ -2067,7 +2140,17 @@ struct AgentSideChatDrawer: View {
                     emptyDetail: L(
                         "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
                         "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
-                    )
+                    ),
+                    onAskSelectionOverride: { quote in
+                        let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
+                        guard !formatted.isEmpty else { return }
+                        if sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            sideDraftText = formatted
+                        } else {
+                            sideDraftText += "\n\n" + formatted
+                        }
+                        sideFocusToken += 1
+                    }
                 )
 
                 Rectangle().fill(Color.difHairline).frame(height: 1)

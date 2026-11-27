@@ -352,6 +352,44 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return updated
     }
 
+    /// Creates a focused `.sideChat` child thread inheriting repo, worktree, model, runtime mode, and persona from `parentThreadID`.
+    @discardableResult
+    func createSideChatThread(
+        parentThreadID: UUID,
+        quote: String,
+        personaID: String? = nil
+    ) async throws -> AgentThreadRecord {
+        guard let parent = await threadStore.thread(id: parentThreadID) else {
+            throw OrchestrationError.threadNotFound(parentThreadID)
+        }
+        let compactQuote = quote
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleSuffix = compactQuote.isEmpty ? "" : ": \(String(compactQuote.prefix(36)))"
+        let now = Date()
+        let record = AgentThreadRecord(
+            id: UUID(),
+            title: "Side Chat\(titleSuffix)",
+            origin: .sideChat,
+            projectID: parent.projectID,
+            repoRootPath: parent.repoRootPath,
+            worktreePath: parent.worktreePath,
+            providerSessionID: nil,
+            providerInstanceID: parent.providerInstanceID,
+            modelSelection: parent.modelSelection,
+            runtimeMode: parent.runtimeMode,
+            interactionMode: .default,
+            createdAt: now,
+            updatedAt: now,
+            parentThreadID: parentThreadID,
+            sideChatSourceQuote: quote,
+            personaID: personaID ?? parent.personaID
+        )
+        try await threadStore.save(record)
+        broadcast(.threadCreated(record))
+        return record
+    }
+
     // MARK: - Command Handlers
 
     private func handleCreateThread(
@@ -514,8 +552,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard let initial = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
+        let extracted = AgentPromptContextEnvelope.extract(from: text)
+        let cleanTrimmed = extracted.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else {
+        guard !cleanTrimmed.isEmpty || !trimmed.isEmpty || !attachments.isEmpty else {
             throw OrchestrationError.emptyMessage
         }
 
@@ -537,12 +577,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
             case .steerActive:
                 if let session = activeSessions[threadID] {
-                    try await session.steer(text)
+                    try await session.steer(extracted.fullPrompt ?? extracted.userMessage)
                     let activeTurnID = activeRuns[threadID]?.turnID
                     return try await updateThread(id: threadID) { record in
                         if let activeTurnID,
                            let idx = record.turns.firstIndex(where: { $0.id == activeTurnID }) {
-                            record.turns[idx].items.append(AgentTurnItem(kind: .statusNote(text: "Steered: \(trimmed)", isError: false)))
+                            record.turns[idx].items.append(AgentTurnItem(kind: .statusNote(text: "Steered: \(cleanTrimmed)", isError: false)))
                             record.updatedAt = Date()
                         }
                     }
@@ -863,6 +903,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             frozenPrevFiles = await checkpointService.changedFiles(from: prevSnapshot, to: capturedSnapshot)
         }
 
+        let extracted = AgentPromptContextEnvelope.extract(from: text)
+        let providerPrompt = extracted.fullPrompt ?? extracted.userMessage
         let capturedCheckpointID = checkpointID
         let capturedFrozenPrevTurnID = frozenPrevTurnID
         let capturedFrozenPrevFiles = frozenPrevFiles
@@ -877,7 +919,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             let turn = AgentTurnRecord(
                 id: turnID,
-                userMessage: text,
+                userMessage: extracted.userMessage,
+                fullPrompt: extracted.fullPrompt,
                 attachments: attachments,
                 interactionMode: interactionMode,
                 runtimeMode: record.runtimeMode,
@@ -910,7 +953,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             await self.executeTurnTask(
                 threadID: threadID,
                 turnID: turnID,
-                prompt: text,
+                prompt: providerPrompt,
                 attachments: attachments,
                 interactionMode: interactionMode,
                 runtimeMode: runtimeMode,
