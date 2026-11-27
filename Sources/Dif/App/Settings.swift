@@ -14,6 +14,8 @@ final class Settings {
     static let sidebarRange: ClosedRange<Double> = 200...480
     /// The commit message box, including its button row; dragged by the line above it.
     static let commitBoxRange: ClosedRange<Double> = 96...640
+    /// Width bounds for the right-side Agent Workspace pane (Direct edition only).
+    static let agentPaneRange: ClosedRange<Double> = 320...640
     /// Default prompt template describing the commit message format for AI generation.
     nonisolated static let defaultCommitMessageFormat = """
     ## 提交格式
@@ -226,6 +228,70 @@ final class Settings {
     var aiGroupingBlacklists: [String: [String]]
     /// Customizable commit message format specification used for AI commit generation.
     var commitMessageFormat: String
+
+    // MARK: Agent Workspace, Connect & Skills (Direct edition only)
+    var agentPaneVisible: Bool
+    var agentPaneWidth: Double
+    var connectAutoStart: Bool
+    var connectPort: Int
+    var relayConfigJSON: String
+    var directNotifyConfigsJSON: String
+    var disabledSkillIDs: [String]
+    var defaultAgentProviderRaw: String
+    var defaultAgentModelID: String?
+    var defaultAgentThoughtLevel: String?
+
+    var relayConfiguration: RelayConfiguration {
+        get {
+            guard !relayConfigJSON.isEmpty,
+                  let data = relayConfigJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(RelayConfiguration.self, from: data) else {
+                return RelayConfiguration()
+            }
+            return decoded
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue),
+               let json = String(data: data, encoding: .utf8) {
+                relayConfigJSON = json
+            }
+        }
+    }
+
+    var directNotifyConfigs: [DirectNotifyConfig] {
+        get {
+            guard !directNotifyConfigsJSON.isEmpty,
+                  let data = directNotifyConfigsJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([DirectNotifyConfig].self, from: data),
+                  !decoded.isEmpty else {
+                return DirectNotifyChannel.allCases.map { DirectNotifyConfig(channel: $0) }
+            }
+            return DirectNotifyChannel.allCases.map { ch in
+                decoded.first(where: { $0.channel == ch }) ?? DirectNotifyConfig(channel: ch)
+            }
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue),
+               let json = String(data: data, encoding: .utf8) {
+                directNotifyConfigsJSON = json
+            }
+        }
+    }
+
+    var defaultAgentModelSelection: ModelSelection {
+        get {
+            ModelSelection(
+                provider: T3ProviderKind(rawValue: defaultAgentProviderRaw) ?? .agy,
+                modelID: defaultAgentModelID,
+                reasoningEffort: defaultAgentThoughtLevel
+            )
+        }
+        set {
+            defaultAgentProviderRaw = newValue.provider.rawValue
+            defaultAgentModelID = newValue.modelID
+            defaultAgentThoughtLevel = newValue.reasoningEffort
+        }
+    }
 
     /// Legacy compatibility accessor pointing to the commit provider.
     var aiAgentProvider: AgentProvider {
@@ -461,6 +527,19 @@ final class Settings {
             commitMessageFormat = Self.defaultCommitMessageFormat
         }
         projectsHeight = (defaults.object(forKey: "projectsHeight") as? Double).map { max(0, $0) }
+        agentPaneVisible = defaults.bool(forKey: "agentPaneVisible")
+        let paneWidth = defaults.object(forKey: "agentPaneWidth") as? Double ?? 420
+        agentPaneWidth = min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, paneWidth))
+        connectAutoStart = defaults.bool(forKey: "connectAutoStart")
+        let savedPort = defaults.object(forKey: "connectPort") as? Int ?? 0
+        connectPort = min(65535, max(0, savedPort))
+        relayConfigJSON = defaults.string(forKey: "relayConfigJSON") ?? ""
+        directNotifyConfigsJSON = defaults.string(forKey: "directNotifyConfigsJSON") ?? ""
+        disabledSkillIDs = defaults.stringArray(forKey: "disabledSkillIDs") ?? []
+        let rawProvider = defaults.string(forKey: "defaultAgentProviderRaw") ?? T3ProviderKind.agy.rawValue
+        defaultAgentProviderRaw = T3ProviderKind(rawValue: rawProvider)?.rawValue ?? T3ProviderKind.agy.rawValue
+        defaultAgentModelID = defaults.string(forKey: "defaultAgentModelID").flatMap { $0.isEmpty ? nil : $0 }
+        defaultAgentThoughtLevel = defaults.string(forKey: "defaultAgentThoughtLevel").flatMap { $0.isEmpty ? nil : $0 }
     }
 
     func save() {
@@ -514,6 +593,16 @@ final class Settings {
             defaults.set(commitMessageFormat, forKey: "commitMessageFormat")
         }
         defaults.set(projectsHeight, forKey: "projectsHeight")  // nil removes the key
+        defaults.set(agentPaneVisible, forKey: "agentPaneVisible")
+        defaults.set(min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, agentPaneWidth)), forKey: "agentPaneWidth")
+        defaults.set(connectAutoStart, forKey: "connectAutoStart")
+        defaults.set(min(65535, max(0, connectPort)), forKey: "connectPort")
+        defaults.set(relayConfigJSON, forKey: "relayConfigJSON")
+        defaults.set(directNotifyConfigsJSON, forKey: "directNotifyConfigsJSON")
+        defaults.set(disabledSkillIDs, forKey: "disabledSkillIDs")
+        defaults.set(defaultAgentProviderRaw, forKey: "defaultAgentProviderRaw")
+        defaults.set(defaultAgentModelID, forKey: "defaultAgentModelID")
+        defaults.set(defaultAgentThoughtLevel, forKey: "defaultAgentThoughtLevel")
         // Not the language: it is written when chosen, so that quitting never puts back a stale one over a
         // choice made since in System Settings.
     }

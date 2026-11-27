@@ -31,11 +31,21 @@ struct RootView: View {
                                     ResizeHandle(width: $settings.listWidth, range: 236...620, islandGap: true) { settings.save() }
                                 }
                                 ViewerPanel(project: project)
+                                    .frame(minWidth: 320)
                                     .islandCard(background: .difWindow)
                             }
                         } else {
                             WelcomeView()
                                 .islandCard(background: .difWindow)
+                        }
+                        if !AppEnvironment.isAppStore && store.agentPaneVisible {
+                            ResizeHandle(width: $settings.agentPaneWidth, range: Settings.agentPaneRange, islandGap: true, invertDirection: true) {
+                                settings.save()
+                            }
+                            AgentWorkspaceView(viewModel: store.agentWorkspace)
+                                .frame(width: settings.agentPaneWidth)
+                                .islandCard(background: .difWindow)
+                                .transition(.move(edge: .trailing))
                         }
                     }
                     // Never taller than the terminals leave room for, nor wider than the window. Whatever cannot

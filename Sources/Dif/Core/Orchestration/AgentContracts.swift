@@ -948,6 +948,13 @@ struct MacTCCPermissionStatus: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Notification category emitted to direct push channels (`DirectNotifyHook` / `CloudRelayAndNotifyService`).
+enum DirectNotifyEventKind: String, Codable, Equatable, Hashable, Sendable {
+    case completed
+    case failed
+    case approvalRequested = "approval_requested"
+}
+
 /// Zero-account direct mobile push notification channels used alongside or instead of T3 Connect Relay.
 enum DirectNotifyChannel: String, CaseIterable, Codable, Hashable, Sendable {
     case bark
@@ -1203,6 +1210,7 @@ struct RelayConfiguration: Codable, Equatable, Hashable, Sendable {
     var publishOnly: Bool
     var useCloudflared: Bool
     var environmentID: String?
+    var environmentCredential: String?
     var clerkAuthenticated: Bool
 
     init(
@@ -1211,6 +1219,7 @@ struct RelayConfiguration: Codable, Equatable, Hashable, Sendable {
         publishOnly: Bool = true,
         useCloudflared: Bool = false,
         environmentID: String? = nil,
+        environmentCredential: String? = nil,
         clerkAuthenticated: Bool = false
     ) {
         self.isEnabled = isEnabled
@@ -1218,6 +1227,7 @@ struct RelayConfiguration: Codable, Equatable, Hashable, Sendable {
         self.publishOnly = publishOnly
         self.useCloudflared = useCloudflared
         self.environmentID = environmentID
+        self.environmentCredential = environmentCredential
         self.clerkAuthenticated = clerkAuthenticated
     }
 }

@@ -134,6 +134,11 @@ rm -rf "$(dirname "$ICONSET")"
 # for Finder, the Dock, `open` and the `dif` command, not for the binary run directly.
 EXTRA_KEYS="    <key>LSEnvironment</key><dict><key>MallocSpaceEfficient</key><string>1</string></dict>
 "
+if [ "$EDITION" = direct ]; then
+    EXTRA_KEYS+="    <key>NSLocalNetworkUsageDescription</key><string>DiffCode uses the local network for optional T3 Connect mobile pairing.</string>
+    <key>NSScreenCaptureUsageDescription</key><string>DiffCode uses screen capture when you attach a screenshot to an AI agent prompt.</string>
+"
+fi
 # Keys that only one edition has.
 if [ -n "$FEED_URL" ] && [ -n "$PUBLIC_KEY" ]; then
     EXTRA_KEYS+="    <key>SUFeedURL</key><string>$FEED_URL</string>

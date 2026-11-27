@@ -125,6 +125,12 @@ extension AppStore {
                        key: "9", modifiers: .command) { [weak self] in self?.toggleTab(.log) },
             AppCommand(id: "view.terminal", title: L("Terminal", "终端"), symbol: "terminal", group: .view,
                        key: "t", modifiers: .command) { [weak self] in self?.terminals.toggle() },
+            AppCommand(id: "view.agent", title: L("Toggle Agent Workspace", "显示/隐藏 Agent 工作区"), symbol: "bubble.left.and.sparkles",
+                       group: .view, key: "i", modifiers: [.command, .option], separatorBefore: true) { [weak self] in self?.toggleAgentPane() },
+            AppCommand(id: "agent.newThread", title: L("New Agent Thread", "新建 Agent 会话"), symbol: "plus.bubble",
+                       group: .view) { [weak self] in self?.createAgentThreadAndOpenPane() },
+            AppCommand(id: "agent.connect", title: L("T3 Connect & Notifications…", "T3 Connect 与通知…"), symbol: "qrcode",
+                       group: .view) { [weak self] in self?.openAgentConnectSheet() },
             AppCommand(id: "view.maximize", title: L("Hide All Tool Windows", "隐藏所有工具栏"), symbol: "arrow.up.left.and.arrow.down.right",
                        group: .view, key: KeyLabel.function(12), modifiers: [.command, .shift]) { [weak self] in self?.toggleMaximizeViewer() },
             AppCommand(id: "view.unified", title: L("Toggle Side-by-Side / Unified", "切换 并排 / 合并 视图"), symbol: "rectangle.split.2x1",
@@ -342,7 +348,7 @@ extension AppStore {
         ]
         .filter { AppEnvironment.hasTerminal || ($0.group != .terminal && $0.id != "view.terminal") }
         .filter { AppEnvironment.hasLSP || ($0.id != "nav.back" && $0.id != "nav.forward" && $0.id != "nav.implementation" && $0.id != "nav.typeDefinition") }
-        .filter { !AppEnvironment.isAppStore || ($0.id != "view.groups" && $0.id != "ai.reviewChanges") }
+        .filter { !AppEnvironment.isAppStore || ($0.id != "view.groups" && $0.id != "ai.reviewChanges" && $0.id != "view.agent" && $0.id != "agent.newThread" && $0.id != "agent.connect") }
         + editionCommands
     }
 

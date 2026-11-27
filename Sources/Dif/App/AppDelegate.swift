@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         buildMenu()
         makeWindow()
         store.bootstrap()
+        store.startAgentServicesIfNeeded()
         store.terminals.attach(to: window)
         installEventMonitor()
         AppEnvironment.updater?.start()
@@ -84,23 +85,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return .terminateCancel
         }
         let busy = store.terminals.busySessions
-        guard !busy.isEmpty, !quitConfirmed else { return .terminateNow }
+        let runningAgents = store.activeAgentThreadsForTermination
+        guard (!busy.isEmpty || !runningAgents.isEmpty), !quitConfirmed else { return .terminateNow }
         relaunchAfterQuit = false
         busy.forEach { $0.pollForeground() }
         // The question is asked in the window, so the window has to be where the user can see it.
         NSApp.unhide(nil)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        let items = busy.map { session in
+        var items = busy.map { session in
             DialogRequest.Item(title: session.processName, detail: store.project(session.projectID)?.name ?? session.directory.lastPathComponent,
                                symbol: "terminal")
         }
+        items += runningAgents.map { thread in
+            DialogRequest.Item(title: thread.title, detail: thread.modelSelection.provider.displayName,
+                               symbol: "bubble.left.and.sparkles")
+        }
+        let totalCount = busy.count + runningAgents.count
         let title: String
-        switch (restarting, busy.count == 1) {
-        case (false, true): title = L("Quit \(appName)? A terminal is still running a program.", "退出 \(appName)？还有一个终端正在运行程序。")
-        case (false, false): title = L("Quit \(appName)? \(busy.count) terminals are still running programs.", "退出 \(appName)？还有 \(busy.count) 个终端正在运行程序。")
-        case (true, true): title = L("Restart \(appName)? A terminal is still running a program.", "重启 \(appName)？还有一个终端正在运行程序。")
-        case (true, false): title = L("Restart \(appName)? \(busy.count) terminals are still running programs.", "重启 \(appName)？还有 \(busy.count) 个终端正在运行程序。")
+        if !runningAgents.isEmpty && busy.isEmpty {
+            switch (restarting, runningAgents.count == 1) {
+            case (false, true): title = L("Quit \(appName)? An AI agent thread is still running.", "退出 \(appName)？还有一个 AI 会话正在运行。")
+            case (false, false): title = L("Quit \(appName)? \(runningAgents.count) AI agent threads are still running.", "退出 \(appName)？还有 \(runningAgents.count) 个 AI 会话正在运行。")
+            case (true, true): title = L("Restart \(appName)? An AI agent thread is still running.", "重启 \(appName)？还有一个 AI 会话正在运行。")
+            case (true, false): title = L("Restart \(appName)? \(runningAgents.count) AI agent threads are still running.", "重启 \(appName)？还有 \(runningAgents.count) 个 AI 会话正在运行。")
+            }
+        } else {
+            switch (restarting, totalCount == 1) {
+            case (false, true): title = L("Quit \(appName)? A terminal is still running a program.", "退出 \(appName)？还有一个终端正在运行程序。")
+            case (false, false): title = L("Quit \(appName)? \(totalCount) tasks are still running.", "退出 \(appName)？还有 \(totalCount) 个任务正在运行。")
+            case (true, true): title = L("Restart \(appName)? A terminal is still running a program.", "重启 \(appName)？还有一个终端正在运行程序。")
+            case (true, false): title = L("Restart \(appName)? \(totalCount) tasks are still running.", "重启 \(appName)？还有 \(totalCount) 个任务正在运行。")
+            }
         }
         store.ask(DialogRequest(style: .caution, symbol: "power", title: title,
                                 message: restarting ? L("Restarting terminates them.", "重启会终止它们。") : L("Quitting terminates them.", "退出会终止它们。"),
@@ -180,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.settings.save()
         store.flushAllPersistedAIGroups()
         store.flushAllPersistedLogStates()
+        store.shutdownAgentServices()
         store.terminals.terminateAll()
         if AppEnvironment.hasLSP {
             // Best-effort clean shutdown of language servers without hanging app quit.

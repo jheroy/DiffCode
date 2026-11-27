@@ -1725,11 +1725,12 @@ struct DividerGrip: View {
     }
 }
 
-/// A draggable divider that sets the width of the panel on its left.
+/// A draggable divider that sets the width of the panel on its left (or right when `invertDirection` is true).
 struct ResizeHandle: View {
     @Binding var width: Double
     var range: ClosedRange<Double>
     var islandGap = false
+    var invertDirection = false
     var onEnd: () -> Void = {}
     @State private var startWidth: Double?
 
@@ -1742,7 +1743,8 @@ struct ResizeHandle: View {
             }
             let base = startWidth ?? width
             if startWidth == nil { startWidth = width }
-            width = min(range.upperBound, max(range.lowerBound, base + translation))
+            let delta = invertDirection ? -translation : translation
+            width = min(range.upperBound, max(range.lowerBound, base + delta))
         }
     }
 }

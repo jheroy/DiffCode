@@ -16,13 +16,6 @@ typealias ProviderSessionFactory = @Sendable (
     _ modelSelection: ModelSelection?
 ) async throws -> any T3ProviderSession
 
-/// Notification category emitted to direct push channels (`DirectNotifyHook`).
-enum DirectNotifyEventKind: String, Sendable, Equatable {
-    case completed
-    case failed
-    case approvalRequested
-}
-
 /// Payload delivered to `DirectNotifyHook` when a turn finishes or requests user approval.
 struct DirectNotifyPayload: Sendable, Equatable {
     var threadID: UUID

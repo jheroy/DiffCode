@@ -277,7 +277,7 @@ private struct ViewerHeader: View {
                     .fixedSize()
                     .help(L("Time to load, diff and highlight this file", "加载、比较并高亮这个文件所用的时间"))
             }
-            if viewer.request != nil || AppEnvironment.hasTerminal {
+            if viewer.request != nil || AppEnvironment.hasTerminal || !AppEnvironment.isAppStore {
                 HStack(spacing: 6) {
                     if viewer.request != nil {
                         if (viewer.isTextDocument || viewer.isSpreadsheet), shed < .buttons {
@@ -401,12 +401,15 @@ private struct ViewerHeader: View {
                                 .opacity(canOpenDefault ? 1 : 0.35)
                             }
                         }
-                        if AppEnvironment.hasTerminal, !viewer.isSpreadsheet || shed < .buttons {
+                        if (AppEnvironment.hasTerminal || !AppEnvironment.isAppStore), !viewer.isSpreadsheet || shed < .buttons {
                             Divider().frame(height: 14)
                         }
                     }
                     if AppEnvironment.hasTerminal {
                         TerminalToggle(project: project)
+                    }
+                    if !AppEnvironment.isAppStore {
+                        AgentPaneToggle()
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -443,6 +446,37 @@ private struct TerminalToggle: View {
         .overlay(alignment: .topTrailing) {
             if !terminals.isVisible, terminals.needsAttention(project) {
                 Circle().fill(Color.orange).frame(width: 6, height: 6).offset(x: -3, y: 3).allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+/// Shows and hides the Alma-inspired multi-turn Agent Workspace pane (Direct edition only).
+private struct AgentPaneToggle: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        let threads = store.agentWorkspace.threads
+        let hasRunning = threads.contains(where: \.isRunning)
+        let hasWaiting = threads.contains(where: { $0.latestTurnStatus == .waitingApproval })
+        let hasUnread = threads.contains(where: \.hasUnread)
+        IconButton(
+            symbol: "bubble.left.and.sparkles",
+            help: store.agentPaneVisible
+                ? L("Hide Agent Workspace (⌥⌘I)", "隐藏 Agent 工作区 (⌥⌘I)")
+                : L("Show Agent Workspace (⌥⌘I)", "显示 Agent 工作区 (⌥⌘I)"),
+            isActive: store.agentPaneVisible,
+            size: 12.5
+        ) {
+            store.toggleAgentPane()
+        }
+        .overlay(alignment: .topTrailing) {
+            if !store.agentPaneVisible && (hasRunning || hasWaiting || hasUnread) {
+                Circle()
+                    .fill((hasRunning || hasWaiting) ? Color.orange : Color.difAccent)
+                    .frame(width: 6, height: 6)
+                    .offset(x: -3, y: 3)
+                    .allowsHitTesting(false)
             }
         }
     }

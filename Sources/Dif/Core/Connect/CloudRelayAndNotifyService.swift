@@ -25,12 +25,6 @@ struct RelayActivityPayload: Codable, Equatable, Sendable {
     var deepLink: String
 }
 
-enum DirectNotifyEventKind: String, Codable, Sendable {
-    case completed
-    case failed
-    case approvalRequested = "approval_requested"
-}
-
 struct DirectNotifyEvent: Equatable, Sendable {
     var kind: DirectNotifyEventKind
     var title: String
@@ -73,15 +67,29 @@ actor CloudRelayAndNotifyService {
         urlSession: URLSession = .shared
     ) {
         self.authService = authService
-        self.relayConfig = relayConfig
-        self.environmentCredential = environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCred = (environmentCredential ?? relayConfig.environmentCredential)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCred = resolvedCred?.isEmpty == true ? nil : resolvedCred
+        var syncedConfig = relayConfig
+        syncedConfig.environmentCredential = cleanCred
+        self.relayConfig = syncedConfig
+        self.environmentCredential = cleanCred
         self.urlSession = urlSession
     }
 
     // MARK: - Relay & Clerk OAuth State
 
     func updateRelayConfiguration(_ config: RelayConfiguration) {
-        self.relayConfig = config
+        var next = config
+        if let raw = config.environmentCredential {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalized = trimmed.isEmpty ? nil : trimmed
+            self.environmentCredential = normalized
+            next.environmentCredential = normalized
+        } else {
+            next.environmentCredential = self.environmentCredential
+        }
+        self.relayConfig = next
     }
 
     func currentRelayConfiguration() -> RelayConfiguration {
@@ -90,7 +98,9 @@ actor CloudRelayAndNotifyService {
 
     func setEnvironmentCredential(_ credential: String?) {
         let trimmed = credential?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.environmentCredential = trimmed?.isEmpty == true ? nil : trimmed
+        let normalized = trimmed?.isEmpty == true ? nil : trimmed
+        self.environmentCredential = normalized
+        self.relayConfig.environmentCredential = normalized
     }
 
     func setClerkOAuthState(accessToken: String?, userID: String?) {

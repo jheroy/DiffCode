@@ -2537,6 +2537,10 @@ struct SettingsView: View {
         let isDefaultFormat = settings.commitMessageFormat == Settings.defaultCommitMessageFormat
 
         return VStack(alignment: .leading, spacing: 10) {
+            if !AppEnvironment.isAppStore {
+                agentWorkspaceSettingsCard(settings: settings)
+            }
+
             sectionHeader(L("Local AI Agents", "本地 AI 助手"))
 
             // Provider overview cards: install status dot, ACP/CLI badge, and executable path for all 3 agents.
@@ -2663,6 +2667,90 @@ struct SettingsView: View {
                             .strokeBorder(Color.difHairline, lineWidth: 1)
                     )
             }
+        }
+    }
+
+    private func agentWorkspaceSettingsCard(settings: Settings) -> some View {
+        let statuses = store.agentWorkspace.availableProviders
+        let agyConfig = store.agentWorkspace.providerInstances.first(where: { $0.kind == .agy })
+        let agyStatus = statuses.first(where: { $0.provider == .agy })
+        let installedCount = statuses.filter(\.isInstalled).count
+
+        return VStack(alignment: .leading, spacing: 8) {
+            sectionHeader(L("Agent Workspace, Providers & Connect", "Agent 工作区、后端与远程连接"))
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(statuses.isEmpty
+                         ? L("Agent Workspace ready (Direct edition)", "Agent 工作区已就绪（Direct 版）")
+                         : L("\(installedCount)/\(statuses.count) providers installed", "已检测到 \(installedCount)/\(statuses.count) 个后端"))
+                        .font(.ui(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                    if let agyConfig {
+                        let authLabel = agyConfig.authMethod.rawValue
+                        let agyState = agyStatus?.isInstalled == true
+                            ? (agyStatus?.version.map { "v\($0)" } ?? L("installed", "已安装"))
+                            : L("not installed", "未安装")
+                        Text("Antigravity: \(agyState) · auth: \(authLabel)")
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(Color.difText3)
+                    }
+                }
+                Spacer()
+                Button {
+                    store.dismissPopup(restoreFocus: false)
+                    if !store.agentPaneVisible {
+                        store.toggleAgentPane()
+                    }
+                } label: {
+                    Text(L("Open Workspace", "打开工作区"))
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difSelection.opacity(0.65)))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.dismissPopup(restoreFocus: false)
+                    store.openAgentConnectSheet()
+                } label: {
+                    Text(L("Connect & Schedules", "连接与定时任务"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(9)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+
+            if !statuses.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(statuses, id: \.provider) { status in
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(status.isInstalled ? Color.difAdded : Color.difText3.opacity(0.45))
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(status.provider.displayName)
+                                    .font(.ui(size: 10.5, weight: .medium))
+                                    .foregroundStyle(status.isInstalled ? Color.difText : Color.difText3)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill(Color.difChip.opacity(0.8)))
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            store.startAgentServicesIfNeeded()
         }
     }
 

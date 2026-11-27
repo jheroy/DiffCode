@@ -18,6 +18,8 @@ final class AgentWorkspaceViewModel {
     var draftText: String = ""
     var pendingAttachments: [ChatAttachment] = []
     var composerFocusToken: Int = 0
+    var connectSheetToken: Int = 0
+    var schedulesSheetToken: Int = 0
     var availableProviders: [ProviderHealthStatus] = []
     var providerInstances: [ProviderInstanceConfig] = []
     var availableModels: [ProviderModelDescriptor] = []
@@ -210,6 +212,12 @@ struct AgentWorkspaceView: View {
         }
         .sheet(isPresented: $showSchedulesSkillsSheet) {
             SchedulesAndSkillsSheet(viewModel: viewModel)
+        }
+        .onChange(of: viewModel.connectSheetToken) { _, _ in
+            showConnectSheet = true
+        }
+        .onChange(of: viewModel.schedulesSheetToken) { _, _ in
+            showSchedulesSkillsSheet = true
         }
     }
 

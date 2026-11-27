@@ -50,10 +50,22 @@ final class AppStore {
     var collapsedProjects: Set<String> = []
     /// The work tree that was selected when DiffCode last quit, until git lists it again.
     @ObservationIgnored private var awaitedSelection: String?
-    var selectedProjectID: UUID? { didSet { if selectedProjectID != oldValue { terminals.updatePolling() } } }
+    var selectedProjectID: UUID? {
+        didSet {
+            if selectedProjectID != oldValue {
+                terminals.updatePolling()
+                syncAgentWorkspaceContext()
+            }
+        }
+    }
     var popup: Popup?
     /// Currently inspected `AgentConversation` in the `.agentConversation` popup.
     var activeAgentConversationID: UUID? = nil
+
+    /// Persistent right-side Alma-style Agent Workspace state (Direct edition only).
+    let agentWorkspace = AgentWorkspaceViewModel()
+    var agentPaneVisible = false
+    @ObservationIgnored var agentServices: AgentServicesCoordinator?
 
     var activeAgentConversation: AgentConversation? {
         guard let activeAgentConversationID else { return nil }
@@ -197,6 +209,8 @@ final class AppStore {
         selectionHistory.store = self
         restoreCachedAgentModels()
         applyLSPIdleTimeout()
+        agentPaneVisible = AppEnvironment.isAppStore ? false : settings.agentPaneVisible
+        agentWorkspace.selectedModelSelection = settings.defaultAgentModelSelection
     }
 
     func applyLSPIdleTimeout() {
@@ -401,15 +415,28 @@ final class AppStore {
         }
     }
 
-    func openExternalTargetsAsync(_ targets: [ExternalOpenTarget]) async {
+    /// Opens file/diff targets clicked inside Agent Chat markdown without dismissing the workspace pane or installing unrelated repos.
+    func openTargetsFromAgentChat(_ targets: [ExternalOpenTarget], repoRootHint: String? = nil) {
+        Task { @MainActor in
+            await self.openExternalTargetsAsync(targets, fromAgentChat: true, repoRootHint: repoRootHint)
+        }
+    }
+
+    func openExternalTargetsAsync(
+        _ targets: [ExternalOpenTarget],
+        fromAgentChat: Bool = false,
+        repoRootHint: String? = nil
+    ) async {
         let access = FolderAccess.shared
         let fileManager = FileManager.default
-        for target in targets where fileManager.fileExists(atPath: target.fileURL.path) {
-            access.remember(target.fileURL)
+        if !fromAgentChat {
+            for target in targets where fileManager.fileExists(atPath: target.fileURL.path) {
+                access.remember(target.fileURL)
+            }
         }
 
         var landedDirectoryProject: Project?
-        var landedFile: (project: Project, relativePath: String, line: Int?, column: Int?)?
+        var landedFile: (project: Project, relativePath: String, line: Int?, column: Int?, mode: OpenTargetMode)?
         var landedExternalFile: (fileURL: URL, repoRoot: URL?, workspaceRoot: URL?, line: Int?, column: Int?)?
         var touchedProjects = false
         var rejected = 0
@@ -419,6 +446,26 @@ final class AppStore {
         func findProject(matching root: URL) -> Project? {
             let targetPath = LSPURI.canonicalFileURL(root).path
             return self.projects.first { LSPURI.canonicalFileURL($0.url).path == targetPath }
+        }
+
+        func findOpenProjectContaining(url: URL, hintedRoot: URL?) -> (Project, String)? {
+            var ordered = projects.sorted {
+                LSPURI.canonicalFileURL($0.url).path.count > LSPURI.canonicalFileURL($1.url).path.count
+            }
+            if let hintedRoot, let hinted = findProject(matching: hintedRoot) {
+                ordered.removeAll { $0.id == hinted.id }
+                ordered.insert(hinted, at: 0)
+            } else if let repoRootHint, !repoRootHint.isEmpty,
+                      let hinted = findProject(matching: URL(fileURLWithPath: repoRootHint, isDirectory: true)) {
+                ordered.removeAll { $0.id == hinted.id }
+                ordered.insert(hinted, at: 0)
+            }
+            for candidate in ordered {
+                if let rel = LSPTargetResolver.relativePath(of: url, inside: candidate.url) {
+                    return (candidate, rel)
+                }
+            }
+            return nil
         }
 
         func installProjectOrWorktree(at root: URL) async -> Project {
@@ -441,31 +488,27 @@ final class AppStore {
         }
 
         for target in targets {
+            let effectiveHintRoot = target.rootURL ?? repoRootHint.map { URL(fileURLWithPath: $0, isDirectory: true) }
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: target.fileURL.path, isDirectory: &isDirectory) else {
                 // Support `diffcode://` magic links pointing to files deleted inside an open repository.
-                var orderedProjects = projects
-                    .sorted { LSPURI.canonicalFileURL($0.url).path.count > LSPURI.canonicalFileURL($1.url).path.count }
-                if let hintedRoot = target.rootURL, let hintedProject = findProject(matching: hintedRoot) {
-                    orderedProjects.removeAll { $0.id == hintedProject.id }
-                    orderedProjects.insert(hintedProject, at: 0)
-                }
-                var matchedProject = false
-                for candidate in orderedProjects {
-                    guard let relPath = LSPTargetResolver.relativePath(of: target.fileURL, inside: candidate.url) else {
-                        continue
-                    }
-                    landedFile = (candidate, relPath, target.line, target.column)
-                    matchedProject = true
-                    break
-                }
-                if !matchedProject {
+                if let (candidate, relPath) = findOpenProjectContaining(url: target.fileURL, hintedRoot: effectiveHintRoot) {
+                    landedFile = (candidate, relPath, target.line, target.column, target.mode)
+                } else {
                     missingFileName = missingFileName ?? target.fileURL.lastPathComponent
                 }
                 continue
             }
 
             if isDirectory.boolValue {
+                if fromAgentChat {
+                    if let existing = findProject(matching: target.fileURL) {
+                        landedDirectoryProject = landedDirectoryProject ?? existing
+                    } else {
+                        NSWorkspace.shared.activateFileViewerSelecting([target.fileURL])
+                    }
+                    continue
+                }
                 let roots = await Git.repositories(for: target.fileURL)
                 if roots.isEmpty {
                     rejected += 1
@@ -490,6 +533,16 @@ final class AppStore {
                     project.refresh()
                     touchedProjects = true
                     landedDirectoryProject = landedDirectoryProject ?? project
+                }
+                continue
+            }
+
+            if fromAgentChat {
+                if let (project, relPath) = findOpenProjectContaining(url: target.fileURL, hintedRoot: effectiveHintRoot) {
+                    landedFile = (project, relPath, target.line, target.column, target.mode)
+                } else {
+                    let repoRoot = await Git.repositoryRoot(for: target.fileURL.deletingLastPathComponent())
+                    landedExternalFile = (target.fileURL, repoRoot, effectiveHintRoot, target.line, target.column)
                 }
                 continue
             }
@@ -520,7 +573,7 @@ final class AppStore {
                 touchedProjects = true
 
                 if let relPath = LSPTargetResolver.relativePath(of: target.fileURL, inside: project.url) {
-                    landedFile = (project, relPath, target.line, target.column)
+                    landedFile = (project, relPath, target.line, target.column, target.mode)
                 } else {
                     landedExternalFile = (target.fileURL, root, nil, target.line, target.column)
                 }
@@ -535,7 +588,8 @@ final class AppStore {
             }
         }
 
-        if (landedFile != nil || landedExternalFile != nil || landedDirectoryProject != nil),
+        if !fromAgentChat,
+           (landedFile != nil || landedExternalFile != nil || landedDirectoryProject != nil),
            popup != nil, popup != .dialog {
             dismissPopup(restoreFocus: false)
         }
@@ -550,77 +604,119 @@ final class AppStore {
                 file.project.startWatching()
             }
             await file.project.refreshAndWait()
-            if file.project.tab == .groups,
-               let session = file.project.activeAIGroupSession,
-               let targetGroup = (session.activeGroup.flatMap { grp in
-                   grp.files.contains(where: { $0.path == file.relativePath }) ? grp : nil
-               }) ?? session.result.groups.first(where: { grp in
-                   grp.files.contains(where: { $0.path == file.relativePath })
-               }),
-               let rawRequest = file.project.diffRequest(
-                   for: file.relativePath,
-                   in: session,
-                   ignoreWhitespace: settings.ignoreWhitespace
-               ) {
-                if selectedProjectID != file.project.id {
-                    currentProject?.cancelAIGroupGeneration()
-                    selectedProjectID = file.project.id
-                    persistProjects()
+            let fileExistsOnDisk = fileManager.fileExists(atPath: file.project.url.appendingPathComponent(file.relativePath).path)
+
+            switch file.mode {
+            case .file:
+                if fileExistsOnDisk {
+                    openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
+                    viewer.focusCanvas()
+                } else {
+                    showToast(L("Path not found: \(file.relativePath)", "路径不存在：\(file.relativePath)"))
                 }
-                exitExternalFileMode()
-                pendingGroupHunkFocus = nil
-                file.project.browsedPath = nil
-                let groupFile = targetGroup.files.first(where: { $0.path == file.relativePath })
-                let targetHunk = (session.selectedGroupID == targetGroup.id && session.selectedGroupFilePath == file.relativePath)
-                    ? (session.selectedGroupHunkIndex ?? groupFile?.hunkIndices.first ?? 0)
-                    : (groupFile?.hunkIndices.first ?? 0)
-                if session.selectedGroupID != targetGroup.id
-                    || session.selectedGroupFilePath != file.relativePath
-                    || session.selectedGroupHunkIndex != targetHunk {
-                    file.project.mutateAIGroupSession(id: session.id) { s in
-                        s.selectedGroupID = targetGroup.id
-                        s.selectedGroupFilePath = file.relativePath
-                        s.selectedGroupHunkIndex = targetHunk
+
+            case .diff:
+                if let comparison = file.project.comparison,
+                   let compared = file.project.comparedChange(file.relativePath) {
+                    if selectedProjectID != file.project.id {
+                        currentProject?.cancelAIGroupGeneration()
+                        selectedProjectID = file.project.id
+                        persistProjects()
                     }
-                    schedulePersistAIGroups(for: file.project)
+                    exitExternalFileMode()
+                    pendingGroupHunkFocus = nil
+                    file.project.browsedPath = nil
+                    for id in ChangeTree.ancestors(of: file.relativePath, in: file.project.compareCollapsed) {
+                        file.project.compareCollapsed.remove(id)
+                    }
+                    file.project.compareSelectedID = ChangeRow.fileID(file.relativePath)
+                    showCompared(compared, with: comparison, in: file.project, line: file.line, column: file.column)
+                    noteRecent(file.project, file.relativePath)
+                    follow(file.relativePath, in: file.project)
+                    viewer.focusCanvas()
+                } else if let change = file.project.change(forPath: file.relativePath) {
+                    showChangeDiff(change, in: file.project, line: file.line, column: file.column)
+                } else if fileExistsOnDisk {
+                    openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
+                    viewer.focusCanvas()
+                    showToast(L("No uncommitted diff; opened plain file", "暂无未提交差异，已打开原文件"))
+                } else {
+                    showToast(L("Path not found: \(file.relativePath)", "路径不存在：\(file.relativePath)"))
                 }
-                for id in ChangeTree.ancestors(of: file.relativePath, in: file.project.groupCollapsed) {
-                    file.project.groupCollapsed.remove(id)
+
+            case .auto:
+                if file.project.tab == .groups,
+                   let session = file.project.activeAIGroupSession,
+                   let targetGroup = (session.activeGroup.flatMap { grp in
+                       grp.files.contains(where: { $0.path == file.relativePath }) ? grp : nil
+                   }) ?? session.result.groups.first(where: { grp in
+                       grp.files.contains(where: { $0.path == file.relativePath })
+                   }),
+                   let rawRequest = file.project.diffRequest(
+                       for: file.relativePath,
+                       in: session,
+                       ignoreWhitespace: settings.ignoreWhitespace
+                   ) {
+                    if selectedProjectID != file.project.id {
+                        currentProject?.cancelAIGroupGeneration()
+                        selectedProjectID = file.project.id
+                        persistProjects()
+                    }
+                    exitExternalFileMode()
+                    pendingGroupHunkFocus = nil
+                    file.project.browsedPath = nil
+                    let groupFile = targetGroup.files.first(where: { $0.path == file.relativePath })
+                    let targetHunk = (session.selectedGroupID == targetGroup.id && session.selectedGroupFilePath == file.relativePath)
+                        ? (session.selectedGroupHunkIndex ?? groupFile?.hunkIndices.first ?? 0)
+                        : (groupFile?.hunkIndices.first ?? 0)
+                    if session.selectedGroupID != targetGroup.id
+                        || session.selectedGroupFilePath != file.relativePath
+                        || session.selectedGroupHunkIndex != targetHunk {
+                        file.project.mutateAIGroupSession(id: session.id) { s in
+                            s.selectedGroupID = targetGroup.id
+                            s.selectedGroupFilePath = file.relativePath
+                            s.selectedGroupHunkIndex = targetHunk
+                        }
+                        schedulePersistAIGroups(for: file.project)
+                    }
+                    for id in ChangeTree.ancestors(of: file.relativePath, in: file.project.groupCollapsed) {
+                        file.project.groupCollapsed.remove(id)
+                    }
+                    file.project.selectedGroupRowID = ChangeRow.fileID(file.relativePath)
+                    let request = resolvedRequest(rawRequest)
+                    viewer.setBaseStamp(session.baseStamp(projectHeadOID: file.project.status.headOID))
+                    syncGroupHunkFilter(file.project.highlightedGroupHunks(for: file.relativePath), for: request)
+                    viewer.open(request, line: file.line, column: file.column, preserveScroll: false)
+                    noteRecent(file.project, file.relativePath)
+                    follow(file.relativePath, in: file.project)
+                    viewer.focusCanvas()
+                } else if file.project.tab == .changes,
+                          let comparison = file.project.comparison,
+                          let compared = file.project.comparedChange(file.relativePath) {
+                    if selectedProjectID != file.project.id {
+                        currentProject?.cancelAIGroupGeneration()
+                        selectedProjectID = file.project.id
+                        persistProjects()
+                    }
+                    exitExternalFileMode()
+                    pendingGroupHunkFocus = nil
+                    file.project.browsedPath = nil
+                    for id in ChangeTree.ancestors(of: file.relativePath, in: file.project.compareCollapsed) {
+                        file.project.compareCollapsed.remove(id)
+                    }
+                    file.project.compareSelectedID = ChangeRow.fileID(file.relativePath)
+                    showCompared(compared, with: comparison, in: file.project, line: file.line, column: file.column)
+                    noteRecent(file.project, file.relativePath)
+                    follow(file.relativePath, in: file.project)
+                    viewer.focusCanvas()
+                } else if let change = file.project.change(forPath: file.relativePath) {
+                    showChangeDiff(change, in: file.project, line: file.line, column: file.column)
+                } else if fileExistsOnDisk {
+                    openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
+                    viewer.focusCanvas()
+                } else {
+                    showToast(L("Path not found: \(file.relativePath)", "路径不存在：\(file.relativePath)"))
                 }
-                file.project.selectedGroupRowID = ChangeRow.fileID(file.relativePath)
-                let request = resolvedRequest(rawRequest)
-                viewer.setBaseStamp(session.baseStamp(projectHeadOID: file.project.status.headOID))
-                syncGroupHunkFilter(file.project.highlightedGroupHunks(for: file.relativePath), for: request)
-                viewer.open(request, line: file.line, column: file.column, preserveScroll: false)
-                noteRecent(file.project, file.relativePath)
-                follow(file.relativePath, in: file.project)
-                viewer.focusCanvas()
-            } else if file.project.tab == .changes,
-                      let comparison = file.project.comparison,
-                      let compared = file.project.comparedChange(file.relativePath) {
-                if selectedProjectID != file.project.id {
-                    currentProject?.cancelAIGroupGeneration()
-                    selectedProjectID = file.project.id
-                    persistProjects()
-                }
-                exitExternalFileMode()
-                pendingGroupHunkFocus = nil
-                file.project.browsedPath = nil
-                for id in ChangeTree.ancestors(of: file.relativePath, in: file.project.compareCollapsed) {
-                    file.project.compareCollapsed.remove(id)
-                }
-                file.project.compareSelectedID = ChangeRow.fileID(file.relativePath)
-                showCompared(compared, with: comparison, in: file.project, line: file.line, column: file.column)
-                noteRecent(file.project, file.relativePath)
-                follow(file.relativePath, in: file.project)
-                viewer.focusCanvas()
-            } else if let change = file.project.change(forPath: file.relativePath) {
-                showChangeDiff(change, in: file.project, line: file.line, column: file.column)
-            } else if fileManager.fileExists(atPath: file.project.url.appendingPathComponent(file.relativePath).path) {
-                openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
-                viewer.focusCanvas()
-            } else {
-                showToast(L("Path not found: \(file.relativePath)", "路径不存在：\(file.relativePath)"))
             }
             updateDormancy()
         } else if let ext = landedExternalFile {
