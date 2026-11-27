@@ -1,0 +1,308 @@
+import Foundation
+import XCTest
+@testable import DifKit
+
+final class AgentTimelineGroupingTests: XCTestCase {
+    func testResolvedRuntimeRequestsMergeWithThinkingAndToolsIntoSingleActivityGroup() {
+        let thinkingItem = AgentTurnItem(
+            kind: .thinking(text: "Checking repository files", isStreaming: false, durationSeconds: 1.2)
+        )
+        let firstToolItem = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-read",
+                title: "Read Sources/Dif/App.swift",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 35
+            )
+        )
+        let firstResolution = RuntimeRequestResolution(
+            decision: .allowOnce,
+            resolvedAt: Date(timeIntervalSince1970: 1_700_000_001)
+        )
+        let firstPermissionItem = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-1",
+                title: "File write permission",
+                detail: "Sources/Dif/Foo.swift",
+                questions: [],
+                resolution: firstResolution
+            )
+        )
+        let secondToolItem = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-edit",
+                title: "Edit Sources/Dif/Foo.swift",
+                kind: "edit",
+                input: "patch",
+                output: "applied",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 70
+            )
+        )
+        let secondResolution = RuntimeRequestResolution(
+            decision: .allowAlways,
+            resolvedAt: Date(timeIntervalSince1970: 1_700_000_002)
+        )
+        let secondPermissionItem = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-2",
+                title: "Run swift build",
+                detail: "swift build",
+                questions: [],
+                resolution: secondResolution
+            )
+        )
+
+        let segments = AlmaTimelineSegment.group([
+            thinkingItem,
+            firstToolItem,
+            firstPermissionItem,
+            secondToolItem,
+            secondPermissionItem,
+        ])
+
+        XCTAssertEqual(segments.count, 1)
+        guard case let .activityGroup(groupID, steps) = segments[0] else {
+            return XCTFail("Expected single .activityGroup segment, got \(segments)")
+        }
+        XCTAssertEqual(groupID, "activity-group-\(thinkingItem.id.uuidString)")
+        XCTAssertEqual(steps.count, 5)
+
+        guard case let .thinking(step0ItemID, step0Text, step0Duration) = steps[0] else {
+            return XCTFail("Expected step 0 to be .thinking, got \(steps[0])")
+        }
+        XCTAssertEqual(step0ItemID, thinkingItem.id)
+        XCTAssertEqual(step0Text, "Checking repository files")
+        XCTAssertEqual(step0Duration, 1.2)
+
+        guard case let .toolCall(step1Entry) = steps[1] else {
+            return XCTFail("Expected step 1 to be .toolCall, got \(steps[1])")
+        }
+        XCTAssertEqual(step1Entry.itemID, firstToolItem.id)
+        XCTAssertEqual(step1Entry.callID, "call-read")
+
+        guard case let .permissionDecision(
+            step2ItemID,
+            step2RequestID,
+            step2Title,
+            step2Detail,
+            step2Questions,
+            step2Resolution
+        ) = steps[2] else {
+            return XCTFail("Expected step 2 to be .permissionDecision, got \(steps[2])")
+        }
+        XCTAssertEqual(step2ItemID, firstPermissionItem.id)
+        XCTAssertEqual(step2RequestID, "req-1")
+        XCTAssertEqual(step2Title, "File write permission")
+        XCTAssertEqual(step2Detail, "Sources/Dif/Foo.swift")
+        XCTAssertTrue(step2Questions.isEmpty)
+        XCTAssertEqual(step2Resolution, firstResolution)
+
+        guard case let .toolCall(step3Entry) = steps[3] else {
+            return XCTFail("Expected step 3 to be .toolCall, got \(steps[3])")
+        }
+        XCTAssertEqual(step3Entry.itemID, secondToolItem.id)
+        XCTAssertEqual(step3Entry.callID, "call-edit")
+
+        guard case let .permissionDecision(
+            step4ItemID,
+            step4RequestID,
+            step4Title,
+            step4Detail,
+            step4Questions,
+            step4Resolution
+        ) = steps[4] else {
+            return XCTFail("Expected step 4 to be .permissionDecision, got \(steps[4])")
+        }
+        XCTAssertEqual(step4ItemID, secondPermissionItem.id)
+        XCTAssertEqual(step4RequestID, "req-2")
+        XCTAssertEqual(step4Title, "Run swift build")
+        XCTAssertEqual(step4Detail, "swift build")
+        XCTAssertTrue(step4Questions.isEmpty)
+        XCTAssertEqual(step4Resolution, secondResolution)
+    }
+
+    func testUnresolvedRuntimeRequestBreaksOutAsStandaloneItemOutsideActivityGroup() {
+        let thinkingItem = AgentTurnItem(
+            kind: .thinking(text: "Inspecting workspace", isStreaming: false, durationSeconds: 1.0)
+        )
+        let readToolItem = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-1",
+                title: "Read Package.swift",
+                kind: "read",
+                input: nil,
+                output: "contents",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 18
+            )
+        )
+        let waitingToolItem = AgentTurnItem(
+            kind: .toolCall(
+                id: "req-open",
+                title: "Run tests",
+                kind: "execute",
+                input: "swift test",
+                output: nil,
+                status: .permissionRequested,
+                segmentKey: nil,
+                durationMs: nil
+            )
+        )
+        let pendingRequestItem = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-open",
+                title: "Run tests",
+                detail: "swift test",
+                questions: [],
+                resolution: nil
+            )
+        )
+        let trailingResolvedItem = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-later",
+                title: "Write report",
+                detail: nil,
+                questions: [],
+                resolution: RuntimeRequestResolution(decision: .denyOnce)
+            )
+        )
+
+        let segments = AlmaTimelineSegment.group([
+            thinkingItem,
+            readToolItem,
+            waitingToolItem,
+            pendingRequestItem,
+            trailingResolvedItem,
+        ])
+
+        XCTAssertEqual(segments.count, 3)
+
+        guard case let .activityGroup(_, groupedSteps) = segments[0] else {
+            return XCTFail("Expected leading steps to fold into .activityGroup, got \(segments[0])")
+        }
+        XCTAssertEqual(groupedSteps.count, 2)
+
+        guard case let .item(standalonePending) = segments[1] else {
+            return XCTFail("Expected unresolved .runtimeRequest to be standalone .item, got \(segments[1])")
+        }
+        XCTAssertEqual(standalonePending.id, pendingRequestItem.id)
+
+        guard case let .item(loneTrailingResolved) = segments[2] else {
+            return XCTFail("Expected lone trailing resolved .runtimeRequest to stay standalone .item, got \(segments[2])")
+        }
+        XCTAssertEqual(loneTrailingResolved.id, trailingResolvedItem.id)
+    }
+
+    func testLoneResolvedPermissionStaysStandaloneAndMultipleDecisionsGroup() {
+        let question = UserInputQuestion(
+            id: "q1",
+            header: "Target",
+            question: "Which target should run?",
+            options: [.init(label: "Dif")]
+        )
+        let loneResolved = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-question",
+                title: "Target selection",
+                detail: nil,
+                questions: [question],
+                resolution: RuntimeRequestResolution(
+                    decision: .submitAnswers,
+                    answers: ["q1": ["Dif"]],
+                    resolvedAt: Date(timeIntervalSince1970: 1_700_000_010)
+                )
+            )
+        )
+
+        let singleSegments = AlmaTimelineSegment.group([loneResolved])
+        XCTAssertEqual(singleSegments.count, 1)
+        guard case let .item(item) = singleSegments[0] else {
+            return XCTFail("Expected lone resolved permission decision to stay .item, got \(singleSegments[0])")
+        }
+        XCTAssertEqual(item.id, loneResolved.id)
+
+        let denied = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-deny",
+                title: "Delete file",
+                detail: "Sources/Dif/Old.swift",
+                questions: [],
+                resolution: RuntimeRequestResolution(decision: .denyAlways)
+            )
+        )
+        let cancelled = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-cancel",
+                title: "Cancel prompt",
+                detail: nil,
+                questions: [],
+                resolution: RuntimeRequestResolution(decision: .cancel)
+            )
+        )
+
+        let multiSegments = AlmaTimelineSegment.group([denied, cancelled])
+        XCTAssertEqual(multiSegments.count, 1)
+        guard case let .activityGroup(groupID, steps) = multiSegments[0] else {
+            return XCTFail("Expected multiple resolved decisions to fold into .activityGroup, got \(multiSegments)")
+        }
+        XCTAssertEqual(groupID, "activity-group-\(denied.id.uuidString)")
+        XCTAssertEqual(steps.count, 2)
+    }
+
+    func testActiveStreamingAndRunningItemsRemainOutsideResolvedGroup() {
+        let completedThinking = AgentTurnItem(
+            kind: .thinking(text: "Done thinking", isStreaming: false, durationSeconds: 0.8)
+        )
+        let resolvedPermission = AgentTurnItem(
+            kind: .runtimeRequest(
+                requestID: "req-ok",
+                title: "Allow read",
+                detail: nil,
+                questions: [],
+                resolution: RuntimeRequestResolution(decision: .allowOnce)
+            )
+        )
+        let streamingThinking = AgentTurnItem(
+            kind: .thinking(text: "Still thinking...", isStreaming: true, durationSeconds: nil)
+        )
+        let runningTool = AgentTurnItem(
+            kind: .toolCall(
+                id: "call-running",
+                title: "swift build",
+                kind: "execute",
+                input: "swift build",
+                output: nil,
+                status: .inputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )
+        )
+
+        let segments = AlmaTimelineSegment.group([
+            completedThinking,
+            resolvedPermission,
+            streamingThinking,
+            runningTool,
+        ])
+
+        XCTAssertEqual(segments.count, 3)
+        guard case let .activityGroup(_, steps) = segments[0] else {
+            return XCTFail("Expected completed thinking + resolved permission to group, got \(segments[0])")
+        }
+        XCTAssertEqual(steps.count, 2)
+
+        guard case let .item(streamItem) = segments[1],
+              case let .item(runItem) = segments[2] else {
+            return XCTFail("Expected active streaming/running items to remain standalone .item segments")
+        }
+        XCTAssertEqual(streamItem.id, streamingThinking.id)
+        XCTAssertEqual(runItem.id, runningTool.id)
+    }
+}

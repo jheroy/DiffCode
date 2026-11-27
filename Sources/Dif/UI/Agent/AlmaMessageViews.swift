@@ -143,6 +143,14 @@ enum AlmaTimelineSegment: Identifiable {
     enum ActivityStep: Identifiable, Hashable {
         case thinking(itemID: UUID, text: String, durationSeconds: TimeInterval?)
         case toolCall(ToolCallEntry)
+        case permissionDecision(
+            itemID: UUID,
+            requestID: String,
+            title: String,
+            detail: String?,
+            questions: [UserInputQuestion],
+            resolution: RuntimeRequestResolution
+        )
 
         var id: String {
             switch self {
@@ -150,6 +158,8 @@ enum AlmaTimelineSegment: Identifiable {
                 return "think-\(itemID.uuidString)"
             case .toolCall(let entry):
                 return "tool-\(entry.id)"
+            case .permissionDecision(let itemID, let requestID, _, _, _, _):
+                return "perm-\(itemID.uuidString)-\(requestID)"
             }
         }
     }
@@ -184,8 +194,8 @@ enum AlmaTimelineSegment: Identifiable {
         }
     }
 
-    /// Groups consecutive completed `.thinking` and/or `.toolCall` steps into compact stacked activity bars,
-    /// while keeping active streaming/running items and approval requests separated outside the collapsed stack.
+    /// Groups consecutive completed `.thinking`, `.toolCall`, and resolved `.runtimeRequest` steps into compact stacked activity bars,
+    /// while keeping active streaming/running items and pending approval requests separated outside the collapsed stack.
     static func group(_ items: [AgentTurnItem]) -> [AlmaTimelineSegment] {
         // Collect pending runtimeRequest IDs & normalized titles so we avoid redundant double-nested approval cards.
         var pendingRequestIDs = Set<String>()
@@ -206,17 +216,28 @@ enum AlmaTimelineSegment: Identifiable {
 
         func flushPendingSteps() {
             guard !pendingSteps.isEmpty else { return }
-            if pendingSteps.count == 1, case .thinking = pendingSteps[0], let loneItem = pendingItems.first {
-                // Keep a lone completed thinking item as the lightweight AlmaThinkingBlockView pill.
-                segments.append(.item(loneItem))
-            } else {
-                let firstID: String
+            if pendingSteps.count == 1, let loneItem = pendingItems.first {
                 switch pendingSteps[0] {
-                case .thinking(let itemID, _, _): firstID = itemID.uuidString
-                case .toolCall(let entry): firstID = entry.itemID.uuidString
+                case .thinking, .permissionDecision:
+                    // Keep a lone completed thinking block or isolated permission decision lightweight outside a group.
+                    segments.append(.item(loneItem))
+                    pendingSteps.removeAll()
+                    pendingItems.removeAll()
+                    return
+                case .toolCall:
+                    break
                 }
-                segments.append(.activityGroup(id: "activity-group-\(firstID)", steps: pendingSteps))
             }
+            let firstID: String
+            switch pendingSteps[0] {
+            case .thinking(let itemID, _, _):
+                firstID = itemID.uuidString
+            case .toolCall(let entry):
+                firstID = entry.itemID.uuidString
+            case .permissionDecision(let itemID, _, _, _, _, _):
+                firstID = itemID.uuidString
+            }
+            segments.append(.activityGroup(id: "activity-group-\(firstID)", steps: pendingSteps))
             pendingSteps.removeAll()
             pendingItems.removeAll()
         }
@@ -264,6 +285,22 @@ enum AlmaTimelineSegment: Identifiable {
                 } else {
                     pendingSteps.append(.toolCall(entry))
                     pendingItems.append(item)
+                }
+
+            case let .runtimeRequest(requestID, title, detail, questions, resolution):
+                if let resolution {
+                    pendingSteps.append(.permissionDecision(
+                        itemID: item.id,
+                        requestID: requestID,
+                        title: title,
+                        detail: detail,
+                        questions: questions,
+                        resolution: resolution
+                    ))
+                    pendingItems.append(item)
+                } else {
+                    flushPendingSteps()
+                    segments.append(.item(item))
                 }
 
             default:
@@ -928,6 +965,13 @@ struct AlmaActivityGroupView: View {
         }
     }
 
+    private var permissionSteps: [RuntimeRequestResolution] {
+        steps.compactMap {
+            if case let .permissionDecision(_, _, _, _, _, resolution) = $0 { return resolution }
+            return nil
+        }
+    }
+
     private var totalThinkingSeconds: TimeInterval {
         var total: TimeInterval = 0
         for step in steps {
@@ -949,27 +993,48 @@ struct AlmaActivityGroupView: View {
     private var hasFailure: Bool {
         toolEntries.contains {
             $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
+        } || permissionSteps.contains {
+            $0.decision == .denyOnce || $0.decision == .denyAlways
         }
     }
 
     private var summaryText: String {
         let toolCount = toolEntries.count
-        if thinkingCount > 0 && toolCount > 0 {
-            if totalThinkingSeconds >= 0.5 {
-                let sec = Int(totalThinkingSeconds.rounded())
-                let toolPhrase = toolCount == 1 ? L("1 tool", "1 个工具") : L("\(toolCount) tools", "\(toolCount) 个工具")
-                return L("Thought \(sec)s · Used \(toolPhrase)", "思考了 \(sec)s · 用了 \(toolPhrase)")
-            }
-            let toolPhrase = toolCount == 1 ? L("1 tool", "1 个工具") : L("\(toolCount) tools", "\(toolCount) 个工具")
-            return L("Thought · Used \(toolPhrase)", "思考 · 用了 \(toolPhrase)")
-        }
-        if toolCount == 1, let single = toolEntries.first {
+        let permissionCount = permissionSteps.count
+
+        if thinkingCount == 0 && permissionCount == 0 && toolCount == 1, let single = toolEntries.first {
             return AlmaPathFormatter.shortenPaths(in: single.title, repoRootPath: repoRootPath)
         }
-        if toolCount > 1 {
-            return L("Used \(toolCount) tools", "用了 \(toolCount) 个工具")
+
+        var parts: [String] = []
+        if thinkingCount > 0 {
+            if totalThinkingSeconds >= 0.5 {
+                let sec = Int(totalThinkingSeconds.rounded())
+                parts.append(L("Thought \(sec)s", "思考了 \(sec)s"))
+            } else if toolCount == 0 && permissionCount == 0 {
+                parts.append(L("Thought \(thinkingCount) steps", "思考了 \(thinkingCount) 段"))
+            } else {
+                parts.append(L("Thought", "思考"))
+            }
         }
-        return L("Thought \(thinkingCount) steps", "思考了 \(thinkingCount) 段")
+
+        if toolCount > 0 {
+            let toolPhrase = toolCount == 1 ? L("1 tool", "1 个工具") : L("\(toolCount) tools", "\(toolCount) 个工具")
+            if permissionCount == 0 {
+                parts.append(L("Used \(toolPhrase)", "用了 \(toolPhrase)"))
+            } else {
+                parts.append(L(toolPhrase, "用了 \(toolPhrase)"))
+            }
+        }
+
+        if permissionCount > 0 {
+            let permPhrase = permissionCount == 1
+                ? L("1 approval", "1 项权限")
+                : L("\(permissionCount) approvals", "\(permissionCount) 项权限")
+            parts.append(permPhrase)
+        }
+
+        return parts.joined(separator: " · ")
     }
 
     private var badgeSteps: [AlmaTimelineSegment.ActivityStep] {
@@ -1051,6 +1116,16 @@ struct AlmaActivityGroupView: View {
                             )
                         case .toolCall(let entry):
                             AlmaToolEntryRow(entry: entry, repoRootPath: repoRootPath)
+                        case let .permissionDecision(_, requestID, title, detail, questions, resolution):
+                            AlmaRuntimeRequestCard(
+                                requestID: requestID,
+                                title: title,
+                                detail: detail,
+                                questions: questions,
+                                resolution: resolution,
+                                repoRootPath: repoRootPath,
+                                onResolve: { _ in }
+                            )
                         }
                     }
                 }
@@ -1102,6 +1177,15 @@ struct AlmaActivityGroupView: View {
             default: .difText2
             }
             return (sym, tint)
+        case let .permissionDecision(_, _, _, _, questions, resolution):
+            switch resolution.decision {
+            case .allowOnce, .allowAlways, .submitAnswers:
+                return (questions.isEmpty ? "checkmark.shield.fill" : "questionmark.bubble.fill", .difAdded)
+            case .denyOnce, .denyAlways:
+                return ("hand.raised.slash.fill", .difRemoved)
+            case .cancel:
+                return ("hand.raised", .difText3)
+            }
         }
     }
 }
