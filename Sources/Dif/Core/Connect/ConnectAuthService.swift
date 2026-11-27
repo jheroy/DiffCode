@@ -822,9 +822,12 @@ actor ConnectAuthService {
         guard let req = try? JSONDecoder().decode(ConnectBrowserSessionRequest.self, from: body) else {
             throw ConnectAuthError.invalidRequest(reason: "invalid_request")
         }
-        let code = req.credential.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = Self.normalizePairingCredential(req.credential)
         guard var link = pairingCredentials[code], !link.consumed, link.expiresAt > now else {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
+        }
+        if link.requiresConnectApproval || link.isCloudConnect {
+            throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "invalid_proof")
         }
         link.consumed = true
         pairingCredentials[code] = link
@@ -912,7 +915,7 @@ actor ConnectAuthService {
         requestURL: String,
         now: Date
     ) throws -> ConnectHTTPResponsePayload {
-        let code = form.subject_token
+        let code = Self.normalizePairingCredential(form.subject_token)
         guard var link = pairingCredentials[code], !link.consumed, link.expiresAt > now else {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
         }
@@ -931,20 +934,22 @@ actor ConnectAuthService {
         }
 
         // Device approval check for T3 Connect or approval-gated pairing links.
+        // Require a DPoP proof key so unapproved clients cannot bypass approval with Bearer.
         if link.requiresConnectApproval || link.isCloudConnect {
-            if let thumbprint = verifiedThumbprint {
-                if approvedDevicesByThumbprint[thumbprint] == nil {
-                    let verificationCode = Self.connectDeviceVerificationCode(proofKeyThumbprint: thumbprint)
-                    link.pendingProofKeyThumbprint = thumbprint
-                    link.pendingVerificationCode = verificationCode
-                    link.pendingDeviceName = form.client_label ?? link.label ?? "T3 Mobile"
-                    link.pendingPlatform = form.client_device_type ?? form.client_os ?? "mobile"
-                    pairingCredentials[code] = link
-                    throw ConnectAuthError.connectApprovalPending(
-                        traceId: UUID().uuidString.lowercased(),
-                        verificationCode: verificationCode
-                    )
-                }
+            guard let thumbprint = verifiedThumbprint else {
+                throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "invalid_proof")
+            }
+            if approvedDevicesByThumbprint[thumbprint] == nil {
+                let verificationCode = Self.connectDeviceVerificationCode(proofKeyThumbprint: thumbprint)
+                link.pendingProofKeyThumbprint = thumbprint
+                link.pendingVerificationCode = verificationCode
+                link.pendingDeviceName = form.client_label ?? link.label ?? "T3 Mobile"
+                link.pendingPlatform = form.client_device_type ?? form.client_os ?? "mobile"
+                pairingCredentials[code] = link
+                throw ConnectAuthError.connectApprovalPending(
+                    traceId: UUID().uuidString.lowercased(),
+                    verificationCode: verificationCode
+                )
             }
         }
 
@@ -1206,6 +1211,11 @@ actor ConnectAuthService {
                 try checkAndRecordReplay(thumbprint: verified.thumbprint, jti: verified.jti, now: now, consume: true)
             }
 
+            // Consume single-use RPC/untyped tickets on upgrade; media routes share a ticket across requests.
+            if storedTicket.use != .media {
+                webSocketTickets.removeValue(forKey: ticket)
+            }
+
             session.lastConnectedAt = now
             sessionsByToken[session.token] = session
             return Self.principal(from: session)
@@ -1215,6 +1225,18 @@ actor ConnectAuthService {
     }
 
     // MARK: - Helpers
+
+    /// Normalizes typed pairing codes (`XXXX-XXXX-XXXX` -> `XXXXXXXXXXXX`) while leaving non-pairing credentials intact.
+    nonisolated static func normalizePairingCredential(_ credential: String) -> String {
+        let trimmed = credential.trimmingCharacters(in: .whitespacesAndNewlines)
+        let compact = String(trimmed.filter { !$0.isWhitespace && $0 != "-" })
+        let alphabet = Set(ConnectAuthConstants.pairingCodeAlphabet)
+        let upper = compact.uppercased()
+        if upper.count == ConnectAuthConstants.pairingCodeLength, upper.allSatisfy({ alphabet.contains($0) }) {
+            return upper
+        }
+        return trimmed
+    }
 
     private func checkAndRecordReplay(thumbprint: String, jti: String, now: Date, consume: Bool) throws {
         let key = "\(thumbprint):\(jti)"

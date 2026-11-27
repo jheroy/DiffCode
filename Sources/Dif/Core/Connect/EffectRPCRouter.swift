@@ -273,6 +273,8 @@ struct ConnectProjectSummary: Codable, Equatable, Sendable {
     var id: String
     var title: String
     var workspaceRoot: String
+    var defaultModelSelection: JSONValue?
+    var scripts: [JSONValue]
     var createdAt: String
     var updatedAt: String
     var deletedAt: String?
@@ -281,6 +283,8 @@ struct ConnectProjectSummary: Codable, Equatable, Sendable {
         id: String,
         title: String,
         workspaceRoot: String,
+        defaultModelSelection: JSONValue? = nil,
+        scripts: [JSONValue] = [],
         createdAt: String = ConnectAuthService.isoString(Date()),
         updatedAt: String = ConnectAuthService.isoString(Date()),
         deletedAt: String? = nil
@@ -288,9 +292,27 @@ struct ConnectProjectSummary: Codable, Equatable, Sendable {
         self.id = id
         self.title = title
         self.workspaceRoot = workspaceRoot
+        self.defaultModelSelection = defaultModelSelection
+        self.scripts = scripts
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, title, workspaceRoot, defaultModelSelection, scripts, createdAt, updatedAt, deletedAt
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(title, forKey: .title)
+        try container.encode(workspaceRoot, forKey: .workspaceRoot)
+        try container.encode(defaultModelSelection ?? .null, forKey: .defaultModelSelection)
+        try container.encode(scripts, forKey: .scripts)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(updatedAt, forKey: .updatedAt)
+        try container.encode(deletedAt, forKey: .deletedAt)
     }
 }
 
@@ -725,7 +747,8 @@ actor EffectRPCRouter {
             }
             do {
                 if let thread = await bridge.orchestration?.thread(id: threadID) {
-                    let bounded = try buildThreadBoundedSnapshot(thread: thread)
+                    let compactIds = payload.objectValue?["acceptCompactIds"]?.boolValue ?? false
+                    let bounded = try buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds)
                     var chunkObj = bounded.objectValue ?? [:]
                     chunkObj["kind"] = .string("snapshot")
                     await send(.chunk(requestId: id, values: [
@@ -772,32 +795,307 @@ actor EffectRPCRouter {
         ])
     }
 
-    private func buildThreadBoundedSnapshot(thread: AgentThreadRecord) throws -> JSONValue {
-        let threadJSON = try JSONValue.fromEncodable(thread)
-        return .object([
+    private func buildThreadBoundedSnapshot(thread: AgentThreadRecord, compactIds: Bool = false) throws -> JSONValue {
+        let projection = try buildV2ThreadProjection(thread: thread)
+        var snapshot: [String: JSONValue] = [
             "snapshotSequence": .int(nextSequence()),
-            "projection": threadJSON,
+            "projection": projection,
             "historyCursor": .null,
             "hasMoreHistory": .bool(false),
             "latestLocalTurnOrdinal": thread.turns.isEmpty ? .null : .int(thread.turns.count - 1),
+        ]
+        if compactIds {
+            snapshot["ids"] = .array([])
+        }
+        return .object(snapshot)
+    }
+
+    private func buildV2ThreadProjection(thread: AgentThreadRecord) throws -> JSONValue {
+        let threadID = thread.id.uuidString.lowercased()
+        let projectID = (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+        let instanceID = thread.providerInstanceID ?? thread.modelSelection.provider.rawValue
+        let createdAt = ConnectAuthService.isoString(thread.createdAt)
+        let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
+        let archivedAt: JSONValue = thread.isArchived ? .string(updatedAt) : .null
+        let modelJSON = wireModelSelectionJSON(thread.modelSelection, instanceID: instanceID)
+
+        let threadJSON: JSONValue = .object([
+            "createdBy": .string("user"),
+            "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
+            "id": .string(threadID),
+            "projectId": .string(projectID),
+            "title": .string(thread.title),
+            "providerInstanceId": .string(instanceID),
+            "modelSelection": modelJSON,
+            "runtimeMode": .string(wireRuntimeMode(thread.runtimeMode)),
+            "interactionMode": .string(thread.interactionMode.rawValue),
+            "branch": .null,
+            "worktreePath": thread.worktreePath.map { .string($0) } ?? .null,
+            "activeProviderThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+            "lineage": .object([
+                "parentThreadId": .null,
+                "relationshipToParent": .null,
+                "rootThreadId": .string(threadID),
+            ]),
+            "forkedFrom": .null,
+            "createdAt": .string(createdAt),
+            "updatedAt": .string(updatedAt),
+            "archivedAt": archivedAt,
+            "settledOverride": .null,
+            "settledAt": .null,
+            "lastVisitedAt": .null,
+            "deletedAt": .null,
+        ])
+
+        var messages: [JSONValue] = []
+        var turnItems: [JSONValue] = []
+        var visibleTurnItems: [JSONValue] = []
+        var runtimeRequests: [JSONValue] = []
+        var ordinal = 0
+
+        for turn in thread.turns {
+            let runID = turn.id.uuidString.lowercased()
+            let nodeID = "node-\(runID)"
+            let startedAt = ConnectAuthService.isoString(turn.startedAt)
+            let finishedAt = turn.finishedAt.map { ConnectAuthService.isoString($0) }
+            let userMsgID = "msg-user-\(runID)"
+            messages.append(.object([
+                "createdBy": .string("user"),
+                "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
+                "id": .string(userMsgID),
+                "threadId": .string(threadID),
+                "runId": .string(runID),
+                "nodeId": .string(nodeID),
+                "role": .string("user"),
+                "text": .string(turn.userMessage),
+                "attachments": .array([]),
+                "streaming": .bool(false),
+                "createdAt": .string(startedAt),
+                "updatedAt": .string(startedAt),
+            ]))
+
+            let userItemID = "item-user-\(runID)"
+            let userTurnItem: JSONValue = .object([
+                "id": .string(userItemID),
+                "threadId": .string(threadID),
+                "runId": .string(runID),
+                "nodeId": .string(nodeID),
+                "providerThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+                "providerTurnId": .null,
+                "nativeItemRef": .null,
+                "parentItemId": .null,
+                "ordinal": .int(ordinal),
+                "status": .string("completed"),
+                "title": .null,
+                "startedAt": .string(startedAt),
+                "completedAt": .string(startedAt),
+                "updatedAt": .string(startedAt),
+                "createdBy": .string("user"),
+                "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
+                "type": .string("user_message"),
+                "messageId": .string(userMsgID),
+                "inputIntent": .string("turn_start"),
+                "text": .string(turn.userMessage),
+                "attachments": .array([]),
+            ])
+            turnItems.append(userTurnItem)
+            visibleTurnItems.append(.object([
+                "position": .int(ordinal),
+                "visibility": .string("local"),
+                "sourceThreadId": .string(threadID),
+                "sourceItemId": .string(userItemID),
+                "item": userTurnItem,
+            ]))
+            ordinal += 1
+
+            if !turn.assistantMarkdown.isEmpty || turn.status.isActive {
+                let asstMsgID = "msg-asst-\(runID)"
+                let asstTime = finishedAt ?? startedAt
+                let streaming = turn.status.isActive
+                messages.append(.object([
+                    "createdBy": .string("agent"),
+                    "creationSource": .string("provider"),
+                    "id": .string(asstMsgID),
+                    "threadId": .string(threadID),
+                    "runId": .string(runID),
+                    "nodeId": .string(nodeID),
+                    "role": .string("assistant"),
+                    "text": .string(turn.assistantMarkdown),
+                    "attachments": .array([]),
+                    "streaming": .bool(streaming),
+                    "createdAt": .string(startedAt),
+                    "updatedAt": .string(asstTime),
+                ]))
+
+                let asstItemID = "item-asst-\(runID)"
+                let asstTurnItem: JSONValue = .object([
+                    "id": .string(asstItemID),
+                    "threadId": .string(threadID),
+                    "runId": .string(runID),
+                    "nodeId": .string(nodeID),
+                    "providerThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+                    "providerTurnId": .null,
+                    "nativeItemRef": .null,
+                    "parentItemId": .null,
+                    "ordinal": .int(ordinal),
+                    "status": .string(streaming ? "running" : "completed"),
+                    "title": .null,
+                    "startedAt": .string(startedAt),
+                    "completedAt": finishedAt.map { .string($0) } ?? .null,
+                    "updatedAt": .string(asstTime),
+                    "type": .string("assistant_message"),
+                    "messageId": .string(asstMsgID),
+                    "text": .string(turn.assistantMarkdown),
+                    "streaming": .bool(streaming),
+                ])
+                turnItems.append(asstTurnItem)
+                visibleTurnItems.append(.object([
+                    "position": .int(ordinal),
+                    "visibility": .string("local"),
+                    "sourceThreadId": .string(threadID),
+                    "sourceItemId": .string(asstItemID),
+                    "item": asstTurnItem,
+                ]))
+                ordinal += 1
+            }
+
+            for item in turn.items {
+                if case let .runtimeRequest(reqID, title, _, questions, resolution) = item.kind, resolution == nil {
+                    runtimeRequests.append(.object([
+                        "id": .string(reqID),
+                        "threadId": .string(threadID),
+                        "kind": .string(questions.isEmpty ? "command_approval" : "user_input"),
+                        "title": .string(title),
+                        "createdAt": .string(ConnectAuthService.isoString(item.createdAt)),
+                        "resolvedAt": .null,
+                    ]))
+                }
+            }
+        }
+
+        return .object([
+            "thread": threadJSON,
+            "runs": .array([]),
+            "attempts": .array([]),
+            "nodes": .array([]),
+            "subagents": .array([]),
+            "providerSessions": .array([]),
+            "providerThreads": .array([]),
+            "providerTurns": .array([]),
+            "runtimeRequests": .array(runtimeRequests),
+            "messages": .array(messages),
+            "plans": .array([]),
+            "turnItems": .array(turnItems),
+            "checkpointScopes": .array([]),
+            "checkpoints": .array([]),
+            "contextHandoffs": .array([]),
+            "contextTransfers": .array([]),
+            "visibleTurnItems": .array(visibleTurnItems),
+            "updatedAt": .string(updatedAt),
         ])
     }
 
     private func shellThreadJSON(_ thread: AgentThreadRecord) -> JSONValue {
-        let status: String = thread.isRunning ? "running" : "idle"
+        let threadID = thread.id.uuidString.lowercased()
+        let projectID = (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+        let instanceID = thread.providerInstanceID ?? thread.modelSelection.provider.rawValue
+        let createdAt = ConnectAuthService.isoString(thread.createdAt)
+        let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
+        let latestRunID = thread.turns.last.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
+        let activeRunID: JSONValue = thread.isRunning ? latestRunID : .null
+        let status: String
+        if thread.isRunning {
+            status = "running"
+        } else if let latestStatus = thread.latestTurnStatus, case .failed = latestStatus {
+            status = "failed"
+        } else {
+            status = "idle"
+        }
+
+        var pendingRequest: JSONValue = .null
+        if let lastTurn = thread.turns.last {
+            for item in lastTurn.items.reversed() {
+                if case let .runtimeRequest(reqID, _, _, questions, resolution) = item.kind, resolution == nil {
+                    pendingRequest = .object([
+                        "id": .string(reqID),
+                        "kind": .string(questions.isEmpty ? "command_approval" : "user_input"),
+                        "createdAt": .string(ConnectAuthService.isoString(item.createdAt)),
+                    ])
+                    break
+                }
+            }
+        }
+
+        let latestMessage: JSONValue
+        if let lastTurn = thread.turns.last {
+            let text = lastTurn.assistantMarkdown.isEmpty ? lastTurn.userMessage : lastTurn.assistantMarkdown
+            let role = lastTurn.assistantMarkdown.isEmpty ? "user" : "assistant"
+            let msgTime = ConnectAuthService.isoString(lastTurn.finishedAt ?? lastTurn.startedAt)
+            latestMessage = .object([
+                "id": .string("msg-\(lastTurn.id.uuidString.lowercased())"),
+                "role": .string(role),
+                "text": .string(text),
+                "updatedAt": .string(msgTime),
+            ])
+        } else {
+            latestMessage = .null
+        }
+
+        let latestUserMessageAt = thread.turns.last.map { JSONValue.string(ConnectAuthService.isoString($0.startedAt)) } ?? .null
+        let totalItems = thread.turns.reduce(0) { $0 + 1 + ($1.assistantMarkdown.isEmpty ? 0 : 1) }
+
         return .object([
-            "id": .string(thread.id.uuidString.lowercased()),
-            "projectId": thread.projectID.map { .string($0.uuidString.lowercased()) } ?? .null,
+            "createdBy": .string("user"),
+            "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
+            "id": .string(threadID),
+            "projectId": .string(projectID),
             "title": .string(thread.title),
-            "runtimeMode": .string(thread.runtimeMode.rawValue),
+            "providerInstanceId": .string(instanceID),
+            "modelSelection": wireModelSelectionJSON(thread.modelSelection, instanceID: instanceID),
+            "runtimeMode": .string(wireRuntimeMode(thread.runtimeMode)),
             "interactionMode": .string(thread.interactionMode.rawValue),
+            "branch": .null,
             "worktreePath": thread.worktreePath.map { .string($0) } ?? .null,
+            "lineage": .object([
+                "parentThreadId": .null,
+                "relationshipToParent": .null,
+                "rootThreadId": .string(threadID),
+            ]),
+            "forkedFrom": .null,
+            "activeProviderThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+            "latestRunId": latestRunID,
+            "activeRunId": activeRunID,
             "status": .string(status),
-            "createdAt": .string(ConnectAuthService.isoString(thread.createdAt)),
-            "updatedAt": .string(ConnectAuthService.isoString(thread.updatedAt)),
-            "archivedAt": thread.isArchived ? .string(ConnectAuthService.isoString(thread.updatedAt)) : .null,
+            "pendingRuntimeRequest": pendingRequest,
+            "latestVisibleMessage": latestMessage,
+            "latestUserMessageAt": latestUserMessageAt,
+            "hasActionableProposedPlan": .bool(false),
+            "itemCount": .int(totalItems),
+            "visibleItemCount": .int(totalItems),
+            "createdAt": .string(createdAt),
+            "updatedAt": .string(updatedAt),
+            "archivedAt": thread.isArchived ? .string(updatedAt) : .null,
+            "settledOverride": .null,
+            "settledAt": .null,
             "deletedAt": .null,
         ])
+    }
+
+    private func wireModelSelectionJSON(_ selection: ModelSelection, instanceID: String) -> JSONValue {
+        let model = selection.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return .object([
+            "instanceId": .string(instanceID),
+            "model": .string((model?.isEmpty == false ? model! : selection.provider.rawValue)),
+        ])
+    }
+
+    private func wireRuntimeMode(_ mode: RuntimeMode) -> String {
+        switch mode {
+        case .disabled, .readOnly: return "read-only"
+        case .approvalRequired: return "approval-required"
+        case .autoAcceptEdits: return "auto-accept-edits"
+        case .fullAccess: return "full-access"
+        }
     }
 
     private func serializeShellEvent(_ event: OrchestrationEvent) throws -> JSONValue? {

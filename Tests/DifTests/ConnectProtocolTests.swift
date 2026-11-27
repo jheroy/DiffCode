@@ -164,7 +164,17 @@ final class ConnectProtocolTests: XCTestCase {
             "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(issued.credential)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)&client_label=Test+iPhone&client_device_type=mobile".utf8
         )
 
-        // First attempt should fail with 403 connect_approval_pending
+        // Omitting DPoP on an approval-gated pairing code must be rejected (401 invalid_credential)
+        do {
+            _ = try await auth.handleOAuthToken(body: bodyData, headers: [:], requestURL: tokenURL)
+            XCTFail("Expected invalidCredential when DPoP is missing on approval-gated link")
+        } catch let error as ConnectAuthError {
+            XCTAssertEqual(error.httpStatus, 401)
+            XCTAssertEqual(error.errorPayload.reason, "invalid_credential")
+            XCTAssertEqual(error.errorPayload.dpopFailureReason, "invalid_proof")
+        }
+
+        // First attempt with DPoP should fail with 403 connect_approval_pending
         let proof1 = try makeES256DPoPProof(privateKey: clientKey, method: "POST", url: tokenURL)
         do {
             _ = try await auth.handleOAuthToken(body: bodyData, headers: ["DPoP": proof1], requestURL: tokenURL)
@@ -178,9 +188,13 @@ final class ConnectProtocolTests: XCTestCase {
         let approved = await auth.approveConnectDevice(pairingLinkId: issued.id)
         XCTAssertTrue(approved)
 
-        // Retry exchange -> succeeds with 1h DPoP token
+        // Retry exchange with hyphenated/lowercase typed pairing code -> succeeds with 1h DPoP token
+        let formattedCode = "\(issued.credential.prefix(4))-\(issued.credential.dropFirst(4).prefix(4))-\(issued.credential.suffix(4))".lowercased()
+        let formattedBodyData = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(formattedCode)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)&client_label=Test+iPhone&client_device_type=mobile".utf8
+        )
         let proof2 = try makeES256DPoPProof(privateKey: clientKey, method: "POST", url: tokenURL)
-        let tokenResponse = try await auth.handleOAuthToken(body: bodyData, headers: ["DPoP": proof2], requestURL: tokenURL)
+        let tokenResponse = try await auth.handleOAuthToken(body: formattedBodyData, headers: ["DPoP": proof2], requestURL: tokenURL)
         XCTAssertEqual(tokenResponse.status, 200)
         let accessTokenResult = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: tokenResponse.body)
         XCTAssertEqual(accessTokenResult.token_type, "DPoP")
@@ -272,30 +286,67 @@ final class ConnectProtocolTests: XCTestCase {
         )
         XCTAssertEqual(wsPrincipal.sessionId, principal.sessionId)
 
-        // Replaying the same JTI must fail with replay
+        // Replaying the same HTTP DPoP JTI must fail with replay
+        do {
+            _ = try await auth.authenticateHTTPRequest(
+                headers: [
+                    "Authorization": "DPoP \(accessResult.access_token)",
+                    "DPoP": ticketMintProof,
+                ],
+                method: "POST",
+                url: ticketURL
+            )
+            XCTFail("Expected HTTP DPoP replay rejection")
+        } catch let error as ConnectAuthError {
+            XCTAssertEqual(error.httpStatus, 401)
+            XCTAssertEqual(error.errorPayload.dpopFailureReason, "replay")
+        }
+
+        // Replaying the same ticket (even with a fresh JTI) must fail because .rpc wsTicket is single-use
+        let freshProof = try makeEdDSADPoPProof(
+            privateKey: edKey,
+            method: "GET",
+            url: wsURL,
+            accessToken: wsTicket.ticket
+        )
         do {
             _ = try await auth.authenticateWebSocketUpgrade(
                 wsTicket: wsTicket.ticket,
-                dpopProof: validAthProof,
+                dpopProof: freshProof,
                 headers: [:],
                 method: "GET",
                 url: wsURL,
                 use: .rpc
             )
-            XCTFail("Expected DPoP replay rejection")
+            XCTFail("Expected single-use wsTicket rejection")
         } catch let error as ConnectAuthError {
             XCTAssertEqual(error.httpStatus, 401)
-            XCTAssertEqual(error.errorPayload.dpopFailureReason, "replay")
+            XCTAssertEqual(error.errorPayload.reason, "invalid_credential")
         }
     }
 
-    // MARK: - 5. /.well-known/t3/environment Payload
+    // MARK: - 5. /.well-known/t3/environment & V2 Shell / Bounded Projection Payloads
 
     func testWellKnownEnvironmentPayload() async throws {
         let auth = ConnectAuthService(environmentID: "env-abc-123", persistToDisk: false)
+        let projectID = UUID()
+        let threadID = UUID()
+        let thread = AgentThreadRecord(
+            id: threadID,
+            title: "Test Thread",
+            origin: .t3Connect,
+            projectID: projectID,
+            turns: [AgentTurnRecord(userMessage: "Hello", assistantMarkdown: "World", status: .completed)]
+        )
         let router = EffectRPCRouter(
             authService: auth,
-            bridge: ConnectServiceBridge(environmentLabel: "Test Mac Studio", serverVersion: "2.3.4")
+            bridge: ConnectServiceBridge(
+                environmentLabel: "Test Mac Studio",
+                serverVersion: "2.3.4",
+                listProjects: {
+                    [ConnectProjectSummary(id: projectID.uuidString.lowercased(), title: "DiffCode", workspaceRoot: "/tmp/dif")]
+                }
+            )
         )
         let response = try await router.handleWellKnownEnvironment()
         XCTAssertEqual(response.status, 200)
@@ -307,6 +358,31 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(descriptor.orchestrationProtocolVersion, 2)
         XCTAssertTrue(descriptor.capabilities.accessTokenRenewal)
         XCTAssertTrue(descriptor.capabilities.threadForceStop)
+
+        // Check OrchestrationProjectShell fields (`defaultModelSelection` and `scripts`)
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "s1",
+            subject: "one-time-token",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read"],
+            proofKeyThumbprint: "tp",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let projectsResp = try await router.handleProjectsSnapshot(principal: principal)
+        let projectsJSON = try XCTUnwrap(try JSONSerialization.jsonObject(with: projectsResp.body) as? [String: Any])
+        let projectsArray = try XCTUnwrap(projectsJSON["projects"] as? [[String: Any]])
+        XCTAssertEqual(projectsArray.count, 1)
+        XCTAssertTrue(projectsArray[0].keys.contains("defaultModelSelection"))
+        XCTAssertNotNil(projectsArray[0]["scripts"] as? [Any])
+
+        // Check Relay awareness deepLink format (`/threads/:envId/:threadId`)
+        XCTAssertEqual(
+            CloudRelayAndNotifyService.buildAwarenessDeepLink(
+                environmentID: "env-abc-123",
+                threadID: thread.id.uuidString.lowercased()
+            ),
+            "/threads/env-abc-123/\(thread.id.uuidString.lowercased())"
+        )
     }
 
     // MARK: - 6. WebSocket RFC 6455 Framing & Sec-WebSocket-Accept

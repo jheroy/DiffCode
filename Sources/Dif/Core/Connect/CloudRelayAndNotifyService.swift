@@ -42,6 +42,7 @@ struct DirectNotifyEvent: Equatable, Sendable {
 enum CloudRelayError: Error, Equatable, Sendable {
     case disabledInAppStore
     case relayNotConfigured
+    case missingEnvironmentCredential
     case missingCloudflaredBinary
     case invalidEndpointURL
     case httpFailure(status: Int)
@@ -57,6 +58,7 @@ actor CloudRelayAndNotifyService {
     private let urlSession: URLSession
 
     private var relayConfig: RelayConfiguration
+    private var environmentCredential: String?
     private var clerkAccessToken: String?
     private var clerkUserID: String?
     private var directNotifyConfigs: [DirectNotifyConfig] = []
@@ -67,10 +69,12 @@ actor CloudRelayAndNotifyService {
     init(
         authService: ConnectAuthService,
         relayConfig: RelayConfiguration = RelayConfiguration(),
+        environmentCredential: String? = nil,
         urlSession: URLSession = .shared
     ) {
         self.authService = authService
         self.relayConfig = relayConfig
+        self.environmentCredential = environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.urlSession = urlSession
     }
 
@@ -82,6 +86,11 @@ actor CloudRelayAndNotifyService {
 
     func currentRelayConfiguration() -> RelayConfiguration {
         relayConfig
+    }
+
+    func setEnvironmentCredential(_ credential: String?) {
+        let trimmed = credential?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.environmentCredential = trimmed?.isEmpty == true ? nil : trimmed
     }
 
     func setClerkOAuthState(accessToken: String?, userID: String?) {
@@ -112,6 +121,9 @@ actor CloudRelayAndNotifyService {
               !rawRelayURL.isEmpty else {
             throw CloudRelayError.relayNotConfigured
         }
+        guard let environmentCredential, !environmentCredential.isEmpty else {
+            throw CloudRelayError.missingEnvironmentCredential
+        }
 
         let normalizedRelayURL = Self.normalizeRelayIssuer(rawRelayURL)
         let envID = relayConfig.environmentID ?? authService.environmentID
@@ -128,7 +140,7 @@ actor CloudRelayAndNotifyService {
             detail: truncatedDetail,
             modelTitle: modelTitle,
             updatedAt: ConnectAuthService.isoString(now),
-            deepLink: "t3code://thread/\(threadIDString)"
+            deepLink: Self.buildAwarenessDeepLink(environmentID: envID, threadID: threadIDString)
         )
 
         let jwt = try await buildSignedActivityJWT(
@@ -146,9 +158,7 @@ actor CloudRelayAndNotifyService {
         var request = URLRequest(url: postURL)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let clerkAccessToken, !clerkAccessToken.isEmpty {
-            request.setValue("Bearer \(clerkAccessToken)", forHTTPHeaderField: "Authorization")
-        }
+        request.setValue("Bearer \(environmentCredential)", forHTTPHeaderField: "Authorization")
 
         struct PublishBody: Codable {
             var state: RelayActivityPayload
@@ -160,6 +170,12 @@ actor CloudRelayAndNotifyService {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
+    }
+
+    nonisolated static func buildAwarenessDeepLink(environmentID: String, threadID: String) -> String {
+        let encodedEnv = environmentID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? environmentID
+        let encodedThread = threadID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? threadID
+        return "/threads/\(encodedEnv)/\(encodedThread)"
     }
 
     func buildSignedActivityJWT(
