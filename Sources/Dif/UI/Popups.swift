@@ -44,7 +44,7 @@ struct PopupLayer: View {
                         switch popup {
                         case .goToLine: GoToLineView().frame(width: UI.s(320))
                         case .keymap: KeymapView().frame(width: UI.s(720))
-                        case .settings: SettingsView().frame(width: UI.s(540))
+                        case .settings: SettingsView().frame(width: UI.s(AppEnvironment.isAppStore ? 560 : 780))
                         default: EmptyView()
                         }
                     }
@@ -2031,13 +2031,13 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
     case editor
     case diff
     case ai
+    case agent
+    case providers
 
     var id: String { rawValue }
 
     static var visibleCases: [SettingsTab] {
-        allCases.filter { tab in
-            !(AppEnvironment.isAppStore && tab == .ai)
-        }
+        AppEnvironment.isAppStore ? [.general, .editor, .diff] : allCases
     }
 
     var symbol: String {
@@ -2046,6 +2046,8 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         case .editor: return "textformat"
         case .diff: return "arrow.left.arrow.right"
         case .ai: return "sparkles"
+        case .agent: return "sparkles.rectangle.stack"
+        case .providers: return "cpu"
         }
     }
 
@@ -2053,8 +2055,10 @@ enum SettingsTab: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .general: return L("General", "通用")
         case .editor: return L("Editor", "编辑器")
-        case .diff: return AppEnvironment.hasLSP ? L("Diff & Jump", "对比与跳转") : L("Diff", "对比")
+        case .diff: return AppEnvironment.hasLSP ? L("Diff & Jump", "对比与跳转") : L("Diff", "差异")
         case .ai: return "AI"
+        case .agent: return "Agent"
+        case .providers: return L("Providers", "Provider")
         }
     }
 }
@@ -2128,40 +2132,70 @@ struct SettingsView: View {
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    switch activeTab {
-                    case .general:
-                        generalTab(settings: settings)
-                    case .editor:
-                        editorTab(settings: settings, codeFont: codeFont, previewTheme: previewTheme)
-                    case .diff:
-                        diffTab(settings: settings)
-                    case .ai:
-                        if !AppEnvironment.isAppStore {
-                            aiCommitSection(settings: settings)
+            Group {
+                switch activeTab {
+                case .general, .editor, .diff, .ai:
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            switch activeTab {
+                            case .general:
+                                generalTab(settings: settings)
+                            case .editor:
+                                editorTab(settings: settings, codeFont: codeFont, previewTheme: previewTheme)
+                            case .diff:
+                                diffTab(settings: settings)
+                            case .ai:
+                                if !AppEnvironment.isAppStore {
+                                    aiTab(settings: settings)
+                                }
+                            case .agent, .providers:
+                                EmptyView()
+                            }
                         }
+                        .padding(20)
+                    }
+                case .agent:
+                    if !AppEnvironment.isAppStore {
+                        AgentSettingsPanel(
+                            settings: settings,
+                            store: store,
+                            viewModel: store.agentWorkspace
+                        )
+                    }
+                case .providers:
+                    if !AppEnvironment.isAppStore {
+                        ProvidersSettingsPanel(
+                            store: store,
+                            viewModel: store.agentWorkspace
+                        )
                     }
                 }
-                .id(activeTab)
-                .transition(.asymmetric(
-                    insertion: .move(edge: tabSlideForward ? .trailing : .leading).combined(with: .opacity),
-                    removal: .opacity
-                ))
-                .padding(20)
             }
+            .id(activeTab)
+            .transition(.asymmetric(
+                insertion: .move(edge: tabSlideForward ? .trailing : .leading).combined(with: .opacity),
+                removal: .opacity
+            ))
             .clipped()
             .animation(.spring(duration: 0.26, bounce: 0.12), value: activeTab)
-            .frame(minHeight: UI.s(220), maxHeight: UI.s(480))
+            .frame(
+                minHeight: UI.s(220),
+                idealHeight: UI.s(AppEnvironment.isAppStore ? 460 : 580),
+                maxHeight: UI.s(AppEnvironment.isAppStore ? 520 : 640)
+            )
         }
         .onAppear {
             settings.reloadLanguage()
             availableWeights = MonospaceFonts.availableWeights(for: settings.codeFontFamily)
+            if SettingsTab(rawValue: selectedTabRaw).map({ !SettingsTab.visibleCases.contains($0) }) ?? true {
+                selectedTabRaw = SettingsTab.general.rawValue
+            }
         }
         .task {
             // Fonts installed since the last time show too.
             families = await Task.detached(priority: .userInitiated) { MonospaceFonts.installed() }.value
             if !AppEnvironment.isAppStore {
+                store.startAgentServicesIfNeeded()
                 await store.refreshAgentAvailability(forceRefresh: false)
                 var loadedProviders: Set<AgentProvider> = []
                 for task in Settings.AITask.allCases {
@@ -2169,6 +2203,9 @@ struct SettingsView: View {
                     if loadedProviders.insert(provider).inserted {
                         store.loadAgentModels(for: provider, forceRefresh: false)
                     }
+                }
+                if store.agentWorkspace.providerInstances.isEmpty {
+                    await store.refreshProvidersAndModels()
                 }
             }
         }
@@ -2532,74 +2569,16 @@ struct SettingsView: View {
         }
     }
 
-    private func aiCommitSection(settings: Settings) -> some View {
+    private func aiTab(settings: Settings) -> some View {
         @Bindable var settings = settings
         let isDefaultFormat = settings.commitMessageFormat == Settings.defaultCommitMessageFormat
 
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 14) {
             if !AppEnvironment.isAppStore {
-                agentWorkspaceSettingsCard(settings: settings)
+                ThreadTitleSettingsSection(settings: settings, viewModel: store.agentWorkspace)
             }
 
-            sectionHeader(L("Local AI Agents", "本地 AI 助手"))
-
-            // Provider overview cards: install status dot, ACP/CLI badge, and executable path for all 3 agents.
-            HStack(spacing: 6) {
-                ForEach(AgentProvider.allCases) { provider in
-                    let avail = store.availability(for: provider)
-                    let installed = avail?.isInstalled ?? false
-                    let transportLabel = (avail?.transportKind ?? (provider == .agy ? .acp : .cli)).rawValue.uppercased()
-                    let isUsed = Settings.AITask.allCases.contains { settings.aiProvider(for: $0) == provider }
-                    let pathText: String = {
-                        if !store.agentAvailabilityChecked { return L("Checking…", "检测中…") }
-                        if let path = avail?.executablePath { return path }
-                        return L("Not found in PATH", "未在 PATH 中找到")
-                    }()
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(!store.agentAvailabilityChecked
-                                      ? Color.difText3.opacity(0.5)
-                                      : (installed ? Color.difAdded : Color.difRemoved))
-                                .frame(width: 6, height: 6)
-                            Text(provider.displayName)
-                                .font(.ui(size: 11, weight: isUsed ? .semibold : .medium))
-                                .foregroundStyle(isUsed ? Color.difText : Color.difText2)
-                                .lineLimit(1)
-                            Spacer(minLength: 2)
-                            Text(transportLabel)
-                                .font(.ui(size: 9, weight: .semibold, design: .rounded))
-                                .foregroundStyle(isUsed ? Color.difAccent : Color.difText3)
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                        .fill(isUsed ? Color.difAccent.opacity(0.14) : Color.difChip)
-                                )
-                        }
-                        Text(pathText)
-                            .font(.ui(size: 10, design: avail?.executablePath != nil ? .monospaced : .default))
-                            .foregroundStyle(avail?.executablePath != nil ? Color.difText3 : Color.difText3.opacity(0.8))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(isUsed ? Color.difSelection.opacity(0.55) : Color.difChip.opacity(0.65))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(isUsed ? Color.difAccent.opacity(0.35) : Color.difHairline, lineWidth: 1)
-                    )
-                    .help(avail?.executablePath
-                          ?? L("Install \(provider.executableName) CLI and ensure it is in PATH",
-                               "请安装 \(provider.executableName) 并确保它在 PATH 中"))
-                }
-            }
+            sectionHeader(L("Commit, Grouping & Code Review", "提交信息、变更分组与代码审查"))
 
             // Independent per-task Provider + Model selectors sharing the same model list cache.
             VStack(alignment: .leading, spacing: 8) {
@@ -2667,90 +2646,6 @@ struct SettingsView: View {
                             .strokeBorder(Color.difHairline, lineWidth: 1)
                     )
             }
-        }
-    }
-
-    private func agentWorkspaceSettingsCard(settings: Settings) -> some View {
-        let statuses = store.agentWorkspace.availableProviders
-        let agyConfig = store.agentWorkspace.providerInstances.first(where: { $0.kind == .agy })
-        let agyStatus = statuses.first(where: { $0.provider == .agy })
-        let installedCount = statuses.filter(\.isInstalled).count
-
-        return VStack(alignment: .leading, spacing: 8) {
-            sectionHeader(L("Agent Workspace, Providers & Connect", "Agent 工作区、后端与远程连接"))
-
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(statuses.isEmpty
-                         ? L("Agent Workspace ready (Direct edition)", "Agent 工作区已就绪（Direct 版）")
-                         : L("\(installedCount)/\(statuses.count) providers installed", "已检测到 \(installedCount)/\(statuses.count) 个后端"))
-                        .font(.ui(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.difText)
-                    if let agyConfig {
-                        let authLabel = agyConfig.authMethod.rawValue
-                        let agyState = agyStatus?.isInstalled == true
-                            ? (agyStatus?.version.map { "v\($0)" } ?? L("installed", "已安装"))
-                            : L("not installed", "未安装")
-                        Text("Antigravity: \(agyState) · auth: \(authLabel)")
-                            .font(.ui(size: 10.5))
-                            .foregroundStyle(Color.difText3)
-                    }
-                }
-                Spacer()
-                Button {
-                    store.dismissPopup(restoreFocus: false)
-                    if !store.agentPaneVisible {
-                        store.toggleAgentPane()
-                    }
-                } label: {
-                    Text(L("Open Workspace", "打开工作区"))
-                        .font(.ui(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.difAccent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difSelection.opacity(0.65)))
-                }
-                .buttonStyle(.plain)
-
-                Button {
-                    store.dismissPopup(restoreFocus: false)
-                    store.openAgentConnectSheet()
-                } label: {
-                    Text(L("Connect & Schedules", "连接与定时任务"))
-                        .font(.ui(size: 11, weight: .medium))
-                        .foregroundStyle(Color.difText)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(9)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
-
-            if !statuses.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(statuses, id: \.provider) { status in
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(status.isInstalled ? Color.difAdded : Color.difText3.opacity(0.45))
-                                    .frame(width: 5.5, height: 5.5)
-                                Text(status.provider.displayName)
-                                    .font(.ui(size: 10.5, weight: .medium))
-                                    .foregroundStyle(status.isInstalled ? Color.difText : Color.difText3)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.difChip.opacity(0.8)))
-                        }
-                    }
-                }
-            }
-        }
-        .onAppear {
-            store.startAgentServicesIfNeeded()
         }
     }
 
