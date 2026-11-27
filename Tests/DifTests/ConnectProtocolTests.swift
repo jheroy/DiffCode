@@ -585,4 +585,475 @@ final class ConnectProtocolTests: XCTestCase {
             .range(fromOID: "oid-pre-0", toOID: "oid-pre-1")
         )
     }
+
+    // MARK: - 9. Direct Pairing Fixes (ServerConfig Stream, RPC Error Envelopes, frameParts, HTTP Keep-Alive & LAN Order)
+
+    private actor ConnectRPCTestCollector {
+        var messages: [EffectRPCMessage] = []
+        var tasks: [EffectRPCRequestID: Task<Void, Never>] = [:]
+
+        func append(_ message: EffectRPCMessage) {
+            messages.append(message)
+        }
+
+        func register(id: EffectRPCRequestID, task: Task<Void, Never>) {
+            tasks[id] = task
+        }
+
+        func cancel(id: EffectRPCRequestID) {
+            tasks[id]?.cancel()
+            tasks.removeValue(forKey: id)
+        }
+
+        func count() -> Int {
+            messages.count
+        }
+
+        func snapshotMessages() -> [EffectRPCMessage] {
+            messages
+        }
+
+        func task(for id: EffectRPCRequestID) -> Task<Void, Never>? {
+            tasks[id]
+        }
+    }
+
+    func testSubscribeServerConfigAndLifecycleKeepStreamOpenAndEmitCompliantSchema() async throws {
+        let auth = ConnectAuthService(environmentID: "env-cfg-1", persistToDisk: false)
+        let projectID = UUID()
+        let providers: [ProviderHealthStatus] = [
+            ProviderHealthStatus(
+                provider: .agy,
+                instanceID: "123e4567-e89b-12d3-a456-426614174000",
+                isInstalled: true,
+                isAuthenticated: true,
+                version: "   ",
+                executablePath: "/usr/local/bin/agy",
+                transportKind: .acp
+            ),
+            ProviderHealthStatus(
+                provider: .claude,
+                instanceID: "claude-main",
+                isInstalled: true,
+                isAuthenticated: false,
+                version: "1.2.3",
+                transportKind: .cliStreamJson
+            ),
+            ProviderHealthStatus(
+                provider: .codex,
+                instanceID: nil,
+                isInstalled: false,
+                isAuthenticated: false,
+                transportKind: .jsonRpcStdio
+            ),
+        ]
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                environmentLabel: "wen的Mac mini",
+                serverVersion: "2.3.4",
+                listProjects: {
+                    [ConnectProjectSummary(id: projectID.uuidString.lowercased(), title: "DiffCode", workspaceRoot: "/tmp/dif-workspace")]
+                },
+                listProviders: { providers },
+                listProviderModels: { status in
+                    guard status.provider == .agy else { return [] }
+                    return [
+                        ProviderModelDescriptor(id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", provider: .agy, isDefault: true),
+                        ProviderModelDescriptor(id: "   ", name: "BlankSlugShouldDrop", provider: .agy),
+                        ProviderModelDescriptor(id: "missing-name", name: "  ", provider: .agy),
+                    ]
+                },
+                getServerConfig: {
+                    .object(["cwd": .string("/tmp/dif-workspace")])
+                }
+            )
+        )
+        await router.setListenPort(49152)
+
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-1",
+            subject: "iphone-16",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            proofKeyThumbprint: "tp-1",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let collector = ConnectRPCTestCollector()
+        let reqID: EffectRPCRequestID = .int(1)
+
+        await router.handleRPCMessage(
+            .request(id: reqID, tag: "subscribeServerConfig", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+
+        for _ in 0..<50 {
+            if await collector.count() >= 1, (await collector.task(for: reqID)) != nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        // Keep open briefly to confirm server does not emit premature Exit(Success)
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let maybeStreamTask = await collector.task(for: reqID)
+        let streamTask = try XCTUnwrap(maybeStreamTask)
+        XCTAssertFalse(streamTask.isCancelled)
+
+        let messages = await collector.snapshotMessages()
+        XCTAssertEqual(messages.count, 1)
+        guard case let .chunk(chunkReqID, values) = messages[0] else {
+            return XCTFail("Expected Chunk message from subscribeServerConfig, got \(messages)")
+        }
+        XCTAssertEqual(chunkReqID, reqID)
+        XCTAssertEqual(values.count, 1)
+
+        let snapshot = values[0]
+        XCTAssertEqual(snapshot["version"]?.intValue, 1)
+        XCTAssertEqual(snapshot["type"]?.stringValue, "snapshot")
+        let config = try XCTUnwrap(snapshot["config"])
+
+        // Required ServerConfig keys per t3code contracts/src/server.ts
+        XCTAssertNotNil(config["environment"])
+        XCTAssertEqual(config["environment"]?["capabilities"]?["threadTitleRegeneration"]?.boolValue, true)
+        XCTAssertEqual(config["environment"]?["capabilities"]?["environmentThemes"]?.boolValue, true)
+        XCTAssertEqual(config["environment"]?["capabilities"]?["usageLimitSources"]?.boolValue, true)
+        XCTAssertEqual(config["environment"]?["capabilities"]?["sideChats"]?.boolValue, true)
+        XCTAssertNotNil(config["auth"])
+        XCTAssertEqual(config["cwd"]?.stringValue, "/tmp/dif-workspace")
+        XCTAssertFalse((config["hostname"]?.stringValue ?? "").isEmpty)
+        XCTAssertFalse((config["keybindingsConfigPath"]?.stringValue ?? "").isEmpty)
+        XCTAssertNotNil(config["keybindings"]?.arrayValue)
+        XCTAssertNotNil(config["issues"]?.arrayValue)
+        XCTAssertNotNil(config["availableEditors"]?.arrayValue)
+        XCTAssertNotNil(config["settings"])
+        XCTAssertEqual(config["shellThreadFamilies"]?.boolValue, true)
+        XCTAssertEqual(config["threadLinkMetadata"]?.boolValue, true)
+        XCTAssertEqual(config["shellOlderSettled"]?.boolValue, true)
+        XCTAssertFalse((config["serverTime"]?.stringValue ?? "").isEmpty)
+
+        let obs = try XCTUnwrap(config["observability"])
+        XCTAssertFalse((obs["logsDirectoryPath"]?.stringValue ?? "").isEmpty)
+        XCTAssertEqual(obs["localTracingEnabled"]?.boolValue, true)
+        XCTAssertEqual(obs["otlpTracesEnabled"]?.boolValue, false)
+        XCTAssertEqual(obs["otlpMetricsEnabled"]?.boolValue, false)
+        XCTAssertEqual(obs["otlpLogsEnabled"]?.boolValue, false)
+
+        // Providers schema conformance
+        let wiredProviders = try XCTUnwrap(config["providers"]?.arrayValue)
+        XCTAssertEqual(wiredProviders.count, 3)
+
+        let agy = wiredProviders[0]
+        XCTAssertEqual(agy["driver"]?.stringValue, "antigravity")
+        XCTAssertEqual(agy["instanceId"]?.stringValue, "antigravity") // digit-leading UUID sanitized
+        XCTAssertEqual(agy["version"], .null) // whitespace-only version normalized to null
+        XCTAssertEqual(agy["status"]?.stringValue, "ready")
+        XCTAssertEqual(agy["auth"]?["status"]?.stringValue, "authenticated")
+        let agyModels = try XCTUnwrap(agy["models"]?.arrayValue)
+        XCTAssertEqual(agyModels.count, 1) // blank slug/name models filtered out
+        XCTAssertEqual(agyModels[0]["slug"]?.stringValue, "gemini-2.5-pro")
+        XCTAssertEqual(agyModels[0]["name"]?.stringValue, "Gemini 2.5 Pro")
+        XCTAssertEqual(agyModels[0]["isCustom"]?.boolValue, false)
+        XCTAssertEqual(agyModels[0]["capabilities"], .null)
+
+        let claude = wiredProviders[1]
+        XCTAssertEqual(claude["driver"]?.stringValue, "claudeAgent")
+        XCTAssertEqual(claude["instanceId"]?.stringValue, "claude-main")
+        XCTAssertEqual(claude["version"]?.stringValue, "1.2.3")
+        XCTAssertEqual(claude["status"]?.stringValue, "warning")
+        XCTAssertEqual(claude["auth"]?["status"]?.stringValue, "unauthenticated")
+
+        let codex = wiredProviders[2]
+        XCTAssertEqual(codex["driver"]?.stringValue, "codex")
+        XCTAssertEqual(codex["instanceId"]?.stringValue, "codex")
+        XCTAssertEqual(codex["status"]?.stringValue, "error")
+        XCTAssertEqual(codex["auth"]?["status"]?.stringValue, "unknown")
+
+        // Explicit interrupt terminates subscribeServerConfig cleanly
+        await router.handleRPCMessage(
+            .interrupt(requestId: reqID),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+        await streamTask.value
+        let remainingTask = await collector.task(for: reqID)
+        XCTAssertNil(remainingTask)
+
+        // subscribeServerLifecycle emits welcome + ready and stays open until interrupt
+        let lifecycleCollector = ConnectRPCTestCollector()
+        let lifecycleID: EffectRPCRequestID = .int(2)
+        await router.handleRPCMessage(
+            .request(id: lifecycleID, tag: "subscribeServerLifecycle", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await lifecycleCollector.append(msg) },
+            registerStreamTask: { id, task in await lifecycleCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await lifecycleCollector.cancel(id: id) }
+        )
+        for _ in 0..<50 {
+            if await lifecycleCollector.count() >= 1, (await lifecycleCollector.task(for: lifecycleID)) != nil {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let lifecycleMsgs = await lifecycleCollector.snapshotMessages()
+        XCTAssertEqual(lifecycleMsgs.count, 1)
+        if case let .chunk(_, lifecycleValues) = lifecycleMsgs[0] {
+            XCTAssertEqual(lifecycleValues.map { $0["type"]?.stringValue }, ["welcome", "ready"])
+        } else {
+            XCTFail("Expected chunk from subscribeServerLifecycle")
+        }
+        await router.handleRPCMessage(
+            .interrupt(requestId: lifecycleID),
+            principal: principal,
+            send: { msg in await lifecycleCollector.append(msg) },
+            registerStreamTask: { id, task in await lifecycleCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await lifecycleCollector.cancel(id: id) }
+        )
+        if let t = await lifecycleCollector.task(for: lifecycleID) {
+            await t.value
+        }
+
+        // Unary server.getConfig also emits schema-compliant ServerConfig
+        let unaryCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(3), tag: "server.getConfig", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await unaryCollector.append(msg) },
+            registerStreamTask: { id, task in await unaryCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await unaryCollector.cancel(id: id) }
+        )
+        let unaryMsgs = await unaryCollector.snapshotMessages()
+        XCTAssertEqual(unaryMsgs.count, 1)
+        guard case let .exit(_, .success(unaryValue)) = unaryMsgs[0] else {
+            return XCTFail("Expected success exit from server.getConfig")
+        }
+        XCTAssertEqual(unaryValue["cwd"]?.stringValue, "/tmp/dif-workspace")
+        XCTAssertEqual(unaryValue["providers"]?.arrayValue?.count, 3)
+    }
+
+    func testEnvironmentAuthorizationRPCErrorEnvelopeAndLightweightRPCs() async throws {
+        // Direct error JSON validation
+        let writeErr = ConnectAuthError.insufficientScope(requiredScope: "orchestration:operate").rpcErrorJSON()
+        XCTAssertEqual(writeErr["_tag"]?.stringValue, "EnvironmentAuthorizationError")
+        XCTAssertEqual(writeErr["requiredScope"]?.stringValue, "orchestration:operate")
+        XCTAssertFalse((writeErr["message"]?.stringValue ?? "").isEmpty)
+
+        // Unknown scope strings sanitize back to a valid AuthEnvironmentScope literal
+        let unknownScopeErr = ConnectAuthError.insufficientScope(requiredScope: "bogus:scope").rpcErrorJSON()
+        XCTAssertEqual(unknownScopeErr["_tag"]?.stringValue, "EnvironmentAuthorizationError")
+        XCTAssertEqual(unknownScopeErr["requiredScope"]?.stringValue, "orchestration:read")
+
+        let fallbackErr = ConnectAuthError.invalidRequest(reason: "unsupported_method:foo").rpcErrorJSON()
+        XCTAssertEqual(fallbackErr["_tag"]?.stringValue, "EnvironmentAuthorizationError")
+        XCTAssertEqual(fallbackErr["requiredScope"]?.stringValue, "orchestration:read")
+
+        let auth = ConnectAuthService(environmentID: "env-err-1", persistToDisk: false)
+        let router = EffectRPCRouter(authService: auth)
+        let collector = ConnectRPCTestCollector()
+
+        // Stream request missing orchestration:read returns schema-valid EnvironmentAuthorizationError
+        let limitedPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-limited",
+            subject: "relay-only",
+            method: .bearerAccessToken,
+            scopes: ["relay:read"],
+            proofKeyThumbprint: nil,
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        await router.handleRPCMessage(
+            .request(id: .string("req-auth-1"), tag: "subscribeServerConfig", payload: .object([:]), headers: []),
+            principal: limitedPrincipal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+        for _ in 0..<50 {
+            if await collector.count() >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let msgs = await collector.snapshotMessages()
+        XCTAssertEqual(msgs.count, 1)
+        guard case let .exit(errReqID, .failure(cause)) = msgs[0],
+              case let .fail(errJSON) = cause.first else {
+            return XCTFail("Expected failure exit for missing scope, got \(msgs)")
+        }
+        XCTAssertEqual(errReqID, .string("req-auth-1"))
+        XCTAssertEqual(errJSON["_tag"]?.stringValue, "EnvironmentAuthorizationError")
+        XCTAssertEqual(errJSON["requiredScope"]?.stringValue, "orchestration:read")
+
+        // Unary unknown method & lightweight handlers
+        let fullPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-full",
+            subject: "mobile",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            proofKeyThumbprint: nil,
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let unaryCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(9), tag: "unknown.method", payload: .object([:]), headers: []),
+            principal: fullPrincipal,
+            send: { msg in await unaryCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        await router.handleRPCMessage(
+            .request(id: .int(10), tag: "server.reportClientActivity", payload: .object([:]), headers: []),
+            principal: fullPrincipal,
+            send: { msg in await unaryCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        await router.handleRPCMessage(
+            .request(id: .int(11), tag: "server.getSettings", payload: .object([:]), headers: []),
+            principal: fullPrincipal,
+            send: { msg in await unaryCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+
+        let unaryMsgs = await unaryCollector.snapshotMessages()
+        XCTAssertEqual(unaryMsgs.count, 3)
+        if case let .exit(.int(9), .failure(unknownCause)) = unaryMsgs[0],
+           case let .fail(unknownErr) = unknownCause.first {
+            XCTAssertEqual(unknownErr["_tag"]?.stringValue, "EnvironmentAuthorizationError")
+            XCTAssertEqual(unknownErr["requiredScope"]?.stringValue, "orchestration:read")
+        } else {
+            XCTFail("Expected EnvironmentAuthorizationError failure exit for unknown method")
+        }
+        XCTAssertEqual(unaryMsgs[1], .exit(requestId: .int(10), exit: .success(value: .null)))
+        if case .exit(.int(11), .success(value: .object(_))) = unaryMsgs[2] {
+            // valid ServerSettings object
+        } else {
+            XCTFail("Expected ServerSettings object from server.getSettings")
+        }
+    }
+
+    func testWebSocketFramePartsUTF8SplittingHTTPKeepAliveAndHTUNormalization() throws {
+        // 1. Short frames remain single unprefixed frames
+        let short = "{\"_tag\":\"Ping\"}"
+        XCTAssertEqual(WebSocketFrameCodec.splitSocketFrame(short), [short])
+
+        // 2. Large UTF-8 payload with 3-byte CJK & 4-byte emoji splits safely on scalar boundaries
+        let unit = "a文🧪"
+        let repeated = String(repeating: unit, count: 6000) // ~48,000 bytes
+        let maxBytes = 1024
+        let parts = WebSocketFrameCodec.splitSocketFrame(repeated, maxPartBytes: maxBytes)
+        XCTAssertGreaterThan(parts.count, 1)
+        for (idx, part) in parts.enumerated() {
+            XCTAssertLessThanOrEqual(part.utf8.count, maxBytes)
+            if idx < parts.count - 1 {
+                XCTAssertTrue(part.hasPrefix(WebSocketFrameCodec.framePartPrefix))
+            } else {
+                XCTAssertFalse(part.hasPrefix(WebSocketFrameCodec.framePartPrefix))
+            }
+        }
+        let reassembled = parts.enumerated().map { idx, part -> String in
+            idx < parts.count - 1 ? String(part.dropFirst()) : part
+        }.joined()
+        XCTAssertEqual(reassembled, repeated)
+
+        // 3. Default 48 KiB threshold preserves single chunk up to 49152 bytes and splits above
+        let over48K = String(repeating: "x", count: 49_200)
+        let defaultParts = WebSocketFrameCodec.splitSocketFrame(over48K)
+        XCTAssertEqual(defaultParts.count, 2)
+        XCTAssertTrue(defaultParts[0].hasPrefix("\u{001E}"))
+        XCTAssertFalse(defaultParts[1].hasPrefix("\u{001E}"))
+        XCTAssertLessThanOrEqual(defaultParts[0].utf8.count, WebSocketFrameCodec.defaultFramePartBytes)
+
+        // 4. Connection: keep-alive, Upgrade multi-token header & HTTP/1.1 keep-alive parsing
+        let rawUpgrade = Data(
+            ("GET /ws?frameParts=1&ticket=tok1 HTTP/1.1\r\n" +
+             "Host: 192.168.1.50:8443\r\n" +
+             "Connection: keep-alive, Upgrade\r\n" +
+             "Upgrade: WebSocket\r\n\r\n").utf8
+        )
+        let parsedUpgrade = try XCTUnwrap(HTTPRequestParser.parse(from: rawUpgrade))
+        XCTAssertTrue(HTTPRequestParser.isWebSocketUpgradeRequest(parsedUpgrade.request))
+        XCTAssertEqual(parsedUpgrade.request.queryItems["frameParts"], "1")
+        XCTAssertEqual(
+            HTTPRequestParser.reconstructRequestURL(parsedUpgrade.request, fallbackPort: 8080),
+            "http://192.168.1.50:8443/ws?frameParts=1&ticket=tok1"
+        )
+
+        let http11Default = ParsedHTTPRequest(
+            method: "GET",
+            target: "/.well-known/t3/environment",
+            path: "/.well-known/t3/environment",
+            httpVersion: "HTTP/1.1",
+            queryItems: [:],
+            headers: ["host": "127.0.0.1:8080"],
+            body: Data()
+        )
+        XCTAssertTrue(HTTPRequestParser.shouldKeepAlive(http11Default))
+
+        var http11Close = http11Default
+        http11Close.headers["connection"] = "close"
+        XCTAssertFalse(HTTPRequestParser.shouldKeepAlive(http11Close))
+
+        let http10Default = ParsedHTTPRequest(
+            method: "GET",
+            target: "/health",
+            path: "/health",
+            httpVersion: "HTTP/1.0",
+            queryItems: [:],
+            headers: [:],
+            body: Data()
+        )
+        XCTAssertFalse(HTTPRequestParser.shouldKeepAlive(http10Default))
+
+        let keepAliveBytes = HTTPRequestParser.serializeResponse(
+            ConnectHTTPResponsePayload(status: 200, headers: [:], body: Data("ok".utf8)),
+            keepAlive: true
+        )
+        let keepAliveStr = String(decoding: keepAliveBytes, as: UTF8.self)
+        XCTAssertTrue(keepAliveStr.contains("Connection: keep-alive\r\n"))
+        XCTAssertTrue(keepAliveStr.contains("Keep-Alive: timeout=30\r\n"))
+
+        let closeBytes = HTTPRequestParser.serializeResponse(
+            ConnectHTTPResponsePayload(status: 200, headers: [:], body: Data("ok".utf8)),
+            keepAlive: false
+        )
+        let closeStr = String(decoding: closeBytes, as: UTF8.self)
+        XCTAssertTrue(closeStr.contains("Connection: close\r\n"))
+
+        // 5. RFC 9449 DPoP HTU normalization
+        XCTAssertEqual(
+            ConnectDPoPVerifier.normalizeHTU("HTTPS://Example.COM:443?foo=bar#frag"),
+            "https://example.com/"
+        )
+        XCTAssertEqual(
+            ConnectDPoPVerifier.normalizeHTU("http://[fd7a:115c:a1e0::1]:9999/ws?ticket=abc"),
+            "http://[fd7a:115c:a1e0::1]:9999/ws"
+        )
+    }
+
+    func testDirectEndpointDiscoverySortsLANBeforeBridgeAndTailscaleCGNAT() {
+        let unsorted: [(interface: String, address: String)] = [
+            ("utun4", "100.64.12.34"),
+            ("bridge100", "172.16.0.1"),
+            ("en2", "10.0.1.9"),
+            ("en0", "192.168.1.25"),
+            ("utun8", "100.100.1.5"),
+            ("en1", "10.0.0.5"),
+        ]
+        let sorted = DirectEndpointDiscovery.sortLocalPrivateIPv4Addresses(unsorted)
+        XCTAssertEqual(
+            sorted.map { "\($0.interface):\($0.address)" },
+            [
+                "en0:192.168.1.25",
+                "en1:10.0.0.5",
+                "en2:10.0.1.9",
+                "bridge100:172.16.0.1",
+                "utun4:100.64.12.34",
+                "utun8:100.100.1.5",
+            ]
+        )
+    }
 }

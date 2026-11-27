@@ -98,7 +98,64 @@ enum DirectEndpointDiscovery {
             }
             found.append((name, ipString))
         }
-        return found
+        return sortLocalPrivateIPv4Addresses(found)
+    }
+
+    /// Sorts private/CGNAT `(interface, address)` pairs so physical LAN NICs (`en0`, `en1`, `en*`)
+    /// precede secondary interfaces and Tailscale/CGNAT (`100.64/10`) addresses.
+    static func sortLocalPrivateIPv4Addresses(
+        _ entries: [(interface: String, address: String)]
+    ) -> [(interface: String, address: String)] {
+        entries.sorted { lhs, rhs in
+            interfacePriority(interface: lhs.interface, address: lhs.address)
+                < interfacePriority(interface: rhs.interface, address: rhs.address)
+        }
+    }
+
+    private static func interfacePriority(
+        interface: String,
+        address: String
+    ) -> (Int, Int, Int, String, String) {
+        let lower = interface.lowercased()
+        let isCGNAT = isCarrierGradeNAT(address)
+        let tier: Int
+        let subTier: Int
+        if isCGNAT || lower.hasPrefix("tailscale") {
+            tier = 5
+            subTier = 0
+        } else if lower == "en0" {
+            tier = 0
+            subTier = 0
+        } else if lower == "en1" {
+            tier = 1
+            subTier = 1
+        } else if lower.hasPrefix("en"), let index = Int(lower.dropFirst(2)) {
+            tier = 2
+            subTier = index
+        } else if lower.hasPrefix("bridge") || lower.hasPrefix("utun") {
+            tier = 4
+            subTier = 0
+        } else {
+            tier = 3
+            subTier = 0
+        }
+
+        let subnetRank: Int
+        if let octets = parseIPv4Octets(address) {
+            if octets[0] == 192 && octets[1] == 168 {
+                subnetRank = 0
+            } else if octets[0] == 10 {
+                subnetRank = 1
+            } else if octets[0] == 172 && (16...31).contains(octets[1]) {
+                subnetRank = 2
+            } else {
+                subnetRank = 3
+            }
+        } else {
+            subnetRank = 4
+        }
+
+        return (tier, subTier, subnetRank, lower, address)
     }
 
     /// Filters container, VM, tunnel, and Apple peer-to-peer virtual interfaces.
@@ -165,6 +222,18 @@ enum DirectEndpointDiscovery {
         guard !AppEnvironment.isAppStore else { return nil }
         guard let executable = resolveTailscaleExecutable() else { return nil }
         return await withCheckedContinuation { continuation in
+            final class ResumeBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func claim() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+            }
+            let box = ResumeBox()
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = ["status", "--json"]
@@ -173,6 +242,7 @@ enum DirectEndpointDiscovery {
             process.standardOutput = stdout
             process.standardError = FileHandle.nullDevice
             process.terminationHandler = { proc in
+                guard box.claim() else { return }
                 if proc.terminationStatus == 0 {
                     let data = stdout.fileHandleForReading.readDataToEndOfFile()
                     continuation.resume(returning: parseTailscaleStatusJSON(data))
@@ -182,8 +252,17 @@ enum DirectEndpointDiscovery {
             }
             do {
                 try process.run()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
+                    guard box.claim() else { return }
+                    if process.isRunning {
+                        process.terminate()
+                    }
+                    continuation.resume(returning: nil)
+                }
             } catch {
-                continuation.resume(returning: nil)
+                if box.claim() {
+                    continuation.resume(returning: nil)
+                }
             }
         }
     }

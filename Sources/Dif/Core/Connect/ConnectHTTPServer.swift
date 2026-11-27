@@ -32,6 +32,36 @@ enum WebSocketCodecError: Error, Equatable, Sendable {
 enum WebSocketFrameCodec {
     private static let webSocketGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     static let maxPayloadBytes = 32 * 1024 * 1024
+    static let defaultFramePartBytes = 48 * 1024
+    static let framePartPrefix = "\u{001E}"
+
+    /// Splits a large UTF-8 WebSocket text frame at Unicode scalar boundaries into parts
+    /// bounded by `maxPartBytes`, prefixing every part except the final one with `\u{001E}`.
+    static func splitSocketFrame(
+        _ frame: String,
+        maxPartBytes: Int = defaultFramePartBytes
+    ) -> [String] {
+        let limit = max(8, maxPartBytes)
+        if frame.utf8.count <= limit {
+            return [frame]
+        }
+        let prefixByteCount = framePartPrefix.utf8.count
+        var parts: [String] = []
+        var current = ""
+        var currentBytes = prefixByteCount
+        for scalar in frame.unicodeScalars {
+            let scalarBytes = scalar.utf8.count
+            if !current.isEmpty && currentBytes + scalarBytes > limit {
+                parts.append(framePartPrefix + current)
+                current = ""
+                currentBytes = prefixByteCount
+            }
+            current.unicodeScalars.append(scalar)
+            currentBytes += scalarBytes
+        }
+        parts.append(current)
+        return parts
+    }
 
     /// Computes RFC 6455 `Sec-WebSocket-Accept` using SHA-1 (`CryptoKit.Insecure.SHA1`).
     static func computeAcceptKey(for clientKey: String) -> String {
@@ -165,12 +195,66 @@ struct ParsedHTTPRequest: Sendable {
     var method: String
     var target: String
     var path: String
+    var httpVersion: String = "HTTP/1.1"
     var queryItems: [String: String]
     var headers: [String: String]
     var body: Data
 }
 
 enum HTTPRequestParser {
+    static func headerTokens(_ value: String?) -> [String] {
+        guard let value else { return [] }
+        return value
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
+    static func isWebSocketUpgradeRequest(_ req: ParsedHTTPRequest) -> Bool {
+        guard req.method == "GET",
+              req.path == "/ws",
+              headerTokens(req.headers["upgrade"]).contains("websocket") else {
+            return false
+        }
+        if let connectionHeader = req.headers["connection"] {
+            return headerTokens(connectionHeader).contains("upgrade")
+        }
+        return true
+    }
+
+    static func shouldKeepAlive(_ req: ParsedHTTPRequest) -> Bool {
+        let tokens = headerTokens(req.headers["connection"])
+        if tokens.contains("close") {
+            return false
+        }
+        if req.httpVersion == "HTTP/1.0" {
+            return tokens.contains("keep-alive")
+        }
+        return true
+    }
+
+    static func reconstructRequestURL(_ req: ParsedHTTPRequest, fallbackPort: UInt16?) -> String {
+        if req.target.hasPrefix("http://") || req.target.hasPrefix("https://") {
+            return req.target
+        }
+        let forwardedProto = req.headers["x-forwarded-proto"]?
+            .split(separator: ",")
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let proto = forwardedProto == "https" ? "https" : "http"
+        let forwardedHost = req.headers["x-forwarded-host"]?
+            .split(separator: ",")
+            .first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostHeader = req.headers["host"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = (forwardedHost?.isEmpty == false ? forwardedHost : nil)
+            ?? (hostHeader?.isEmpty == false ? hostHeader : nil)
+            ?? "127.0.0.1:\(fallbackPort ?? 0)"
+        let normalizedTarget = req.target.hasPrefix("/") ? req.target : "/\(req.target)"
+        return "\(proto)://\(host)\(normalizedTarget)"
+    }
+
     static func parse(from buffer: Data) -> (request: ParsedHTTPRequest, consumedBytes: Int)? {
         let separator = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
         guard let headerEndRange = buffer.range(of: separator) else {
@@ -187,13 +271,20 @@ enum HTTPRequestParser {
 
         let method = String(parts[0]).uppercased()
         let target = String(parts[1])
+        let httpVersion = parts.count >= 3
+            ? String(parts[2]).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            : "HTTP/1.1"
 
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let name = line[..<colon].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespacesAndNewlines)
-                headers[name] = value
+                if let existing = headers[name], !existing.isEmpty {
+                    headers[name] = "\(existing), \(value)"
+                } else {
+                    headers[name] = value
+                }
             }
         }
 
@@ -205,7 +296,10 @@ enum HTTPRequestParser {
         }
         let body = buffer.subdata(in: bodyStart..<bodyEnd)
 
-        let urlComponents = URLComponents(string: "http://localhost\(target)")
+        let urlCandidate = target.hasPrefix("http://") || target.hasPrefix("https://")
+            ? target
+            : "http://localhost\(target.hasPrefix("/") ? target : "/\(target)")"
+        let urlComponents = URLComponents(string: urlCandidate)
         let path = urlComponents?.path ?? target
         var queryItems: [String: String] = [:]
         for item in urlComponents?.queryItems ?? [] {
@@ -217,6 +311,7 @@ enum HTTPRequestParser {
                 method: method,
                 target: target,
                 path: path,
+                httpVersion: httpVersion,
                 queryItems: queryItems,
                 headers: headers,
                 body: body
@@ -225,7 +320,7 @@ enum HTTPRequestParser {
         )
     }
 
-    static func serializeResponse(_ payload: ConnectHTTPResponsePayload) -> Data {
+    static func serializeResponse(_ payload: ConnectHTTPResponsePayload, keepAlive: Bool = false) -> Data {
         let reasonPhrase: String
         switch payload.status {
         case 101: reasonPhrase = "Switching Protocols"
@@ -241,7 +336,14 @@ enum HTTPRequestParser {
 
         var headers = payload.headers
         headers["Content-Length"] = "\(payload.body.count)"
-        headers["Connection"] = payload.status == 101 ? "Upgrade" : "close"
+        if payload.status == 101 {
+            headers["Connection"] = "Upgrade"
+        } else if keepAlive {
+            headers["Connection"] = "keep-alive"
+            headers["Keep-Alive"] = headers["Keep-Alive"] ?? "timeout=30"
+        } else {
+            headers["Connection"] = "close"
+        }
         headers["Access-Control-Allow-Origin"] = headers["Access-Control-Allow-Origin"] ?? "*"
         headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, DPoP, X-T3-Orchestration-Protocol"
@@ -375,13 +477,15 @@ actor ConnectHTTPServer {
 
         self.listener = newListener
         self.boundPort = readyPort
+        await rpcRouter.setListenPort(readyPort)
         return readyPort
     }
 
-    func stop() {
+    func stop() async {
         listener?.cancel()
         listener = nil
         boundPort = nil
+        await rpcRouter.setListenPort(nil)
         for (_, connection) in activeConnections {
             connection.cancel()
         }
@@ -419,28 +523,33 @@ actor ConnectHTTPServer {
 
         var buffer = Data()
         while true {
-            guard let chunk = await receiveData(from: connection), !chunk.isEmpty else {
-                return
-            }
-            buffer.append(chunk)
-            if let parsed = HTTPRequestParser.parse(from: buffer) {
+            while let parsed = HTTPRequestParser.parse(from: buffer) {
                 buffer.removeFirst(parsed.consumedBytes)
                 let req = parsed.request
-                if req.method == "GET",
-                   req.path == "/ws",
-                   req.headers["upgrade"]?.lowercased() == "websocket" {
+                if HTTPRequestParser.isWebSocketUpgradeRequest(req) {
                     await handleWebSocketUpgrade(req: req, initialBuffer: buffer, connection: connection)
                     return
                 }
+                let keepAlive = HTTPRequestParser.shouldKeepAlive(req)
                 let response = await routeHTTPRequest(req)
-                await sendData(HTTPRequestParser.serializeResponse(response), on: connection)
-                return
+                let bytes = HTTPRequestParser.serializeResponse(response, keepAlive: keepAlive)
+                await sendData(bytes, isComplete: !keepAlive, on: connection)
+                if !keepAlive {
+                    return
+                }
             }
+
             if buffer.count > 4 * 1024 * 1024 {
                 let payload = ConnectHTTPResponsePayload(status: 400, headers: [:], body: Data())
-                await sendData(HTTPRequestParser.serializeResponse(payload), on: connection)
+                await sendData(HTTPRequestParser.serializeResponse(payload, keepAlive: false), isComplete: true, on: connection)
                 return
             }
+
+            let timeoutNs: UInt64? = buffer.isEmpty ? 30_000_000_000 : nil
+            guard let chunk = await receiveData(from: connection, timeoutNanoseconds: timeoutNs), !chunk.isEmpty else {
+                return
+            }
+            buffer.append(chunk)
         }
     }
 
@@ -582,7 +691,7 @@ actor ConnectHTTPServer {
             ])
             let body = (try? JSONEncoder().encode(err)) ?? Data()
             let resp = ConnectHTTPResponsePayload(status: 426, headers: ["Content-Type": "application/json"], body: body)
-            await sendData(HTTPRequestParser.serializeResponse(resp), on: connection)
+            await sendData(HTTPRequestParser.serializeResponse(resp, keepAlive: false), isComplete: true, on: connection)
             return
         }
 
@@ -605,23 +714,23 @@ actor ConnectHTTPServer {
             }
             let body = (try? JSONEncoder().encode(authError.errorPayload)) ?? Data()
             let resp = ConnectHTTPResponsePayload(status: authError.httpStatus, headers: headers, body: body)
-            await sendData(HTTPRequestParser.serializeResponse(resp), on: connection)
+            await sendData(HTTPRequestParser.serializeResponse(resp, keepAlive: false), isComplete: true, on: connection)
             return
         } catch {
             let resp = ConnectHTTPResponsePayload(status: 500, headers: [:], body: Data())
-            await sendData(HTTPRequestParser.serializeResponse(resp), on: connection)
+            await sendData(HTTPRequestParser.serializeResponse(resp, keepAlive: false), isComplete: true, on: connection)
             return
         }
 
         // 3. Complete RFC 6455 Handshake
         guard let clientKey = req.headers["sec-websocket-key"] else {
             let resp = ConnectHTTPResponsePayload(status: 400, headers: [:], body: Data())
-            await sendData(HTTPRequestParser.serializeResponse(resp), on: connection)
+            await sendData(HTTPRequestParser.serializeResponse(resp, keepAlive: false), isComplete: true, on: connection)
             return
         }
         let acceptKey = WebSocketFrameCodec.computeAcceptKey(for: clientKey)
         let handshake = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acceptKey)\r\n\r\n"
-        await sendData(Data(handshake.utf8), on: connection)
+        await sendData(Data(handshake.utf8), isComplete: false, on: connection)
 
         // 4. WebSocket Frame Loop
         actor StreamRegistry {
@@ -638,36 +747,93 @@ actor ConnectHTTPServer {
                 tasks.removeAll()
             }
         }
+
+        actor WebSocketWriter {
+            private let connection: NWConnection
+            private let framePartsEnabled: Bool
+            private var tailTask: Task<Void, Never>?
+
+            init(connection: NWConnection, framePartsEnabled: Bool) {
+                self.connection = connection
+                self.framePartsEnabled = framePartsEnabled
+            }
+
+            func sendFrame(opcode: WebSocketOpcode, payload: Data, isComplete: Bool = false) async {
+                let encoded = WebSocketFrameCodec.encode(opcode: opcode, payload: payload)
+                let previous = tailTask
+                let task = Task {
+                    await previous?.value
+                    await ConnectHTTPServer.sendRawData(encoded, isComplete: isComplete, on: connection)
+                }
+                tailTask = task
+                await task.value
+            }
+
+            func sendText(_ text: String) async {
+                let parts = framePartsEnabled
+                    ? WebSocketFrameCodec.splitSocketFrame(text)
+                    : [text]
+                let previous = tailTask
+                let task = Task {
+                    await previous?.value
+                    for part in parts {
+                        let encoded = WebSocketFrameCodec.encode(opcode: .text, payload: Data(part.utf8))
+                        await ConnectHTTPServer.sendRawData(encoded, isComplete: false, on: connection)
+                    }
+                }
+                tailTask = task
+                await task.value
+            }
+        }
+
+        let framePartsParam = req.queryItems["frameParts"]
+        let framePartsEnabled = framePartsParam == "1" || (framePartsParam != nil && framePartsParam != "0")
+        let writer = WebSocketWriter(connection: connection, framePartsEnabled: framePartsEnabled)
         let registry = StreamRegistry()
-        defer { Task { await registry.cancelAll() } }
+        let heartbeatTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                if Task.isCancelled { break }
+                await writer.sendText("{\"_tag\":\"Pong\"}")
+            }
+        }
+        defer {
+            heartbeatTask.cancel()
+            Task { await registry.cancelAll() }
+        }
 
         var frameBuffer = initialBuffer
         var fragmentOpcode: WebSocketOpcode?
         var fragmentData = Data()
+        var pendingFrameParts = ""
 
-        let sendRPC: @Sendable (EffectRPCMessage) async -> Void = { [weak self] message in
-            guard let self, let jsonData = try? EffectRPCCodec.encodeMessage(message) else { return }
-            let encodedFrame = WebSocketFrameCodec.encode(opcode: .text, payload: jsonData)
-            await self.sendData(encodedFrame, on: connection)
+        let sendRPC: @Sendable (EffectRPCMessage) async -> Void = { message in
+            guard let jsonData = try? EffectRPCCodec.encodeMessage(message),
+                  let jsonText = String(data: jsonData, encoding: .utf8) else {
+                return
+            }
+            await writer.sendText(jsonText)
         }
 
         while true {
             while let frame = try? WebSocketFrameCodec.decodeNextFrame(from: &frameBuffer) {
                 switch frame.opcode {
                 case .ping:
-                    let pong = WebSocketFrameCodec.encode(opcode: .pong, payload: frame.payload)
-                    await sendData(pong, on: connection)
+                    await writer.sendFrame(opcode: .pong, payload: frame.payload)
                 case .pong:
                     break
                 case .close:
-                    let closeFrame = WebSocketFrameCodec.encode(opcode: .close, payload: frame.payload)
-                    await sendData(closeFrame, on: connection)
+                    await writer.sendFrame(opcode: .close, payload: frame.payload, isComplete: true)
                     await registry.cancelAll()
                     return
                 case .text, .binary:
                     if frame.fin {
-                        await processRPCFramePayload(
+                        fragmentOpcode = nil
+                        fragmentData = Data()
+                        await handleCompletedWebSocketPayload(
                             frame.payload,
+                            opcode: frame.opcode,
+                            pendingFrameParts: &pendingFrameParts,
                             principal: principal,
                             send: sendRPC,
                             register: { id, task in await registry.register(id, task) },
@@ -678,14 +844,23 @@ actor ConnectHTTPServer {
                         fragmentData = frame.payload
                     }
                 case .continuation:
-                    guard fragmentOpcode != nil else { continue }
+                    guard let activeOpcode = fragmentOpcode else { continue }
+                    guard fragmentData.count + frame.payload.count <= WebSocketFrameCodec.maxPayloadBytes else {
+                        fragmentOpcode = nil
+                        fragmentData = Data()
+                        await writer.sendFrame(opcode: .close, payload: Data(), isComplete: true)
+                        await registry.cancelAll()
+                        return
+                    }
                     fragmentData.append(frame.payload)
                     if frame.fin {
                         let complete = fragmentData
                         fragmentOpcode = nil
                         fragmentData = Data()
-                        await processRPCFramePayload(
+                        await handleCompletedWebSocketPayload(
                             complete,
+                            opcode: activeOpcode,
+                            pendingFrameParts: &pendingFrameParts,
                             principal: principal,
                             send: sendRPC,
                             register: { id, task in await registry.register(id, task) },
@@ -701,6 +876,46 @@ actor ConnectHTTPServer {
             }
             frameBuffer.append(chunk)
         }
+    }
+
+    private func handleCompletedWebSocketPayload(
+        _ payload: Data,
+        opcode: WebSocketOpcode,
+        pendingFrameParts: inout String,
+        principal: ConnectAuthenticatedPrincipal,
+        send: @escaping @Sendable (EffectRPCMessage) async -> Void,
+        register: @escaping @Sendable (EffectRPCRequestID, Task<Void, Never>) async -> Void,
+        cancel: @escaping @Sendable (EffectRPCRequestID) async -> Void
+    ) async {
+        if opcode == .text, let text = String(data: payload, encoding: .utf8) {
+            if text.hasPrefix(WebSocketFrameCodec.framePartPrefix) {
+                pendingFrameParts.append(String(text.dropFirst(WebSocketFrameCodec.framePartPrefix.count)))
+                if pendingFrameParts.utf8.count > WebSocketFrameCodec.maxPayloadBytes {
+                    pendingFrameParts = ""
+                    await send(.defect(defect: .object(["message": .string("WebSocket frame parts exceeded max payload size")])))
+                }
+                return
+            }
+            if !pendingFrameParts.isEmpty {
+                let completeText = pendingFrameParts + text
+                pendingFrameParts = ""
+                await processRPCFramePayload(
+                    Data(completeText.utf8),
+                    principal: principal,
+                    send: send,
+                    register: register,
+                    cancel: cancel
+                )
+                return
+            }
+        }
+        await processRPCFramePayload(
+            payload,
+            principal: principal,
+            send: send,
+            register: register,
+            cancel: cancel
+        )
     }
 
     private func processRPCFramePayload(
@@ -726,16 +941,35 @@ actor ConnectHTTPServer {
     }
 
     private func reconstructRequestURL(_ req: ParsedHTTPRequest) -> String {
-        let proto = req.headers["x-forwarded-proto"]?.lowercased() == "https" ? "https" : "http"
-        let host = req.headers["x-forwarded-host"] ?? req.headers["host"] ?? "127.0.0.1:\(boundPort ?? 0)"
-        return "\(proto)://\(host)\(req.target)"
+        HTTPRequestParser.reconstructRequestURL(req, fallbackPort: boundPort)
     }
 
     // MARK: - NWConnection Async Helpers
 
-    private func receiveData(from connection: NWConnection) async -> Data? {
+    private func receiveData(from connection: NWConnection, timeoutNanoseconds: UInt64? = nil) async -> Data? {
         await withCheckedContinuation { continuation in
+            final class ResumeBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func claim() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+            }
+            let box = ResumeBox()
+            if let timeoutNanoseconds {
+                let delay = DispatchTimeInterval.nanoseconds(Int(min(timeoutNanoseconds, UInt64(Int.max))))
+                queue.asyncAfter(deadline: .now() + delay) {
+                    if box.claim() {
+                        continuation.resume(returning: nil)
+                    }
+                }
+            }
             connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                guard box.claim() else { return }
                 if error != nil {
                     continuation.resume(returning: nil)
                 } else if let data, !data.isEmpty {
@@ -749,11 +983,20 @@ actor ConnectHTTPServer {
         }
     }
 
-    private func sendData(_ data: Data, on connection: NWConnection) async {
+    private func sendData(_ data: Data, isComplete: Bool = false, on connection: NWConnection) async {
+        await Self.sendRawData(data, isComplete: isComplete, on: connection)
+    }
+
+    private nonisolated static func sendRawData(_ data: Data, isComplete: Bool, on connection: NWConnection) async {
         await withCheckedContinuation { continuation in
-            connection.send(content: data, completion: .contentProcessed { _ in
-                continuation.resume()
-            })
+            connection.send(
+                content: data,
+                contentContext: isComplete ? .finalMessage : .defaultMessage,
+                isComplete: isComplete,
+                completion: .contentProcessed { _ in
+                    continuation.resume()
+                }
+            )
         }
     }
 }

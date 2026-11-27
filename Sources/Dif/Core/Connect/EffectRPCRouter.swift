@@ -329,6 +329,34 @@ struct ConnectEnvironmentCapabilities: Codable, Equatable, Sendable {
     var threadForceStop: Bool
     var shellThreadFamilies: Bool
     var agentActivityPublishing: Bool
+    var threadTitleRegeneration: Bool
+    var environmentThemes: Bool
+    var usageLimitSources: Bool
+    var sideChats: Bool
+
+    init(
+        repositoryIdentity: Bool = true,
+        connectionProbe: Bool = true,
+        accessTokenRenewal: Bool = true,
+        threadForceStop: Bool = true,
+        shellThreadFamilies: Bool = true,
+        agentActivityPublishing: Bool = true,
+        threadTitleRegeneration: Bool = true,
+        environmentThemes: Bool = true,
+        usageLimitSources: Bool = true,
+        sideChats: Bool = true
+    ) {
+        self.repositoryIdentity = repositoryIdentity
+        self.connectionProbe = connectionProbe
+        self.accessTokenRenewal = accessTokenRenewal
+        self.threadForceStop = threadForceStop
+        self.shellThreadFamilies = shellThreadFamilies
+        self.agentActivityPublishing = agentActivityPublishing
+        self.threadTitleRegeneration = threadTitleRegeneration
+        self.environmentThemes = environmentThemes
+        self.usageLimitSources = usageLimitSources
+        self.sideChats = sideChats
+    }
 }
 
 struct ConnectEnvironmentDescriptor: Codable, Equatable, Sendable {
@@ -354,6 +382,7 @@ struct ConnectServiceBridge: Sendable {
     var serverVersion: String
     var listProjects: @Sendable () async -> [ConnectProjectSummary]
     var listProviders: @Sendable () async -> [ProviderHealthStatus]
+    var listProviderModels: (@Sendable (_ status: ProviderHealthStatus) async -> [ProviderModelDescriptor])?
     var getTurnDiff: @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var getFullThreadDiff: @Sendable (_ threadID: UUID, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var forceStopThread: @Sendable (_ threadID: UUID) async throws -> Void
@@ -369,6 +398,7 @@ struct ConnectServiceBridge: Sendable {
         serverVersion: String = "1.0.0",
         listProjects: @escaping @Sendable () async -> [ConnectProjectSummary] = { [] },
         listProviders: @escaping @Sendable () async -> [ProviderHealthStatus] = { [] },
+        listProviderModels: (@Sendable (_ status: ProviderHealthStatus) async -> [ProviderModelDescriptor])? = nil,
         getTurnDiff: @escaping @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult = { id, from, to in
             ConnectTurnDiffResult(threadId: id.uuidString.lowercased(), fromTurnCount: from, toTurnCount: to, diff: "")
         },
@@ -387,6 +417,7 @@ struct ConnectServiceBridge: Sendable {
         self.serverVersion = serverVersion
         self.listProjects = listProjects
         self.listProviders = listProviders
+        self.listProviderModels = listProviderModels
         self.getTurnDiff = getTurnDiff
         self.getFullThreadDiff = getFullThreadDiff
         self.forceStopThread = forceStopThread
@@ -407,10 +438,15 @@ actor EffectRPCRouter {
     private let authService: ConnectAuthService
     private let bridge: ConnectServiceBridge
     private var sequenceCounter: Int = 0
+    private var listenPort: UInt16?
 
     init(authService: ConnectAuthService, bridge: ConnectServiceBridge = ConnectServiceBridge()) {
         self.authService = authService
         self.bridge = bridge
+    }
+
+    func setListenPort(_ port: UInt16?) {
+        self.listenPort = port
     }
 
     private func nextSequence() -> Int {
@@ -429,11 +465,13 @@ actor EffectRPCRouter {
         #else
         let arch = "other"
         #endif
+        let trimmedLabel = bridge.environmentLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedVersion = bridge.serverVersion.trimmingCharacters(in: .whitespacesAndNewlines)
         return ConnectEnvironmentDescriptor(
             environmentId: envID,
-            label: bridge.environmentLabel,
+            label: trimmedLabel.isEmpty ? "DiffCode Mac" : trimmedLabel,
             platform: ConnectEnvironmentPlatform(os: "darwin", arch: arch, machine: "desktop"),
-            serverVersion: bridge.serverVersion,
+            serverVersion: trimmedVersion.isEmpty ? "1.0.0" : trimmedVersion,
             orchestrationProtocolVersion: Self.orchestrationProtocolVersion,
             capabilities: ConnectEnvironmentCapabilities(
                 repositoryIdentity: true,
@@ -441,7 +479,11 @@ actor EffectRPCRouter {
                 accessTokenRenewal: true,
                 threadForceStop: true,
                 shellThreadFamilies: true,
-                agentActivityPublishing: true
+                agentActivityPublishing: true,
+                threadTitleRegeneration: true,
+                environmentThemes: true,
+                usageLimitSources: true,
+                sideChats: true
             )
         )
     }
@@ -527,6 +569,14 @@ actor EffectRPCRouter {
 
     // MARK: - Effect RPC Dispatch
 
+    private static let streamingRPCTags: Set<String> = [
+        "subscribeServerConfig",
+        "subscribeServerLifecycle",
+        "scheduledTasks.subscribe",
+        "orchestration.subscribeShell",
+        "orchestration.subscribeThread",
+    ]
+
     func handleRPCMessage(
         _ message: EffectRPCMessage,
         principal: ConnectAuthenticatedPrincipal,
@@ -548,7 +598,7 @@ actor EffectRPCRouter {
                 )
             )
         case let .request(id, tag, payload, _, _, discard, _, _, _):
-            if tag == "orchestration.subscribeShell" || tag == "orchestration.subscribeThread" {
+            if Self.streamingRPCTags.contains(tag) {
                 let task = Task {
                     await self.handleStreamingRPC(id: id, tag: tag, payload: payload, principal: principal, send: send)
                 }
@@ -563,12 +613,25 @@ actor EffectRPCRouter {
                     await send(.exit(requestId: id, exit: .success(value: value)))
                 }
             } catch let authError as ConnectAuthError {
-                let errJSON = (try? JSONValue.fromEncodable(authError.errorPayload)) ?? .object(["message": .string("Authorization failed")])
-                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
+                let defaultScope = Self.defaultScopeForRPC(tag)
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: authError.rpcErrorJSON(defaultScope: defaultScope))])))
             } catch {
-                let errJSON = JSONValue.object(["message": .string(error.localizedDescription)])
+                let defaultScope = Self.defaultScopeForRPC(tag)
+                let errJSON = ConnectAuthError.internalError(reason: error.localizedDescription).rpcErrorJSON(defaultScope: defaultScope)
                 await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
             }
+        }
+    }
+
+    private static func defaultScopeForRPC(_ tag: String) -> String {
+        switch tag {
+        case "orchestration.dispatchCommand", "orchestration.forceStopThread",
+             "scheduledTasks.upsert", "scheduledTasks.delete", "scheduledTasks.runNow":
+            return "orchestration:operate"
+        case "server.listTextGeneratorModels":
+            return "settings:write"
+        default:
+            return "orchestration:read"
         }
     }
 
@@ -626,6 +689,92 @@ actor EffectRPCRouter {
             }
             let diff = try await bridge.getFullThreadDiff(threadID, toTurn)
             return try JSONValue.fromEncodable(diff)
+
+        case "orchestration.getArchivedShellSnapshot":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            return try await buildArchivedShellSnapshot()
+
+        case "orchestration.getThreadFamily":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            return .object([
+                "snapshotSequence": .int(nextSequence()),
+                "threads": .array([]),
+            ])
+
+        case "orchestration.getThreadTitles":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            let requestedIDs = payload.objectValue?["threadIds"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            var titles: [String: JSONValue] = [:]
+            if let orchestration = bridge.orchestration {
+                let allThreads = await orchestration.listThreads(includeArchived: true)
+                let byID = Dictionary(uniqueKeysWithValues: allThreads.map { ($0.id.uuidString.lowercased(), $0) })
+                for rawID in requestedIDs {
+                    let key = rawID.lowercased()
+                    if let thread = byID[key] {
+                        titles[rawID] = .string(thread.title)
+                    }
+                }
+            }
+            return .object(titles)
+
+        case "orchestration.getThreadLinkMetadata":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            let requestedIDs = payload.objectValue?["threadIds"]?.arrayValue?.compactMap(\.stringValue) ?? []
+            var metadata: [String: JSONValue] = [:]
+            if let orchestration = bridge.orchestration {
+                let allThreads = await orchestration.listThreads(includeArchived: true)
+                let byID = Dictionary(uniqueKeysWithValues: allThreads.map { ($0.id.uuidString.lowercased(), $0) })
+                for rawID in requestedIDs {
+                    let key = rawID.lowercased()
+                    if let thread = byID[key] {
+                        metadata[rawID] = .object([
+                            "title": .string(thread.title),
+                            "projectId": thread.projectID.map { .string($0.uuidString.lowercased()) } ?? .null,
+                        ])
+                    }
+                }
+            }
+            return .object(metadata)
+
+        case "orchestration.getWorktreeThreadIds":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            let worktreePath = payload.objectValue?["worktreePath"]?.stringValue ?? ""
+            let allThreads = await bridge.orchestration?.listThreads(includeArchived: false) ?? []
+            let matchingIDs = allThreads
+                .filter { !$0.isArchived && $0.worktreePath == worktreePath }
+                .map { JSONValue.string($0.id.uuidString.lowercased()) }
+            return .object(["threadIds": .array(matchingIDs)])
+
+        case "orchestration.getOlderSettledThreads":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            return .object([
+                "snapshotSequence": .int(nextSequence()),
+                "threads": .array([]),
+                "counts": .array([]),
+            ])
+
+        case "orchestration.getThreadProjection":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            guard let threadIDStr = payload.objectValue?["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr),
+                  let thread = await bridge.orchestration?.thread(id: threadID) else {
+                throw ConnectAuthError.invalidRequest(reason: "thread_not_found")
+            }
+            return try buildV2ThreadProjection(thread: thread)
 
         case "projects.list":
             guard principal.scopes.contains("orchestration:read") else {
@@ -688,9 +837,42 @@ actor EffectRPCRouter {
             guard principal.scopes.contains("orchestration:read") else {
                 throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
             }
-            return await bridge.getServerConfig()
+            return await buildServerConfigJSON()
+
+        case "server.getSettings":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            return await buildServerSettingsJSON()
+
+        case "server.refreshProviders":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            let obj = payload.objectValue ?? [:]
+            if obj["omitProviders"]?.boolValue == true,
+               obj["instanceId"]?.stringValue == nil || obj["cwd"]?.stringValue == nil {
+                return .object(["providers": .array([])])
+            }
+            let providers = await buildServerProvidersJSON()
+            return .object(["providers": .array(providers)])
+
+        case "server.listTextGeneratorModels":
+            guard principal.scopes.contains("settings:write") || principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "settings:write")
+            }
+            return .object(["models": .array([])])
+
+        case "server.reportClientActivity":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            return .null
 
         case "server.probe":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
             return .object(["serverTime": .string(ConnectAuthService.isoString(Date()))])
 
         default:
@@ -706,8 +888,73 @@ actor EffectRPCRouter {
         send: @escaping @Sendable (EffectRPCMessage) async -> Void
     ) async {
         guard principal.scopes.contains("orchestration:read") else {
-            let errJSON = (try? JSONValue.fromEncodable(ConnectAuthError.insufficientScope(requiredScope: "orchestration:read").errorPayload)) ?? .null
+            let errJSON = ConnectAuthError.insufficientScope(requiredScope: "orchestration:read").rpcErrorJSON()
             await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
+            return
+        }
+
+        if tag == "subscribeServerConfig" {
+            let config = await buildServerConfigJSON()
+            await send(.chunk(requestId: id, values: [
+                .object([
+                    "version": .int(1),
+                    "type": .string("snapshot"),
+                    "config": config,
+                ]),
+            ]))
+            await waitUntilCancelled()
+            return
+        }
+
+        if tag == "subscribeServerLifecycle" {
+            let descriptor = await environmentDescriptor()
+            let envJSON = (try? JSONValue.fromEncodable(descriptor)) ?? .object([:])
+            let projects = await bridge.listProjects()
+            let bridgeConfig = await bridge.getServerConfig()
+            let cwd = Self.resolveServerCwd(bridgeConfig: bridgeConfig, projects: projects)
+            let fallbackName = URL(fileURLWithPath: cwd).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+            let projectName = projects.first?.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? fallbackName.nilIfEmpty
+                ?? "DiffCode"
+            let welcomeSeq = nextSequence()
+            let readySeq = nextSequence()
+            let welcomeEvent = JSONValue.object([
+                "version": .int(1),
+                "sequence": .int(welcomeSeq),
+                "type": .string("welcome"),
+                "payload": .object([
+                    "environment": envJSON,
+                    "cwd": .string(cwd),
+                    "projectName": .string(projectName),
+                    "bootstrapStatus": .string("complete"),
+                ]),
+            ])
+            let readyEvent = JSONValue.object([
+                "version": .int(1),
+                "sequence": .int(readySeq),
+                "type": .string("ready"),
+                "payload": .object([
+                    "at": .string(ConnectAuthService.isoString(Date())),
+                    "environment": envJSON,
+                ]),
+            ])
+            await send(.chunk(requestId: id, values: [welcomeEvent, readyEvent]))
+            await waitUntilCancelled()
+            return
+        }
+
+        if tag == "scheduledTasks.subscribe" {
+            let tasks = await bridge.listScheduledTasks()
+            let projects = await bridge.listProjects()
+            let defaultProjectID = projects.first?.id ?? "00000000-0000-0000-0000-000000000000"
+            let mappedTasks = tasks.map { Self.wireScheduledTaskJSON($0, projects: projects, defaultProjectID: defaultProjectID) }
+            await send(.chunk(requestId: id, values: [
+                .object([
+                    "tasks": .array(mappedTasks),
+                    "timeZone": .string(TimeZone.current.identifier),
+                ]),
+            ]))
+            await waitUntilCancelled()
             return
         }
 
@@ -727,11 +974,12 @@ actor EffectRPCRouter {
                         }
                     }
                 }
-                if !Task.isCancelled {
-                    await send(.exit(requestId: id, exit: .success(value: .null)))
-                }
+                await waitUntilCancelled()
+            } catch let authError as ConnectAuthError {
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: authError.rpcErrorJSON())])))
             } catch {
-                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: .object(["message": .string(error.localizedDescription)]))])))
+                let errJSON = ConnectAuthError.internalError(reason: error.localizedDescription).rpcErrorJSON()
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
             }
             return
         }
@@ -739,7 +987,8 @@ actor EffectRPCRouter {
         if tag == "orchestration.subscribeThread" {
             guard let threadIDStr = payload.objectValue?["threadId"]?.stringValue,
                   let threadID = UUID(uuidString: threadIDStr) else {
-                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: .object(["message": .string("Missing threadId")]))])))
+                let errJSON = ConnectAuthError.invalidRequest(reason: "Missing threadId").rpcErrorJSON()
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
                 return
             }
             do {
@@ -767,19 +1016,313 @@ actor EffectRPCRouter {
                         ]))
                     }
                 }
-                if !Task.isCancelled {
-                    await send(.exit(requestId: id, exit: .success(value: .null)))
-                }
+                await waitUntilCancelled()
+            } catch let authError as ConnectAuthError {
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: authError.rpcErrorJSON())])))
             } catch {
-                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: .object(["message": .string(error.localizedDescription)]))])))
+                let errJSON = ConnectAuthError.internalError(reason: error.localizedDescription).rpcErrorJSON()
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
             }
         }
+    }
+
+    private func waitUntilCancelled() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+        }
+    }
+
+    // MARK: - ServerConfig & ServerProvider Builders
+
+    func buildServerConfigJSON() async -> JSONValue {
+        let descriptor = await environmentDescriptor()
+        let envJSON = (try? JSONValue.fromEncodable(descriptor)) ?? .object([:])
+        let authJSON = (try? JSONValue.fromEncodable(await authService.authDescriptor())) ?? .object([:])
+        let projects = await bridge.listProjects()
+        let bridgeConfig = await bridge.getServerConfig()
+        let bridgeObj = bridgeConfig.objectValue ?? [:]
+
+        let cwd = Self.resolveServerCwd(bridgeConfig: bridgeConfig, projects: projects)
+        let hostName = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedHostname = (bridgeObj["hostname"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap(\.nilIfEmpty)
+            ?? (hostName.isEmpty ? "localhost" : hostName)
+
+        let homeDir = Sandbox.realHome.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? NSHomeDirectory()
+        let defaultKeybindingsPath = URL(fileURLWithPath: homeDir)
+            .appendingPathComponent(".config/diffcode/keybindings.json").path
+        let keybindingsPath = bridgeObj["keybindingsConfigPath"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? defaultKeybindingsPath
+
+        let providersJSON = await buildServerProvidersJSON()
+        let settingsJSON = await buildServerSettingsJSON(from: bridgeConfig)
+
+        var directEndpointsJSON: [JSONValue] = []
+        if let port = listenPort, port > 0 {
+            let discovered = await DirectEndpointDiscovery.discoverEndpoints(
+                environmentID: authService.environmentID,
+                port: port,
+                includeTailscale: true
+            )
+            directEndpointsJSON = discovered.map { endpoint in
+                .object([
+                    "kind": .string(endpoint.kind == "tailscale" ? "tailnet" : "lan"),
+                    "httpBaseUrl": .string(endpoint.baseURL.absoluteString),
+                ])
+            }
+        } else if let provided = bridgeObj["directEndpoints"]?.arrayValue {
+            directEndpointsJSON = provided
+        }
+
+        let defaultLogsDir = URL(fileURLWithPath: homeDir)
+            .appendingPathComponent("Library/Logs/DiffCode").path
+        let observabilityJSON = bridgeObj["observability"] ?? .object([
+            "logsDirectoryPath": .string(defaultLogsDir),
+            "localTracingEnabled": .bool(true),
+            "otlpTracesEnabled": .bool(false),
+            "otlpMetricsEnabled": .bool(false),
+            "otlpLogsEnabled": .bool(false),
+            "relayTracingAllowed": .bool(false),
+        ])
+
+        return .object([
+            "environment": envJSON,
+            "auth": authJSON,
+            "cwd": .string(cwd),
+            "hostname": .string(resolvedHostname),
+            "keybindingsConfigPath": .string(keybindingsPath),
+            "keybindings": bridgeObj["keybindings"] ?? .array([]),
+            "issues": bridgeObj["issues"] ?? .array([]),
+            "providers": .array(providersJSON),
+            "availableEditors": bridgeObj["availableEditors"] ?? .array([]),
+            "directEndpoints": .array(directEndpointsJSON),
+            "observability": observabilityJSON,
+            "settings": settingsJSON,
+            "shellResumeCompletionMarker": .bool(true),
+            "shellThreadFamilies": .bool(true),
+            "threadLinkMetadata": .bool(true),
+            "shellOlderSettled": .bool(true),
+            "threadResumeCompletionMarker": .bool(true),
+            "serverTime": .string(ConnectAuthService.isoString(Date())),
+        ])
+    }
+
+    private func buildServerSettingsJSON(from preloadedBridgeConfig: JSONValue? = nil) async -> JSONValue {
+        let bridgeConfig = if let preloadedBridgeConfig {
+            preloadedBridgeConfig
+        } else {
+            await bridge.getServerConfig()
+        }
+        if let settingsObj = bridgeConfig.objectValue?["settings"]?.objectValue {
+            return .object(settingsObj)
+        }
+        return .object([:])
+    }
+
+    func buildServerProvidersJSON() async -> [JSONValue] {
+        let statuses = await bridge.listProviders()
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        var result: [JSONValue] = []
+        result.reserveCapacity(statuses.count)
+
+        for status in statuses {
+            let models: [ProviderModelDescriptor]
+            if let customModelLoader = bridge.listProviderModels {
+                models = await customModelLoader(status)
+            } else if status.isInstalled, !AppEnvironment.isAppStore, !isRunningTests {
+                models = (try? await ProviderRegistry.shared.listModels(for: status.provider, forceRefresh: false)) ?? []
+            } else {
+                models = []
+            }
+            result.append(Self.wireServerProviderJSON(status, models: models))
+        }
+        return result
+    }
+
+    static func wireServerProviderJSON(
+        _ status: ProviderHealthStatus,
+        models: [ProviderModelDescriptor] = []
+    ) -> JSONValue {
+        let driver = wireDriverKind(status.provider)
+        let instanceID = sanitizeProviderInstanceID(status.instanceID, fallbackDriver: driver)
+        let displayName = status.provider.displayName.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? driver
+        let versionValue: JSONValue = status.version?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+            .map { .string($0) } ?? .null
+        let state: String = status.isInstalled ? (status.isAuthenticated ? "ready" : "warning") : "error"
+        let authStatus: String = status.isAuthenticated ? "authenticated" : (status.isInstalled ? "unauthenticated" : "unknown")
+
+        var authObj: [String: JSONValue] = [
+            "status": .string(authStatus),
+        ]
+        if let methodRaw = status.activeAuthMethod?.rawValue.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            authObj["type"] = .string(methodRaw)
+        }
+
+        let modelEntries: [JSONValue] = models.compactMap { model in
+            let slug = model.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = model.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !slug.isEmpty, !name.isEmpty else { return nil }
+            var obj: [String: JSONValue] = [
+                "slug": .string(slug),
+                "name": .string(name),
+                "isCustom": .bool(false),
+                "capabilities": .null,
+            ]
+            if model.isDefault {
+                obj["isDefault"] = .bool(true)
+            }
+            return .object(obj)
+        }
+
+        var providerObj: [String: JSONValue] = [
+            "instanceId": .string(instanceID),
+            "driver": .string(driver),
+            "displayName": .string(displayName),
+            "enabled": .bool(true),
+            "installed": .bool(status.isInstalled),
+            "version": versionValue,
+            "status": .string(state),
+            "auth": .object(authObj),
+            "checkedAt": .string(ConnectAuthService.isoString(status.checkedAt)),
+            "models": .array(modelEntries),
+            "slashCommands": .array([]),
+            "skills": .array([]),
+        ]
+        if let detail = status.detail?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            providerObj["message"] = .string(detail)
+        }
+        return .object(providerObj)
+    }
+
+    static func wireDriverKind(_ provider: T3ProviderKind) -> String {
+        switch provider {
+        case .agy: return "antigravity"
+        case .claude: return "claudeAgent"
+        case .codex: return "codex"
+        case .opencode: return "opencode"
+        case .pi: return "pi"
+        case .grok: return "grok"
+        case .kiro: return "kiro"
+        case .fx: return "fx"
+        case .acpCustom: return "acpRegistry"
+        }
+    }
+
+    static func sanitizeProviderInstanceID(_ raw: String?, fallbackDriver: String) -> String {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !trimmed.isEmpty,
+           trimmed.count <= 64,
+           let first = trimmed.unicodeScalars.first,
+           CharacterSet.letters.contains(first),
+           trimmed.unicodeScalars.allSatisfy({
+               CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-"
+           }) {
+            return trimmed
+        }
+        return fallbackDriver
+    }
+
+    private static func resolveServerCwd(bridgeConfig: JSONValue, projects: [ConnectProjectSummary]) -> String {
+        if let explicit = bridgeConfig.objectValue?["cwd"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+        if let projectRoot = projects.first?.workspaceRoot
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !projectRoot.isEmpty {
+            return projectRoot
+        }
+        let home = Sandbox.realHome.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !home.isEmpty { return home }
+        let current = FileManager.default.homeDirectoryForCurrentUser.path
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return current.isEmpty ? "/" : current
+    }
+
+    private static func wireScheduledTaskJSON(
+        _ task: ScheduledTaskRecord,
+        projects: [ConnectProjectSummary],
+        defaultProjectID: String
+    ) -> JSONValue {
+        let title = task.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Scheduled Task"
+        let prompt = task.prompt.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Run task"
+        let matchedProject = task.repoRootPath.flatMap { root in
+            projects.first(where: { $0.workspaceRoot == root })?.id
+        } ?? defaultProjectID
+        let scheduleJSON: JSONValue
+        switch task.kind {
+        case .interval:
+            let ms = max(1000, (task.intervalSeconds ?? 3600) * 1000)
+            scheduleJSON = .object(["type": .string("interval"), "everyMs": .int(ms)])
+        case .fixedTime:
+            let hhmm = task.fixedTimeHHMM?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "09:00"
+            scheduleJSON = .object(["type": .string("fixed_time"), "timeOfDay": .string(hhmm)])
+        case .once:
+            scheduleJSON = .object([
+                "type": .string("once"),
+                "runAt": .string(ConnectAuthService.isoString(task.onceAt ?? Date())),
+            ])
+        case .cron:
+            scheduleJSON = .object(["type": .string("interval"), "everyMs": .int(3_600_000)])
+        }
+
+        let modelSelection = task.modelSelection ?? ModelSelection(provider: .agy)
+        let driver = wireDriverKind(modelSelection.provider)
+        let instanceID = sanitizeProviderInstanceID(modelSelection.instanceID, fallbackDriver: driver)
+        let modelName = modelSelection.modelID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? driver
+        let threadModeStr: String = {
+            switch task.threadMode {
+            case .newThread, .freshSession: return "new_thread"
+            case .continueThread: return "continue"
+            }
+        }()
+        let lastRunStatus: String = {
+            switch task.lastStatus?.lowercased() {
+            case "running": return "running"
+            case "succeeded", "completed", "success": return "succeeded"
+            case "failed", "error": return "failed"
+            default: return "never"
+            }
+        }()
+        let runtimeStr: String = {
+            switch task.runtimeMode {
+            case .disabled, .readOnly, .approvalRequired: return "approval-required"
+            case .autoAcceptEdits: return "auto-accept-edits"
+            case .fullAccess: return "full-access"
+            }
+        }()
+        let nowISO = ConnectAuthService.isoString(Date())
+        return .object([
+            "id": .string(task.id.uuidString.lowercased()),
+            "title": .string(title),
+            "prompt": .string(prompt),
+            "enabled": .bool(task.isEnabled),
+            "schedule": scheduleJSON,
+            "projectId": .string(matchedProject),
+            "threadId": task.targetThreadID.map { .string($0.uuidString.lowercased()) } ?? .null,
+            "threadMode": .string(threadModeStr),
+            "workspaceStrategy": .object(["type": .string("root")]),
+            "modelSelection": .object(["instanceId": .string(instanceID), "model": .string(modelName)]),
+            "runtimeMode": .string(runtimeStr),
+            "interactionMode": .string("default"),
+            "createdBy": .string("user"),
+            "creationSource": .string("server"),
+            "createdAt": .string(nowISO),
+            "updatedAt": .string(nowISO),
+            "nextRunAt": task.nextRunAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+            "lastRunAt": task.lastRunAt.map { .string(ConnectAuthService.isoString($0)) } ?? .null,
+            "lastRunStatus": .string(lastRunStatus),
+            "lastRunError": task.lastError.map { .string($0) } ?? .null,
+            "runCount": .int(task.lastRunAt == nil ? 0 : 1),
+        ])
     }
 
     // MARK: - Snapshot & Command Translation
 
     private func buildShellSnapshot() async throws -> JSONValue {
-        let projects = await bridge.listProjects()
+        let projects = await bridge.listProjects().map(Self.sanitizedProjectSummary)
         let allThreads = await bridge.orchestration?.listThreads(includeArchived: true) ?? []
         let activeThreads = allThreads.filter { !$0.isArchived }.map(shellThreadJSON)
         let archivedThreads = allThreads.filter { $0.isArchived }.map(shellThreadJSON)
@@ -790,6 +1333,29 @@ actor EffectRPCRouter {
             "threads": .array(activeThreads),
             "archivedThreads": .array(archivedThreads),
         ])
+    }
+
+    private func buildArchivedShellSnapshot() async throws -> JSONValue {
+        let projects = await bridge.listProjects().map(Self.sanitizedProjectSummary)
+        let allThreads = await bridge.orchestration?.listThreads(includeArchived: true) ?? []
+        let archivedThreads = allThreads.filter { $0.isArchived }.map(shellThreadJSON)
+        return .object([
+            "schemaVersion": .int(1),
+            "snapshotSequence": .int(nextSequence()),
+            "projects": try JSONValue.fromEncodable(projects),
+            "threads": .array(archivedThreads),
+        ])
+    }
+
+    private static func sanitizedProjectSummary(_ summary: ConnectProjectSummary) -> ConnectProjectSummary {
+        var copy = summary
+        if copy.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            copy.title = "Project"
+        }
+        if copy.workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            copy.workspaceRoot = "/"
+        }
+        return copy
     }
 
     private func buildThreadBoundedSnapshot(thread: AgentThreadRecord, compactIds: Bool = false) throws -> JSONValue {
@@ -810,25 +1376,29 @@ actor EffectRPCRouter {
     private func buildV2ThreadProjection(thread: AgentThreadRecord) throws -> JSONValue {
         let threadID = thread.id.uuidString.lowercased()
         let projectID = (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
-        let instanceID = thread.providerInstanceID ?? thread.modelSelection.provider.rawValue
+        let driver = Self.wireDriverKind(thread.modelSelection.provider)
+        let instanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: driver)
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
         let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
         let archivedAt: JSONValue = thread.isArchived ? .string(updatedAt) : .null
         let modelJSON = wireModelSelectionJSON(thread.modelSelection, instanceID: instanceID)
+        let threadTitle = thread.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Untitled Thread"
+        let worktreePath: JSONValue = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
+        let activeProviderThreadId: JSONValue = thread.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
 
         let threadJSON: JSONValue = .object([
             "createdBy": .string("user"),
             "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
             "id": .string(threadID),
             "projectId": .string(projectID),
-            "title": .string(thread.title),
+            "title": .string(threadTitle),
             "providerInstanceId": .string(instanceID),
             "modelSelection": modelJSON,
             "runtimeMode": .string(wireRuntimeMode(thread.runtimeMode)),
             "interactionMode": .string(thread.interactionMode.rawValue),
             "branch": .null,
-            "worktreePath": thread.worktreePath.map { .string($0) } ?? .null,
-            "activeProviderThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+            "worktreePath": worktreePath,
+            "activeProviderThreadId": activeProviderThreadId,
             "lineage": .object([
                 "parentThreadId": .null,
                 "relationshipToParent": .null,
@@ -877,7 +1447,7 @@ actor EffectRPCRouter {
                 "threadId": .string(threadID),
                 "runId": .string(runID),
                 "nodeId": .string(nodeID),
-                "providerThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+                "providerThreadId": activeProviderThreadId,
                 "providerTurnId": .null,
                 "nativeItemRef": .null,
                 "parentItemId": .null,
@@ -930,7 +1500,7 @@ actor EffectRPCRouter {
                     "threadId": .string(threadID),
                     "runId": .string(runID),
                     "nodeId": .string(nodeID),
-                    "providerThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+                    "providerThreadId": activeProviderThreadId,
                     "providerTurnId": .null,
                     "nativeItemRef": .null,
                     "parentItemId": .null,
@@ -957,12 +1527,15 @@ actor EffectRPCRouter {
             }
 
             for item in turn.items {
-                if case let .runtimeRequest(reqID, title, _, questions, resolution) = item.kind, resolution == nil {
+                if case let .runtimeRequest(reqID, _, _, questions, resolution) = item.kind, resolution == nil {
                     runtimeRequests.append(.object([
                         "id": .string(reqID),
-                        "threadId": .string(threadID),
-                        "kind": .string(questions.isEmpty ? "command_approval" : "user_input"),
-                        "title": .string(title),
+                        "nodeId": .string(nodeID),
+                        "providerTurnId": .null,
+                        "nativeRequestRef": .null,
+                        "kind": .string(questions.isEmpty ? "command" : "user_input"),
+                        "status": .string("pending"),
+                        "responseCapability": .object(["type": .string("message")]),
                         "createdAt": .string(ConnectAuthService.isoString(item.createdAt)),
                         "resolvedAt": .null,
                     ]))
@@ -995,7 +1568,8 @@ actor EffectRPCRouter {
     private func shellThreadJSON(_ thread: AgentThreadRecord) -> JSONValue {
         let threadID = thread.id.uuidString.lowercased()
         let projectID = (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
-        let instanceID = thread.providerInstanceID ?? thread.modelSelection.provider.rawValue
+        let driver = Self.wireDriverKind(thread.modelSelection.provider)
+        let instanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: driver)
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
         let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
         let latestRunID = thread.turns.last.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
@@ -1015,7 +1589,7 @@ actor EffectRPCRouter {
                 if case let .runtimeRequest(reqID, _, _, questions, resolution) = item.kind, resolution == nil {
                     pendingRequest = .object([
                         "id": .string(reqID),
-                        "kind": .string(questions.isEmpty ? "command_approval" : "user_input"),
+                        "kind": .string(questions.isEmpty ? "command" : "user_input"),
                         "createdAt": .string(ConnectAuthService.isoString(item.createdAt)),
                     ])
                     break
@@ -1040,6 +1614,8 @@ actor EffectRPCRouter {
 
         let latestUserMessageAt = thread.turns.last.map { JSONValue.string(ConnectAuthService.isoString($0.startedAt)) } ?? .null
         let totalItems = thread.turns.reduce(0) { $0 + 1 + ($1.assistantMarkdown.isEmpty ? 0 : 1) }
+        let worktreePath: JSONValue = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
+        let activeProviderThreadId: JSONValue = thread.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
 
         return .object([
             "createdBy": .string("user"),
@@ -1052,14 +1628,14 @@ actor EffectRPCRouter {
             "runtimeMode": .string(wireRuntimeMode(thread.runtimeMode)),
             "interactionMode": .string(thread.interactionMode.rawValue),
             "branch": .null,
-            "worktreePath": thread.worktreePath.map { .string($0) } ?? .null,
+            "worktreePath": worktreePath,
             "lineage": .object([
                 "parentThreadId": .null,
                 "relationshipToParent": .null,
                 "rootThreadId": .string(threadID),
             ]),
             "forkedFrom": .null,
-            "activeProviderThreadId": thread.providerSessionID.map { .string($0) } ?? .null,
+            "activeProviderThreadId": activeProviderThreadId,
             "latestRunId": latestRunID,
             "activeRunId": activeRunID,
             "status": .string(status),
@@ -1080,16 +1656,16 @@ actor EffectRPCRouter {
 
     private func wireModelSelectionJSON(_ selection: ModelSelection, instanceID: String) -> JSONValue {
         let model = selection.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackModel = Self.wireDriverKind(selection.provider)
         return .object([
             "instanceId": .string(instanceID),
-            "model": .string((model?.isEmpty == false ? model! : selection.provider.rawValue)),
+            "model": .string((model?.isEmpty == false ? model! : fallbackModel)),
         ])
     }
 
     private func wireRuntimeMode(_ mode: RuntimeMode) -> String {
         switch mode {
-        case .disabled, .readOnly: return "read-only"
-        case .approvalRequired: return "approval-required"
+        case .disabled, .readOnly, .approvalRequired: return "approval-required"
         case .autoAcceptEdits: return "auto-accept-edits"
         case .fullAccess: return "full-access"
         }
@@ -1129,11 +1705,13 @@ actor EffectRPCRouter {
         switch type {
         case "message.dispatch":
             guard let threadIDStr = obj["threadId"]?.stringValue,
-                  let threadID = UUID(uuidString: threadIDStr),
-                  let text = obj["text"]?.stringValue else {
+                  let threadID = UUID(uuidString: threadIDStr) else {
                 throw ConnectAuthError.invalidRequest(reason: "invalid_command")
             }
-            let modeType = obj["dispatchMode"]?.objectValue?["type"]?.stringValue ?? "start_immediately"
+            let text = obj["text"]?.stringValue ?? ""
+            let modeType = obj["dispatchMode"]?.objectValue?["type"]?.stringValue
+                ?? obj["dispatchMode"]?.stringValue
+                ?? "start_immediately"
             let dispatchMode: MessageDispatchMode
             switch modeType {
             case "steer_active": dispatchMode = .steerActive
@@ -1142,6 +1720,62 @@ actor EffectRPCRouter {
             default: dispatchMode = .startImmediately
             }
             return .dispatchMessage(threadID: threadID, text: text, attachments: [], mode: dispatchMode)
+
+        case "thread.stop":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .stopThread(threadID: threadID)
+
+        case "thread.archive":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .archiveThread(threadID: threadID, archived: true)
+
+        case "thread.unarchive":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .archiveThread(threadID: threadID, archived: false)
+
+        case "thread.delete":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .deleteThread(threadID: threadID)
+
+        case "thread.settle":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .settleThread(threadID: threadID)
+
+        case "thread.unsettle":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .setThreadSettled(threadID: threadID, settled: false)
+
+        case "thread.pin":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .pinThread(threadID: threadID, pinned: true)
+
+        case "thread.unpin":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .pinThread(threadID: threadID, pinned: false)
 
         case "thread.runtime-mode.set":
             guard let threadIDStr = obj["threadId"]?.stringValue,
@@ -1256,5 +1890,11 @@ actor EffectRPCRouter {
             }
         }
         return parsed
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }

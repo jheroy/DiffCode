@@ -96,6 +96,43 @@ struct ConnectAPIErrorPayload: Codable, Equatable, Sendable {
     var traceId: String
 }
 
+extension ConnectAuthError {
+    /// Serializes as t3code `EnvironmentAuthorizationError` for Effect RPC Failure exits.
+    func rpcErrorJSON(defaultScope: String = "orchestration:read") -> JSONValue {
+        let validScopes = Set(ConnectAuthConstants.standardClientScopes + ["relay:configure", "review:write"])
+        let scope: String
+        let message: String
+        switch self {
+        case let .insufficientScope(requiredScope):
+            scope = validScopes.contains(requiredScope) ? requiredScope : defaultScope
+            message = "This connection requires \(scope)."
+        case .missingCredential:
+            scope = validScopes.contains(defaultScope) ? defaultScope : "orchestration:read"
+            message = "Missing connection credential."
+        case let .invalidCredential(reason, dpopReason):
+            scope = validScopes.contains(defaultScope) ? defaultScope : "orchestration:read"
+            message = dpopReason.map { "\(reason): \($0)" } ?? "Invalid connection credential (\(reason))."
+        case let .invalidRequest(reason):
+            scope = validScopes.contains(defaultScope) ? defaultScope : "orchestration:read"
+            message = "Invalid RPC request: \(reason)"
+        case .connectApprovalPending:
+            scope = validScopes.contains(defaultScope) ? defaultScope : "orchestration:read"
+            message = "Device approval pending."
+        case let .operationForbidden(reason):
+            scope = validScopes.contains(defaultScope) ? defaultScope : "orchestration:read"
+            message = "Operation forbidden: \(reason)"
+        case let .internalError(reason):
+            scope = validScopes.contains(defaultScope) ? defaultScope : "orchestration:read"
+            message = "Internal server error: \(reason)"
+        }
+        return .object([
+            "_tag": .string("EnvironmentAuthorizationError"),
+            "message": .string(message),
+            "requiredScope": .string(scope),
+        ])
+    }
+}
+
 // MARK: - Wire Contracts (matching t3code packages/contracts/src/auth.ts)
 
 enum ConnectAuthConstants {
@@ -346,17 +383,25 @@ enum ConnectDPoPVerifier {
         return ConnectBase64URL.encode(Data(digest))
     }
 
-    /// Strips query and fragment components per RFC 9449 Section 4.2 (`htu`).
+    /// Strips query and fragment components per RFC 9449 Section 4.2 (`htu`), normalizing scheme, host, and default port.
     static func normalizeHTU(_ rawURL: String) -> String? {
-        guard var components = URLComponents(string: rawURL),
-              components.scheme != nil,
-              components.host != nil else {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              !scheme.isEmpty,
+              let encodedHost = components.percentEncodedHost,
+              !encodedHost.isEmpty else {
             return nil
         }
-        components.query = nil
-        components.fragment = nil
-        if components.path.isEmpty {
-            components.path = "/"
+        components.scheme = scheme
+        components.percentEncodedHost = encodedHost.lowercased()
+        if (scheme == "http" && components.port == 80) || (scheme == "https" && components.port == 443) {
+            components.port = nil
+        }
+        components.percentEncodedQuery = nil
+        components.percentEncodedFragment = nil
+        if components.percentEncodedPath.isEmpty {
+            components.percentEncodedPath = "/"
         }
         return components.string
     }
@@ -1199,7 +1244,8 @@ actor ConnectAuthService {
             // For dpop-access-token sessions (or thumbprint-bound tickets), validate `ath` against `wsTicket`.
             let expectedThumbprint = storedTicket.proofKeyThumbprint ?? (session.method == .dpopAccessToken ? session.proofKeyThumbprint : nil)
             if let expectedThumbprint {
-                let resolvedProof = Self.headerValue("dpop", in: headers) ?? dpopProof
+                let headerProof = Self.headerValue("dpop", in: headers)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedProof = (headerProof?.isEmpty == false ? headerProof : nil) ?? dpopProof
                 let verified = try ConnectDPoPVerifier.verify(
                     proof: resolvedProof,
                     method: method,
