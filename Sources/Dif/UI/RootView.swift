@@ -7,6 +7,7 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var settings = store.settings
+        @Bindable var agentWorkspace = store.agentWorkspace
         ZStack(alignment: .top) {
             GeometryReader { proxy in
                 VStack(spacing: 0) {
@@ -145,6 +146,24 @@ struct RootView: View {
                 store.addProjects(urls)
             }
             return true
+        }
+        .sheet(item: $agentWorkspace.pendingRollbackTurnTarget) { target in
+            AlmaRollbackFilesSheet(
+                turnNumber: target.turnNumber,
+                files: target.turn.changedFiles,
+                repoRootPath: target.repoRootPath,
+                onOpenFileDiff: { file in
+                    agentWorkspace.onOpenTurnChangedFileDiff?(file)
+                },
+                onConfirm: { rollbackConversationToo in
+                    let filesOnly = !rollbackConversationToo
+                    if let onRollbackTurnFiles = agentWorkspace.onRollbackTurnFiles {
+                        onRollbackTurnFiles(target.threadID, target.turn.id, filesOnly)
+                    } else {
+                        agentWorkspace.onRollbackCheckpoint?(target.threadID, target.turn.id, filesOnly)
+                    }
+                }
+            )
         }
     }
 }

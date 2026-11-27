@@ -4,12 +4,22 @@ import SwiftUI
 struct AlmaRollbackFilesSheet: View {
     let turnNumber: Int
     let files: [TurnChangedFile]
+    var repoRootPath: String? = nil
     var onOpenFileDiff: ((TurnChangedFile) -> Void)? = nil
     let onConfirm: (_ rollbackConversationToo: Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var rollbackConversationToo = false
-    @State private var openedFileID: String?
+    @State private var selectedFileID: String?
+    @State private var previewDiffText: String = ""
+    @State private var isLoadingPreview = false
+
+    private var selectedFile: TurnChangedFile? {
+        if let selectedFileID, let match = files.first(where: { $0.id == selectedFileID }) {
+            return match
+        }
+        return nil
+    }
 
     private var totalAdditions: Int {
         files.reduce(0) { $0 + $1.additions }
@@ -33,8 +43,8 @@ struct AlmaRollbackFilesSheet: View {
 
                     Text(
                         L(
-                            "Restore \(files.count) changed files to the checkpoint before Turn #\(turnNumber) (+\(totalAdditions) -\(totalDeletions)). Click any file to inspect its diff first.",
-                            "将第 \(turnNumber) 轮修改的 \(files.count) 个文件恢复到此轮开始前的检查点（+\(totalAdditions) -\(totalDeletions)）。点击任意文件可先查看 Diff。"
+                            "Restore \(files.count) changed files to the checkpoint before Turn #\(turnNumber) (+\(totalAdditions) -\(totalDeletions)). Click any file to preview its diff.",
+                            "将第 \(turnNumber) 轮修改的 \(files.count) 个文件恢复到此轮开始前的检查点（+\(totalAdditions) -\(totalDeletions)）。点击任意文件可预览 Diff。"
                         )
                     )
                     .font(.ui(size: 11.5))
@@ -50,18 +60,20 @@ struct AlmaRollbackFilesSheet: View {
                     ForEach(files) { file in
                         RollbackFileRowView(
                             file: file,
-                            isHighlighted: openedFileID == file.id,
-                            canOpenDiff: onOpenFileDiff != nil,
+                            isHighlighted: selectedFileID == file.id,
+                            canInspect: repoRootPath != nil || onOpenFileDiff != nil,
                             onTap: {
-                                openedFileID = file.id
-                                onOpenFileDiff?(file)
+                                selectedFileID = file.id
+                                if repoRootPath == nil {
+                                    onOpenFileDiff?(file)
+                                }
                             }
                         )
                     }
                 }
                 .padding(8)
             }
-            .frame(minHeight: 130, maxHeight: 260)
+            .frame(minHeight: 110, maxHeight: 200)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color.difPanel)
@@ -70,6 +82,10 @@ struct AlmaRollbackFilesSheet: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(Color.difHairline, lineWidth: 0.75)
             )
+
+            if let activeFile = selectedFile, repoRootPath != nil {
+                inlineDiffPreviewPane(for: activeFile)
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 Toggle(isOn: $rollbackConversationToo) {
@@ -120,15 +136,196 @@ struct AlmaRollbackFilesSheet: View {
             }
         }
         .padding(16)
-        .frame(width: 520)
+        .frame(width: 580)
         .background(Color.difWindow)
+        .task(id: selectedFileID) {
+            guard let activeFile = selectedFile, let repoRootPath, !repoRootPath.isEmpty else {
+                previewDiffText = ""
+                isLoadingPreview = false
+                return
+            }
+            isLoadingPreview = true
+            let loaded = await Self.loadUnifiedDiffPreview(for: activeFile, repoRootPath: repoRootPath)
+            guard !Task.isCancelled else { return }
+            previewDiffText = loaded
+            isLoadingPreview = false
+        }
+    }
+
+    @ViewBuilder
+    private func inlineDiffPreviewPane(for file: TurnChangedFile) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(file.path)
+                    .font(.code(10.5, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 6)
+
+                if let onOpenFileDiff {
+                    Button {
+                        onOpenFileDiff(file)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.ui(size: 10, weight: .medium))
+                            Text(L("Open in DiffCode", "在 DiffCode 中打开"))
+                                .font(.ui(size: 10, weight: .medium))
+                        }
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.difSidebar)
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            if isLoadingPreview {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(L("Loading diff preview…", "正在加载 Diff 预览…"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                }
+                .frame(maxWidth: .infinity, minHeight: 110, maxHeight: 190)
+                .background(Color.difPanel)
+            } else if previewDiffText.isEmpty {
+                Text(L("No diff lines available for this file.", "暂无可预览的 Diff 内容。"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .frame(maxWidth: .infinity, minHeight: 90, maxHeight: 160)
+                    .background(Color.difPanel)
+            } else {
+                let lines = previewDiffText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                ScrollView([.vertical, .horizontal]) {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line.isEmpty ? " " : line)
+                                .font(.code(10.5))
+                                .foregroundStyle(diffLineForeground(for: line))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 1)
+                                .background(diffLineBackground(for: line))
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+                .frame(minHeight: 130, maxHeight: 200)
+                .background(Color.difPanel)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.difHairline, lineWidth: 0.75)
+        )
+    }
+
+    private func diffLineForeground(for line: String) -> Color {
+        if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ") {
+            return .difText3
+        }
+        if line.hasPrefix("@@") {
+            return .difAccent
+        }
+        if line.hasPrefix("+") {
+            return .difAdded
+        }
+        if line.hasPrefix("-") {
+            return .difRemoved
+        }
+        return .difText2
+    }
+
+    private func diffLineBackground(for line: String) -> Color {
+        if line.hasPrefix("+++") || line.hasPrefix("---") || line.hasPrefix("diff ") || line.hasPrefix("index ") {
+            return .clear
+        }
+        if line.hasPrefix("@@") {
+            return Color.difAccent.opacity(0.08)
+        }
+        if line.hasPrefix("+") {
+            return Color.difAdded.opacity(0.10)
+        }
+        if line.hasPrefix("-") {
+            return Color.difRemoved.opacity(0.10)
+        }
+        return .clear
+    }
+
+    /// Loads a compact unified diff preview for `file` inside `repoRootPath` without mutating repository state.
+    static func loadUnifiedDiffPreview(for file: TurnChangedFile, repoRootPath: String) async -> String {
+        let rawRepoURL = URL(fileURLWithPath: repoRootPath, isDirectory: true)
+        let repoURL = await Git.repositoryRoot(for: rawRepoURL) ?? rawRepoURL
+
+        if let toOID = file.toTreeOID, !toOID.isEmpty {
+            if let fromOID = file.fromTreeOID, !fromOID.isEmpty {
+                var paths = [file.path]
+                if let oldPath = file.oldPath, !oldPath.isEmpty, oldPath != file.path {
+                    paths.insert(oldPath, at: 0)
+                }
+                if let diff = try? await Git.runString(["diff", "--no-ext-diff", fromOID, toOID, "--"] + paths, in: repoURL),
+                   !diff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return truncatePreview(diff)
+                }
+            }
+            if let data = await Git.blob(rev: toOID, path: file.path, in: repoURL) {
+                return formatAddedBlobPreview(data, path: file.path)
+            }
+            return ""
+        }
+
+        if file.isUntracked && file.statusCode.uppercased() == "A" {
+            let fileURL = repoURL.appendingPathComponent(file.path, isDirectory: false)
+            if let data = try? Data(contentsOf: fileURL) {
+                return formatAddedBlobPreview(data, path: file.path)
+            }
+            return ""
+        }
+
+        let base = (file.fromTreeOID?.isEmpty == false) ? file.fromTreeOID! : "HEAD"
+        var paths = [file.path]
+        if let oldPath = file.oldPath, !oldPath.isEmpty, oldPath != file.path {
+            paths.insert(oldPath, at: 0)
+        }
+        if let diff = try? await Git.runString(["diff", "--no-ext-diff", base, "--"] + paths, in: repoURL) {
+            return truncatePreview(diff)
+        }
+        return ""
+    }
+
+    private static func formatAddedBlobPreview(_ data: Data, path: String) -> String {
+        guard !data.contains(0), let text = String(data: data.prefix(128 * 1024), encoding: .utf8) else {
+            return L("Binary file added (\(data.count) bytes)", "新增二进制文件（\(data.count) 字节）")
+        }
+        let bodyLines = text.split(separator: "\n", omittingEmptySubsequences: false).prefix(250).map { "+\($0)" }
+        return (["--- /dev/null", "+++ b/\(path)"] + bodyLines).joined(separator: "\n")
+    }
+
+    private static func truncatePreview(_ raw: String) -> String {
+        let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
+        if lines.count <= 320 {
+            return raw
+        }
+        return lines.prefix(320).joined(separator: "\n") + "\n… (\(lines.count - 320) more lines)"
     }
 }
 
 private struct RollbackFileRowView: View {
     let file: TurnChangedFile
     let isHighlighted: Bool
-    let canOpenDiff: Bool
+    let canInspect: Bool
     let onTap: () -> Void
 
     @State private var isHovering = false
@@ -212,11 +409,11 @@ private struct RollbackFileRowView: View {
                     }
                 }
 
-                if canOpenDiff {
+                if canInspect {
                     HStack(spacing: 3) {
-                        Image(systemName: "arrow.up.right.square")
+                        Image(systemName: "doc.text.magnifyingglass")
                             .font(.ui(size: 10, weight: .medium))
-                        Text(L("Diff", "Diff"))
+                        Text(L("Preview", "预览"))
                             .font(.ui(size: 10, weight: .medium))
                     }
                     .foregroundStyle(isHovering || isHighlighted ? Color.difAccent : Color.difText3)
@@ -241,7 +438,7 @@ private struct RollbackFileRowView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!canOpenDiff)
+        .disabled(!canInspect)
         .onHover { hovering in
             isHovering = hovering
         }

@@ -289,6 +289,7 @@ struct AlmaThreadTurnView: View {
     var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
     var onRewindConversation: ((UUID) -> Void)? = nil
     var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
+    var onRequestRollbackFiles: ((AgentTurnRecord, Int) -> Void)? = nil
     var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
     var onOpenSelectionInSideChat: ((String) -> Void)? = nil
 
@@ -418,6 +419,7 @@ struct AlmaThreadTurnView: View {
             AlmaRollbackFilesSheet(
                 turnNumber: turnNumber,
                 files: turn.changedFiles,
+                repoRootPath: repoRootPath,
                 onOpenFileDiff: onOpenChangedFileDiff,
                 onConfirm: { rollbackConversationToo in
                     if let onConfirmRollbackFiles {
@@ -795,7 +797,11 @@ struct AlmaThreadTurnView: View {
 
                     if canOfferFileRollback {
                         Button {
-                            showRollbackFilesSheet = true
+                            if let onRequestRollbackFiles {
+                                onRequestRollbackFiles(turn, turnNumber)
+                            } else {
+                                showRollbackFilesSheet = true
+                            }
                         } label: {
                             Label(
                                 L("Rollback Files…", "回滚文件…"),

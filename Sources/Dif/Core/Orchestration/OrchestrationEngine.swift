@@ -1271,31 +1271,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 result.openedRequestQuestions = questions
 
             case .usageUpdated(let incoming):
-                var merged = turn.trace ?? MessageTraceUsage()
-                if let v = incoming.inputTokens { merged.inputTokens = v }
-                if let v = incoming.outputTokens { merged.outputTokens = v }
-                if let v = incoming.cachedInputTokens { merged.cachedInputTokens = v }
-                if let v = incoming.cacheWriteInputTokens { merged.cacheWriteInputTokens = v }
-                if let v = incoming.reasoningTokens { merged.reasoningTokens = v }
-                if let v = incoming.totalTokens { merged.totalTokens = v }
-                if let v = incoming.contextWindowTokens { merged.contextWindowTokens = v }
-                if let v = incoming.usedContextTokens { merged.usedContextTokens = v }
-                if let v = incoming.durationMs { merged.durationMs = v }
-                if let v = incoming.firstTokenLatencyMs { merged.firstTokenLatencyMs = v }
-                if incoming.toolCallsCount > 0 {
-                    merged.toolCallsCount = incoming.toolCallsCount
-                } else if merged.toolCallsCount == 0 {
-                    merged.toolCallsCount = Self.countToolCalls(in: turn.items)
-                }
-                if incoming.stepsCount > 0 {
-                    merged.stepsCount = incoming.stepsCount
-                }
-                if let v = incoming.stopReason {
-                    merged.stopReason = v
-                } else if merged.stopReason == nil {
-                    merged.stopReason = existingStopReason
-                }
-                turn.trace = merged
+                turn.trace = (turn.trace ?? MessageTraceUsage()).merging(
+                    incoming,
+                    fallbackToolCallsCount: Self.countToolCalls(in: turn.items),
+                    fallbackStopReason: existingStopReason
+                )
 
             case .statusNote(let note):
                 let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -682,6 +682,18 @@ final class OrchestrationEngineTests: XCTestCase {
         let afterTurn2 = try XCTUnwrap(rawAfterTurn2)
         let turn1Frozen = afterTurn2.turns[0].changedFiles
         XCTAssertNotNil(turn1Frozen.first(where: { $0.path == "src/App.swift" })?.toTreeOID)
+        let turn1FrozenUntracked = try XCTUnwrap(turn1Frozen.first(where: { $0.path == "agent1.txt" }))
+        XCTAssertNotNil(turn1FrozenUntracked.toTreeOID)
+        let turn1UntrackedReq = AppStore.turnChangedFileDiffRequest(for: turn1FrozenUntracked, repoRoot: repoDir)
+        if case .commit(let hash, let parent) = turn1UntrackedReq.source {
+            XCTAssertEqual(hash, turn1FrozenUntracked.toTreeOID)
+            XCTAssertEqual(parent, turn1FrozenUntracked.fromTreeOID)
+        } else {
+            XCTFail("Expected historical untracked file with toTreeOID to use .commit diff source")
+        }
+        let turn1UntrackedDoc = await DiffLoader.load(turn1UntrackedReq)
+        XCTAssertEqual(turn1UntrackedDoc.right.lines, ["agent created 1"])
+
         let turn2Files = afterTurn2.turns[1].changedFiles
         XCTAssertEqual(Set(turn2Files.map(\.path)), ["agent2.txt", "src/App.swift"])
         let turn2Untracked = try XCTUnwrap(turn2Files.first(where: { $0.path == "agent2.txt" }))
@@ -708,6 +720,30 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertNil(deletedTurn2Snapshot)
         XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 3\n")
         XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("agent2.txt").path))
+    }
+
+    func testMessageTraceMergingAndAppStoreApplyDeltaPreservesFields() {
+        var turn = AgentTurnRecord(userMessage: "Stream telemetry")
+        AppStore.applyDelta(.messageDelta("Hello"), to: &turn)
+        XCTAssertNotNil(turn.trace?.firstTokenLatencyMs)
+        let capturedTTFT = turn.trace?.firstTokenLatencyMs
+
+        AppStore.applyDelta(
+            .usageUpdated(MessageTraceUsage(contextWindowTokens: 1_048_576, usedContextTokens: 9_811)),
+            to: &turn
+        )
+        AppStore.applyDelta(
+            .usageUpdated(MessageTraceUsage(inputTokens: 9_000, outputTokens: 500, cachedInputTokens: 6_000, totalTokens: 9_500)),
+            to: &turn
+        )
+
+        XCTAssertEqual(turn.trace?.firstTokenLatencyMs, capturedTTFT)
+        XCTAssertEqual(turn.trace?.contextWindowTokens, 1_048_576)
+        XCTAssertEqual(turn.trace?.usedContextTokens, 9_811)
+        XCTAssertEqual(turn.trace?.inputTokens, 9_000)
+        XCTAssertEqual(turn.trace?.outputTokens, 500)
+        XCTAssertEqual(turn.trace?.cachedInputTokens, 6_000)
+        XCTAssertEqual(turn.trace?.totalTokens, 9_500)
     }
 
     // MARK: - Context Envelope & SideChat Inheritance

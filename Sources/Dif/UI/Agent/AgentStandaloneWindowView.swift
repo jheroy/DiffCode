@@ -44,6 +44,24 @@ struct AgentStandaloneWindowView: View {
         .sheet(isPresented: $showSchedulesSkillsSheet) {
             SchedulesAndSkillsSheet(viewModel: viewModel, initialTab: schedulesInitialTab)
         }
+        .sheet(item: $viewModel.pendingRollbackTurnTarget) { target in
+            AlmaRollbackFilesSheet(
+                turnNumber: target.turnNumber,
+                files: target.turn.changedFiles,
+                repoRootPath: target.repoRootPath,
+                onOpenFileDiff: { file in
+                    viewModel.onOpenTurnChangedFileDiff?(file)
+                },
+                onConfirm: { rollbackConversationToo in
+                    let filesOnly = !rollbackConversationToo
+                    if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
+                        onRollbackTurnFiles(target.threadID, target.turn.id, filesOnly)
+                    } else {
+                        viewModel.onRollbackCheckpoint?(target.threadID, target.turn.id, filesOnly)
+                    }
+                }
+            )
+        }
         .onChange(of: viewModel.connectSheetToken) { _, _ in
             showConnectSheet = true
         }

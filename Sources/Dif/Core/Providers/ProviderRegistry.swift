@@ -122,7 +122,7 @@ actor ProviderRegistry {
 
     func config(for kind: T3ProviderKind, instanceID: String? = nil) -> ProviderInstanceConfig {
         let configs = loadConfigs()
-        if let instanceID, let exact = configs.first(where: { $0.id == instanceID }) {
+        if let instanceID, let exact = configs.first(where: { $0.id == instanceID && $0.kind == kind }) {
             return exact
         }
         if let firstEnabled = configs.first(where: { $0.kind == kind && $0.isEnabled }) {

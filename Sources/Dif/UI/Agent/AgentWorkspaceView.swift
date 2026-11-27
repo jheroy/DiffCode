@@ -34,6 +34,15 @@ struct WorkspaceProjectItem: Identifiable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Target payload for presenting `AlmaRollbackFilesSheet` above layout-mode transitions.
+struct RollbackFilesSheetTarget: Identifiable, Equatable, Sendable {
+    var id: UUID { turn.id }
+    let threadID: UUID
+    let turnNumber: Int
+    let turn: AgentTurnRecord
+    let repoRootPath: String?
+}
+
 // MARK: - View Model
 
 /// Decoupled observable state and action bridge for `AgentWorkspaceView` and `AgentStandaloneWindowView`.
@@ -53,6 +62,7 @@ final class AgentWorkspaceViewModel {
     var composerFocusToken: Int = 0
     var connectSheetToken: Int = 0
     var schedulesSheetToken: Int = 0
+    var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
     var availableProviders: [ProviderHealthStatus] = []
     var providerInstances: [ProviderInstanceConfig] = []
     var availableModels: [ProviderModelDescriptor] = []
@@ -213,17 +223,7 @@ final class AgentWorkspaceViewModel {
 
     func aggregatedChangedFiles(for thread: AgentThreadRecord?) -> [TurnChangedFile] {
         guard let turns = thread?.turns else { return [] }
-        var byPath: [String: TurnChangedFile] = [:]
-        var orderedPaths: [String] = []
-        for turn in turns {
-            for file in turn.changedFiles {
-                if byPath[file.path] == nil {
-                    orderedPaths.append(file.path)
-                }
-                byPath[file.path] = file
-            }
-        }
-        return orderedPaths.compactMap { byPath[$0] }
+        return TurnChangedFile.mergeOrdered(turns.flatMap(\.changedFiles))
     }
 
     var activeRepoOrWorktreeRoot: String? {
@@ -358,17 +358,20 @@ enum AgentModelDisplayHelpers {
             return targetModel.defaultReasoningEffort ?? previousEffort
         }()
 
-        var updatedOptions = previous.options.filter { opt in
-            let key = opt.optionID.lowercased()
-            return !key.contains("thought") && !key.contains("reason")
-        }
+        let isSameProvider = (provider == previous.provider)
+        var updatedOptions = isSameProvider
+            ? previous.options.filter { opt in
+                let key = opt.optionID.lowercased()
+                return !key.contains("thought") && !key.contains("reason")
+            }
+            : []
         if let optionID = nextThoughtOption?.id, let chosenEffort, !chosenEffort.isEmpty {
             updatedOptions.append(ProviderOptionSelection(optionID: optionID, value: chosenEffort))
         }
 
         return ModelSelection(
             provider: provider,
-            instanceID: previous.instanceID,
+            instanceID: isSameProvider ? previous.instanceID : nil,
             modelID: targetModel.id,
             reasoningEffort: chosenEffort,
             options: updatedOptions
@@ -1078,6 +1081,14 @@ struct AgentTimelineScrollView: View {
                                             viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
                                         }
                                     },
+                                    onRequestRollbackFiles: { requestedTurn, requestedTurnNumber in
+                                        viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
+                                            threadID: thread.id,
+                                            turnNumber: requestedTurnNumber,
+                                            turn: requestedTurn,
+                                            repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
+                                        )
+                                    },
                                     onAskSelectionInCurrentThread: { quote in
                                         if let onAskSelectionOverride {
                                             onAskSelectionOverride(quote)
@@ -1476,6 +1487,7 @@ struct AgentComposerPanel: View {
                         )
                         if kind != sel.provider {
                             next.instanceID = nil
+                            next.options = []
                         }
                         applyModelSelection(next)
                     } label: {

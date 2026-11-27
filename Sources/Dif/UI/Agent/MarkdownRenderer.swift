@@ -1651,6 +1651,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             isDraggingSelection = true
+            defer {
+                isDraggingSelection = false
+                publishSelectionIfNeeded()
+            }
             super.mouseDown(with: event)
         }
 

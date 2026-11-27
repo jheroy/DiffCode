@@ -567,6 +567,69 @@ final class ProviderDriversTests: XCTestCase {
             XCTFail("Expected Pi usageUpdated delta")
         }
     }
+
+    @MainActor
+    func testCrossProviderSelectionDropsInstanceIDAndRegistryEnforcesKind() async throws {
+        let supportDir = try makeTempDir("registry-kind-check")
+        let registry = ProviderRegistry(fileURL: supportDir.appendingPathComponent("providers.json"))
+        let agyCfg = ProviderInstanceConfig(id: "agy-inst", kind: .agy, label: "AGY")
+        let claudeCfg = ProviderInstanceConfig(id: "claude-inst", kind: .claude, label: "Claude")
+        try await registry.saveConfigs([agyCfg, claudeCfg])
+
+        // Passing another provider's instanceID must NOT return that mismatched provider config.
+        let resolvedClaude = await registry.config(for: .claude, instanceID: "agy-inst")
+        XCTAssertEqual(resolvedClaude.kind, .claude)
+        XCTAssertEqual(resolvedClaude.id, "claude-inst")
+
+        let prevSelection = ModelSelection(
+            provider: .agy,
+            instanceID: "agy-inst",
+            modelID: "gemini-2.5-pro",
+            reasoningEffort: "high",
+            options: [ProviderOptionSelection(optionID: "custom_agy_flag", value: "true")]
+        )
+        let prevDesc = ProviderModelDescriptor(
+            id: "gemini-2.5-pro",
+            name: "Gemini 2.5 Pro",
+            provider: .agy,
+            supportedReasoningEfforts: ["low", "high"]
+        )
+        let claudeDesc = ProviderModelDescriptor(
+            id: "claude-sonnet-4",
+            name: "Claude Sonnet 4",
+            provider: .claude,
+            supportedReasoningEfforts: ["medium", "high"]
+        )
+        let agySiblingDesc = ProviderModelDescriptor(
+            id: "gemini-4-neon",
+            name: "Gemini 4 Neon",
+            provider: .agy,
+            supportedReasoningEfforts: ["low", "high"]
+        )
+
+        // Switching to a different provider drops stale instanceID and foreign options.
+        let crossProvider = AgentModelDisplayHelpers.selectionPreservingEffort(
+            for: claudeDesc,
+            provider: .claude,
+            previous: prevSelection,
+            previousDescriptor: prevDesc
+        )
+        XCTAssertEqual(crossProvider.provider, .claude)
+        XCTAssertNil(crossProvider.instanceID)
+        XCTAssertTrue(crossProvider.options.isEmpty)
+        XCTAssertEqual(crossProvider.reasoningEffort, "high")
+
+        // Switching within the same provider keeps instanceID and non-thinking options.
+        let sameProvider = AgentModelDisplayHelpers.selectionPreservingEffort(
+            for: agySiblingDesc,
+            provider: .agy,
+            previous: prevSelection,
+            previousDescriptor: prevDesc
+        )
+        XCTAssertEqual(sameProvider.provider, .agy)
+        XCTAssertEqual(sameProvider.instanceID, "agy-inst")
+        XCTAssertEqual(sameProvider.options, [ProviderOptionSelection(optionID: "custom_agy_flag", value: "true")])
+    }
 }
 
 private final class StaticModelsMockDriver: T3ProviderDriver, @unchecked Sendable {

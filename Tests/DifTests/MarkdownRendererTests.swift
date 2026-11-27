@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import DifKit
 
@@ -387,5 +388,48 @@ final class MarkdownRendererTests: XCTestCase {
         """
         XCTAssertEqual(MermaidDiagramParser.inspect(gantt), .unsupported("gantt"))
         XCTAssertNil(MermaidDiagramParser.parse(gantt))
+    }
+
+    @MainActor
+    func testSelectableTextViewMouseDownResetsDraggingFlagAndPublishesSelection() async throws {
+        let coordinator = AlmaMarkdownSelectionCoordinator()
+        let textView = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        textView.string = "Hello DiffCode selectable markdown"
+        textView.isEditable = false
+        textView.selectionCoordinator = coordinator
+
+        // Guard while dragging: selection must not publish until `isDraggingSelection` resets.
+        textView.isDraggingSelection = true
+        textView.setSelectedRange(NSRange(location: 0, length: 5))
+        textView.publishSelectionIfNeeded()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { cont.resume() }
+        }
+        XCTAssertEqual(coordinator.selectedText, "")
+
+        // Exercise `mouseDown(with:)` (`isSelectable = false` avoids spinning AppKit's modal CFRunLoop
+        // in headless CLI runners while still verifying `mouseDown`'s `defer` resets `isDraggingSelection`).
+        textView.isSelectable = false
+        let downEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 8, y: 20),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+        textView.mouseDown(with: downEvent)
+        XCTAssertFalse(textView.isDraggingSelection)
+
+        // Now selection updates publish cleanly to the coordinator.
+        textView.isSelectable = true
+        textView.selectAll(nil)
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { cont.resume() }
+        }
+        XCTAssertEqual(coordinator.selectedText, "Hello DiffCode selectable markdown")
     }
 }

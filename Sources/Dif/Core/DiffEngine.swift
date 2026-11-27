@@ -2191,7 +2191,7 @@ enum DiffLoader {
             rightTitle = request.kind == .conflicted ? L("Result (Working Tree)", "合并结果（工作区）") : L("Working Tree", "工作区")
 
         case .commit(let hash, let parent):
-            let hasOld = request.kind != .added && parent != nil
+            let hasOld = request.kind != .added && request.kind != .untracked && parent != nil
             let hasNew = request.kind != .deleted
             async let old: Data? = hasOld ? Git.blob(rev: parent ?? "", path: request.oldPath ?? request.path, in: root) : nil
             async let new: Data? = hasNew ? Git.blob(rev: hash, path: request.path, in: root) : nil

@@ -571,6 +571,39 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         self.firstTokenLatencyMs = firstTokenLatencyMs
         self.usedContextTokens = usedContextTokens
     }
+
+    /// Merges non-nil usage fields from an incoming partial update without clobbering earlier metrics.
+    func merging(
+        _ incoming: MessageTraceUsage,
+        fallbackToolCallsCount: Int? = nil,
+        fallbackStopReason: String? = nil
+    ) -> MessageTraceUsage {
+        var merged = self
+        if let v = incoming.inputTokens { merged.inputTokens = v }
+        if let v = incoming.outputTokens { merged.outputTokens = v }
+        if let v = incoming.cachedInputTokens { merged.cachedInputTokens = v }
+        if let v = incoming.cacheWriteInputTokens { merged.cacheWriteInputTokens = v }
+        if let v = incoming.reasoningTokens { merged.reasoningTokens = v }
+        if let v = incoming.totalTokens { merged.totalTokens = v }
+        if let v = incoming.contextWindowTokens { merged.contextWindowTokens = v }
+        if let v = incoming.usedContextTokens { merged.usedContextTokens = v }
+        if let v = incoming.durationMs { merged.durationMs = v }
+        if let v = incoming.firstTokenLatencyMs { merged.firstTokenLatencyMs = v }
+        if incoming.toolCallsCount > 0 {
+            merged.toolCallsCount = incoming.toolCallsCount
+        } else if merged.toolCallsCount == 0, let fallbackToolCallsCount {
+            merged.toolCallsCount = fallbackToolCallsCount
+        }
+        if incoming.stepsCount > 0 {
+            merged.stepsCount = incoming.stepsCount
+        }
+        if let v = incoming.stopReason {
+            merged.stopReason = v
+        } else if merged.stopReason == nil {
+            merged.stopReason = fallbackStopReason
+        }
+        return merged
+    }
 }
 
 /// Git file diff summary captured for a single orchestration turn.
@@ -627,6 +660,46 @@ struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
         fromTreeOID = try container.decodeIfPresent(String.self, forKey: .fromTreeOID)
         toTreeOID = try container.decodeIfPresent(String.self, forKey: .toTreeOID)
         isUntracked = try container.decodeIfPresent(Bool.self, forKey: .isUntracked) ?? false
+    }
+
+    /// Combines an earlier and a later turn's diff entry for the same `path`, preserving the earliest `fromTreeOID`
+    /// and latest `toTreeOID` while accumulating line counts across turns.
+    static func mergingSessionChange(previous: TurnChangedFile, next: TurnChangedFile) -> TurnChangedFile {
+        let prevCode = previous.statusCode.uppercased()
+        let nextCode = next.statusCode.uppercased()
+        let resolvedOldPath = previous.oldPath ?? next.oldPath
+        let mergedStatus: String = {
+            if prevCode == "A" && nextCode == "M" { return "A" }
+            if resolvedOldPath != nil && nextCode == "M" { return "R" }
+            return next.statusCode
+        }()
+        let mergedUntracked = (next.isUntracked || (previous.isUntracked && mergedStatus.uppercased() == "A"))
+            && nextCode != "D"
+        return TurnChangedFile(
+            path: next.path,
+            oldPath: resolvedOldPath,
+            statusCode: mergedStatus,
+            additions: previous.additions + next.additions,
+            deletions: previous.deletions + next.deletions,
+            fromTreeOID: previous.fromTreeOID ?? next.fromTreeOID,
+            toTreeOID: next.toTreeOID,
+            isUntracked: mergedUntracked
+        )
+    }
+
+    /// Aggregates ordered per-turn file records by `path`, preserving first-seen display order.
+    static func mergeOrdered(_ files: [TurnChangedFile]) -> [TurnChangedFile] {
+        var byPath: [String: TurnChangedFile] = [:]
+        var orderedPaths: [String] = []
+        for file in files {
+            if let existing = byPath[file.path] {
+                byPath[file.path] = mergingSessionChange(previous: existing, next: file)
+            } else {
+                orderedPaths.append(file.path)
+                byPath[file.path] = file
+            }
+        }
+        return orderedPaths.compactMap { byPath[$0] }
     }
 }
 
@@ -1556,6 +1629,7 @@ struct CheckpointSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable 
     var repoRootPath: String
     var headOID: String?
     var treeOID: String?
+    var fullTreeOID: String?
     var untrackedPatchPath: String?
     var modifiedFileCount: Int
     var createdAt: Date
@@ -1567,6 +1641,7 @@ struct CheckpointSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable 
         repoRootPath: String,
         headOID: String? = nil,
         treeOID: String? = nil,
+        fullTreeOID: String? = nil,
         untrackedPatchPath: String? = nil,
         modifiedFileCount: Int = 0,
         createdAt: Date = Date()
@@ -1577,6 +1652,7 @@ struct CheckpointSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable 
         self.repoRootPath = repoRootPath
         self.headOID = headOID
         self.treeOID = treeOID
+        self.fullTreeOID = fullTreeOID
         self.untrackedPatchPath = untrackedPatchPath
         self.modifiedFileCount = modifiedFileCount
         self.createdAt = createdAt

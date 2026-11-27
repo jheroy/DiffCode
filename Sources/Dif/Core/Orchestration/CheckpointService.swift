@@ -68,8 +68,12 @@ actor CheckpointService {
         let turnDir = checkpointDirectory(threadID: threadID, turnID: turnID)
         try FileManager.default.createDirectory(at: turnDir, withIntermediateDirectories: true)
 
-        let treeOID = try await captureTrackedTreeOID(in: resolvedRoot, headOID: effectiveHead)
         let untrackedPaths = try await listUntrackedPaths(in: resolvedRoot)
+        let treeOIDs = try await captureTreeOIDs(
+            in: resolvedRoot,
+            headOID: effectiveHead,
+            hasUntracked: !untrackedPaths.isEmpty
+        )
         let manifestURL = try backupUntrackedFiles(untrackedPaths, from: resolvedRoot, into: turnDir)
 
         let snapshot = CheckpointSnapshot(
@@ -77,7 +81,8 @@ actor CheckpointService {
             turnID: turnID,
             repoRootPath: resolvedRoot.standardizedFileURL.path,
             headOID: effectiveHead,
-            treeOID: treeOID,
+            treeOID: treeOIDs.trackedTreeOID,
+            fullTreeOID: treeOIDs.fullTreeOID,
             untrackedPatchPath: manifestURL.path,
             modifiedFileCount: modifiedCount
         )
@@ -273,18 +278,22 @@ actor CheckpointService {
         from prevSnapshot: CheckpointSnapshot,
         to nextSnapshot: CheckpointSnapshot?
     ) async -> [TurnChangedFile] {
-        guard let fromOID = prevSnapshot.treeOID, !fromOID.isEmpty else { return [] }
+        guard let trackedFromOID = prevSnapshot.treeOID, !trackedFromOID.isEmpty else { return [] }
         let repoRoot = URL(fileURLWithPath: prevSnapshot.repoRootPath, isDirectory: true)
         let prevUntracked = untrackedFiles(for: prevSnapshot)
 
-        guard let nextSnapshot, let toOID = nextSnapshot.treeOID, !toOID.isEmpty else {
+        guard let nextSnapshot, let trackedToOID = nextSnapshot.treeOID, !trackedToOID.isEmpty else {
             return await changedFiles(
-                fromOID: fromOID,
+                fromOID: trackedFromOID,
                 toOID: nil,
                 untrackedBefore: prevUntracked,
                 repoRoot: repoRoot
             )
         }
+
+        let hasFullSnapshots = (prevSnapshot.fullTreeOID?.isEmpty == false) && (nextSnapshot.fullTreeOID?.isEmpty == false)
+        let fromOID = hasFullSnapshots ? prevSnapshot.fullTreeOID! : trackedFromOID
+        let toOID = hasFullSnapshots ? nextSnapshot.fullTreeOID! : trackedToOID
 
         var files = await changedFiles(
             fromOID: fromOID,
@@ -294,6 +303,18 @@ actor CheckpointService {
         )
         let nextUntracked = untrackedFiles(for: nextSnapshot)
         let prevSet = Set(prevUntracked)
+        let nextSet = Set(nextUntracked)
+
+        if hasFullSnapshots {
+            for idx in files.indices {
+                let path = files[idx].path
+                if nextSet.contains(path) && !prevSet.contains(path) && files[idx].statusCode.uppercased() == "A" {
+                    files[idx].isUntracked = true
+                }
+            }
+            return files.sorted { $0.path < $1.path }
+        }
+
         var seen = Set(files.map(\.path))
         let backupRoot = checkpointDirectory(threadID: nextSnapshot.threadID, turnID: nextSnapshot.turnID)
             .appendingPathComponent("untracked", isDirectory: true)
@@ -320,7 +341,7 @@ actor CheckpointService {
     }
 
     /// Computes the net changed files across an ordered list of turns using the earliest available checkpoint
-    /// against the live working tree, falling back to deduplicated per-turn records when snapshots are absent.
+    /// against the live working tree, falling back to merged per-turn records when snapshots are absent.
     func computeAggregateChangedFiles(
         for turns: [AgentTurnRecord],
         snapshotsByTurnID: [UUID: CheckpointSnapshot],
@@ -337,17 +358,7 @@ actor CheckpointService {
                 )
             }
         }
-        var byPath: [String: TurnChangedFile] = [:]
-        var orderedPaths: [String] = []
-        for turn in turns {
-            for file in turn.changedFiles {
-                if byPath[file.path] == nil {
-                    orderedPaths.append(file.path)
-                }
-                byPath[file.path] = file
-            }
-        }
-        return orderedPaths.compactMap { byPath[$0] }.sorted { $0.path < $1.path }
+        return TurnChangedFile.mergeOrdered(turns.flatMap(\.changedFiles)).sorted { $0.path < $1.path }
     }
 
     // MARK: - Private Helpers
@@ -358,7 +369,11 @@ actor CheckpointService {
             .appendingPathComponent(turnID.uuidString, isDirectory: true)
     }
 
-    private func captureTrackedTreeOID(in repoRoot: URL, headOID: String?) async throws -> String {
+    private func captureTreeOIDs(
+        in repoRoot: URL,
+        headOID: String?,
+        hasUntracked: Bool
+    ) async throws -> (trackedTreeOID: String, fullTreeOID: String) {
         let tempIndexURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("dif-ckpt-cap-\(UUID().uuidString).idx", isDirectory: false)
         defer { try? FileManager.default.removeItem(at: tempIndexURL) }
@@ -382,13 +397,24 @@ actor CheckpointService {
             _ = try await Git.run(["read-tree", headOID], in: repoRoot, environment: env)
         }
 
+        var trackedTreeOID = Git.emptyTree
         if FileManager.default.fileExists(atPath: tempIndexURL.path) {
             _ = try await Git.run(["add", "-u"], in: repoRoot, environment: env)
             let tree = try await Git.runString(["write-tree"], in: repoRoot, environment: env)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            return tree.isEmpty ? Git.emptyTree : tree
+            if !tree.isEmpty {
+                trackedTreeOID = tree
+            }
         }
-        return Git.emptyTree
+
+        guard hasUntracked else {
+            return (trackedTreeOID, trackedTreeOID)
+        }
+
+        _ = try await Git.run(["add", "-A"], in: repoRoot, environment: env)
+        let fullTree = try await Git.runString(["write-tree"], in: repoRoot, environment: env)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trackedTreeOID, fullTree.isEmpty ? trackedTreeOID : fullTree)
     }
 
     private func listTrackedPaths(in repoRoot: URL) async throws -> Set<String> {

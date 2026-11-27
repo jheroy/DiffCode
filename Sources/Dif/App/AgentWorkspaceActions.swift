@@ -517,9 +517,17 @@ extension AppStore {
               let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) else {
             return
         }
-        var turn = agentWorkspace.threads[idx].turns[tIdx]
+        Self.applyDelta(delta, to: &agentWorkspace.threads[idx].turns[tIdx])
+    }
+
+    nonisolated static func applyDelta(_ delta: ProviderStreamDelta, to turn: inout AgentTurnRecord) {
         switch delta {
         case .thinkingDelta(let chunk):
+            var trace = turn.trace ?? MessageTraceUsage()
+            if trace.firstTokenLatencyMs == nil {
+                trace.firstTokenLatencyMs = max(0, Int(Date().timeIntervalSince(turn.startedAt) * 1000))
+                turn.trace = trace
+            }
             turn.thinkingText.append(chunk)
             if let last = turn.items.indices.last,
                case .thinking(let existing, true, _) = turn.items[last].kind {
@@ -535,6 +543,11 @@ extension AppStore {
                 }
             }
         case .messageDelta(let chunk):
+            var trace = turn.trace ?? MessageTraceUsage()
+            if trace.firstTokenLatencyMs == nil {
+                trace.firstTokenLatencyMs = max(0, Int(Date().timeIntervalSince(turn.startedAt) * 1000))
+                turn.trace = trace
+            }
             turn.assistantMarkdown.append(chunk)
             if let last = turn.items.indices.last,
                case .markdown(let existing) = turn.items[last].kind {
@@ -571,7 +584,14 @@ extension AppStore {
                 )
             }
         case .usageUpdated(let usage):
-            turn.trace = usage
+            let toolCallsCount = turn.items.reduce(0) { count, item in
+                if case .toolCall = item.kind { return count + 1 }
+                return count
+            }
+            turn.trace = (turn.trace ?? MessageTraceUsage()).merging(
+                usage,
+                fallbackToolCallsCount: toolCallsCount
+            )
         case .statusNote(let note):
             if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 turn.items.append(AgentTurnItem(kind: .statusNote(text: note, isError: false)))
@@ -581,7 +601,6 @@ extension AppStore {
         default:
             break
         }
-        agentWorkspace.threads[idx].turns[tIdx] = turn
     }
 
     private func syncActiveRunDeviceState(coordinator: AgentServicesCoordinator) {
@@ -1860,7 +1879,7 @@ extension AppStore {
         ignoreWhitespace: Bool = false
     ) -> DiffRequest {
         let kind: FileChange.Kind = {
-            if file.isUntracked { return .untracked }
+            if file.isUntracked && file.statusCode.uppercased() == "A" { return .untracked }
             switch file.statusCode.uppercased() {
             case "A": return .added
             case "D": return .deleted
@@ -1869,7 +1888,7 @@ extension AppStore {
             }
         }()
         let source: DiffRequest.Source = {
-            if let toOID = file.toTreeOID, !toOID.isEmpty, !file.isUntracked {
+            if let toOID = file.toTreeOID, !toOID.isEmpty {
                 return .commit(hash: toOID, parent: file.fromTreeOID)
             }
             let base = (file.fromTreeOID?.isEmpty == false) ? file.fromTreeOID! : "HEAD"
