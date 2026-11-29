@@ -1252,6 +1252,7 @@ struct AgentWorkspaceView: View {
     @State private var schedulesInitialTab: SchedulesAndSkillsSheet.Tab = .schedules
     @State private var showChangedFilesPopover = false
     @State private var composerDockHeight: CGFloat = 120
+    @State private var taskStepsOverlayHeight: CGFloat = 0
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -1266,11 +1267,28 @@ struct AgentWorkspaceView: View {
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
             .clipped()
             .overlay(alignment: .bottom) {
+                AgentTaskStepsOverlay(
+                    threadID: thread?.id,
+                    turnID: thread?.turns.last?.id,
+                    steps: thread?.currentTurnTaskSteps ?? [],
+                    isTurnActive: thread?.turns.last?.status.isActive ?? (thread?.isRunning ?? false),
+                    containerWidth: geo.size.width,
+                    containerHeight: geo.size.height,
+                    chatWidthMode: viewModel.effectiveChatWidthMode,
+                    composerDockHeight: composerDockHeight,
+                    onHeightChange: { newHeight in
+                        if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
+                            taskStepsOverlayHeight = newHeight
+                        }
+                    }
+                )
+            }
+            .overlay(alignment: .bottom) {
                 AgentFloatingQuestionOverlay(
                     viewModel: viewModel,
                     thread: thread,
                     containerSize: geo.size,
-                    composerDockHeight: composerDockHeight
+                    composerDockHeight: composerDockHeight + (taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + 8 : 0)
                 )
             }
             .overlay {
@@ -6871,6 +6889,7 @@ struct AgentSideChatDrawer: View {
     @State private var sideComposerFocused = false
     @State private var isSideDropTargeted = false
     @State private var sideEditorHeight: CGFloat = UI.s(34)
+    @State private var sideComposerDockHeight: CGFloat = 56
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -6909,6 +6928,26 @@ struct AgentSideChatDrawer: View {
             Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1)
 
             sideComposerBar
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    if abs(newHeight - sideComposerDockHeight) > 0.5 {
+                        sideComposerDockHeight = newHeight
+                    }
+                }
+        }
+        .overlay(alignment: .bottom) {
+            AgentTaskStepsOverlay(
+                threadID: sideThread.id,
+                turnID: sideThread.turns.last?.id,
+                steps: sideThread.currentTurnTaskSteps,
+                isTurnActive: sideThread.turns.last?.status.isActive ?? sideThread.isRunning,
+                containerWidth: 0,
+                containerHeight: 360,
+                chatWidthMode: .narrow,
+                composerDockHeight: sideComposerDockHeight,
+                horizontalInsetsOverride: (11, 11),
+                useMaxContentWidth: false,
+                isCompact: true
+            )
         }
         .background(floatingGlassBackground)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))

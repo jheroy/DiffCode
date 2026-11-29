@@ -1399,6 +1399,141 @@ server.serve_forever()
             // Expected
         }
     }
+
+    func testAntigravityUpdateStepsAndACPPlanParsing() throws {
+        var knownTaskStepIDs: Set<String> = []
+
+        // 1. Antigravity `update_steps` `tool_call` maps all 5 statuses and suppresses generic tool cards.
+        let updateStepsCall: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call_steps_1"),
+                "title": .string("Run update_steps"),
+                "kind": .string("other"),
+                "rawInput": .object([
+                    "steps": .array([
+                        .object(["status": .string("done"), "title": .string("Read contracts")]),
+                        .object(["status": .string("in_progress"), "title": .string("Inspect driver")]),
+                        .object(["status": .string("pending"), "title": .string("Build overlay")]),
+                        .object(["status": .string("skipped"), "title": .string("Skip legacy")]),
+                        .object(["status": .string("failed"), "title": .string("Retry step")]),
+                    ]),
+                ]),
+            ]),
+        ])
+
+        let stepDeltas = AntigravityDriver.parseSessionUpdate(updateStepsCall, knownTaskStepToolCallIDs: &knownTaskStepIDs)
+        XCTAssertEqual(stepDeltas.count, 1)
+        guard case let .taskStepsUpdated(parsedSteps) = stepDeltas[0] else {
+            return XCTFail("Expected .taskStepsUpdated from Run update_steps")
+        }
+        XCTAssertEqual(parsedSteps.map(\.title), [
+            "Read contracts",
+            "Inspect driver",
+            "Build overlay",
+            "Skip legacy",
+            "Retry step",
+        ])
+        XCTAssertEqual(parsedSteps.map(\.status), [
+            .done,
+            .inProgress,
+            .pending,
+            .skipped,
+            .failed,
+        ])
+        XCTAssertTrue(knownTaskStepIDs.contains("call_steps_1"))
+
+        // 2. Follow-up `tool_call_update` with matching `toolCallId` (even without title/rawInput) must be suppressed cleanly.
+        let completionUpdate: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("call_steps_1"),
+                "status": .string("completed"),
+                "rawOutput": .string("Steps updated"),
+            ]),
+        ])
+        XCTAssertEqual(
+            AntigravityDriver.parseSessionUpdate(completionUpdate, knownTaskStepToolCallIDs: &knownTaskStepIDs),
+            []
+        )
+
+        // 3. Follow-up `tool_call_update` carrying JSON-string `rawInput` and `name: "update_steps"` updates steps.
+        let jsonStringUpdate: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("call_steps_2"),
+                "name": .string("update_steps"),
+                "rawInput": .string(#"{"steps":[{"status":"done","title":"Step A"},{"status":"done","title":"Step B"}]}"#),
+            ]),
+        ])
+        let stringDeltas = AntigravityDriver.parseSessionUpdate(jsonStringUpdate)
+        guard case let .taskStepsUpdated(stringSteps) = stringDeltas.first else {
+            return XCTFail("Expected .taskStepsUpdated from JSON-string rawInput")
+        }
+        XCTAssertEqual(stringSteps.map(\.status), [.done, .done])
+
+        // 4. MCP lookalikes with `_meta.is_mcp_tool_call: true` remain normal tool cards.
+        let mcpUpdateSteps: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("mcp-steps-1"),
+                "title": .string("Run update_steps"),
+                "kind": .string("other"),
+                "_meta": .object(["is_mcp_tool_call": .bool(true)]),
+            ]),
+        ])
+        let mcpDeltas = AntigravityDriver.parseSessionUpdate(mcpUpdateSteps)
+        guard case .toolCallStarted = mcpDeltas.first else {
+            return XCTFail("Expected MCP lookalike to stay .toolCallStarted")
+        }
+
+        // 5. Standard ACP `sessionUpdate == "plan"` notification parses `entries` with content/title, status, and priority.
+        let planUpdate: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("plan"),
+                "entries": .array([
+                    .object([
+                        "content": .string("Analyze protocol"),
+                        "status": .string("completed"),
+                        "priority": .string("high"),
+                    ]),
+                    .object([
+                        "title": .string("Wire overlay view"),
+                        "status": .string("in_progress"),
+                        "priority": .string("medium"),
+                    ]),
+                    .object([
+                        "content": .string("Run test suite"),
+                        "status": .string("pending"),
+                        "priority": .string("low"),
+                    ]),
+                ]),
+            ]),
+        ])
+        let planDeltas = AntigravityDriver.parseSessionUpdate(planUpdate)
+        XCTAssertEqual(planDeltas.count, 1)
+        guard case let .taskStepsUpdated(planSteps) = planDeltas[0] else {
+            return XCTFail("Expected .taskStepsUpdated from ACP plan notification")
+        }
+        XCTAssertEqual(planSteps.map(\.title), ["Analyze protocol", "Wire overlay view", "Run test suite"])
+        XCTAssertEqual(planSteps.map(\.status), [.done, .inProgress, .pending])
+        XCTAssertEqual(planSteps.map(\.priority), [.high, .medium, .low])
+
+        // 6. Summary calculation reflects active step and done/total progress.
+        let summary = AgentTaskStepsSummary(steps: planSteps)
+        XCTAssertEqual(summary.doneCount, 1)
+        XCTAssertEqual(summary.totalCount, 3)
+        XCTAssertEqual(summary.activeStep?.title, "Wire overlay view")
+        XCTAssertEqual(summary.progressFraction, 1.0 / 3.0, accuracy: 0.001)
+        XCTAssertFalse(summary.isAllCompleted)
+        XCTAssertFalse(summary.hasFailure)
+
+        let completedSummary = AgentTaskStepsSummary(steps: stringSteps)
+        XCTAssertEqual(completedSummary.doneCount, 2)
+        XCTAssertEqual(completedSummary.totalCount, 2)
+        XCTAssertTrue(completedSummary.isAllCompleted)
+        XCTAssertEqual(completedSummary.progressFraction, 1.0, accuracy: 0.001)
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

@@ -1562,6 +1562,115 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertEqual(settledLoop.turns[1].status, .cancelled)
     }
 
+    func testTaskStepsPersistenceAndPerTurnReset() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let emitStepsForTurn = LockedTurnCounter()
+        session.customDeltaEmitter = { onDelta in
+            let turnIndex = emitStepsForTurn.next()
+            if turnIndex == 1 {
+                onDelta(.taskStepsUpdated([
+                    AgentTaskStep(id: "0:Inspect", title: "Inspect", status: .inProgress),
+                    AgentTaskStep(id: "1:Verify", title: "Verify", status: .pending),
+                ]))
+                onDelta(.taskStepsUpdated([
+                    AgentTaskStep(id: "0:Inspect", title: "Inspect", status: .done),
+                    AgentTaskStep(id: "1:Verify", title: "Verify", status: .done),
+                ]))
+                onDelta(.messageDelta("Turn 1 complete"))
+            } else {
+                onDelta(.messageDelta("Turn 2 without steps"))
+            }
+        }
+
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (store, _, engine) = makeEngine(driver: driver)
+        let thread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Task Steps Thread",
+            origin: .chat,
+            projectID: UUID(),
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))!
+
+        try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "First prompt",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            guard let latest = await engine.thread(id: thread.id) else { return false }
+            return !latest.isRunning && latest.turns.count == 1
+        }
+
+        let rawAfterTurn1 = await engine.thread(id: thread.id)
+        let afterTurn1 = try XCTUnwrap(rawAfterTurn1)
+        XCTAssertEqual(afterTurn1.currentTurnTaskSteps.map(\.title), ["Inspect", "Verify"])
+        XCTAssertEqual(afterTurn1.currentTurnTaskSteps.map(\.status), [.done, .done])
+        XCTAssertFalse(afterTurn1.turns[0].items.contains {
+            if case .toolCall(_, let title, _, _, _, _, _, _) = $0.kind {
+                return title.lowercased().contains("update_steps")
+            }
+            return false
+        })
+
+        // Verify persisted ThreadStore reload preserves `taskSteps` and backward-compatible decoding works without `taskSteps`.
+        try await store.flush(id: thread.id)
+        let reloadedStore = ThreadStore(directoryURL: threadsDir)
+        let rawReloaded = await reloadedStore.thread(id: thread.id)
+        let reloaded = try XCTUnwrap(rawReloaded)
+        XCTAssertEqual(reloaded.turns[0].taskSteps, afterTurn1.turns[0].taskSteps)
+
+        // Verify backward-compatible decoding works when persisted turn JSON lacks `taskSteps`.
+        let sampleTurn = AgentTurnRecord(userMessage: "Legacy", status: .completed)
+        let encodedSample = try JSONEncoder().encode(sampleTurn)
+        var jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedSample) as? [String: Any])
+        jsonObject.removeValue(forKey: "taskSteps")
+        let legacyTurnJSON = try JSONSerialization.data(withJSONObject: jsonObject)
+        let decodedLegacyTurn = try JSONDecoder().decode(AgentTurnRecord.self, from: legacyTurnJSON)
+        XCTAssertEqual(decodedLegacyTurn.taskSteps, [])
+
+        // Starting Turn 2 without emitting `update_steps` resets `currentTurnTaskSteps` cleanly while keeping Turn 1's history.
+        try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Second prompt",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            guard let latest = await engine.thread(id: thread.id) else { return false }
+            return !latest.isRunning && latest.turns.count == 2
+        }
+
+        let rawAfterTurn2 = await engine.thread(id: thread.id)
+        let afterTurn2 = try XCTUnwrap(rawAfterTurn2)
+        XCTAssertEqual(afterTurn2.turns[0].taskSteps.count, 2)
+        XCTAssertEqual(afterTurn2.turns[1].taskSteps, [])
+        XCTAssertEqual(afterTurn2.currentTurnTaskSteps, [])
+
+        // Legacy `AgentConversation` also applies `.taskStepsUpdated`.
+        await MainActor.run {
+            let conv = AgentConversation(
+                projectID: UUID(),
+                repoRoot: repoDir,
+                kind: .review,
+                title: "Review",
+                provider: .agy,
+                model: "mock-model",
+                toolAccess: .readOnly,
+                initialUserPromptDisplay: "Review"
+            )
+            let turnID = conv.turns[0].id
+            let steps = [AgentTaskStep(title: "Scan diff", status: .inProgress)]
+            conv.apply(.taskStepsUpdated(steps), toTurnID: turnID)
+            XCTAssertEqual(conv.turns[0].taskSteps, steps)
+        }
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(
@@ -1772,4 +1881,16 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
     func updateModelSelection(_ selection: ModelSelection) async throws {}
 
     func close() async {}
+}
+
+private final class LockedTurnCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
+    }
 }

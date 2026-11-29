@@ -61,6 +61,7 @@ struct AgentConversationTurn: Identifiable, Equatable, Sendable {
     var fullPrompt: String?
     var thinking: String = ""
     var toolCalls: [AgentToolCallRecord] = []
+    var taskSteps: [AgentTaskStep] = []
     var statusNotes: [String] = []
     var assistantText: String = ""
     var status: AgentConversationStatus = .running
@@ -202,6 +203,9 @@ final class AgentConversation: Identifiable {
                 )
                 turns[index].toolCalls.append(record)
             }
+
+        case .taskStepsUpdated(let steps):
+            turns[index].taskSteps = steps
 
         case .statusNote(let note):
             let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)

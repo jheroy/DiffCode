@@ -2306,6 +2306,7 @@ private actor GenericACPSessionActor {
     private var promptGeneration: UInt64 = 0
     private var activePromptSlot: (generation: UInt64, task: Task<Result<JSONValue, Error>, Never>)?
     private var turnCancelled = false
+    private var suppressedTaskStepToolCallIDs: Set<String> = []
 
     init(
         provider: T3ProviderKind,
@@ -2644,7 +2645,7 @@ private actor GenericACPSessionActor {
             }
             return
         }
-        for delta in AntigravityDriver.parseSessionUpdate(params) {
+        for delta in AntigravityDriver.parseSessionUpdate(params, knownTaskStepToolCallIDs: &suppressedTaskStepToolCallIDs) {
             onDelta(delta)
         }
     }
