@@ -10,92 +10,94 @@ struct RootView: View {
         @Bindable var agentWorkspace = store.agentWorkspace
         ZStack(alignment: .top) {
             GeometryReader { proxy in
-                VStack(spacing: 0) {
-                    let hasRightAgentPane = !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .rightPane
-                    let totalInnerWidth = max(0.0, Double(proxy.size.width) - IslandStyle.outerPadding * 2)
-                    let leftColumnsWidth = (store.sidebarVisible ? settings.sidebarWidth + IslandStyle.gap : 0)
-                        + (store.currentProject != nil && store.listVisible ? settings.listWidth + IslandStyle.gap : 0)
-                    let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
-                    let minPrimaryWidth = hasRightAgentPane
-                        ? min(320.0, max(180.0, centerRemaining * 0.45))
-                        : min(320.0, centerRemaining)
-                    HStack(alignment: .top, spacing: 0) {
-                        if store.sidebarVisible {
-                            SidebarView()
-                                .frame(width: settings.sidebarWidth)
-                                .transition(.move(edge: .leading))
-                            ResizeHandle(width: $settings.sidebarWidth, range: Settings.sidebarRange, islandGap: true) { settings.save() }
-                        }
-                        if store.gitMissing {
-                            GitMissingView()
-                                .islandCard(background: .difWindow)
-                        } else if let project = store.currentProject {
-                            if project.needsAccess {
-                                AccessNeededView(project: project)
+                let hasRightAgentPane = !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .rightPane
+                let showProjectList = !store.gitMissing && (store.currentProject.map { !$0.needsAccess && store.listVisible } ?? false)
+                let totalInnerWidth = max(0.0, Double(proxy.size.width) - IslandStyle.outerPadding * 2)
+                let leftColumnsWidth = (store.sidebarVisible ? settings.sidebarWidth + IslandStyle.gap : 0)
+                    + (showProjectList ? settings.listWidth + IslandStyle.gap : 0)
+                let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
+                let minPrimaryWidth = hasRightAgentPane
+                    ? min(320.0, max(180.0, centerRemaining * 0.45))
+                    : min(320.0, centerRemaining)
+                HStack(alignment: .top, spacing: 0) {
+                    if store.sidebarVisible {
+                        SidebarView()
+                            .frame(width: settings.sidebarWidth)
+                            .transition(.move(edge: .leading))
+                        ResizeHandle(width: $settings.sidebarWidth, range: Settings.sidebarRange, islandGap: true) { settings.save() }
+                    }
+                    if showProjectList, let project = store.currentProject {
+                        ProjectPanel(project: project)
+                            .frame(width: settings.listWidth)
+                        ResizeHandle(width: $settings.listWidth, range: 236...620, islandGap: true) { settings.save() }
+                    }
+                    // Primary center column: the main file/diff viewer (or status/agent replacement) with the
+                    // integrated terminal stacked directly below it so their widths match.
+                    VStack(spacing: 0) {
+                        Group {
+                            if store.gitMissing {
+                                GitMissingView()
                                     .islandCard(background: .difWindow)
-                            } else {
-                                if store.listVisible {
-                                    ProjectPanel(project: project)
-                                        .frame(width: settings.listWidth)
-                                    ResizeHandle(width: $settings.listWidth, range: 236...620, islandGap: true) { settings.save() }
-                                }
-                                if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
+                            } else if let project = store.currentProject {
+                                if project.needsAccess {
+                                    AccessNeededView(project: project)
+                                        .islandCard(background: .difWindow)
+                                } else if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
                                     AgentWorkspaceView(viewModel: store.agentWorkspace)
-                                        .frame(minWidth: minPrimaryWidth, maxWidth: .infinity)
                                         .islandCard(background: .difWindow)
                                 } else {
                                     ViewerPanel(project: project)
-                                        .frame(minWidth: minPrimaryWidth, maxWidth: .infinity)
+                                        .islandCard(background: .difWindow)
+                                }
+                            } else {
+                                if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
+                                    AgentWorkspaceView(viewModel: store.agentWorkspace)
+                                        .islandCard(background: .difWindow)
+                                } else {
+                                    WelcomeView()
                                         .islandCard(background: .difWindow)
                                 }
                             }
-                        } else {
-                            if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
-                                AgentWorkspaceView(viewModel: store.agentWorkspace)
-                                    .frame(minWidth: minPrimaryWidth, maxWidth: .infinity)
-                                    .islandCard(background: .difWindow)
-                            } else {
-                                WelcomeView()
-                                    .islandCard(background: .difWindow)
-                            }
                         }
-                        if hasRightAgentPane {
-                            let availableForAgent = centerRemaining - minPrimaryWidth - IslandStyle.gap
-                            let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
-                            let maxAgentPaneWidth = max(
-                                effectiveLowerBound,
-                                min(Settings.agentPaneRange.upperBound, availableForAgent)
-                            )
-                            ResizeHandle(
-                                width: $settings.agentPaneWidth,
-                                range: Settings.agentPaneRange.lowerBound...max(Settings.agentPaneRange.lowerBound, maxAgentPaneWidth),
-                                islandGap: true,
-                                invertDirection: true
-                            ) {
-                                settings.save()
-                            }
-                            AgentWorkspaceView(viewModel: store.agentWorkspace)
-                                .frame(width: min(settings.agentPaneWidth, maxAgentPaneWidth))
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                        .clipped()
+
+                        if let project = store.currentProject, store.terminals.isVisible {
+                            // Keep enough height above the terminals for the viewer header and a usable code strip.
+                            let ceiling = max(120, Double(proxy.size.height - SidebarView.minimumHeight(titlebar: store.titlebarHeight) - IslandStyle.gap))
+                            HorizontalResizeHandle(height: $settings.terminalHeight, range: 120...ceiling, islandGap: true) { settings.save() }
+                            TerminalPanel(project: project)
+                                .frame(height: min(settings.terminalHeight, ceiling).rounded(.down))
                                 .islandCard(background: .difWindow)
-                                .transition(.move(edge: .trailing))
                         }
                     }
-                    // Never taller than the terminals leave room for, nor wider than the window. Whatever cannot
-                    // shrink that far is cut at the bottom or the right, rather than pushing the terminals off the
-                    // window or sideways, and the other columns down from the top.
-                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-                    .clipped()
-                    // The terminals run the full width of the window, under the sidebar too.
-                    if let project = store.currentProject, store.terminals.isVisible {
-                        // They may take most of the window, but always leave the columns above what they cannot do
-                        // without: the sidebar's least is the most of them, and the diff gets a strip as wide.
-                        let ceiling = max(120, Double(proxy.size.height - SidebarView.minimumHeight(titlebar: store.titlebarHeight) - IslandStyle.gap))
-                        HorizontalResizeHandle(height: $settings.terminalHeight, range: 120...ceiling, islandGap: true) { settings.save() }
-                        TerminalPanel(project: project)
-                            .frame(height: min(settings.terminalHeight, ceiling))
+                    .frame(minWidth: minPrimaryWidth, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+
+                    if hasRightAgentPane {
+                        let availableForAgent = centerRemaining - minPrimaryWidth - IslandStyle.gap
+                        let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
+                        let maxAgentPaneWidth = max(
+                            effectiveLowerBound,
+                            min(Settings.agentPaneRange.upperBound, availableForAgent)
+                        )
+                        ResizeHandle(
+                            width: $settings.agentPaneWidth,
+                            range: Settings.agentPaneRange.lowerBound...max(Settings.agentPaneRange.lowerBound, maxAgentPaneWidth),
+                            islandGap: true,
+                            invertDirection: true
+                        ) {
+                            settings.save()
+                        }
+                        AgentWorkspaceView(viewModel: store.agentWorkspace)
+                            .frame(width: min(settings.agentPaneWidth, maxAgentPaneWidth))
                             .islandCard(background: .difWindow)
+                            .transition(.move(edge: .trailing))
                     }
                 }
+                // Never taller than the window, nor wider than it. Whatever cannot shrink that far is cut at the
+                // bottom or the right, rather than pushing other columns off the window.
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
+                .clipped()
             }
             .padding(IslandStyle.outerPadding)
 

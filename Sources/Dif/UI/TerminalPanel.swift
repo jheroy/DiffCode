@@ -210,7 +210,8 @@ private struct TerminalHost: NSViewRepresentable {
 final class TerminalContainerView: NSView {
     private let session: TerminalSession
     /// The right edge stays clear of the divider's grab strip, so the terminal's own pointer never competes with it.
-    private static let inset = NSEdgeInsets(top: 4, left: 10, bottom: 6, right: DividerGrip.grabWidth / 2 + 1)
+    /// Integer insets keep the terminal view aligned to whole-point coordinates so glyphs stay crisp.
+    private static let inset = NSEdgeInsets(top: 4, left: 10, bottom: 6, right: (DividerGrip.grabWidth / 2).rounded(.up) + 1)
 
     var bottomCorners: CACornerMask = [] {
         didSet { applyCornerMask() }
@@ -240,8 +241,9 @@ final class TerminalContainerView: NSView {
         // The view may have been adopted by a newer container; only the current owner lays it out.
         guard session.view.superview === self else { return }
         let inset = Self.inset
-        let frame = NSRect(x: inset.left, y: inset.bottom, width: max(0, bounds.width - inset.left - inset.right),
-                           height: max(0, bounds.height - inset.top - inset.bottom))
+        let frame = NSRect(x: inset.left, y: inset.bottom,
+                           width: max(0, (bounds.width - inset.left - inset.right).rounded(.down)),
+                           height: max(0, (bounds.height - inset.top - inset.bottom).rounded(.down)))
         if session.view.frame != frame { session.view.frame = frame }
         if frame.width > 80, frame.height > 40, window != nil {
             session.startIfNeeded()
@@ -251,7 +253,13 @@ final class TerminalContainerView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        session.view.syncBackingScale()
         needsLayout = true
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        session.view.syncBackingScale()
     }
 
     private func takeFocusIfWanted() {

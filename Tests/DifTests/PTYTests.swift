@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import DifKit
 
@@ -116,5 +117,55 @@ final class PTYTests: XCTestCase {
         XCTAssertTrue(output.isEmpty)
         kill(pty.pid, SIGKILL)
         XCTAssertNil(exitStatus(of: pty.pid))
+    }
+
+    @MainActor
+    func testTerminalBackingLayerMatchesDisplayScale() throws {
+        let view = DifTerminalView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        let layer = try XCTUnwrap(view.layer)
+        let expectedInitial = NSScreen.main?.backingScaleFactor ?? 2
+        XCTAssertEqual(layer.contentsScale, expectedInitial)
+        XCTAssertEqual(layer.contentsFormat, .RGBA8Uint)
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 240))
+        window.contentView = host
+        host.addSubview(view)
+
+        XCTAssertEqual(layer.contentsScale, window.backingScaleFactor)
+
+        // Simulate stale scale (e.g. moving across displays) and verify backing properties resync it.
+        layer.contentsScale = 1
+        view.viewDidChangeBackingProperties()
+        XCTAssertEqual(layer.contentsScale, window.backingScaleFactor)
+
+        view.removeFromSuperview()
+        window.close()
+    }
+
+    @MainActor
+    func testTerminalContainerLaysOutOnIntegerPointBounds() {
+        let session = TerminalSession(
+            projectID: UUID(),
+            directory: URL(fileURLWithPath: NSTemporaryDirectory()),
+            fontSize: 12,
+            fontFamily: nil
+        )
+        let container = TerminalContainerView(session: session)
+        container.frame = NSRect(x: 0, y: 0, width: 400.7, height: 200.3)
+        container.layoutSubtreeIfNeeded()
+
+        let frame = session.view.frame
+        XCTAssertEqual(frame.origin.x, floor(frame.origin.x))
+        XCTAssertEqual(frame.origin.y, floor(frame.origin.y))
+        XCTAssertEqual(frame.width, floor(frame.width))
+        XCTAssertEqual(frame.height, floor(frame.height))
+        XCTAssertGreaterThan(frame.width, 0)
+        XCTAssertGreaterThan(frame.height, 0)
     }
 }

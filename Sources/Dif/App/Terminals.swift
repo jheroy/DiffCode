@@ -139,12 +139,28 @@ final class DifTerminalView: TerminalView, @preconcurrency TerminalViewDelegate 
     func scrolled(source: TerminalView, position: Double) {}
     func rangeChanged(source: TerminalView, startY: Int, endY: Int) {}
 
+    private var effectiveBackingScale: CGFloat {
+        window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+    }
+
+    /// Keeps the custom backing layer at the window's scale factor so terminal glyphs rasterize at native resolution.
+    func syncBackingScale() {
+        let scale = effectiveBackingScale
+        guard let layer else { return }
+        if layer.contentsScale != scale {
+            layer.contentsScale = scale
+            layer.setNeedsDisplay()
+            needsDisplay = true
+        }
+    }
+
     /// A plain layer instead of AppKit's own backing layer. On current macOS the stock one answers the
     /// first `draw(_:)` with a pool of 4 MB graphics tiles (over 100 MB for a few seconds, 15 MB for good);
     /// through a plain layer the same drawing costs only the pixels it covers.
     override func makeBackingLayer() -> CALayer {
         let layer = CALayer()
         layer.contentsFormat = .RGBA8Uint
+        layer.contentsScale = effectiveBackingScale
         layer.needsDisplayOnBoundsChange = true
         layer.masksToBounds = true
         return layer
@@ -195,6 +211,7 @@ final class DifTerminalView: TerminalView, @preconcurrency TerminalViewDelegate 
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        syncBackingScale()
         // SwiftTerm's own `scrollWheel` cannot be overridden from outside it, so the wheel is taken before it.
         if window != nil, wheelMonitor == nil {
             wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
@@ -205,6 +222,12 @@ final class DifTerminalView: TerminalView, @preconcurrency TerminalViewDelegate 
             NSEvent.removeMonitor(wheelMonitor)
             self.wheelMonitor = nil
         }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        syncBackingScale()
+        needsDisplay = true
     }
 
     /// Scrolling, as other Mac terminals do it. A program that asked for the mouse gets the wheel as its buttons
