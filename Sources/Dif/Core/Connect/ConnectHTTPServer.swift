@@ -384,6 +384,8 @@ enum HTTPRequestParser {
         case 401: reasonPhrase = "Unauthorized"
         case 403: reasonPhrase = "Forbidden"
         case 404: reasonPhrase = "Not Found"
+        case 409: reasonPhrase = "Conflict"
+        case 413: reasonPhrase = "Payload Too Large"
         case 426: reasonPhrase = "Upgrade Required"
         default: reasonPhrase = "Internal Server Error"
         }
@@ -399,7 +401,7 @@ enum HTTPRequestParser {
             headers["Connection"] = "close"
         }
         headers["Access-Control-Allow-Origin"] = headers["Access-Control-Allow-Origin"] ?? "*"
-        headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, OPTIONS"
         headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, DPoP, X-T3-Orchestration-Protocol"
 
         var head = "HTTP/1.1 \(payload.status) \(reasonPhrase)\r\n"
@@ -599,8 +601,8 @@ actor ConnectHTTPServer {
                 }
             }
 
-            if buffer.count > 4 * 1024 * 1024 {
-                let payload = ConnectHTTPResponsePayload(status: 400, headers: [:], body: Data())
+            if buffer.count > 64 * 1024 * 1024 {
+                let payload = ConnectHTTPResponsePayload(status: 413, headers: [:], body: Data())
                 await sendData(HTTPRequestParser.serializeResponse(payload, keepAlive: false), isComplete: true, on: connection)
                 return
             }
@@ -703,6 +705,12 @@ actor ConnectHTTPServer {
 
             case let ("GET", path) where path.hasPrefix("/api/assets/"):
                 return await rpcRouter.resolveSignedAssetResponse(path: path)
+
+            case let ("POST", path) where path.hasPrefix("/api/attachments/upload/"):
+                return await rpcRouter.handleAttachmentUploadHTTP(path: path, headers: req.headers, body: req.body)
+
+            case let ("PUT", path) where path.hasPrefix("/api/attachments/upload/"):
+                return await rpcRouter.handleAttachmentUploadHTTP(path: path, headers: req.headers, body: req.body)
 
             case ("GET", "/api/orchestration/shell"):
                 let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)

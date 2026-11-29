@@ -307,6 +307,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         await threadStore.thread(id: id)
     }
 
+    func activeRunThreadIDs() async -> Set<UUID>? {
+        Set(activeRuns.keys)
+    }
+
     func eventStream(for threadID: UUID? = nil) async -> AsyncStream<OrchestrationEvent> {
         let subscriberID = UUID()
         let (stream, continuation) = AsyncStream<OrchestrationEvent>.makeStream()
@@ -423,14 +427,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         case .switchProvider(let threadID, let modelSelection):
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
 
-        case .dispatchMessage(let threadID, let text, let attachments, let mode, let clientMessageID):
+        case .dispatchMessage(let threadID, let text, let attachments, let mode, let clientMessageID, let composerContext):
             return try await handleDispatchMessage(
                 threadID: threadID,
                 text: text,
                 attachments: attachments,
                 mode: mode,
                 turnID: nil,
-                clientMessageID: clientMessageID
+                clientMessageID: clientMessageID,
+                composerContext: composerContext
             )
 
         case .interruptRun(let threadID, let clearQueue):
@@ -736,7 +741,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         attachments: [ChatAttachment],
         mode: MessageDispatchMode,
         turnID: UUID? = nil,
-        clientMessageID: String? = nil
+        clientMessageID: String? = nil,
+        composerContext: JSONValue? = nil
     ) async throws -> AgentThreadRecord {
         try await handleDispatchMessage(
             threadID: threadID,
@@ -744,7 +750,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             attachments: attachments,
             mode: mode,
             turnID: turnID,
-            clientMessageID: clientMessageID
+            clientMessageID: clientMessageID,
+            composerContext: composerContext
         )
     }
 
@@ -754,7 +761,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         attachments: [ChatAttachment],
         mode: MessageDispatchMode,
         turnID explicitTurnID: UUID? = nil,
-        clientMessageID: String? = nil
+        clientMessageID: String? = nil,
+        composerContext: JSONValue? = nil
     ) async throws -> AgentThreadRecord {
         guard !AppEnvironment.isAppStore else {
             throw OrchestrationError.unsupportedInAppStore
@@ -762,7 +770,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard let initial = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
-        let extracted = AgentPromptContextEnvelope.extract(from: text)
+        let extracted = AgentPromptContextEnvelope.extract(from: text, composerContext: composerContext)
         let cleanTrimmed = extracted.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTrimmed.isEmpty || !trimmed.isEmpty || !attachments.isEmpty else {
@@ -784,6 +792,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                         clientMessageID: clientMessageID,
                         text: text,
                         attachments: attachments,
+                        composerContext: composerContext,
                         interactionMode: record.interactionMode,
                         modelSelection: record.modelSelection
                     )
@@ -794,7 +803,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             case .steerActive:
                 if let session = activeSessions[threadID] {
                     do {
-                        try await session.steer(extracted.fullPrompt ?? extracted.userMessage)
+                        try await session.steer(extracted.fullPrompt ?? extracted.userMessage, attachments: attachments)
                         let activeTurnID = activeRuns[threadID]?.turnID
                         let displayText = cleanTrimmed.isEmpty ? trimmed : cleanTrimmed
                         let now = Date()
@@ -809,7 +818,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                                         fullPrompt: extracted.fullPrompt,
                                         attachments: attachments,
                                         timestamp: now
-                                    )
+                                    ),
+                                    composerContext: composerContext
                                 ))
                                 record.updatedAt = now
                             }
@@ -827,6 +837,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                                     clientMessageID: clientMessageID,
                                     text: text,
                                     attachments: attachments,
+                                    composerContext: composerContext,
                                     interactionMode: record.interactionMode,
                                     modelSelection: record.modelSelection
                                 )
@@ -841,6 +852,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                             clientMessageID: clientMessageID,
                             text: text,
                             attachments: attachments,
+                            composerContext: composerContext,
                             interactionMode: record.interactionMode,
                             modelSelection: record.modelSelection
                         )
@@ -885,6 +897,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             on: fresh,
             text: text,
             attachments: attachments,
+            composerContext: composerContext,
             interactionMode: fresh.interactionMode,
             modelSelection: fresh.modelSelection,
             turnID: explicitTurnID,
@@ -997,7 +1010,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let key = RequestKey(threadID: threadID, requestID: requestID)
         let pending = pendingRequests.removeValue(forKey: key)
         let hasPending = pending != nil
-        let isLiveSession = hasPending || activeRuns[threadID] != nil || activeSessions[threadID] != nil
+        let isLiveSession = hasPending || activeRuns[threadID] != nil
 
         guard let mutation = try await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> PostRestartResolutionContinuation? in
             var foundInTurns = false
@@ -1276,6 +1289,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         on existingRecord: AgentThreadRecord,
         text: String,
         attachments: [ChatAttachment],
+        composerContext: JSONValue? = nil,
         interactionMode: InteractionMode,
         modelSelection: ModelSelection?,
         turnID explicitTurnID: UUID? = nil,
@@ -1291,7 +1305,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let turnID = explicitTurnID ?? UUID()
         let prevTurnID = existingRecord.turns.last?.id
 
-        let extracted = AgentPromptContextEnvelope.extract(from: text)
+        let extracted = AgentPromptContextEnvelope.extract(from: text, composerContext: composerContext)
         let providerPrompt = extracted.fullPrompt ?? extracted.userMessage
         guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, String?) in
             guard !record.isRunning else {
@@ -1304,6 +1318,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 userMessage: extracted.userMessage,
                 fullPrompt: extracted.fullPrompt,
                 attachments: attachments,
+                composerContext: composerContext,
                 interactionMode: interactionMode,
                 runtimeMode: record.runtimeMode,
                 modelSelection: effectiveModelSelection,
@@ -1943,6 +1958,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         guard let mutation = try? await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, AgentTurnStatus, QueuedThreadMessage?, [(subagentID: String, childThreadID: UUID?)])? in
             guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+                // Ensure the thread does not stay permanently marked as running if its turn was already pruned or replaced.
+                if record.isRunning {
+                    record.isRunning = false
+                }
+                if let lastStatus = record.latestTurnStatus, lastStatus.isActive {
+                    record.latestTurnStatus = .cancelled
+                }
                 return nil
             }
 
@@ -2063,6 +2085,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     on: freshRecord,
                     text: nextQueued.text,
                     attachments: nextQueued.attachments,
+                    composerContext: nextQueued.composerContext,
                     interactionMode: nextQueued.interactionMode,
                     modelSelection: nextQueued.modelSelection,
                     clientMessageID: nextQueued.clientMessageID

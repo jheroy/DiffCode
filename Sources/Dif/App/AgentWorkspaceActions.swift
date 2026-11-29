@@ -749,6 +749,8 @@ extension AppStore {
         await refreshSchedulesSkillsAndTCC()
         agentWorkspace.pairedDevices = await coordinator.authService.listConnectedDevices()
         refreshAgentWorkspaceFiles()
+        let latestThreadsForRelay = await coordinator.orchestration.listThreads(includeArchived: true)
+        await coordinator.relayService.reconcileAgentActivities(threads: latestThreadsForRelay)
     }
 
     private func startOrchestrationEventSubscription(coordinator: AgentServicesCoordinator) async {
@@ -775,7 +777,7 @@ extension AppStore {
                     agentWorkspace.selectRealThread(record.id)
                 }
             }
-            if !record.isRunning && (record.isSettled || record.isArchived) {
+            if record.origin != .subagent, !record.isRunning && (record.isSettled || record.isArchived) {
                 let projTitle = projectTitle(forThreadID: record.id)
                 Task {
                     await coordinator.relayService.scheduleAgentActivity(
@@ -826,19 +828,21 @@ extension AppStore {
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
                 agentWorkspace.threads[idx].updatedAt = Date()
             }
-            let projTitle = self.projectTitle(forThreadID: threadID)
-            let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Thread"
-            let modelTitle = turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
-            Task {
-                await coordinator.relayService.scheduleAgentActivity(
-                    threadID: threadID,
-                    projectTitle: projTitle,
-                    threadTitle: threadTitle,
-                    phase: .running,
-                    headline: "Running turn",
-                    detail: turn.userMessage,
-                    modelTitle: modelTitle
-                )
+            if let thread = self.agentWorkspace.threads.first(where: { $0.id == threadID }),
+               thread.origin != .subagent {
+                let projTitle = self.projectTitle(forThreadID: threadID)
+                let modelTitle = turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
+                Task {
+                    await coordinator.relayService.scheduleAgentActivity(
+                        threadID: threadID,
+                        projectTitle: projTitle,
+                        threadTitle: thread.title,
+                        phase: .running,
+                        headline: "Running turn",
+                        detail: turn.userMessage,
+                        modelTitle: modelTitle
+                    )
+                }
             }
         case .turnDelta(let threadID, let turnID, let delta):
             applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
@@ -850,9 +854,11 @@ extension AppStore {
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
                 agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
             }
-            if turn.status == .cancelled {
+            let finishedThread = self.agentWorkspace.threads.first(where: { $0.id == threadID })
+            if finishedThread?.origin != .subagent,
+               (turn.status == .cancelled || finishedThread?.isSettled == true || finishedThread?.isArchived == true) {
                 let projTitle = self.projectTitle(forThreadID: threadID)
-                let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Thread"
+                let threadTitle = finishedThread?.title ?? "Thread"
                 Task {
                     await coordinator.relayService.scheduleAgentActivity(
                         threadID: threadID,

@@ -49,8 +49,14 @@ actor CloudRelayAndNotifyService {
     static let relayLinkProofTyp = "t3-env-link+jwt"
     static let maxPreviewLength = 220
 
+    private struct PersistedActivityState: Codable {
+        var activeThreadIDs: [String] = []
+        var legacyStaleCleanupDone: Bool = false
+    }
+
     private let authService: ConnectAuthService
     private let urlSession: URLSession
+    private let activityStateURL: URL?
 
     private var relayConfig: RelayConfiguration
     private var environmentCredential: String?
@@ -63,12 +69,27 @@ actor CloudRelayAndNotifyService {
     private(set) var tunnelHostname: String?
     private var pendingActivityTasksByThread: [UUID: Task<Void, Never>] = [:]
     private var lastPublishedSignatureByThread: [UUID: String] = [:]
+    private var activePublishedThreadIDs: Set<UUID> = []
+    private var legacyStaleCleanupDone: Bool = false
+
+    static func defaultActivityStateURL() -> URL? {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return nil
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent("Library/Application Support"))
+        return appSupport
+            .appendingPathComponent("DiffCode", isDirectory: true)
+            .appendingPathComponent("Connect", isDirectory: true)
+            .appendingPathComponent("relay_activity_state.json")
+    }
 
     init(
         authService: ConnectAuthService,
         relayConfig: RelayConfiguration = RelayConfiguration(),
         environmentCredential: String? = nil,
-        urlSession: URLSession = .shared
+        urlSession: URLSession = .shared,
+        activityStateURL: URL? = CloudRelayAndNotifyService.defaultActivityStateURL()
     ) {
         self.authService = authService
         let resolvedCred = (environmentCredential ?? relayConfig.environmentCredential)?
@@ -79,6 +100,25 @@ actor CloudRelayAndNotifyService {
         self.relayConfig = syncedConfig
         self.environmentCredential = cleanCred
         self.urlSession = urlSession
+        self.activityStateURL = activityStateURL
+        if let activityStateURL,
+           let data = try? Data(contentsOf: activityStateURL),
+           let state = try? JSONDecoder().decode(PersistedActivityState.self, from: data) {
+            self.activePublishedThreadIDs = Set(state.activeThreadIDs.compactMap(UUID.init(uuidString:)))
+            self.legacyStaleCleanupDone = state.legacyStaleCleanupDone
+        }
+    }
+
+    private func persistActivityState() {
+        guard let activityStateURL else { return }
+        let state = PersistedActivityState(
+            activeThreadIDs: activePublishedThreadIDs.map { $0.uuidString.lowercased() }.sorted(),
+            legacyStaleCleanupDone: legacyStaleCleanupDone
+        )
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        let dir = activityStateURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: activityStateURL, options: .atomic)
     }
 
     // MARK: - Relay & Clerk OAuth State
@@ -204,6 +244,8 @@ actor CloudRelayAndNotifyService {
         }
         pendingActivityTasksByThread.removeAll()
         lastPublishedSignatureByThread.removeAll()
+        activePublishedThreadIDs.removeAll()
+        persistActivityState()
         self.environmentCredential = nil
         self.relayConfig.isEnabled = false
         self.relayConfig.environmentCredential = nil
@@ -342,7 +384,60 @@ actor CloudRelayAndNotifyService {
                 modelTitle: modelTitle
             )
         } else {
-            try? await clearAgentActivity(threadID: threadID)
+            // Explicit clears (settle / archive / cancel / delete) must still reach Relay even if
+            // the app restarted since the initial `.running` alert was published.
+            try? await clearAgentActivity(threadID: threadID, force: true)
+        }
+    }
+
+    /// Reconciles Relay activity state after startup or relink by clearing any persisted or recent
+    /// non-running threads whose `.running` status may have been stranded across restarts.
+    func reconcileAgentActivities(threads: [AgentThreadRecord], now: Date = Date()) async {
+        guard relayConfig.isEnabled,
+              relayConfig.publishAgentActivity,
+              let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawRelayURL.isEmpty,
+              let environmentCredential,
+              !environmentCredential.isEmpty else {
+            return
+        }
+
+        let liveThreadIDs: Set<UUID> = Set(threads.compactMap { thread in
+            guard !thread.isArchived, thread.origin != .subagent else { return nil }
+            let isWaiting = thread.latestTurnStatus == .waitingApproval
+                || thread.turns.last?.status == .waitingApproval
+            return (thread.isRunning || isWaiting) ? thread.id : nil
+        })
+
+        let staleTrackedIDs = activePublishedThreadIDs.subtracting(liveThreadIDs)
+        for staleID in staleTrackedIDs {
+            try? await clearAgentActivity(threadID: staleID, force: true, now: now)
+        }
+
+        if !legacyStaleCleanupDone {
+            let cutoff = now.addingTimeInterval(-7 * 24 * 3600)
+            let legacyCandidates = threads
+                .filter { thread in
+                    thread.origin != .subagent
+                        && !liveThreadIDs.contains(thread.id)
+                        && !staleTrackedIDs.contains(thread.id)
+                        && thread.updatedAt >= cutoff
+                }
+                .sorted { $0.updatedAt > $1.updatedAt }
+                .prefix(30)
+
+            var allSucceeded = true
+            for thread in legacyCandidates {
+                do {
+                    try await clearAgentActivity(threadID: thread.id, force: true, now: now)
+                } catch {
+                    allSucceeded = false
+                }
+            }
+            if allSucceeded {
+                legacyStaleCleanupDone = true
+                persistActivityState()
+            }
         }
     }
 
@@ -420,10 +515,13 @@ actor CloudRelayAndNotifyService {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
         lastPublishedSignatureByThread[threadID] = signature
+        if activePublishedThreadIDs.insert(threadID).inserted {
+            persistActivityState()
+        }
     }
 
     /// Sends a tombstone (`state: null`) to Relay to clear any active Live Activity or card for `threadID`.
-    func clearAgentActivity(threadID: UUID, now: Date = Date()) async throws {
+    func clearAgentActivity(threadID: UUID, force: Bool = false, now: Date = Date()) async throws {
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
               let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -433,7 +531,7 @@ actor CloudRelayAndNotifyService {
         guard let environmentCredential, !environmentCredential.isEmpty else {
             throw CloudRelayError.missingEnvironmentCredential
         }
-        if lastPublishedSignatureByThread[threadID] == nil {
+        if !force, lastPublishedSignatureByThread[threadID] == nil, !activePublishedThreadIDs.contains(threadID) {
             return
         }
 
@@ -471,6 +569,9 @@ actor CloudRelayAndNotifyService {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
         lastPublishedSignatureByThread.removeValue(forKey: threadID)
+        if activePublishedThreadIDs.remove(threadID) != nil {
+            persistActivityState()
+        }
     }
 
     nonisolated static func buildAwarenessDeepLink(environmentID: String, threadID: String) -> String {

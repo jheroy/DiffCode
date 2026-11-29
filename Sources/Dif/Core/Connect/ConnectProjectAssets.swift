@@ -1,6 +1,8 @@
 import AppKit
 import CryptoKit
 import Foundation
+import ImageIO
+import os
 
 /// Resolved project favicon or custom icon payload ready to be served via `/api/assets/*`.
 struct ResolvedProjectFavicon: Equatable, Sendable {
@@ -11,13 +13,45 @@ struct ResolvedProjectFavicon: Equatable, Sendable {
     var fileRevision: String
 }
 
-/// Signed claims embedded inside `/api/assets/<token>/<filename>` URLs.
+/// Signed claims embedded inside `/api/assets/<token>/<filename>` and `/api/attachments/upload/<token>` URLs.
 struct ConnectAssetClaims: Codable, Equatable, Sendable {
     var v: Int
     var kind: String
     var cwd: String
     var path: String?
     var exp: Int64
+    var attachmentId: String?
+    var fileName: String?
+    var mimeType: String?
+    var sizeBytes: Int?
+    var attachmentType: String?
+    var download: Bool?
+
+    init(
+        v: Int,
+        kind: String,
+        cwd: String = "",
+        path: String? = nil,
+        exp: Int64,
+        attachmentId: String? = nil,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        sizeBytes: Int? = nil,
+        attachmentType: String? = nil,
+        download: Bool? = nil
+    ) {
+        self.v = v
+        self.kind = kind
+        self.cwd = cwd
+        self.path = path
+        self.exp = exp
+        self.attachmentId = attachmentId
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.attachmentType = attachmentType
+        self.download = download
+    }
 }
 
 /// Issues and verifies HMAC-SHA256 signed URL tokens for `/api/assets/*` requests.
@@ -350,5 +384,321 @@ enum ConnectProjectFaviconResolver {
 
     private static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+// MARK: - Connect Chat Attachment Storage & Resolution
+
+enum ConnectAttachmentStoreError: Error, Equatable, Sendable {
+    case invalidAttachmentID
+    case sizeMismatch(actual: Int, expected: Int)
+    case conflict
+    case invalidDataURL
+    case writeFailed
+}
+
+/// Persists and resolves uploaded `t3code` mobile/web chat attachments in DiffCode's attachment directory.
+enum ConnectAttachmentStore {
+    static let pendingPrefix = "pending-"
+    static let maxImageBytes = 10 * 1024 * 1024
+    static let maxFileBytes = 50 * 1024 * 1024
+    static let uploadTTLMs: Int64 = 10 * 60 * 1000
+    static let supportedImageMimeTypes: Set<String> = [
+        "image/gif",
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+    ]
+    private static let registeredPaths = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
+    private static let claimedAttachmentIDs = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    static func isPendingAttachmentID(_ raw: String) -> Bool {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix(pendingPrefix)
+    }
+
+    static func markClaimed(attachmentID: String) {
+        let normalized = attachmentID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isValidAttachmentID(normalized) else { return }
+        claimedAttachmentIDs.withLock { _ = $0.insert(normalized) }
+    }
+
+    static func registerPath(_ path: String?, forAttachmentID attachmentId: String) {
+        guard let path = path?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !path.isEmpty,
+              isValidAttachmentID(attachmentId),
+              FileManager.default.fileExists(atPath: path) else {
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        registeredPaths.withLock { $0[attachmentId.lowercased()] = url }
+    }
+
+    static func storageDirectory() -> URL {
+        AgentAttachmentImageStore.defaultStorageDirectory()
+    }
+
+    static func isValidAttachmentID(_ raw: String) -> Bool {
+        guard !raw.isEmpty, raw.count <= 128 else { return false }
+        for scalar in raw.unicodeScalars {
+            let v = scalar.value
+            let isValid = (v >= 48 && v <= 57) // 0-9
+                || (v >= 65 && v <= 90) // A-Z
+                || (v >= 97 && v <= 122) // a-z
+                || v == 95 // _
+                || v == 45 // -
+            if !isValid {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func normalizedImageMimeType(_ raw: String) -> String? {
+        let base = raw.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        if base == "image/jpg" { return "image/jpeg" }
+        return supportedImageMimeTypes.contains(base) ? base : nil
+    }
+
+    static func fileExtension(forMimeType mimeType: String?, fileName: String, type: String) -> String {
+        let lowerMime = mimeType?
+            .split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        switch lowerMime {
+        case "image/png": return "png"
+        case "image/jpeg", "image/jpg": return "jpg"
+        case "image/gif": return "gif"
+        case "image/webp": return "webp"
+        case "image/svg+xml": return "svg"
+        case "application/pdf": return "pdf"
+        case "text/plain": return "txt"
+        case "text/markdown": return "md"
+        case "application/json": return "json"
+        default:
+            let rawExt = (fileName as NSString).pathExtension.lowercased()
+            let cleanExt = String(rawExt.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) })
+            if !cleanExt.isEmpty && cleanExt.count <= 12 {
+                return cleanExt
+            }
+            return type == "image" ? "png" : "bin"
+        }
+    }
+
+    static func mimeType(forFileExtension ext: String) -> String {
+        switch ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "svg": return "image/svg+xml"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "pdf": return "application/pdf"
+        case "txt", "log": return "text/plain; charset=utf-8"
+        case "md": return "text/markdown; charset=utf-8"
+        case "json": return "application/json"
+        case "csv": return "text/csv; charset=utf-8"
+        default: return "application/octet-stream"
+        }
+    }
+
+    static func persistUploadedBytes(
+        _ data: Data,
+        attachmentId: String,
+        attachmentType: String,
+        fileName: String,
+        mimeType: String,
+        expectedSizeBytes: Int?,
+        directory: URL = storageDirectory()
+    ) throws -> URL {
+        guard isValidAttachmentID(attachmentId) else {
+            throw ConnectAttachmentStoreError.invalidAttachmentID
+        }
+        if let expectedSizeBytes, data.count != expectedSizeBytes {
+            throw ConnectAttachmentStoreError.sizeMismatch(actual: data.count, expected: expectedSizeBytes)
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        if let existing = resolveExistingAttachmentURL(attachmentId: attachmentId, directory: directory),
+           let existingData = try? Data(contentsOf: existing) {
+            if existingData == data {
+                return existing
+            }
+            throw ConnectAttachmentStoreError.conflict
+        }
+
+        let ext = fileExtension(forMimeType: mimeType, fileName: fileName, type: attachmentType)
+        let targetURL = directory.appendingPathComponent("\(attachmentId).\(ext)")
+        do {
+            try data.write(to: targetURL, options: .atomic)
+        } catch {
+            throw ConnectAttachmentStoreError.writeFailed
+        }
+        return targetURL
+    }
+
+    static func persistInlineDataURL(
+        _ dataUrl: String,
+        attachmentId: String,
+        fileName: String,
+        declaredMimeType: String?,
+        directory: URL = storageDirectory()
+    ) throws -> (url: URL, byteSize: Int, mimeType: String) {
+        guard dataUrl.hasPrefix("data:"),
+              let commaIdx = dataUrl.firstIndex(of: ",") else {
+            throw ConnectAttachmentStoreError.invalidDataURL
+        }
+        let header = String(dataUrl[dataUrl.index(dataUrl.startIndex, offsetBy: 5)..<commaIdx])
+        let payloadPart = String(dataUrl[dataUrl.index(after: commaIdx)...])
+        let headerSegments = header.split(separator: ";").map(String.init)
+        guard headerSegments.contains(where: { $0.lowercased() == "base64" }),
+              let decoded = Data(base64Encoded: payloadPart, options: [.ignoreUnknownCharacters]),
+              !decoded.isEmpty else {
+            throw ConnectAttachmentStoreError.invalidDataURL
+        }
+        let headerMime = headerSegments.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedMime: String = {
+            if let declared = declaredMimeType?.trimmingCharacters(in: .whitespacesAndNewlines), !declared.isEmpty {
+                return declared
+            }
+            if let headerMime, !headerMime.isEmpty {
+                return headerMime
+            }
+            return "image/png"
+        }()
+        let url = try persistUploadedBytes(
+            decoded,
+            attachmentId: attachmentId,
+            attachmentType: "image",
+            fileName: fileName,
+            mimeType: resolvedMime,
+            expectedSizeBytes: nil,
+            directory: directory
+        )
+        return (url, decoded.count, resolvedMime)
+    }
+
+    static func resolveExistingAttachmentURL(
+        attachmentId: String,
+        directory: URL = storageDirectory()
+    ) -> URL? {
+        guard isValidAttachmentID(attachmentId) else { return nil }
+        let fm = FileManager.default
+        if let registered = registeredPaths.withLock({ $0[attachmentId.lowercased()] }),
+           fm.fileExists(atPath: registered.path) {
+            return registered
+        }
+        let direct = directory.appendingPathComponent(attachmentId)
+        if fm.fileExists(atPath: direct.path) {
+            return direct
+        }
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+        let prefix = "\(attachmentId)."
+        return entries.first { url in
+            let name = url.lastPathComponent
+            guard name.hasPrefix(prefix) else { return false }
+            let vals = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            return vals?.isRegularFile == true
+        }
+    }
+
+    /// Claims a pending or existing uploaded attachment into a durable, thread-owned UUID file so
+    /// subsequent `attachments.delete` cleanup for the pending upload never removes committed data.
+    static func claimAttachment(
+        rawID: String,
+        directory: URL = storageDirectory()
+    ) -> (attachmentUUID: UUID, fileURL: URL)? {
+        let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let sourceURL = resolveExistingAttachmentURL(attachmentId: trimmed, directory: directory) else {
+            return nil
+        }
+
+        if isPendingAttachmentID(trimmed) {
+            let claimedUUID = UUID()
+            let claimedID = claimedUUID.uuidString.lowercased()
+            let ext = sourceURL.pathExtension
+            let claimedFileName = ext.isEmpty ? claimedID : "\(claimedID).\(ext)"
+            let claimedURL = directory.appendingPathComponent(claimedFileName)
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                if fm.fileExists(atPath: claimedURL.path) {
+                    try fm.removeItem(at: claimedURL)
+                }
+                try fm.copyItem(at: sourceURL, to: claimedURL)
+                registerPath(claimedURL.path, forAttachmentID: claimedID)
+                markClaimed(attachmentID: claimedID)
+                return (claimedUUID, claimedURL)
+            } catch {
+                // Fall back to protecting the source ID so the turn still retains its bytes.
+                let fallbackUUID = UUID()
+                let fallbackID = fallbackUUID.uuidString.lowercased()
+                registerPath(sourceURL.path, forAttachmentID: fallbackID)
+                markClaimed(attachmentID: trimmed)
+                markClaimed(attachmentID: fallbackID)
+                return (fallbackUUID, sourceURL)
+            }
+        }
+
+        let attachmentUUID = UUID(uuidString: trimmed) ?? UUID()
+        let claimedID = attachmentUUID.uuidString.lowercased()
+        registerPath(sourceURL.path, forAttachmentID: claimedID)
+        markClaimed(attachmentID: trimmed)
+        markClaimed(attachmentID: claimedID)
+        return (attachmentUUID, sourceURL)
+    }
+
+    /// Deletes an unclaimed pending upload while ignoring claimed or non-pending attachment IDs.
+    static func deletePendingAttachment(attachmentId: String, directory: URL = storageDirectory()) {
+        let normalized = attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isPendingAttachmentID(normalized),
+              !claimedAttachmentIDs.withLock({ $0.contains(normalized) }) else {
+            return
+        }
+        deleteAttachment(attachmentId: normalized, directory: directory)
+    }
+
+    static func deleteAttachment(attachmentId: String, directory: URL = storageDirectory()) {
+        let normalized = attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        registeredPaths.withLock { _ = $0.removeValue(forKey: normalized) }
+        guard let url = resolveExistingAttachmentURL(attachmentId: attachmentId, directory: directory) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func imageDimensions(at url: URL) -> (width: Int, height: Int)? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = props[kCGImagePropertyPixelWidth] as? Int,
+              let height = props[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0 else {
+            return nil
+        }
+        return (width, height)
+    }
+
+    static func sha256Hex(for data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func sanitizeDownloadFileName(_ raw: String, fallbackExtension: String = "bin") -> String {
+        let base = (raw as NSString).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+        let cleaned = String(base.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+            return "attachment.\(fallbackExtension)"
+        }
+        return cleaned
     }
 }

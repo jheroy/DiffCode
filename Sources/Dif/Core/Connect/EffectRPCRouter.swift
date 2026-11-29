@@ -515,6 +515,21 @@ struct ConnectServiceBridge: Sendable {
     }
 }
 
+enum ConnectAssetRPCError: Error, Sendable {
+    case attachmentNotFound(resource: JSONValue)
+
+    func rpcErrorJSON() -> JSONValue {
+        switch self {
+        case let .attachmentNotFound(resource):
+            return .object([
+                "_tag": .string("AssetAttachmentNotFoundError"),
+                "resource": resource,
+                "message": .string("Attachment not found."),
+            ])
+        }
+    }
+}
+
 // MARK: - EffectRPCRouter
 
 actor EffectRPCRouter {
@@ -676,7 +691,7 @@ actor EffectRPCRouter {
         )
     }
 
-    /// Serves signed asset URLs (`/api/assets/<token>/<filename>`) used by `t3code` mobile for project favicons.
+    /// Serves signed asset URLs (`/api/assets/<token>/<filename>`) for project favicons and chat attachments.
     func resolveSignedAssetResponse(path: String) async -> ConnectHTTPResponsePayload {
         let prefix = "/api/assets/"
         guard path.hasPrefix(prefix) else {
@@ -689,30 +704,139 @@ actor EffectRPCRouter {
         let token = String(suffix[..<slashIdx])
         let requestedFileName = String(suffix[suffix.index(after: slashIdx)...])
         guard !requestedFileName.isEmpty,
-              requestedFileName != ConnectProjectFaviconResolver.fallbackMarker,
-              let claims = assetSigner.verifyToken(token),
-              claims.kind == "project-favicon" else {
+              let claims = assetSigner.verifyToken(token) else {
             return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
         }
 
-        let customIcon = await resolveCustomIconData(forWorkspaceRoot: claims.cwd)
-        guard let resolved = ConnectProjectFaviconResolver.resolve(
-            workspaceRoot: claims.cwd,
-            customIconData: customIcon,
-            preferredFaviconPath: claims.path
-        ) else {
-            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
-        }
+        switch claims.kind {
+        case "project-favicon":
+            guard requestedFileName != ConnectProjectFaviconResolver.fallbackMarker else {
+                return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+            }
+            let customIcon = await resolveCustomIconData(forWorkspaceRoot: claims.cwd)
+            guard let resolved = ConnectProjectFaviconResolver.resolve(
+                workspaceRoot: claims.cwd,
+                customIconData: customIcon,
+                preferredFaviconPath: claims.path
+            ) else {
+                return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+            }
+            return ConnectHTTPResponsePayload(
+                status: 200,
+                headers: [
+                    "Content-Type": resolved.mimeType,
+                    "Cache-Control": "private, max-age=3600",
+                    "X-Content-Type-Options": "nosniff",
+                ],
+                body: resolved.data
+            )
 
-        return ConnectHTTPResponsePayload(
-            status: 200,
-            headers: [
-                "Content-Type": resolved.mimeType,
+        case "attachment":
+            guard let attachmentId = claims.attachmentId,
+                  let fileURL = ConnectAttachmentStore.resolveExistingAttachmentURL(attachmentId: attachmentId),
+                  let fileData = try? Data(contentsOf: fileURL) else {
+                return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+            }
+            let resolvedMime = claims.mimeType?.nilIfEmpty
+                ?? ConnectAttachmentStore.mimeType(forFileExtension: fileURL.pathExtension)
+            var headers: [String: String] = [
+                "Content-Type": resolvedMime,
                 "Cache-Control": "private, max-age=3600",
                 "X-Content-Type-Options": "nosniff",
-            ],
-            body: resolved.data
-        )
+            ]
+            if claims.download == true {
+                let dlName = ConnectAttachmentStore.sanitizeDownloadFileName(
+                    claims.fileName ?? fileURL.lastPathComponent,
+                    fallbackExtension: fileURL.pathExtension.nilIfEmpty ?? "bin"
+                )
+                headers["Content-Disposition"] = "attachment; filename=\"\(dlName)\""
+            }
+            return ConnectHTTPResponsePayload(
+                status: 200,
+                headers: headers,
+                body: fileData
+            )
+
+        default:
+            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+        }
+    }
+
+    /// Handles raw binary `POST /api/attachments/upload/<token>` uploads from `t3code` mobile/web clients.
+    func handleAttachmentUploadHTTP(
+        path: String,
+        headers: [String: String],
+        body: Data
+    ) async -> ConnectHTTPResponsePayload {
+        let prefix = "/api/attachments/upload/"
+        guard path.hasPrefix(prefix) else {
+            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+        }
+        let token = String(path.dropFirst(prefix.count))
+        guard !token.isEmpty,
+              let claims = assetSigner.verifyToken(token),
+              claims.kind == "attachment-upload",
+              let attachmentId = claims.attachmentId else {
+            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+        }
+
+        if let rawContentLength = headers["content-length"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawContentLength.isEmpty {
+            guard let contentLength = Int(rawContentLength),
+                  let expected = claims.sizeBytes,
+                  contentLength == expected else {
+                return ConnectHTTPResponsePayload(
+                    status: 400,
+                    headers: ["Content-Type": "text/plain"],
+                    body: Data("Content-Length must match the upload size.".utf8)
+                )
+            }
+        }
+
+        do {
+            _ = try ConnectAttachmentStore.persistUploadedBytes(
+                body,
+                attachmentId: attachmentId,
+                attachmentType: claims.attachmentType ?? "image",
+                fileName: claims.fileName ?? "attachment",
+                mimeType: claims.mimeType ?? "application/octet-stream",
+                expectedSizeBytes: claims.sizeBytes
+            )
+            return ConnectHTTPResponsePayload(status: 204, headers: [:], body: Data())
+        } catch let storeError as ConnectAttachmentStoreError {
+            switch storeError {
+            case let .sizeMismatch(actual, expected):
+                return ConnectHTTPResponsePayload(
+                    status: 400,
+                    headers: ["Content-Type": "text/plain"],
+                    body: Data("Body was \(actual) bytes, expected \(expected).".utf8)
+                )
+            case .conflict:
+                return ConnectHTTPResponsePayload(
+                    status: 409,
+                    headers: ["Content-Type": "text/plain"],
+                    body: Data("Attachment already uploaded.".utf8)
+                )
+            case .invalidAttachmentID, .invalidDataURL:
+                return ConnectHTTPResponsePayload(
+                    status: 400,
+                    headers: ["Content-Type": "text/plain"],
+                    body: Data("Invalid attachment upload.".utf8)
+                )
+            case .writeFailed:
+                return ConnectHTTPResponsePayload(
+                    status: 500,
+                    headers: ["Content-Type": "text/plain"],
+                    body: Data("Failed to persist upload.".utf8)
+                )
+            }
+        } catch {
+            return ConnectHTTPResponsePayload(
+                status: 500,
+                headers: ["Content-Type": "text/plain"],
+                body: Data("Failed to persist upload.".utf8)
+            )
+        }
     }
 
     // MARK: - Mobile-Assisted Cloud Link REST Handlers (`/api/connect/*`)
@@ -842,6 +966,10 @@ actor EffectRPCRouter {
             cloudMintPublicKey: mintPublicKey,
             endpointRuntime: obj["endpointRuntime"]
         )
+        if let orchestration = bridge.orchestration {
+            let allThreads = await orchestration.listThreads(includeArchived: true)
+            await relayService.reconcileAgentActivities(threads: allThreads)
+        }
         return ConnectHTTPResponsePayload(
             status: 200,
             headers: ["Content-Type": "application/json"],
@@ -928,6 +1056,9 @@ actor EffectRPCRouter {
             } catch let terminalError as ConnectTerminalError {
                 ConnectDiagLog.error("WS Terminal RPC failed tag=\(tag): \(terminalError)")
                 await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: terminalError.rpcErrorJSON())])))
+            } catch let assetError as ConnectAssetRPCError {
+                ConnectDiagLog.error("WS Asset RPC failed tag=\(tag): \(assetError)")
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: assetError.rpcErrorJSON())])))
             } catch let authError as ConnectAuthError {
                 ConnectDiagLog.error("WS RPC failed tag=\(tag): \(authError)")
                 let defaultScope = Self.defaultScopeForRPC(tag)
@@ -944,6 +1075,7 @@ actor EffectRPCRouter {
     private static func defaultScopeForRPC(_ tag: String) -> String {
         switch tag {
         case "orchestration.dispatchCommand", "orchestration.launchThread", "orchestration.forceStopThread",
+             "attachments.createUploadUrl", "attachments.delete",
              "scheduledTasks.upsert", "scheduledTasks.delete", "scheduledTasks.runNow":
             return "orchestration:operate"
         case "server.listTextGeneratorModels":
@@ -1150,6 +1282,18 @@ actor EffectRPCRouter {
                 throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
             }
             return try await handleAssetsCreateURL(payload: payload)
+
+        case "attachments.createUploadUrl":
+            guard principal.scopes.contains("orchestration:operate") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:operate")
+            }
+            return try handleAttachmentsCreateUploadURL(payload: payload)
+
+        case "attachments.delete":
+            guard principal.scopes.contains("orchestration:operate") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:operate")
+            }
+            return try handleAttachmentsDelete(payload: payload)
 
         case "provider.list":
             guard principal.scopes.contains("orchestration:read") else {
@@ -2463,46 +2607,157 @@ actor EffectRPCRouter {
         return nil
     }
 
+    private func handleAttachmentsCreateUploadURL(payload: JSONValue) throws -> JSONValue {
+        guard let obj = payload.objectValue,
+              let rawName = obj["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawName.isEmpty,
+              rawName.count <= 255,
+              let rawMime = obj["mimeType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawMime.isEmpty,
+              rawMime.count <= 100,
+              let sizeBytes = obj["sizeBytes"]?.intValue,
+              sizeBytes >= 1 else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_attachment_upload_request")
+        }
+        let attachmentType = obj["type"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "image"
+        guard attachmentType == "image" || attachmentType == "file" else {
+            throw ConnectAuthError.invalidRequest(reason: "unsupported_attachment_type")
+        }
+        let resolvedMime: String
+        if attachmentType == "image" {
+            guard let normalized = ConnectAttachmentStore.normalizedImageMimeType(rawMime),
+                  sizeBytes <= ConnectAttachmentStore.maxImageBytes else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_image_upload_parameters")
+            }
+            resolvedMime = normalized
+        } else {
+            guard sizeBytes <= ConnectAttachmentStore.maxFileBytes else {
+                throw ConnectAuthError.invalidRequest(reason: "attachment_too_large")
+            }
+            resolvedMime = rawMime
+        }
+
+        let attachmentID = "\(ConnectAttachmentStore.pendingPrefix)\(UUID().uuidString.lowercased())"
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let expiresAt = nowMs + ConnectAttachmentStore.uploadTTLMs
+        let claims = ConnectAssetClaims(
+            v: 1,
+            kind: "attachment-upload",
+            exp: expiresAt,
+            attachmentId: attachmentID,
+            fileName: rawName,
+            mimeType: resolvedMime,
+            sizeBytes: sizeBytes,
+            attachmentType: attachmentType
+        )
+        let token = try assetSigner.issueToken(for: claims)
+        return .object([
+            "attachmentId": .string(attachmentID),
+            "relativeUrl": .string("/api/attachments/upload/\(token)"),
+            "expiresAt": .int(Int(expiresAt)),
+        ])
+    }
+
+    private func handleAttachmentsDelete(payload: JSONValue) throws -> JSONValue {
+        guard let attachmentID = payload.objectValue?["attachmentId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              ConnectAttachmentStore.isValidAttachmentID(attachmentID) else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_attachment_id")
+        }
+        ConnectAttachmentStore.deletePendingAttachment(attachmentId: attachmentID)
+        return .null
+    }
+
     private func handleAssetsCreateURL(payload: JSONValue) async throws -> JSONValue {
         guard let resource = payload.objectValue?["resource"]?.objectValue,
               let tag = resource["_tag"]?.stringValue else {
             throw ConnectAuthError.invalidRequest(reason: "invalid_asset_resource")
         }
-        guard tag == "project-favicon" else {
+
+        switch tag {
+        case "project-favicon":
+            guard let cwd = resource["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cwd.isEmpty else {
+                throw ConnectAuthError.invalidRequest(reason: "missing_project_cwd")
+            }
+            let preferredPath = resource["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let customIcon = await resolveCustomIconData(forWorkspaceRoot: cwd)
+            let resolved = ConnectProjectFaviconResolver.resolve(
+                workspaceRoot: cwd,
+                customIconData: customIcon,
+                preferredFaviconPath: preferredPath
+            )
+
+            let expiresAt = ConnectProjectFaviconResolver.bucketedExpiryMs()
+            let claims = ConnectAssetClaims(
+                v: 1,
+                kind: "project-favicon",
+                cwd: cwd,
+                path: resolved?.sourcePath ?? preferredPath,
+                exp: expiresAt
+            )
+            let token = try assetSigner.issueToken(for: claims)
+            let fileName = resolved?.fileName ?? ConnectProjectFaviconResolver.fallbackMarker
+            let encodedFileName = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
+            var response: [String: JSONValue] = [
+                "relativeUrl": .string("/api/assets/\(token)/\(encodedFileName)"),
+                "expiresAt": .int(Int(expiresAt)),
+            ]
+            if let resolved {
+                response["sourcePath"] = .string(resolved.sourcePath)
+                response["fileRevision"] = .string(resolved.fileRevision)
+            }
+            return .object(response)
+
+        case "attachment":
+            guard let attachmentID = resource["attachmentId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  ConnectAttachmentStore.isValidAttachmentID(attachmentID) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_attachment_id")
+            }
+            guard let fileURL = ConnectAttachmentStore.resolveExistingAttachmentURL(attachmentId: attachmentID) else {
+                throw ConnectAssetRPCError.attachmentNotFound(resource: .object(resource))
+            }
+            let rawFileName = resource["fileName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? fileURL.lastPathComponent
+            let safeFileName = ConnectAttachmentStore.sanitizeDownloadFileName(
+                rawFileName,
+                fallbackExtension: fileURL.pathExtension.nilIfEmpty ?? "bin"
+            )
+            let encodedFileName = safeFileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? safeFileName
+            let declaredMime = resource["mimeType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let resolvedMime = declaredMime ?? ConnectAttachmentStore.mimeType(forFileExtension: fileURL.pathExtension)
+            let disposition = resource["disposition"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isImage = resolvedMime.lowercased().hasPrefix("image/")
+            let download = (disposition == "attachment") || (!isImage && disposition != "inline")
+
+            let expiresAt = ConnectProjectFaviconResolver.bucketedExpiryMs()
+            let claims = ConnectAssetClaims(
+                v: 1,
+                kind: "attachment",
+                exp: expiresAt,
+                attachmentId: attachmentID,
+                fileName: safeFileName,
+                mimeType: resolvedMime,
+                download: download ? true : nil
+            )
+            let token = try assetSigner.issueToken(for: claims)
+            var response: [String: JSONValue] = [
+                "relativeUrl": .string("/api/assets/\(token)/\(encodedFileName)"),
+                "expiresAt": .int(Int(expiresAt)),
+            ]
+            if isImage, let dims = ConnectAttachmentStore.imageDimensions(at: fileURL) {
+                response["imageDimensions"] = .object([
+                    "width": .int(dims.width),
+                    "height": .int(dims.height),
+                ])
+            }
+            if let fileData = try? Data(contentsOf: fileURL) {
+                response["fileRevision"] = .string(ConnectAttachmentStore.sha256Hex(for: fileData))
+            }
+            return .object(response)
+
+        default:
             throw ConnectAuthError.invalidRequest(reason: "unsupported_asset_resource")
         }
-        guard let cwd = resource["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !cwd.isEmpty else {
-            throw ConnectAuthError.invalidRequest(reason: "missing_project_cwd")
-        }
-        let preferredPath = resource["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        let customIcon = await resolveCustomIconData(forWorkspaceRoot: cwd)
-        let resolved = ConnectProjectFaviconResolver.resolve(
-            workspaceRoot: cwd,
-            customIconData: customIcon,
-            preferredFaviconPath: preferredPath
-        )
-
-        let expiresAt = ConnectProjectFaviconResolver.bucketedExpiryMs()
-        let claims = ConnectAssetClaims(
-            v: 1,
-            kind: "project-favicon",
-            cwd: cwd,
-            path: resolved?.sourcePath ?? preferredPath,
-            exp: expiresAt
-        )
-        let token = try assetSigner.issueToken(for: claims)
-        let fileName = resolved?.fileName ?? ConnectProjectFaviconResolver.fallbackMarker
-        let encodedFileName = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
-        var response: [String: JSONValue] = [
-            "relativeUrl": .string("/api/assets/\(token)/\(encodedFileName)"),
-            "expiresAt": .int(Int(expiresAt)),
-        ]
-        if let resolved {
-            response["sourcePath"] = .string(resolved.sourcePath)
-            response["fileRevision"] = .string(resolved.fileRevision)
-        }
-        return .object(response)
     }
 
     private func enrichProjectSummary(_ summary: ConnectProjectSummary) async -> ConnectProjectSummary {
@@ -2664,16 +2919,21 @@ actor EffectRPCRouter {
         thread.origin == .sideChat && thread.turns.isEmpty && !thread.isRunning
     }
 
+    private func activeRunIDSet() async -> Set<UUID>? {
+        await bridge.orchestration?.activeRunThreadIDs()
+    }
+
     private func buildShellSnapshot() async throws -> JSONValue {
         let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
-            .filter { !Self.isEmptySideChatPlaceholder($0) }
+            .filter { $0.origin != .subagent && !Self.isEmptySideChatPlaceholder($0) }
+        let activeRunIDs = await activeRunIDSet()
         let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
         let activeThreads = allThreads
             .filter { !$0.isArchived }
-            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id]) }
+            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id], activeRunIDs: activeRunIDs) }
         let archivedThreads = allThreads
             .filter { $0.isArchived }
-            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id]) }
+            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id], activeRunIDs: activeRunIDs) }
         return .object([
             "schemaVersion": .int(1),
             "snapshotSequence": .int(nextSequence()),
@@ -2685,11 +2945,12 @@ actor EffectRPCRouter {
 
     private func buildArchivedShellSnapshot() async throws -> JSONValue {
         let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
-            .filter { !Self.isEmptySideChatPlaceholder($0) }
+            .filter { $0.origin != .subagent && !Self.isEmptySideChatPlaceholder($0) }
+        let activeRunIDs = await activeRunIDSet()
         let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
         let archivedThreads = allThreads
             .filter { $0.isArchived }
-            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id]) }
+            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id], activeRunIDs: activeRunIDs) }
         return .object([
             "schemaVersion": .int(1),
             "snapshotSequence": .int(nextSequence()),
@@ -2729,6 +2990,8 @@ actor EffectRPCRouter {
     }
 
     private func buildV2ThreadProjection(thread: AgentThreadRecord, now: Date = Date()) async throws -> JSONValue {
+        let activeRunIDs = await activeRunIDSet()
+        let isThreadActivelyRunning = activeRunIDs?.contains(thread.id) ?? thread.isRunning
         let threadID = thread.id.uuidString.lowercased()
         let projectID = await resolveThreadProjectAssignment(for: thread).projectID
         let driver = Self.wireDriverKind(thread.modelSelection.provider)
@@ -2794,16 +3057,19 @@ actor EffectRPCRouter {
         }
 
         for (turnIndex, turn) in thread.turns.enumerated() {
+            let effectiveTurnStatus: AgentTurnStatus = (turn.status == .running && !isThreadActivelyRunning) ? .cancelled : turn.status
             let runID = turn.id.uuidString.lowercased()
             let nodeID = "node-\(runID)"
             let startedAt = ConnectAuthService.isoString(turn.startedAt)
             let finishedAt = turn.finishedAt.map { ConnectAuthService.isoString($0) }
+                ?? (effectiveTurnStatus.isActive ? nil : ConnectAuthService.isoString(thread.updatedAt))
             let userMsgID = turn.clientMessageID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                 ?? "msg-user-\(runID)"
             let turnModelSelection = turn.modelSelection ?? thread.modelSelection
             let turnDriver = Self.wireDriverKind(turnModelSelection.provider)
             let turnInstanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: turnDriver)
             let turnModelJSON = wireModelSelectionJSON(turnModelSelection, instanceID: turnInstanceID)
+            let turnAttachmentsJSON = Self.wireAttachmentsJSON(turn.attachments)
 
             runs.append(.object([
                 "id": .string(runID),
@@ -2815,7 +3081,7 @@ actor EffectRPCRouter {
                 "userMessageId": .string(userMsgID),
                 "rootNodeId": .string(nodeID),
                 "activeAttemptId": .null,
-                "status": .string(Self.wireRunStatus(turn.status)),
+                "status": .string(Self.wireRunStatus(effectiveTurnStatus)),
                 "requestedAt": .string(startedAt),
                 "startedAt": .string(startedAt),
                 "completedAt": finishedAt.map { .string($0) } ?? .null,
@@ -2823,7 +3089,7 @@ actor EffectRPCRouter {
                 "contextHandoffId": .null,
             ]))
 
-            messages.append(.object([
+            var userMsgDict: [String: JSONValue] = [
                 "createdBy": .string("user"),
                 "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
                 "id": .string(userMsgID),
@@ -2832,14 +3098,18 @@ actor EffectRPCRouter {
                 "nodeId": .string(nodeID),
                 "role": .string("user"),
                 "text": .string(turn.userMessage),
-                "attachments": .array([]),
+                "attachments": .array(turnAttachmentsJSON),
                 "streaming": .bool(false),
                 "createdAt": .string(startedAt),
                 "updatedAt": .string(startedAt),
-            ]))
+            ]
+            if let composerContext = turn.composerContext {
+                userMsgDict["context"] = composerContext
+            }
+            messages.append(.object(userMsgDict))
 
             let userItemID = "item-user-\(runID)"
-            let userTurnItem: JSONValue = .object([
+            var userTurnItemDict: [String: JSONValue] = [
                 "id": .string(userItemID),
                 "threadId": .string(threadID),
                 "runId": .string(runID),
@@ -2860,8 +3130,12 @@ actor EffectRPCRouter {
                 "messageId": .string(userMsgID),
                 "inputIntent": .string("turn_start"),
                 "text": .string(turn.userMessage),
-                "attachments": .array([]),
-            ])
+                "attachments": .array(turnAttachmentsJSON),
+            ]
+            if let composerContext = turn.composerContext {
+                userTurnItemDict["context"] = composerContext
+            }
+            let userTurnItem: JSONValue = .object(userTurnItemDict)
             appendTurnItem(userTurnItem, itemID: userItemID)
 
             let markdownIndices = turn.items.indices.filter {
@@ -2878,7 +3152,7 @@ actor EffectRPCRouter {
 
                 switch item.kind {
                 case let .thinking(text, isStreaming, _):
-                    let streamingNow = isStreaming && turn.status.isActive
+                    let streamingNow = isStreaming && effectiveTurnStatus.isActive
                     let itemID = "item-thinking-\(itemUUID)"
                     let itemTime = streamingNow ? nowISO : settledTime
                     let reasoningItem: JSONValue = .object([
@@ -2905,7 +3179,7 @@ actor EffectRPCRouter {
                 case let .markdown(text):
                     let isFirst = (itemIndex == firstMarkdownIndex)
                     let isLast = (itemIndex == lastMarkdownIndex)
-                    let streamingNow = isLast && turn.status.isActive
+                    let streamingNow = isLast && effectiveTurnStatus.isActive
                     let asstMsgID = isFirst ? "msg-asst-\(runID)" : "msg-asst-\(runID)-\(itemUUID)"
                     let asstItemID = isFirst ? "item-asst-\(runID)" : "item-asst-\(runID)-\(itemUUID)"
                     let asstTime = streamingNow ? nowISO : settledTime
@@ -2951,9 +3225,9 @@ actor EffectRPCRouter {
 
                 case let .toolCall(_, title, kind, input, output, status, _, _):
                     let itemID = "item-tool-\(itemUUID)"
-                    let effectiveStatus: ToolCallStatus = (!turn.status.isActive && !status.isTerminal) ? .cancelled : status
+                    let effectiveStatus: ToolCallStatus = (!effectiveTurnStatus.isActive && !status.isTerminal) ? .cancelled : status
                     let wireStatus = Self.wireTurnItemStatus(effectiveStatus)
-                    let isActiveItem = !effectiveStatus.isTerminal && turn.status.isActive
+                    let isActiveItem = !effectiveStatus.isTerminal && effectiveTurnStatus.isActive
                     let itemTime = isActiveItem ? nowISO : settledTime
                     let formatted = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
                     let cleanTitle = formatted.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -3027,11 +3301,12 @@ actor EffectRPCRouter {
                         appendTurnItem(.object(toolDict), itemID: itemID)
                     }
 
-                case let .userSteerMessage(steerText, _, _, timestamp):
+                case let .userSteerMessage(steerText, _, steerAttachments, timestamp):
                     let steerMsgID = "msg-steer-\(itemUUID)"
                     let steerItemID = "item-steer-\(itemUUID)"
                     let steerISO = ConnectAuthService.isoString(timestamp)
-                    messages.append(.object([
+                    let steerAttachmentsJSON = Self.wireAttachmentsJSON(steerAttachments)
+                    var steerMsgDict: [String: JSONValue] = [
                         "createdBy": .string("user"),
                         "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
                         "id": .string(steerMsgID),
@@ -3040,12 +3315,16 @@ actor EffectRPCRouter {
                         "nodeId": .string(nodeID),
                         "role": .string("user"),
                         "text": .string(steerText),
-                        "attachments": .array([]),
+                        "attachments": .array(steerAttachmentsJSON),
                         "streaming": .bool(false),
                         "createdAt": .string(steerISO),
                         "updatedAt": .string(steerISO),
-                    ]))
-                    let steerTurnItem: JSONValue = .object([
+                    ]
+                    if let composerContext = item.composerContext {
+                        steerMsgDict["context"] = composerContext
+                    }
+                    messages.append(.object(steerMsgDict))
+                    var steerItemDict: [String: JSONValue] = [
                         "id": .string(steerItemID),
                         "threadId": .string(threadID),
                         "runId": .string(runID),
@@ -3066,8 +3345,12 @@ actor EffectRPCRouter {
                         "messageId": .string(steerMsgID),
                         "inputIntent": .string("steer"),
                         "text": .string(steerText),
-                        "attachments": .array([]),
-                    ])
+                        "attachments": .array(steerAttachmentsJSON),
+                    ]
+                    if let composerContext = item.composerContext {
+                        steerItemDict["context"] = composerContext
+                    }
+                    let steerTurnItem: JSONValue = .object(steerItemDict)
                     appendTurnItem(steerTurnItem, itemID: steerItemID)
 
                 case let .statusNote(noteText, isError):
@@ -3227,9 +3510,9 @@ actor EffectRPCRouter {
 
                 case let .subagent(_, title, role, agentType, _, status, prompt, resultText, errorMessage, _, _, _, _):
                     let itemID = "item-subagent-\(itemUUID)"
-                    let effectiveStatus: AgentSubagentStatus = (!turn.status.isActive && status.isActive) ? .cancelled : status
+                    let effectiveStatus: AgentSubagentStatus = (!effectiveTurnStatus.isActive && status.isActive) ? .cancelled : status
                     let wireStatus = Self.wireSubagentTurnItemStatus(effectiveStatus)
-                    let isActiveItem = effectiveStatus.isActive && turn.status.isActive
+                    let isActiveItem = effectiveStatus.isActive && effectiveTurnStatus.isActive
                     let itemTime = isActiveItem ? nowISO : settledTime
                     let displayTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                         ?? role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -3272,8 +3555,8 @@ actor EffectRPCRouter {
 
             if markdownIndices.isEmpty, !turn.assistantMarkdown.isEmpty {
                 let asstMsgID = "msg-asst-\(runID)"
-                let asstTime = turn.status.isActive ? nowISO : (finishedAt ?? startedAt)
-                let streaming = turn.status.isActive
+                let asstTime = effectiveTurnStatus.isActive ? nowISO : (finishedAt ?? startedAt)
+                let streaming = effectiveTurnStatus.isActive
                 messages.append(.object([
                     "createdBy": .string("agent"),
                     "creationSource": .string("provider"),
@@ -3329,14 +3612,14 @@ actor EffectRPCRouter {
                         "status": .string(stepStatus),
                     ])
                 }
-                let hasActiveStep = turn.taskSteps.contains { $0.status == .inProgress } && turn.status.isActive
+                let hasActiveStep = turn.taskSteps.contains { $0.status == .inProgress } && effectiveTurnStatus.isActive
                 let planTime = hasActiveStep ? nowISO : (finishedAt ?? startedAt)
                 plans.append(.object([
                     "id": .string(planID),
                     "threadId": .string(threadID),
                     "runId": .string(runID),
                     "nodeId": .string(nodeID),
-                    "status": .string(turn.status.isActive ? "active" : "completed"),
+                    "status": .string(effectiveTurnStatus.isActive ? "active" : "completed"),
                     "detailInTurnItem": .bool(true),
                     "kind": .string("todo_list"),
                     "steps": .array(stepValues),
@@ -3351,10 +3634,10 @@ actor EffectRPCRouter {
                     "nativeItemRef": .null,
                     "parentItemId": .null,
                     "ordinal": .int(ordinal),
-                    "status": .string(hasActiveStep ? "running" : (turn.status.isActive ? "running" : "completed")),
+                    "status": .string(hasActiveStep ? "running" : (effectiveTurnStatus.isActive ? "running" : "completed")),
                     "title": .null,
                     "startedAt": .string(startedAt),
-                    "completedAt": turn.status.isActive ? .null : .string(planTime),
+                    "completedAt": effectiveTurnStatus.isActive ? .null : .string(planTime),
                     "updatedAt": .string(planTime),
                     "type": .string("todo_list"),
                     "planId": .string(planID),
@@ -3391,7 +3674,7 @@ actor EffectRPCRouter {
                 "checkpointId": .null,
                 "contextHandoffId": .null,
             ]))
-            messages.append(.object([
+            var queuedMsgDict: [String: JSONValue] = [
                 "createdBy": .string("user"),
                 "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
                 "id": .string(queuedMsgID),
@@ -3400,11 +3683,15 @@ actor EffectRPCRouter {
                 "nodeId": .null,
                 "role": .string("user"),
                 "text": .string(queued.text),
-                "attachments": .array([]),
+                "attachments": .array(Self.wireAttachmentsJSON(queued.attachments)),
                 "streaming": .bool(false),
                 "createdAt": .string(queuedAt),
                 "updatedAt": .string(queuedAt),
-            ]))
+            ]
+            if let composerContext = queued.composerContext {
+                queuedMsgDict["context"] = composerContext
+            }
+            messages.append(.object(queuedMsgDict))
         }
 
         return .object([
@@ -3465,7 +3752,11 @@ actor EffectRPCRouter {
         }
     }
 
-    private func shellThreadJSON(_ thread: AgentThreadRecord, resolvedProjectID: String? = nil) -> JSONValue {
+    private func shellThreadJSON(
+        _ thread: AgentThreadRecord,
+        resolvedProjectID: String? = nil,
+        activeRunIDs: Set<UUID>? = nil
+    ) -> JSONValue {
         let threadID = thread.id.uuidString.lowercased()
         let projectID = resolvedProjectID
             ?? (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
@@ -3474,9 +3765,10 @@ actor EffectRPCRouter {
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
         let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
         let latestRunID = thread.turns.last.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
-        let activeRunID: JSONValue = thread.isRunning ? latestRunID : .null
+        let isActivelyRunning = activeRunIDs?.contains(thread.id) ?? thread.isRunning
+        let activeRunID: JSONValue = isActivelyRunning ? latestRunID : .null
         let status: String
-        if thread.isRunning {
+        if isActivelyRunning {
             status = "running"
         } else if let latestStatus = thread.latestTurnStatus, case .failed = latestStatus {
             status = "failed"
@@ -3485,7 +3777,8 @@ actor EffectRPCRouter {
         }
 
         var pendingRequest: JSONValue = .null
-        if let lastTurn = thread.turns.last {
+        if let lastTurn = thread.turns.last,
+           lastTurn.status == .waitingApproval || isActivelyRunning {
             for item in lastTurn.items.reversed() {
                 if case let .runtimeRequest(reqID, _, _, questions, resolution) = item.kind, resolution == nil {
                     pendingRequest = .object([
@@ -3647,9 +3940,10 @@ actor EffectRPCRouter {
         var nextKnown = knownProjectIDs
         switch event {
         case let .threadCreated(thread), let .threadUpdated(thread), let .threadSnapshot(thread):
-            if Self.isEmptySideChatPlaceholder(thread) {
+            if thread.origin == .subagent || Self.isEmptySideChatPlaceholder(thread) {
                 return ([], nextKnown)
             }
+            let activeRunIDs = await activeRunIDSet()
             let assignment = await resolveThreadProjectAssignment(for: thread)
             var out: [JSONValue] = []
             if let synthesized = assignment.synthesizedProject,
@@ -3664,7 +3958,7 @@ actor EffectRPCRouter {
                 "kind": .string("thread.updated"),
                 "sequence": .int(nextSequence()),
                 "location": .string(thread.isArchived ? "archive" : "active"),
-                "thread": shellThreadJSON(thread, resolvedProjectID: assignment.projectID),
+                "thread": shellThreadJSON(thread, resolvedProjectID: assignment.projectID, activeRunIDs: activeRunIDs),
             ]))
             return (out, nextKnown)
         case let .threadDeleted(threadID):
@@ -3723,14 +4017,28 @@ actor EffectRPCRouter {
 
         let initialMsgObj = obj["initialMessage"]?.objectValue
         let initialText = initialMsgObj?["text"]?.stringValue ?? ""
+        let parsedInitialAttachments = Self.parseAndClaimWireAttachments(initialMsgObj?["attachments"]?.arrayValue)
+        let initialAttachments = parsedInitialAttachments.attachments
+        let initialContext = T3ComposerContextCodec.remapAttachments(
+            in: initialMsgObj?["context"],
+            claimedIDByRawID: parsedInitialAttachments.claimedIDByRawID
+        )
         let initialMessageID = initialMsgObj?["messageId"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let hasInitialText = !initialText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasInitialContent = hasInitialText || !initialAttachments.isEmpty
         let generateTitle = obj["generateTitle"]?.boolValue ?? true
         let rawTitle = obj["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let resolvedTitle: String? = {
-            if generateTitle, hasInitialText, rawTitle == nil || AgentThreadRecord.isPlaceholderTitle(rawTitle!) {
-                return ThreadTitleService.inputPrefixFallbackTitle(from: initialText, attachmentNames: []) ?? rawTitle
+            if generateTitle, hasInitialContent, rawTitle == nil || AgentThreadRecord.isPlaceholderTitle(rawTitle!) {
+                let titleSourceText = T3ComposerContextCodec.displayTextForDesktop(
+                    initialText,
+                    hasAttachments: !initialAttachments.isEmpty
+                )
+                return ThreadTitleService.inputPrefixFallbackTitle(
+                    from: titleSourceText,
+                    attachmentNames: initialAttachments.map(\.name)
+                ) ?? rawTitle
             }
             return rawTitle
         }()
@@ -3773,14 +4081,15 @@ actor EffectRPCRouter {
             )
         }
 
-        if hasInitialText {
+        if hasInitialContent {
             _ = try await orchestration.execute(
                 .dispatchMessage(
                     threadID: threadID,
                     text: initialText,
-                    attachments: [],
+                    attachments: initialAttachments,
                     mode: .startImmediately,
-                    clientMessageID: initialMessageID
+                    clientMessageID: initialMessageID,
+                    composerContext: initialContext
                 )
             )
         }
@@ -3844,6 +4153,12 @@ actor EffectRPCRouter {
                 throw ConnectAuthError.invalidRequest(reason: "invalid_command")
             }
             let text = obj["text"]?.stringValue ?? ""
+            let parsedAttachments = Self.parseAndClaimWireAttachments(obj["attachments"]?.arrayValue)
+            let attachments = parsedAttachments.attachments
+            let messageContext = T3ComposerContextCodec.remapAttachments(
+                in: obj["context"],
+                claimedIDByRawID: parsedAttachments.claimedIDByRawID
+            )
             let clientMessageID = obj["messageId"]?.stringValue?
                 .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             let explicitQueue = obj["explicitQueue"]?.boolValue ?? false
@@ -3865,9 +4180,10 @@ actor EffectRPCRouter {
             return .dispatchMessage(
                 threadID: threadID,
                 text: text,
-                attachments: [],
+                attachments: attachments,
                 mode: dispatchMode,
-                clientMessageID: clientMessageID
+                clientMessageID: clientMessageID,
+                composerContext: messageContext
             )
 
         case "thread.stop":
@@ -4098,6 +4414,106 @@ actor EffectRPCRouter {
             }
         }
         return parsed
+    }
+
+    static func parseWireAttachments(_ rawAttachments: [JSONValue]?) -> [ChatAttachment] {
+        parseAndClaimWireAttachments(rawAttachments).attachments
+    }
+
+    static func parseAndClaimWireAttachments(
+        _ rawAttachments: [JSONValue]?
+    ) -> (attachments: [ChatAttachment], claimedIDByRawID: [String: String]) {
+        guard let rawAttachments, !rawAttachments.isEmpty else { return ([], [:]) }
+        var out: [ChatAttachment] = []
+        var claimedIDByRawID: [String: String] = [:]
+        out.reserveCapacity(rawAttachments.count)
+        for entry in rawAttachments {
+            guard let obj = entry.objectValue else { continue }
+            let rawType = obj["type"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "image"
+            let kind: ChatAttachment.Kind = (rawType == "file") ? .file : .image
+            let name = obj["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? (kind == .image ? "image.png" : "attachment")
+            let declaredMime = obj["mimeType"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let declaredSize = obj["sizeBytes"]?.intValue ?? 0
+            let rawID = obj["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+
+            if let rawID,
+               let claimed = ConnectAttachmentStore.claimAttachment(rawID: rawID) {
+                let claimedIDString = claimed.attachmentUUID.uuidString.lowercased()
+                let diskSize = ((try? FileManager.default.attributesOfItem(atPath: claimed.fileURL.path)[.size]) as? NSNumber)?.intValue ?? 0
+                let resolvedMime = declaredMime ?? ConnectAttachmentStore.mimeType(forFileExtension: claimed.fileURL.pathExtension)
+                claimedIDByRawID[rawID] = claimedIDString
+                claimedIDByRawID[rawID.lowercased()] = claimedIDString
+                out.append(ChatAttachment(
+                    id: claimed.attachmentUUID,
+                    kind: kind,
+                    name: name,
+                    path: claimed.fileURL.path,
+                    mimeType: resolvedMime,
+                    byteSize: declaredSize > 0 ? declaredSize : max(0, diskSize)
+                ))
+            } else if let dataUrl = obj["dataUrl"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                let attachmentUUID = rawID.flatMap(UUID.init(uuidString:)) ?? UUID()
+                let idString = attachmentUUID.uuidString.lowercased()
+                if let saved = try? ConnectAttachmentStore.persistInlineDataURL(
+                    dataUrl,
+                    attachmentId: idString,
+                    fileName: name,
+                    declaredMimeType: declaredMime
+                ) {
+                    ConnectAttachmentStore.registerPath(saved.url.path, forAttachmentID: idString)
+                    ConnectAttachmentStore.markClaimed(attachmentID: idString)
+                    if let rawID {
+                        claimedIDByRawID[rawID] = idString
+                        claimedIDByRawID[rawID.lowercased()] = idString
+                    }
+                    out.append(ChatAttachment(
+                        id: attachmentUUID,
+                        kind: .image,
+                        name: name,
+                        path: saved.url.path,
+                        mimeType: saved.mimeType,
+                        byteSize: saved.byteSize
+                    ))
+                }
+            }
+        }
+        return (out, claimedIDByRawID)
+    }
+
+    static func wireAttachmentsJSON(_ attachments: [ChatAttachment]) -> [JSONValue] {
+        var out: [JSONValue] = []
+        for attachment in attachments {
+            guard attachment.kind == .image || attachment.kind == .file else { continue }
+            let idStr = attachment.id.uuidString.lowercased()
+            ConnectAttachmentStore.registerPath(attachment.path, forAttachmentID: idStr)
+            ConnectAttachmentStore.markClaimed(attachmentID: idStr)
+            let name = attachment.name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? (attachment.kind == .image ? "image.png" : "attachment")
+            let ext = (attachment.path as NSString?)?.pathExtension ?? (name as NSString).pathExtension
+            let fallbackMime = attachment.kind == .image
+                ? "image/png"
+                : ConnectAttachmentStore.mimeType(forFileExtension: ext)
+            let mimeType = attachment.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? fallbackMime
+            let resolvedSize: Int = {
+                if attachment.byteSize > 0 { return attachment.byteSize }
+                if let path = attachment.path,
+                   let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                   let sizeNum = attrs[.size] as? NSNumber,
+                   sizeNum.intValue > 0 {
+                    return sizeNum.intValue
+                }
+                return 1
+            }()
+            out.append(.object([
+                "type": .string(attachment.kind == .image ? "image" : "file"),
+                "id": .string(idStr),
+                "name": .string(name),
+                "mimeType": .string(mimeType),
+                "sizeBytes": .int(resolvedSize),
+            ]))
+        }
+        return out
     }
 }
 

@@ -797,11 +797,18 @@ protocol T3ProviderSession: Sendable {
     ) async throws
 
     func steer(_ prompt: String) async throws
+    func steer(_ prompt: String, attachments: [ChatAttachment]) async throws
     func interrupt() async throws
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws
     func respondToUserInput(requestID: String, answers: [String: [String]]) async throws
     func updateModelSelection(_ selection: ModelSelection) async throws
     func close() async
+}
+
+extension T3ProviderSession {
+    func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {
+        try await steer(prompt)
+    }
 }
 
 /// Provider driver responsible for health probing, model discovery, and spawning `T3ProviderSession`s.
@@ -1085,11 +1092,25 @@ struct AgentTurnItem: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: UUID
     var createdAt: Date
     var kind: Kind
+    var composerContext: JSONValue?
 
-    init(id: UUID = UUID(), createdAt: Date = Date(), kind: Kind) {
+    private enum CodingKeys: String, CodingKey {
+        case id, createdAt, kind, composerContext
+    }
+
+    init(id: UUID = UUID(), createdAt: Date = Date(), kind: Kind, composerContext: JSONValue? = nil) {
         self.id = id
         self.createdAt = createdAt
         self.kind = kind
+        self.composerContext = composerContext
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        kind = try container.decode(Kind.self, forKey: .kind)
+        composerContext = try container.decodeIfPresent(JSONValue.self, forKey: .composerContext)
     }
 }
 
@@ -1370,6 +1391,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var userMessage: String
     var fullPrompt: String?
     var attachments: [ChatAttachment]
+    var composerContext: JSONValue?
     var interactionMode: InteractionMode
     var runtimeMode: RuntimeMode
     var modelSelection: ModelSelection?
@@ -1392,6 +1414,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case userMessage
         case fullPrompt
         case attachments
+        case composerContext
         case interactionMode
         case runtimeMode
         case modelSelection
@@ -1415,6 +1438,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         userMessage: String,
         fullPrompt: String? = nil,
         attachments: [ChatAttachment] = [],
+        composerContext: JSONValue? = nil,
         interactionMode: InteractionMode = .default,
         runtimeMode: RuntimeMode = .approvalRequired,
         modelSelection: ModelSelection? = nil,
@@ -1436,6 +1460,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.userMessage = userMessage
         self.fullPrompt = fullPrompt
         self.attachments = attachments
+        self.composerContext = composerContext
         self.interactionMode = interactionMode
         self.runtimeMode = runtimeMode
         self.modelSelection = modelSelection
@@ -1460,6 +1485,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         userMessage = try container.decode(String.self, forKey: .userMessage)
         fullPrompt = try container.decodeIfPresent(String.self, forKey: .fullPrompt)
         attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+        composerContext = try container.decodeIfPresent(JSONValue.self, forKey: .composerContext)
         interactionMode = try container.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
         runtimeMode = try container.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
         modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection)
@@ -1484,16 +1510,22 @@ struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable
     var clientMessageID: String?
     var text: String
     var attachments: [ChatAttachment]
+    var composerContext: JSONValue?
     var interactionMode: InteractionMode
     var modelSelection: ModelSelection?
     var createdAt: Date
     var isPinned: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id, clientMessageID, text, attachments, composerContext, interactionMode, modelSelection, createdAt, isPinned
+    }
 
     init(
         id: UUID = UUID(),
         clientMessageID: String? = nil,
         text: String,
         attachments: [ChatAttachment] = [],
+        composerContext: JSONValue? = nil,
         interactionMode: InteractionMode = .default,
         modelSelection: ModelSelection? = nil,
         createdAt: Date = Date(),
@@ -1503,10 +1535,24 @@ struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable
         self.clientMessageID = clientMessageID
         self.text = text
         self.attachments = attachments
+        self.composerContext = composerContext
         self.interactionMode = interactionMode
         self.modelSelection = modelSelection
         self.createdAt = createdAt
         self.isPinned = isPinned
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        clientMessageID = try container.decodeIfPresent(String.self, forKey: .clientMessageID)
+        text = try container.decode(String.self, forKey: .text)
+        attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
+        composerContext = try container.decodeIfPresent(JSONValue.self, forKey: .composerContext)
+        interactionMode = try container.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
+        modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
     }
 }
 
@@ -1616,7 +1662,7 @@ enum AgentPromptContextEnvelope {
     }
 
     /// Splits an enveloped prompt into clean display `userMessage` and marker-free `fullPrompt` for provider execution.
-    static func extract(from rawText: String) -> (userMessage: String, fullPrompt: String?) {
+    static func extract(from rawText: String, composerContext: JSONValue? = nil) -> (userMessage: String, fullPrompt: String?) {
         let context: String
         let userPart: String
         if rawText.hasPrefix(startTag),
@@ -1642,11 +1688,16 @@ enum AgentPromptContextEnvelope {
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .joined(separator: "\n\n---\n\n")
 
-        guard !combinedContext.isEmpty else {
+        let sessionExpandedUser = sessionRefs.isEmpty ? userPart : SessionReferenceCodec.agentPromptUserText(from: userPart)
+        let t3ExpandedUser = T3ComposerContextCodec.projectForProvider(text: sessionExpandedUser, context: composerContext)
+        let hasExpandedContext = !combinedContext.isEmpty || t3ExpandedUser != userPart
+        guard hasExpandedContext else {
             return (userPart, nil)
         }
-        let expandedUser = sessionRefs.isEmpty ? userPart : SessionReferenceCodec.agentPromptUserText(from: userPart)
-        let fullPrompt = expandedUser.isEmpty ? combinedContext : "\(combinedContext)\n\n---\n\n\(expandedUser)"
+        if combinedContext.isEmpty {
+            return (userPart, t3ExpandedUser)
+        }
+        let fullPrompt = t3ExpandedUser.isEmpty ? combinedContext : "\(combinedContext)\n\n---\n\n\(t3ExpandedUser)"
         return (userPart, fullPrompt)
     }
 }
@@ -2178,7 +2229,14 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case setThreadPersona(threadID: UUID, personaID: String?)
     case setThreadWorktree(threadID: UUID, projectID: UUID?, repoRootPath: String?, worktreePath: String?)
     case switchProvider(threadID: UUID, modelSelection: ModelSelection)
-    case dispatchMessage(threadID: UUID, text: String, attachments: [ChatAttachment], mode: MessageDispatchMode, clientMessageID: String? = nil)
+    case dispatchMessage(
+        threadID: UUID,
+        text: String,
+        attachments: [ChatAttachment],
+        mode: MessageDispatchMode,
+        clientMessageID: String? = nil,
+        composerContext: JSONValue? = nil
+    )
     case interruptRun(threadID: UUID, clearQueue: Bool)
     case stopThread(threadID: UUID)
     case editQueuedMessage(threadID: UUID, messageID: UUID, text: String)
@@ -2220,6 +2278,11 @@ protocol OrchestrationServiceProtocol: Sendable {
     @discardableResult
     func execute(_ command: OrchestrationCommand) async throws -> AgentThreadRecord?
     func eventStream(for threadID: UUID?) async -> AsyncStream<OrchestrationEvent>
+    func activeRunThreadIDs() async -> Set<UUID>?
+}
+
+extension OrchestrationServiceProtocol {
+    func activeRunThreadIDs() async -> Set<UUID>? { nil }
 }
 
 // MARK: - Scheduling, Device Capabilities, Skills & Connect

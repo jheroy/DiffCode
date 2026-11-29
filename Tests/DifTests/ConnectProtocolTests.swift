@@ -2518,6 +2518,539 @@ final class ConnectProtocolTests: XCTestCase {
         )
         await router.shutdownTerminals()
     }
+
+    func testRelayActivityPersistenceAndReconcileClearsAfterRestart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-relay-reconcile-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let stateURL = tempDir.appendingPathComponent("relay_activity_state.json")
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RelayMockURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        RelayMockURLProtocol.reset()
+
+        let auth = ConnectAuthService(environmentID: "env-relay-test", persistToDisk: false)
+        var relayConfig = RelayConfiguration()
+        relayConfig.isEnabled = true
+        relayConfig.relayURL = "https://relay.example.test"
+        relayConfig.publishAgentActivity = true
+        relayConfig.environmentCredential = "env-cred-secret"
+
+        let threadID = UUID()
+        let relay1 = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "env-cred-secret",
+            urlSession: mockSession,
+            activityStateURL: stateURL
+        )
+
+        try await relay1.publishAgentActivity(
+            threadID: threadID,
+            projectTitle: "MyDiffCode",
+            threadTitle: "Stale Check",
+            phase: .running,
+            headline: "Running turn"
+        )
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.count, 1)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.first?["state"]?["phase"]?.stringValue, "running")
+
+        // Simulate app restart with empty in-memory signature cache loading persisted activity state.
+        let relay2 = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "env-cred-secret",
+            urlSession: mockSession,
+            activityStateURL: stateURL
+        )
+        let settledThread = AgentThreadRecord(
+            id: threadID,
+            title: "Stale Check",
+            isRunning: false,
+            latestTurnStatus: .completed,
+            settledOverride: .settled
+        )
+        await relay2.reconcileAgentActivities(threads: [settledThread])
+
+        XCTAssertGreaterThanOrEqual(RelayMockURLProtocol.recordedStates.count, 2)
+        let clearPayload = RelayMockURLProtocol.recordedStates.last
+        XCTAssertEqual(clearPayload?["state"], .null)
+    }
+
+    func testAttachmentUploadCreateAssetLaunchAndProjectionRoundTrip() async throws {
+        let auth = ConnectAuthService(environmentID: "env-attach-test", persistToDisk: false)
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-attach-threads-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let store = ThreadStore(directoryURL: tempRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+        let bridge = ConnectServiceBridge(orchestration: engine)
+        let router = EffectRPCRouter(authService: auth, bridge: bridge)
+        let server = ConnectHTTPServer(authService: auth, rpcRouter: router)
+        let port = try await server.start(port: 0)
+        defer { Task { await server.stop() } }
+
+        let fullPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "s-attach",
+            subject: "mobile-attach",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-attach",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // 1x1 valid PNG bytes
+        let pngData = Data([
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+            0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+            0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+            0x42, 0x60, 0x82,
+        ])
+
+        // 1. attachments.createUploadUrl
+        let uploadCollector = ConnectRPCTestCollector()
+        let createUploadPayload: JSONValue = .object([
+            "name": .string("shot.png"),
+            "mimeType": .string("image/png"),
+            "sizeBytes": .int(pngData.count),
+        ])
+        await router.handleRPCMessage(
+            .request(
+                id: .int(1),
+                tag: "attachments.createUploadUrl",
+                payload: createUploadPayload,
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await uploadCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let uploadMsgs = await uploadCollector.snapshotMessages()
+        guard case let .exit(_, .success(uploadInfo))? = uploadMsgs.first,
+              let attachmentId = uploadInfo["attachmentId"]?.stringValue,
+              let relativeUploadURL = uploadInfo["relativeUrl"]?.stringValue else {
+            return XCTFail("Expected createUploadUrl success response")
+        }
+        defer { ConnectAttachmentStore.deleteAttachment(attachmentId: attachmentId) }
+        XCTAssertTrue(relativeUploadURL.hasPrefix("/api/attachments/upload/"))
+
+        // 2. HTTP POST raw binary upload
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        var postReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(relativeUploadURL)")!)
+        postReq.httpMethod = "POST"
+        postReq.setValue("image/png", forHTTPHeaderField: "Content-Type")
+        postReq.httpBody = pngData
+        let (_, postResp) = try await session.data(for: postReq)
+        XCTAssertEqual((postResp as? HTTPURLResponse)?.statusCode, 204)
+
+        // 3. assets.createUrl + HTTP GET fetch
+        let assetCollector = ConnectRPCTestCollector()
+        let createAssetPayload: JSONValue = .object([
+            "resource": .object([
+                "_tag": .string("attachment"),
+                "attachmentId": .string(attachmentId),
+                "fileName": .string("shot.png"),
+                "mimeType": .string("image/png"),
+            ]),
+        ])
+        await router.handleRPCMessage(
+            .request(
+                id: .int(2),
+                tag: "assets.createUrl",
+                payload: createAssetPayload,
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await assetCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let assetMsgs = await assetCollector.snapshotMessages()
+        guard case let .exit(_, .success(assetInfo))? = assetMsgs.first,
+              let assetRelativeURL = assetInfo["relativeUrl"]?.stringValue else {
+            return XCTFail("Expected assets.createUrl success for attachment")
+        }
+        XCTAssertEqual(assetInfo["imageDimensions"]?["width"]?.intValue, 1)
+        XCTAssertEqual(assetInfo["imageDimensions"]?["height"]?.intValue, 1)
+
+        let (fetchedBytes, getResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)\(assetRelativeURL)")!)
+        XCTAssertEqual((getResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(fetchedBytes, pngData)
+
+        // 4. orchestration.launchThread with image-only initialMessage (empty text)
+        let launchCollector = ConnectRPCTestCollector()
+        let launchPayload: JSONValue = .object([
+            "creationSource": .string("mobile"),
+            "initialMessage": .object([
+                "text": .string(""),
+                "attachments": .array([
+                    .object([
+                        "type": .string("image"),
+                        "id": .string(attachmentId),
+                        "name": .string("shot.png"),
+                        "mimeType": .string("image/png"),
+                        "sizeBytes": .int(pngData.count),
+                    ]),
+                ]),
+            ]),
+        ])
+        await router.handleRPCMessage(
+            .request(
+                id: .int(3),
+                tag: "orchestration.launchThread",
+                payload: launchPayload,
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await launchCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let launchMsgs = await launchCollector.snapshotMessages()
+        guard case let .exit(_, .success(launchResult))? = launchMsgs.first else {
+            return XCTFail("Expected launchThread success with attachment-only message")
+        }
+        let messages = launchResult["projection"]?["messages"]?.arrayValue ?? []
+        XCTAssertEqual(messages.count, 1)
+        let wireAttachments = messages.first?["attachments"]?.arrayValue ?? []
+        XCTAssertEqual(wireAttachments.count, 1)
+        guard let claimedAttachmentId = wireAttachments.first?["id"]?.stringValue else {
+            return XCTFail("Expected claimed attachment id in projection")
+        }
+        defer { ConnectAttachmentStore.deleteAttachment(attachmentId: claimedAttachmentId) }
+        XCTAssertTrue(attachmentId.hasPrefix(ConnectAttachmentStore.pendingPrefix))
+        XCTAssertNotEqual(claimedAttachmentId, attachmentId)
+
+        // 5. Deleting the pending upload id removes only the pending upload; the claimed thread attachment survives.
+        let deleteCollector = ConnectRPCTestCollector()
+        let deletePayload: JSONValue = .object(["attachmentId": .string(attachmentId)])
+        await router.handleRPCMessage(
+            .request(
+                id: .int(4),
+                tag: "attachments.delete",
+                payload: deletePayload,
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await deleteCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let missingCollector = ConnectRPCTestCollector()
+        let missingPayload: JSONValue = .object([
+            "resource": .object([
+                "_tag": .string("attachment"),
+                "attachmentId": .string(attachmentId),
+            ]),
+        ])
+        await router.handleRPCMessage(
+            .request(
+                id: .int(5),
+                tag: "assets.createUrl",
+                payload: missingPayload,
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await missingCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let missingMsgs = await missingCollector.snapshotMessages()
+        guard case let .exit(_, .failure(causes))? = missingMsgs.first,
+              case let .fail(errJSON)? = causes.first else {
+            return XCTFail("Expected AssetAttachmentNotFoundError for deleted pending upload")
+        }
+        XCTAssertEqual(errJSON["_tag"]?.stringValue, "AssetAttachmentNotFoundError")
+
+        // 6. Claimed attachment remains accessible even if attachments.delete is later invoked with claimedAttachmentId.
+        let deleteClaimedCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(6),
+                tag: "attachments.delete",
+                payload: .object(["attachmentId": .string(claimedAttachmentId)]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await deleteClaimedCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let claimedAssetCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(7),
+                tag: "assets.createUrl",
+                payload: .object([
+                    "resource": .object([
+                        "_tag": .string("attachment"),
+                        "attachmentId": .string(claimedAttachmentId),
+                        "fileName": .string("shot.png"),
+                        "mimeType": .string("image/png"),
+                    ]),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await claimedAssetCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let claimedAssetMsgs = await claimedAssetCollector.snapshotMessages()
+        guard case let .exit(_, .success(claimedAssetInfo))? = claimedAssetMsgs.first,
+              let claimedRelativeURL = claimedAssetInfo["relativeUrl"]?.stringValue else {
+            return XCTFail("Expected claimed attachment to remain readable after pending cleanup")
+        }
+        let (claimedBytes, claimedGetResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(port)\(claimedRelativeURL)")!)
+        XCTAssertEqual((claimedGetResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(claimedBytes, pngData)
+    }
+
+    func testComposerContextRemappingAndAntigravityImagePromptBlocks() async throws {
+        let storeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-ctx-remap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: storeRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+
+        let store = ThreadStore(directoryURL: storeRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: storeRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+        let auth = ConnectAuthService(environmentID: "env-ctx-remap", persistToDisk: false)
+        let router = EffectRPCRouter(authService: auth, bridge: ConnectServiceBridge(orchestration: engine))
+        let fullPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "s-ctx",
+            subject: "mobile-ctx",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            proofKeyThumbprint: "tp-ctx",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let jpegBytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01])
+        let uploadCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(1),
+                tag: "attachments.createUploadUrl",
+                payload: .object([
+                    "name": .string("pasted-image.jpeg"),
+                    "mimeType": .string("image/jpeg"),
+                    "sizeBytes": .int(jpegBytes.count),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await uploadCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let uploadMsgs = await uploadCollector.snapshotMessages()
+        guard case let .exit(_, .success(uploadInfo))? = uploadMsgs.first,
+              let pendingID = uploadInfo["attachmentId"]?.stringValue,
+              let relativeUploadURL = uploadInfo["relativeUrl"]?.stringValue else {
+            return XCTFail("Expected createUploadUrl success")
+        }
+        defer { ConnectAttachmentStore.deleteAttachment(attachmentId: pendingID) }
+        let uploadResp = await router.handleAttachmentUploadHTTP(
+            path: relativeUploadURL,
+            headers: ["content-length": "\(jpegBytes.count)"],
+            body: jpegBytes
+        )
+        XCTAssertEqual(uploadResp.status, 204)
+
+        let launchCollector = ConnectRPCTestCollector()
+        let rawText = "![pasted-image.jpeg](t3-context://v1/image/a1deef00-9beb-4fff-9e2e-e2ded6b7768a) 测试图片上传"
+        let contextPayload: JSONValue = .object([
+            "version": .int(1),
+            "records": .array([
+                .object([
+                    "version": .int(1),
+                    "kind": .string("image"),
+                    "contextId": .string("a1deef00-9beb-4fff-9e2e-e2ded6b7768a"),
+                    "label": .string("pasted-image.jpeg"),
+                    "attachmentId": .string(pendingID),
+                    "name": .string("pasted-image.jpeg"),
+                    "mimeType": .string("image/jpeg"),
+                    "sizeBytes": .int(jpegBytes.count),
+                ]),
+            ]),
+        ])
+        await router.handleRPCMessage(
+            .request(
+                id: .int(2),
+                tag: "orchestration.launchThread",
+                payload: .object([
+                    "creationSource": .string("mobile"),
+                    "initialMessage": .object([
+                        "text": .string(rawText),
+                        "context": contextPayload,
+                        "attachments": .array([
+                            .object([
+                                "type": .string("image"),
+                                "id": .string(pendingID),
+                                "name": .string("pasted-image.jpeg"),
+                                "mimeType": .string("image/jpeg"),
+                                "sizeBytes": .int(jpegBytes.count),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await launchCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let launchMsgs = await launchCollector.snapshotMessages()
+        guard case let .exit(_, .success(launchResult))? = launchMsgs.first,
+              let threadIDStr = launchResult["threadId"]?.stringValue,
+              let threadID = UUID(uuidString: threadIDStr) else {
+            return XCTFail("Expected launchThread success")
+        }
+        let wireMsgs = launchResult["projection"]?["messages"]?.arrayValue ?? []
+        let wireClaimedID = wireMsgs.first?["attachments"]?.arrayValue?.first?["id"]?.stringValue
+        XCTAssertNotNil(wireClaimedID)
+        XCTAssertNotEqual(wireClaimedID, pendingID)
+        if let wireClaimedID {
+            defer { ConnectAttachmentStore.deleteAttachment(attachmentId: wireClaimedID) }
+        }
+        let wireContextRecord = wireMsgs.first?["context"]?["records"]?.arrayValue?.first
+        XCTAssertEqual(wireContextRecord?["attachmentId"]?.stringValue, wireClaimedID)
+
+        // Delete pending upload after launch and verify the persisted turn attachment & prompt blocks still work.
+        ConnectAttachmentStore.deletePendingAttachment(attachmentId: pendingID)
+        guard let thread = await engine.thread(id: threadID), let turn = thread.turns.first else {
+            return XCTFail("Expected persisted turn")
+        }
+        XCTAssertEqual(T3ComposerContextCodec.displayTextForDesktop(turn.userMessage, hasAttachments: true), "测试图片上传")
+        XCTAssertEqual(
+            T3ComposerContextCodec.displayTextForDesktop(T3ComposerContextCodec.attachmentOnlyBootstrapPrompt, hasAttachments: true),
+            ""
+        )
+        XCTAssertTrue(turn.fullPrompt?.contains("[Image: pasted-image.jpeg; ref=a1deef00-9beb-4fff-9e2e-e2ded6b7768a]") == true)
+        XCTAssertTrue(turn.fullPrompt?.contains("<t3_context version=\"1\">") == true)
+        XCTAssertTrue(turn.fullPrompt?.contains("attachmentId: \(wireClaimedID ?? "")") == true)
+
+        let blocks = try AntigravitySession.buildPromptBlocks(prompt: turn.fullPrompt ?? turn.userMessage, attachments: turn.attachments)
+        XCTAssertEqual(blocks.count, 2)
+        XCTAssertEqual(blocks[1]["type"]?.stringValue, "image")
+        XCTAssertEqual(blocks[1]["mimeType"]?.stringValue, "image/jpeg")
+        XCTAssertEqual(blocks[1]["data"]?.stringValue, jpegBytes.base64EncodedString())
+
+        // Missing image file must fail explicitly instead of silently dropping the image block.
+        let missingAttachment = ChatAttachment(kind: .image, name: "gone.jpg", path: storeRoot.appendingPathComponent("missing.jpg").path, mimeType: "image/jpeg")
+        XCTAssertThrowsError(try AntigravitySession.buildPromptBlocks(prompt: "hi", attachments: [missingAttachment]))
+    }
+
+    func testShellSnapshotCalibratesOrphanedRunningThreadsAgainstEngine() async throws {
+        let storeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-shell-calib-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+
+        let staleThreadID = UUID()
+        let staleSubagentID = UUID()
+        let store = ThreadStore(directoryURL: storeRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: storeRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let staleRecord = AgentThreadRecord(
+            id: staleThreadID,
+            title: "Orphaned Running Thread",
+            origin: .chat,
+            isRunning: true,
+            latestTurnStatus: .running
+        )
+        let staleSubagent = AgentThreadRecord(
+            id: staleSubagentID,
+            title: "Orphaned Subagent",
+            origin: .subagent,
+            isRunning: true,
+            latestTurnStatus: .running
+        )
+        try await store.save(staleRecord)
+        try await store.save(staleSubagent)
+
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+        let auth = ConnectAuthService(environmentID: "env-shell-calib", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(orchestration: engine)
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "s-calib",
+            subject: "mobile-calib",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read"],
+            proofKeyThumbprint: "tp-calib",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let resp = try await router.handleOrchestrationShell(
+            headers: [EffectRPCRouter.orchestrationProtocolHeader: "\(EffectRPCRouter.orchestrationProtocolVersion)"],
+            principal: principal
+        )
+        XCTAssertEqual(resp.status, 200)
+        let json = try JSONDecoder().decode(JSONValue.self, from: resp.body)
+        let threads = json["threads"]?.arrayValue ?? []
+        XCTAssertEqual(threads.count, 1)
+        XCTAssertEqual(threads.first?["id"]?.stringValue, staleThreadID.uuidString.lowercased())
+        XCTAssertEqual(threads.first?["status"]?.stringValue, "idle")
+        XCTAssertEqual(threads.first?["activeRunId"], .null)
+    }
+}
+
+private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var _recordedStates: [JSONValue] = []
+
+    static var recordedStates: [JSONValue] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _recordedStates
+    }
+
+    static func reset() {
+        lock.lock()
+        _recordedStates.removeAll()
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var bodyData = request.httpBody
+        if bodyData == nil, let stream = request.httpBodyStream {
+            stream.open()
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                if read > 0 { data.append(buffer, count: read) } else { break }
+            }
+            stream.close()
+            bodyData = data
+        }
+        if let bodyData, let decoded = try? JSONDecoder().decode(JSONValue.self, from: bodyData) {
+            Self.lock.lock()
+            Self._recordedStates.append(decoded)
+            Self.lock.unlock()
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{\"ok\":true}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class LockedRelayConfigBox: @unchecked Sendable {

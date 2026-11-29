@@ -2689,7 +2689,11 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
     }
 
     func steer(_ prompt: String) async throws {
-        try await stateActor.steer(prompt)
+        try await stateActor.steer(prompt, attachments: [])
+    }
+
+    func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {
+        try await stateActor.steer(prompt, attachments: attachments)
     }
 
     func interrupt() async throws {
@@ -2710,6 +2714,10 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
 
     func close() async {
         await stateActor.close()
+    }
+
+    static func buildPromptBlocks(prompt: String, attachments: [ChatAttachment]) throws -> [JSONValue] {
+        try AntigravitySessionActor.buildPromptBlocks(prompt: prompt, attachments: attachments)
     }
 }
 
@@ -2923,7 +2931,7 @@ private actor AntigravitySessionActor {
             )
         }
 
-        let promptBlocks = Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
+        let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
         turnCancelled = false
         promptGeneration &+= 1
         let initialGeneration = promptGeneration
@@ -2980,7 +2988,7 @@ private actor AntigravitySessionActor {
         onDelta(.turnCompleted(stopReason: stopReason))
     }
 
-    func steer(_ prompt: String) async throws {
+    func steer(_ prompt: String, attachments: [ChatAttachment] = []) async throws {
         guard let rpc, let sessionID else {
             throw ProviderDriverError.sessionNotStarted(.agy)
         }
@@ -2990,7 +2998,7 @@ private actor AntigravitySessionActor {
         promptGeneration &+= 1
         let steerGen = promptGeneration
         let needsInterruptFirst = !steersWithPrompt
-        let promptBlocks = Self.buildPromptBlocks(prompt: prompt, attachments: [])
+        let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
 
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let signal = ACPDispatchOnceSignal(cont)
@@ -3407,7 +3415,7 @@ private actor AntigravitySessionActor {
         return .object(["outcome": .object(["outcome": .string("cancelled")])])
     }
 
-    private static func buildPromptBlocks(prompt: String, attachments: [ChatAttachment]) -> [JSONValue] {
+    static func buildPromptBlocks(prompt: String, attachments: [ChatAttachment]) throws -> [JSONValue] {
         var blocks: [JSONValue] = [.object(["type": .string("text"), "text": .string(prompt)])]
         for att in attachments {
             switch att.kind {
@@ -3421,15 +3429,24 @@ private actor AntigravitySessionActor {
                     blocks.append(.object(["type": .string("text"), "text": .string("@\(path)\(range)")]))
                 }
             case .image:
-                if let path = att.path,
-                   let data = try? Data(contentsOf: URL(fileURLWithPath: path)) {
-                    let mime = att.mimeType ?? "image/png"
-                    blocks.append(.object([
-                        "type": .string("image"),
-                        "mimeType": .string(mime),
-                        "data": .string(data.base64EncodedString()),
-                    ]))
+                guard let path = att.path, !path.isEmpty else {
+                    throw ProviderDriverError.protocolError(.agy, detail: "Missing file path for image attachment '\(att.name)'.")
                 }
+                let data: Data
+                do {
+                    data = try Data(contentsOf: URL(fileURLWithPath: path))
+                } catch {
+                    throw ProviderDriverError.protocolError(
+                        .agy,
+                        detail: "Failed to read image attachment '\(att.name)' at '\(path)': \(error.localizedDescription)"
+                    )
+                }
+                let mime = att.mimeType ?? "image/png"
+                blocks.append(.object([
+                    "type": .string("image"),
+                    "mimeType": .string(mime),
+                    "data": .string(data.base64EncodedString()),
+                ]))
             }
         }
         return blocks

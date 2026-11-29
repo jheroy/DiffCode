@@ -1624,10 +1624,12 @@ private struct AlmaUserBubbleBlock: View {
     var body: some View {
         let imageAttachments = attachments.filter { $0.kind == .image }
         let fileAttachments = attachments.filter { $0.kind != .image }
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = T3ComposerContextCodec
+            .displayTextForDesktop(text, hasAttachments: !attachments.isEmpty)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let hasText = !trimmedText.isEmpty
         let hasExpandablePrompt = (fullPrompt != nil && fullPrompt != text)
-        let showTextBubble = hasText || !fileAttachments.isEmpty || hasExpandablePrompt
+        let showTextBubble = hasText || !fileAttachments.isEmpty || (hasExpandablePrompt && showFullPrompt)
         let bubbleShape = UnevenRoundedRectangle(
             topLeadingRadius: 12,
             bottomLeadingRadius: 12,
@@ -1720,7 +1722,7 @@ private struct AlmaUserBubbleBlock: View {
 
                     if hasText || !attachments.isEmpty {
                         Button {
-                            AgentSnapshotClipboard.copyUserMessage(text: text, attachments: attachments)
+                            AgentSnapshotClipboard.copyUserMessage(text: trimmedText, attachments: attachments)
                             flashCopied()
                         } label: {
                             Image(systemName: copiedPrompt ? "checkmark" : "doc.on.doc")
