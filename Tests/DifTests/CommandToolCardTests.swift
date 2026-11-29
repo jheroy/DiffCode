@@ -1,0 +1,311 @@
+import Foundation
+import XCTest
+@testable import DifKit
+
+final class CommandToolCardTests: XCTestCase {
+    func testAntigravityCommandToolCallExtractsDescriptionTitleAndConcreteCommand() {
+        let startParams: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call-cmd-1"),
+                "title": .string("SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk ./Scripts/build-app.sh"),
+                "kind": .string("execute"),
+                "rawInput": .object([
+                    "CommandLine": .string("SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk ./Scripts/build-app.sh"),
+                    "WaitMsBeforeAsync": .int(10000),
+                    "toolSummary": .string("Build macOS app bundle"),
+                ]),
+            ]),
+        ])
+
+        let started = AntigravityDriver.parseSessionUpdate(startParams)
+        XCTAssertEqual(started, [
+            .toolCallStarted(
+                id: "call-cmd-1",
+                title: "Build macOS app bundle",
+                kind: "execute",
+                input: "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk ./Scripts/build-app.sh",
+                segmentKey: "execute"
+            ),
+        ])
+
+        // Follow-up tool_call_update repeating raw command as title without rawInput must preserve description title.
+        let updateParams: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("call-cmd-1"),
+                "title": .string("SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk ./Scripts/build-app.sh"),
+                "status": .string("completed"),
+                "rawOutput": .string("Build succeeded"),
+            ]),
+        ])
+        let updated = AntigravityDriver.parseSessionUpdate(updateParams)
+        guard case .toolCallUpdated(let id, let incomingTitle, let status, let incomingInput, let output)? = updated.first else {
+            return XCTFail("Expected .toolCallUpdated, got \(updated)")
+        }
+        XCTAssertEqual(id, "call-cmd-1")
+        XCTAssertEqual(status, .outputAvailable)
+        XCTAssertEqual(output, "Build succeeded")
+
+        let merged = CommandToolFormatter.mergeToolCallUpdate(
+            previousTitle: "Build macOS app bundle",
+            previousKind: "execute",
+            previousInput: "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk ./Scripts/build-app.sh",
+            incomingTitle: incomingTitle,
+            incomingInput: incomingInput
+        )
+        XCTAssertEqual(merged.title, "Build macOS app bundle")
+        XCTAssertEqual(merged.kind, "execute")
+        XCTAssertEqual(merged.input, "SDKROOT=/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk ./Scripts/build-app.sh")
+    }
+
+    func testCommandToolFallbackTitleWithoutDescriptionAndMultilineCommand() {
+        let multiline = "cd Sources/Dif\nswift test --filter CommandToolCardTests"
+        let formatted = CommandToolFormatter.format(
+            rawTitle: "run_command",
+            rawKind: "other",
+            rawInput: .object([
+                "CommandLine": .string(multiline),
+                "WaitMsBeforeAsync": .int(5000),
+            ])
+        )
+        XCTAssertTrue(formatted.isCommandTool)
+        XCTAssertEqual(formatted.title, "cd Sources/Dif …")
+        XCTAssertEqual(formatted.kind, "execute")
+        XCTAssertEqual(formatted.input, multiline)
+    }
+
+    func testClaudeCodexOpenCodeAndPersistedCommandFormatting() throws {
+        // Claude Bash
+        var sawPartialText: [String: Bool] = [:]
+        var sawPartialThinking: [String: Bool] = [:]
+        var trackedSubagents: [String: SubagentUpdatePayload] = [:]
+        let (_, claudeDeltas) = ClaudeDriver.parseStreamFrame(
+            .object([
+                "type": .string("assistant"),
+                "message": .object([
+                    "content": .array([
+                        .object([
+                            "type": .string("tool_use"),
+                            "id": .string("cu-bash"),
+                            "name": .string("Bash"),
+                            "input": .object([
+                                "command": .string("git status --short"),
+                                "description": .string("Check working tree status"),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+            sawPartialTextByStream: &sawPartialText,
+            sawPartialThinkingByStream: &sawPartialThinking,
+            trackedSubagentsByID: &trackedSubagents
+        )
+        XCTAssertEqual(claudeDeltas, [
+            .toolCallStarted(
+                id: "cu-bash",
+                title: "Check working tree status",
+                kind: "execute",
+                input: "git status --short",
+                segmentKey: "execute"
+            ),
+        ])
+
+        // Codex commandExecution
+        let codexDeltas = CodexDriver.parseNotification(
+            method: "item/completed",
+            params: .object([
+                "item": .object([
+                    "type": .string("commandExecution"),
+                    "id": .string("cx-1"),
+                    "command": .string("swift build"),
+                    "description": .string("Compile workspace"),
+                    "exitCode": .int(0),
+                    "aggregatedOutput": .string("Build complete!"),
+                ]),
+            ])
+        )
+        XCTAssertEqual(codexDeltas, [
+            .toolCallUpdated(
+                id: "cx-1",
+                title: "Compile workspace",
+                status: .outputAvailable,
+                input: "swift build",
+                output: "Build complete!"
+            ),
+        ])
+
+        // OpenCode v1 bash tool
+        let (_, openCodeDeltas) = OpenCodeDriver.parseSSEEventPayload(
+            .object([
+                "type": .string("message.part.updated"),
+                "data": .object([
+                    "sessionID": .string("oc-1"),
+                    "part": .object([
+                        "type": .string("tool"),
+                        "callID": .string("oc-bash"),
+                        "tool": .string("bash"),
+                        "state": .object([
+                            "status": .string("running"),
+                            "input": .object([
+                                "command": .string("ls -la"),
+                                "description": .string("List workspace files"),
+                            ]),
+                        ]),
+                    ]),
+                ]),
+            ])
+        )
+        XCTAssertEqual(openCodeDeltas, [
+            .toolCallStarted(
+                id: "oc-bash",
+                title: "List workspace files",
+                kind: "execute",
+                input: "ls -la",
+                segmentKey: "execute"
+            ),
+        ])
+
+        // Persisted ToolCallEntry with raw JSON input string still formats cleanly in UI
+        let entry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "legacy-cmd",
+            title: "./Scripts/build-app.sh",
+            kind: "execute",
+            input: #"{"CommandLine":"./Scripts/build-app.sh","WaitMsBeforeAsync":10000,"toolSummary":"Build release app"}"#,
+            output: "line 1\nline 2",
+            status: .outputAvailable
+        )
+        XCTAssertTrue(entry.isCommandTool)
+        XCTAssertEqual(entry.displayTitle, "Build release app")
+        XCTAssertEqual(entry.displayKind, "execute")
+        XCTAssertEqual(entry.displayInput, "./Scripts/build-app.sh")
+    }
+
+    func testNonCommandToolsRemainUntouched() {
+        let formatted = CommandToolFormatter.format(
+            rawTitle: "edit_file",
+            rawKind: "edit",
+            rawInput: .object([
+                "Path": .string("Sources/Dif/App/Settings.swift"),
+                "description": .string("Should not hijack edit tool"),
+            ])
+        )
+        XCTAssertFalse(formatted.isCommandTool)
+        XCTAssertEqual(formatted.title, "edit_file")
+        XCTAssertEqual(formatted.kind, "edit")
+    }
+
+    @MainActor
+    func testCommandToolOutputDisclosureDefaultsAndSettingsPersistence() {
+        let suiteName = "CommandToolCardTests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let initial = Settings(defaults: defaults)
+        XCTAssertFalse(initial.commandToolOutputDefaultExpanded)
+
+        initial.commandToolOutputDefaultExpanded = true
+        initial.save()
+
+        let reloadedExpanded = Settings(defaults: defaults)
+        XCTAssertTrue(reloadedExpanded.commandToolOutputDefaultExpanded)
+
+        reloadedExpanded.commandToolOutputDefaultExpanded = false
+        reloadedExpanded.save()
+        XCTAssertFalse(Settings(defaults: defaults).commandToolOutputDefaultExpanded)
+
+        let completedCommand = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "cmd-done",
+            title: "Run tests",
+            kind: "execute",
+            input: "swift test",
+            output: "Test Suite passed",
+            status: .outputAvailable
+        )
+        XCTAssertFalse(completedCommand.initialDetailExpanded(defaultCommandOutputExpanded: false))
+        XCTAssertFalse(completedCommand.initialOutputExpanded(defaultCommandOutputExpanded: false))
+        XCTAssertTrue(completedCommand.initialDetailExpanded(defaultCommandOutputExpanded: true))
+        XCTAssertTrue(completedCommand.initialOutputExpanded(defaultCommandOutputExpanded: true))
+
+        let runningCommand = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "cmd-running",
+            title: "Build",
+            kind: "execute",
+            input: "swift build",
+            output: "Compiling...",
+            status: .inputAvailable
+        )
+        XCTAssertTrue(runningCommand.initialDetailExpanded(defaultCommandOutputExpanded: false))
+        XCTAssertFalse(runningCommand.initialOutputExpanded(defaultCommandOutputExpanded: false))
+        XCTAssertTrue(runningCommand.initialOutputExpanded(defaultCommandOutputExpanded: true))
+
+        let nonCommandRead = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "read-1",
+            title: "Read Settings.swift",
+            kind: "read",
+            input: nil,
+            output: "contents",
+            status: .outputAvailable
+        )
+        XCTAssertFalse(nonCommandRead.isCommandTool)
+        XCTAssertFalse(nonCommandRead.initialDetailExpanded(defaultCommandOutputExpanded: true))
+        XCTAssertTrue(nonCommandRead.initialOutputExpanded(defaultCommandOutputExpanded: false))
+    }
+
+    func testLocalAgentAndSubagentTranscriptCommandFormatting() {
+        let frame: [String: Any] = [
+            "method": "session/update",
+            "params": [
+                "update": [
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-cmd",
+                    "kind": "execute",
+                    "status": "in_progress",
+                    "title": "./Scripts/build-app.sh",
+                    "rawInput": [
+                        "CommandLine": "./Scripts/build-app.sh",
+                        "WaitMsBeforeAsync": 10000,
+                        "toolSummary": "Package macOS app",
+                    ],
+                ],
+            ],
+        ]
+        XCTAssertEqual(
+            ACPTransport.extractToolCallEvent(from: frame),
+            .toolActivity(
+                id: "tc-cmd",
+                title: "Package macOS app",
+                kind: "execute",
+                input: "./Scripts/build-app.sh",
+                status: "in_progress",
+                output: nil
+            )
+        )
+
+        let jsonl = """
+        {"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"swift build","WaitMsBeforeAsync":5000,"toolSummary":"Build workspace"}}]}
+        {"step_index":1,"source":"TOOL","type":"TOOL_RESULT","status":"DONE","content":"Build complete!"}
+        """
+        let parsed = AntigravitySubagentSupport.parseTranscriptJSONL(
+            jsonl,
+            childID: "child-1",
+            launchPrompt: nil,
+            finalize: true
+        )
+        let toolItem = parsed.items.first {
+            if case .toolCall = $0.kind { return true }
+            return false
+        }
+        guard case .toolCall(_, let title, let kind, let input, let output, _, _, _)? = toolItem?.kind else {
+            return XCTFail("Expected parsed .toolCall item")
+        }
+        XCTAssertEqual(title, "Build workspace")
+        XCTAssertEqual(kind, "execute")
+        XCTAssertEqual(input, "swift build")
+        XCTAssertEqual(output, "Build complete!")
+    }
+}

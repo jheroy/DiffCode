@@ -244,6 +244,8 @@ final class Settings {
     var agentLayoutMode: AgentWorkspaceLayoutMode
     var agentChatWidthMode: AgentChatWidthMode
     var agentActiveTurnSendPreference: ActiveTurnSendPreference
+    /// Whether command tool cards (`run_command`, `Bash`, `shell`, etc.) expand their output section by default.
+    var commandToolOutputDefaultExpanded: Bool
     var connectAutoStart: Bool
     var connectPort: Int
     var relayConfigJSON: String
@@ -688,6 +690,7 @@ final class Settings {
         agentChatWidthMode = AgentChatWidthMode(rawValue: rawChatWidth) ?? .comfortable
         let rawSendPref = defaults.string(forKey: "agentActiveTurnSendPreference") ?? ""
         agentActiveTurnSendPreference = ActiveTurnSendPreference(rawValue: rawSendPref) ?? .steer
+        commandToolOutputDefaultExpanded = defaults.object(forKey: "commandToolOutputDefaultExpanded") as? Bool ?? false
         connectAutoStart = defaults.bool(forKey: "connectAutoStart")
         let savedPort = defaults.object(forKey: "connectPort") as? Int ?? 0
         connectPort = min(65535, max(0, savedPort))
@@ -767,6 +770,7 @@ final class Settings {
         defaults.set(agentLayoutMode.rawValue, forKey: "agentLayoutMode")
         defaults.set(agentChatWidthMode.rawValue, forKey: "agentChatWidthMode")
         defaults.set(agentActiveTurnSendPreference.rawValue, forKey: "agentActiveTurnSendPreference")
+        defaults.set(commandToolOutputDefaultExpanded, forKey: "commandToolOutputDefaultExpanded")
         defaults.set(connectAutoStart, forKey: "connectAutoStart")
         defaults.set(min(65535, max(0, connectPort)), forKey: "connectPort")
         defaults.set(relayConfigJSON, forKey: "relayConfigJSON")

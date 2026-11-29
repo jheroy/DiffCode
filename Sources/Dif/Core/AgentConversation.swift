@@ -185,9 +185,16 @@ final class AgentConversation: Identifiable {
         case .toolActivity(let toolID, let title, let kind, let input, let status, let output):
             if let existingIdx = turns[index].toolCalls.firstIndex(where: { $0.id == toolID }) {
                 var record = turns[index].toolCalls[existingIdx]
-                if !title.isEmpty { record.title = title }
-                if let kind, !kind.isEmpty { record.kind = kind }
-                if let input, !input.isEmpty { record.input = input }
+                let merged = CommandToolFormatter.mergeToolCallUpdate(
+                    previousTitle: record.title,
+                    previousKind: record.kind ?? kind,
+                    previousInput: record.input,
+                    incomingTitle: title,
+                    incomingInput: input
+                )
+                record.title = merged.title
+                record.kind = merged.kind
+                record.input = merged.input
                 if let status, !status.isEmpty { record.status = status }
                 if let output, !output.isEmpty { record.output = output }
                 turns[index].toolCalls[existingIdx] = record

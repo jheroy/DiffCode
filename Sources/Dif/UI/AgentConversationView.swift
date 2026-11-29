@@ -520,20 +520,49 @@ private struct AgentTurnCard: View {
 
 private struct AgentToolCallRow: View {
     let call: AgentToolCallRecord
-    @State private var expanded = false
+    @State private var expanded: Bool
+    @State private var showOutput: Bool
+    @State private var userPinnedOpen = false
+    @State private var userToggledOutput = false
+
+    @MainActor
+    init(call: AgentToolCallRecord) {
+        self.call = call
+        let formatted = CommandToolFormatter.format(rawTitle: call.title, rawKind: call.kind, inputText: call.input)
+        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+        let hasOutput = !(call.output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        _expanded = State(initialValue: formatted.isCommandTool && defaultExpanded && hasOutput)
+        _showOutput = State(initialValue: formatted.isCommandTool ? defaultExpanded : true)
+    }
+
+    private var formattedCall: FormattedCommandToolCall {
+        CommandToolFormatter.format(rawTitle: call.title, rawKind: call.kind, inputText: call.input)
+    }
+
+    private var displayTitle: String {
+        formattedCall.title.isEmpty ? call.title : formattedCall.title
+    }
+
+    private var displayKind: String? {
+        formattedCall.kind ?? call.kind
+    }
+
+    private var displayInput: String? {
+        formattedCall.isCommandTool ? formattedCall.input : call.input
+    }
 
     private var iconName: String {
-        switch call.kind?.lowercased() {
+        switch displayKind?.lowercased() {
         case "read": return "doc.text"
         case "search": return "magnifyingglass"
-        case "execute": return "terminal"
+        case "execute", "bash", "shell", "command", "run": return "terminal"
         case "edit", "delete", "move": return "pencil.slash"
         default: return "wrench.and.screwdriver"
         }
     }
 
     private var hasDetails: Bool {
-        !(call.input?.isEmpty ?? true) || !(call.output?.isEmpty ?? true)
+        !(displayInput?.isEmpty ?? true) || !(call.output?.isEmpty ?? true)
     }
 
     var body: some View {
@@ -543,13 +572,14 @@ private struct AgentToolCallRow: View {
                 withAnimation(.snappy(duration: 0.14)) {
                     expanded.toggle()
                 }
+                userPinnedOpen = expanded
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: iconName)
                         .font(.ui(size: 10.5, weight: .semibold))
                         .foregroundStyle(Color.difAccent)
 
-                    Text(call.title)
+                    Text(displayTitle)
                         .font(.ui(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(Color.difText2)
                         .lineLimit(1)
@@ -573,31 +603,30 @@ private struct AgentToolCallRow: View {
             .difHelp(hasDetails ? (expanded ? L("Collapse tool details", "收起工具输入输出") : L("Expand tool details", "展开查看工具输入输出")) : nil)
 
             AlmaCollapsibleContent(isExpanded: expanded && hasDetails) {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let input = call.input, !input.isEmpty {
-                        Text(input)
-                            .font(.ui(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Color.difText2)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(6)
-                            .almaGlassWell(.toolInput, cornerRadius: 6)
-                    }
-                    if let output = call.output, !output.isEmpty {
-                        Text(output)
-                            .font(.ui(size: 10.5, design: .monospaced))
-                            .foregroundStyle(Color.difText3)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(6)
-                            .almaGlassWell(isFailed ? .toolErrorOutput : .toolOutput, cornerRadius: 6)
-                    }
-                }
+                AlmaToolPayloadSectionsView(
+                    input: (displayInput?.isEmpty == false) ? displayInput : nil,
+                    output: (call.output?.isEmpty == false) ? call.output : nil,
+                    isCommandTool: formattedCall.isCommandTool,
+                    isFailedOutput: isFailed,
+                    wellCornerRadius: 6,
+                    showOutput: $showOutput,
+                    onUserToggleOutput: { userToggledOutput = true }
+                )
                 .padding(.horizontal, 8)
                 .padding(.bottom, 7)
             }
         }
         .almaGlassPanel(panelRole, cornerRadius: 9)
+        .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
+            guard formattedCall.isCommandTool else { return }
+            if !userToggledOutput {
+                showOutput = newDefault
+            }
+            if !userPinnedOpen {
+                let hasOutput = !(call.output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                expanded = newDefault && hasOutput
+            }
+        }
     }
 
     private var isFailed: Bool {
