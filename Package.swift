@@ -12,7 +12,7 @@ let package = Package(
     ],
     dependencies: [
         // The terminal emulator behind the integrated terminal.
-        .package(url: "https://github.com/migueldeicaza/SwiftTerm", exact: "1.11.2"),
+        .package(url: "https://github.com/migueldeicaza/SwiftTerm", exact: "1.20.0"),
         // Updates for the direct download.
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),
     ],

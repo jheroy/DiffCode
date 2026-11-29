@@ -146,6 +146,7 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored var isMainComposerFocused = false
     @ObservationIgnored var isSideChatComposerFocused = false
     @ObservationIgnored var unsentComposerByThreadID: [UUID: (text: String, attachments: [ChatAttachment])] = [:]
+    @ObservationIgnored var timelineVisibleWindowByThreadID: [UUID: Int] = [:]
 
     // Composer & provider controls
     var draftText: String = ""
@@ -3728,6 +3729,205 @@ struct AgentTimelineScrollView: View {
     nonisolated static let initialWindowTurnCount = 6
     nonisolated static let loadMoreBatchCount = 10
 
+    nonisolated private static func itemRenderChars(
+        _ item: AgentTurnItem,
+        hasStructuredMarkdown: inout Bool,
+        hasStructuredThinking: inout Bool
+    ) -> Int {
+        switch item.kind {
+        case .markdown(let text):
+            if !text.isEmpty {
+                hasStructuredMarkdown = true
+                return text.count
+            }
+            return 0
+        case .statusNote(let text, _), .error(let text):
+            return text.count
+        case .thinking(let text, _, _):
+            hasStructuredThinking = true
+            return min(text.count, 160)
+        case .userSteerMessage(let text, _, _, _):
+            return text.count
+        case .toolCall(_, let title, _, _, _, _, _, _):
+            return min(title.count, 120) + 80
+        case .runtimeRequest(_, let title, let detail, _, _):
+            return title.count + min(detail?.count ?? 0, 400)
+        case .subagent(_, let title, _, _, _, _, _, let resultText, let errorMessage, _, _, _, _):
+            return title.count + min(resultText?.count ?? 0, 600) + min(errorMessage?.count ?? 0, 400)
+        }
+    }
+
+    /// Estimates the visible rendering cost `(itemCount, charCount)` of a single turn for window budgeting.
+    /// Counts folded historical preambles as a single summary row, avoids double-counting `assistantMarkdown`
+    /// / `thinkingText` mirrored inside `items`, and bounds collapsed tool/thinking payloads.
+    nonisolated static func turnRenderWeight(_ turn: AgentTurnRecord) -> (items: Int, chars: Int) {
+        if !turn.status.isActive && turn.items.count >= 8 {
+            let hasStructuredMarkdown = turn.items.contains {
+                if case .markdown(let text) = $0.kind {
+                    return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                return false
+            }
+            let hasFallbackMarkdown = !hasStructuredMarkdown
+                && !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let segments = AlmaTimelineSegment.group(
+                turn.items,
+                isTurnActive: false,
+                hasAssistantMarkdownFallback: hasFallbackMarkdown
+            )
+            if let fold = AlmaThreadTurnView.deriveHistoricalProcessFold(
+                in: segments,
+                isTurnActive: false,
+                hasFallbackAssistantMarkdown: hasFallbackMarkdown
+            ) {
+                var chars = turn.userMessage.count + 120
+                var mountedItems = 1
+                var hasTrailingMarkdown = false
+                var hasTrailingThinking = false
+                for segment in fold.trailingSegments {
+                    switch segment {
+                    case .item(let item):
+                        mountedItems += 1
+                        chars += itemRenderChars(
+                            item,
+                            hasStructuredMarkdown: &hasTrailingMarkdown,
+                            hasStructuredThinking: &hasTrailingThinking
+                        )
+                    case .activityGroup(_, let steps):
+                        mountedItems += 1
+                        chars += 120 + steps.count * 24
+                    case .toolGroup(_, let entries):
+                        mountedItems += 1
+                        chars += entries.count * 60
+                    case .subagentGroup(_, let entries):
+                        mountedItems += 1
+                        chars += entries.count * 80
+                    }
+                }
+                if !hasTrailingMarkdown {
+                    chars += turn.assistantMarkdown.count
+                }
+                return (mountedItems, chars)
+            }
+        }
+
+        var chars = turn.userMessage.count
+        var hasStructuredMarkdown = false
+        var hasStructuredThinking = false
+
+        for item in turn.items {
+            chars += itemRenderChars(
+                item,
+                hasStructuredMarkdown: &hasStructuredMarkdown,
+                hasStructuredThinking: &hasStructuredThinking
+            )
+        }
+
+        if !hasStructuredMarkdown {
+            chars += turn.assistantMarkdown.count
+        }
+        if !hasStructuredThinking && !turn.thinkingText.isEmpty {
+            chars += min(turn.thinkingText.count, 160)
+        }
+        return (turn.items.count, chars)
+    }
+
+    /// Resolves the window count when switching to a thread, preserving any larger manual expansion
+    /// remembered for that thread while still expanding if background turns grew past an earlier small count.
+    nonisolated static func resolvedInitialWindowTurnCount(
+        for turns: [AgentTurnRecord],
+        rememberedWindowCount: Int?
+    ) -> Int {
+        guard !turns.isEmpty else { return initialWindowTurnCount }
+        let adaptive = adaptiveInitialWindowTurnCount(for: turns)
+        guard let rememberedWindowCount else { return adaptive }
+        return min(turns.count, max(adaptive, rememberedWindowCount))
+    }
+
+    /// Keeps existing visible turns in view when new turns append to the active thread.
+    nonisolated static func adjustedWindowCountForTurnCountChange(
+        currentWindowCount: Int,
+        oldTurnCount: Int,
+        newTurnCount: Int
+    ) -> Int {
+        guard newTurnCount > 0 else { return initialWindowTurnCount }
+        guard newTurnCount > oldTurnCount else {
+            return min(currentWindowCount, newTurnCount)
+        }
+        let delta = newTurnCount - oldTurnCount
+        return min(newTurnCount, max(currentWindowCount + delta, min(newTurnCount, initialWindowTurnCount)))
+    }
+
+    /// Computes a volume-bounded initial turn window so opening a thread with mega-turns does not mount
+    /// hundreds of tool cards and markdown blocks all at once.
+    nonisolated static func adaptiveInitialWindowTurnCount(
+        for turns: [AgentTurnRecord],
+        maxTurns: Int = initialWindowTurnCount,
+        itemBudget: Int = 60,
+        charBudget: Int = 24_000,
+        minTurns: Int = 2
+    ) -> Int {
+        guard !turns.isEmpty else { return 0 }
+        let upperBound = min(turns.count, max(1, maxTurns))
+        let floorCount = min(upperBound, max(1, minTurns))
+
+        var accumulatedItems = 0
+        var accumulatedChars = 0
+        var count = 0
+
+        for turn in turns.reversed() {
+            let weight = turnRenderWeight(turn)
+            let nextItems = accumulatedItems + weight.items
+            let nextChars = accumulatedChars + weight.chars
+
+            if count >= floorCount && (nextItems > itemBudget || nextChars > charBudget) {
+                break
+            }
+            if count >= 1 && (nextItems > itemBudget * 2 || nextChars > charBudget * 2) {
+                break
+            }
+
+            accumulatedItems = nextItems
+            accumulatedChars = nextChars
+            count += 1
+            if count >= upperBound {
+                break
+            }
+        }
+        return max(1, count)
+    }
+
+    /// Splits a visible turn slice into an older `LazyVStack` prefix and a small eager tail based on both turn count and item/char budget.
+    nonisolated static func splitWindowPrefixAndTailCount(
+        for turns: ArraySlice<AgentTurnRecord>,
+        eagerTailThreshold: Int = 28,
+        eagerTailCount: Int = 8,
+        eagerItemBudget: Int = 24,
+        eagerCharBudget: Int = 10_000
+    ) -> (lazyPrefixCount: Int, eagerStartIndex: Int) {
+        let total = turns.count
+        guard total > 0 else { return (0, 0) }
+        if total > eagerTailThreshold {
+            let prefix = max(0, total - eagerTailCount)
+            return (prefix, prefix)
+        }
+        guard total > 2 else { return (0, 0) }
+
+        var totalItems = 0
+        var totalChars = 0
+        for turn in turns {
+            let w = turnRenderWeight(turn)
+            totalItems += w.items
+            totalChars += w.chars
+            if totalItems > eagerItemBudget || totalChars > eagerCharBudget {
+                // Keep only the latest 2 turns eager for bottom scroll stability; move older turns in the window to LazyVStack.
+                let prefix = max(0, total - 2)
+                return (prefix, prefix)
+            }
+        }
+        return (0, 0)
+    }
+
     /// Returns true once timeline content height reaches or exceeds the viewport height.
     nonisolated static func hasContentFilledViewport(
         contentHeight: CGFloat,
@@ -3794,6 +3994,53 @@ struct AgentTimelineScrollView: View {
             }
         }
         return texts
+    }
+
+    /// Prewarms markdown blocks, repo path link rewriting, syntax lexer spans, Mermaid layouts,
+    /// segment grouping, and tool formatting off the main thread before mounting a large thread.
+    nonisolated static func prewarmTimelineWindow(
+        for thread: AgentThreadRecord,
+        windowCount: Int,
+        repoRootPath: String?,
+        mermaidAvailableWidth: CGFloat?,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode
+    ) {
+        let range = visibleWindowRange(totalTurns: thread.turns.count, windowCount: windowCount)
+        let markdowns = collectTailMarkdowns(for: thread, windowCount: windowCount)
+        if !markdowns.isEmpty {
+            MarkdownBlockCache.shared.prewarm(
+                markdowns: markdowns,
+                repoRootPath: repoRootPath,
+                mermaidAvailableWidth: mermaidAvailableWidth
+            )
+        }
+
+        for idx in range {
+            let turn = thread.turns[idx]
+            if !turn.status.isActive {
+                let hasStructuredMarkdown = turn.items.contains {
+                    if case .markdown(let text) = $0.kind {
+                        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    return false
+                }
+                let hasFallbackMarkdown = !hasStructuredMarkdown
+                    && !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                _ = AlmaTimelineSegment.group(
+                    turn.items,
+                    isTurnActive: false,
+                    hasAssistantMarkdownFallback: hasFallbackMarkdown,
+                    toolDisclosureMode: toolDisclosureMode
+                )
+            }
+            for item in turn.items {
+                if case let .toolCall(_, title, kind, input, _, _, _, _) = item.kind {
+                    let formatted = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+                    let displayTitle = formatted.title.isEmpty ? title : formatted.title
+                    _ = AlmaPathFormatter.shortenPaths(in: displayTitle, repoRootPath: repoRootPath)
+                }
+            }
+        }
     }
 
     /// Detects SwiftUI `ScrollView` / `LazyVStack` landing in blank space below content after an active block collapses.
@@ -3965,7 +4212,7 @@ struct AgentTimelineScrollView: View {
                     hasContentReachedBottom: hasContentReachedBottom
                 )
                 let activeFooterReserve: CGFloat = isPinningActiveTraceFooter ? (10 + pinnedTraceFooterHeight) : 0
-                let split = Self.splitPrefixAndTailCount(totalTurns: windowRange.count)
+                let split = Self.splitWindowPrefixAndTailCount(for: thread.turns[windowRange])
                 let lazyEndIndex = windowRange.lowerBound + split.lazyPrefixCount
                 let lazyPrefixRange = windowRange.lowerBound..<lazyEndIndex
                 let eagerTailRange = lazyEndIndex..<windowRange.upperBound
@@ -4075,7 +4322,10 @@ struct AgentTimelineScrollView: View {
                                 refreshActiveTurnIndex(turns: thread.turns)
                             }
                             if scrollingUpNearTop {
-                                visibleWindowCount = min(thread.turns.count, visibleWindowCount + Self.loadMoreBatchCount)
+                                setVisibleWindowCount(
+                                    min(thread.turns.count, visibleWindowCount + Self.loadMoreBatchCount),
+                                    for: thread.id
+                                )
                             }
                         }
 
@@ -4131,7 +4381,10 @@ struct AgentTimelineScrollView: View {
                                     pinnedTurnID = targetTurn.id
                                     activeTurnIndex = index
                                     if index < windowRange.lowerBound {
-                                        visibleWindowCount = min(thread.turns.count, max(visibleWindowCount, thread.turns.count - index + 2))
+                                        setVisibleWindowCount(
+                                            min(thread.turns.count, max(visibleWindowCount, thread.turns.count - index + 2)),
+                                            for: thread.id
+                                        )
                                         Task { @MainActor in
                                             await Task.yield()
                                             withAnimation(.almaEaseOut(duration: 0.24)) {
@@ -4151,7 +4404,10 @@ struct AgentTimelineScrollView: View {
                                     pinnedTurnID = targetTurn.id
                                     activeTurnIndex = index
                                     if index < windowRange.lowerBound {
-                                        visibleWindowCount = min(thread.turns.count, max(visibleWindowCount, thread.turns.count - index + 2))
+                                        setVisibleWindowCount(
+                                            min(thread.turns.count, max(visibleWindowCount, thread.turns.count - index + 2)),
+                                            for: thread.id
+                                        )
                                         Task { @MainActor in
                                             await Task.yield()
                                             proxy.scrollTo(targetTurn.id, anchor: .top)
@@ -4185,10 +4441,18 @@ struct AgentTimelineScrollView: View {
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                         scheduleBottomSettle(for: newThreadID, proxy: proxy)
                     }
-                    .onChange(of: thread.turns.count) { _, newCount in
+                    .onChange(of: thread.turns.count) { oldCount, newCount in
                         pinnedTurnID = nil
                         if isNearBottom {
                             activeTurnIndex = newCount > 0 ? newCount - 1 : nil
+                        }
+                        let adjusted = Self.adjustedWindowCountForTurnCountChange(
+                            currentWindowCount: visibleWindowCount,
+                            oldTurnCount: oldCount,
+                            newTurnCount: newCount
+                        )
+                        if adjusted != visibleWindowCount {
+                            setVisibleWindowCount(adjusted, for: thread.id)
                         }
                     }
                     .onChange(of: timelineFingerprint) { _, _ in
@@ -4322,7 +4586,16 @@ struct AgentTimelineScrollView: View {
                 resetScrollState(for: [])
                 return
             }
-            visibleWindowCount = Self.initialWindowTurnCount
+            let rememberedWindowCount = viewModel.timelineVisibleWindowByThreadID[activeThread.id]
+            let targetWindowCount = Self.resolvedInitialWindowTurnCount(
+                for: activeThread.turns,
+                rememberedWindowCount: rememberedWindowCount
+            )
+            if activeThread.turns.isEmpty {
+                visibleWindowCount = Self.initialWindowTurnCount
+            } else {
+                setVisibleWindowCount(targetWindowCount, for: activeThread.id)
+            }
             resetScrollState(for: activeThread.turns)
             let targetID = activeThread.id
             guard Self.needsDeferredHydration(for: activeThread) else {
@@ -4332,15 +4605,18 @@ struct AgentTimelineScrollView: View {
             // Yield one frame so the switched header/sidebar/loading view paints immediately (<16ms).
             try? await Task.sleep(for: .milliseconds(16))
             guard !Task.isCancelled else { return }
-            let tailMarkdowns = Self.collectTailMarkdowns(
-                for: activeThread,
-                windowCount: Self.initialWindowTurnCount
-            )
-            if !tailMarkdowns.isEmpty {
-                await Task.detached(priority: .userInitiated) {
-                    MarkdownBlockCache.shared.prewarm(markdowns: tailMarkdowns)
-                }.value
-            }
+            let repoRoot = activeThread.worktreePath ?? activeThread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
+            let maxWidth = currentMarkdownMaxWidth
+            let disclosureMode = Settings.shared.agentToolDisclosureMode
+            await Task.detached(priority: .userInitiated) {
+                Self.prewarmTimelineWindow(
+                    for: activeThread,
+                    windowCount: targetWindowCount,
+                    repoRootPath: repoRoot,
+                    mermaidAvailableWidth: maxWidth,
+                    toolDisclosureMode: disclosureMode
+                )
+            }.value
             guard !Task.isCancelled else { return }
             hydratedThreadID = targetID
         }
@@ -4366,11 +4642,11 @@ struct AgentTimelineScrollView: View {
     }
 
     @ViewBuilder
-    private func earlierTurnsBanner(hiddenOlderCount: Int, totalTurns: Int) -> some View {
+    private func earlierTurnsBanner(threadID: UUID, hiddenOlderCount: Int, totalTurns: Int) -> some View {
         let nextBatch = min(Self.loadMoreBatchCount, hiddenOlderCount)
         HStack(spacing: 8) {
             Button {
-                visibleWindowCount = min(totalTurns, visibleWindowCount + Self.loadMoreBatchCount)
+                setVisibleWindowCount(min(totalTurns, visibleWindowCount + Self.loadMoreBatchCount), for: threadID)
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "clock.arrow.circlepath")
@@ -4390,7 +4666,7 @@ struct AgentTimelineScrollView: View {
 
             if hiddenOlderCount > Self.loadMoreBatchCount {
                 Button {
-                    visibleWindowCount = totalTurns
+                    setVisibleWindowCount(totalTurns, for: threadID)
                 } label: {
                     Text(L("Load all", "全部展开"))
                         .font(.ui(size: 11, weight: .medium))
@@ -4404,6 +4680,11 @@ struct AgentTimelineScrollView: View {
         }
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.top, 4)
+    }
+
+    private func setVisibleWindowCount(_ newCount: Int, for threadID: UUID) {
+        visibleWindowCount = newCount
+        viewModel.timelineVisibleWindowByThreadID[threadID] = newCount
     }
 
     private func quoteTextIntoComposer(_ quote: String) {
@@ -4530,6 +4811,7 @@ struct AgentTimelineScrollView: View {
         return VStack(alignment: .leading, spacing: 18) {
             if hiddenOlderCount > 0 {
                 earlierTurnsBanner(
+                    threadID: thread.id,
                     hiddenOlderCount: hiddenOlderCount,
                     totalTurns: thread.turns.count
                 )

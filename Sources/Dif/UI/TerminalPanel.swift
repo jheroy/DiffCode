@@ -133,9 +133,6 @@ private struct TerminalPane: View {
             .padding(.trailing, isLast ? UI.s(26) * 2 + 12 : 6)
             .frame(height: Self.headerHeight)
             .background(Color.difText.opacity(0.04))
-            .overlay(alignment: .top) {
-                Rectangle().fill(isFocused ? Color.difAccent : Color.clear).frame(height: 1.5)
-            }
             .contentShape(Rectangle())
             .onTapGesture { store.terminals.focus(session) }
             .onHover { hovering = $0 }

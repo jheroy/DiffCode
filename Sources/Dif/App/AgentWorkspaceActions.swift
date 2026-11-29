@@ -8,6 +8,7 @@ final class AgentServicesCoordinator {
     let authService = ConnectAuthService()
     let relayService: CloudRelayAndNotifyService
     let orchestration: OrchestrationEngine
+    let terminalManager = ConnectTerminalManager()
     var httpServer: ConnectHTTPServer?
     var detachedWindowController: AgentDetachedWindowController?
     var eventStreamTask: Task<Void, Never>?
@@ -127,6 +128,7 @@ extension AppStore {
 
         coordinator.detachedWindowController?.closeProgrammatically()
         coordinator.detachedWindowController = nil
+        coordinator.terminalManager.terminateAll()
         let server = coordinator.httpServer
         coordinator.httpServer = nil
         coordinator.activeConnectPort = 0
@@ -650,17 +652,7 @@ extension AppStore {
             if !proj.branchLabel.isEmpty {
                 branchCache[canonical] = proj.branchLabel
             }
-            let iconOwnerPath: String = {
-                var cursor = proj
-                var steps = 0
-                while let pid = cursor.worktreeOf,
-                      let parent = projects.first(where: { $0.id == pid }),
-                      steps < 8 {
-                    cursor = parent
-                    steps += 1
-                }
-                return cursor.url.path
-            }()
+            let ownerPath = iconOwnerPath(for: proj)
             return WorkspaceProjectItem(
                 id: proj.id,
                 name: proj.name,
@@ -669,7 +661,7 @@ extension AppStore {
                 isWorktree: proj.worktreeOf != nil,
                 parentID: proj.worktreeOf,
                 changesCount: proj.changes.count,
-                customIconData: settings.projectCustomIconData(forRepoPath: iconOwnerPath)
+                customIconData: settings.projectCustomIconData(forRepoPath: ownerPath)
             )
         }
         agentWorkspace.branchCacheByWorktreePath = branchCache
@@ -3894,6 +3886,9 @@ extension AppStore {
             listProjects: { @MainActor [weak self] in
                 self?.connectProjectSummaries() ?? []
             },
+            projectCustomIconData: { @MainActor [weak self] workspaceRoot in
+                self?.connectProjectCustomIconData(forWorkspaceRoot: workspaceRoot)
+            },
             listProviders: {
                 await ProviderRegistry.shared.probeAllHealth()
             },
@@ -3947,7 +3942,8 @@ extension AppStore {
             },
             getServerConfig: { @MainActor [weak self] in
                 self?.connectServerConfigJSON() ?? .object([:])
-            }
+            },
+            terminalManager: coordinator.terminalManager
         )
     }
 
@@ -4107,14 +4103,43 @@ extension AppStore {
         refreshConnectState()
     }
 
+    private func iconOwnerPath(for project: Project) -> String {
+        var cursor = project
+        var steps = 0
+        while let pid = cursor.worktreeOf,
+              let parent = projects.first(where: { $0.id == pid }),
+              steps < 8 {
+            cursor = parent
+            steps += 1
+        }
+        return cursor.url.path
+    }
+
+    private func connectProjectCustomIconData(forWorkspaceRoot workspaceRoot: String) -> Data? {
+        let canonical = ConnectProjectFaviconResolver.canonicalPath(workspaceRoot)
+        if let project = matchingOpenProject(forPath: canonical) {
+            return settings.projectCustomIconData(forRepoPath: iconOwnerPath(for: project))
+        }
+        return settings.projectCustomIconData(forRepoPath: canonical)
+    }
+
     private func connectProjectSummaries() -> [ConnectProjectSummary] {
         projects.map { project in
-            ConnectProjectSummary(
+            let customIcon = settings.projectCustomIconData(forRepoPath: iconOwnerPath(for: project))
+            let resolvedFavicon = ConnectProjectFaviconResolver.resolve(
+                workspaceRoot: project.url.path,
+                customIconData: customIcon,
+                preferredFaviconPath: nil
+            )
+            return ConnectProjectSummary(
                 id: project.id.uuidString.lowercased(),
                 title: project.name,
                 workspaceRoot: project.url.path,
                 defaultModelSelection: nil,
-                scripts: []
+                faviconPath: resolvedFavicon?.sourcePath,
+                projectIcon: nil,
+                scripts: [],
+                customIconData: customIcon
             )
         }
     }

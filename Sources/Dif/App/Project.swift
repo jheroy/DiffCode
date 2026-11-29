@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -35,7 +36,7 @@ struct Comparison: Equatable {
 @MainActor
 @Observable
 final class Project: Identifiable {
-    let id = UUID()
+    let id: UUID
     let url: URL
     var name: String
 
@@ -373,11 +374,33 @@ final class Project: Identifiable {
 
     static let logPageSize = 200
 
+    /// Derives a deterministic RFC 4122 v5-style UUID from a canonical repository/worktree path
+    /// so saved agent threads keep matching their owning project across app restarts.
+    nonisolated static func stableID(forCanonicalPath canonicalPath: String) -> UUID {
+        let digest = Array(SHA256.hash(data: Data("diffcode.project:\(canonicalPath)".utf8)))
+        var bytes = (
+            digest[0], digest[1], digest[2], digest[3],
+            digest[4], digest[5], digest[6], digest[7],
+            digest[8], digest[9], digest[10], digest[11],
+            digest[12], digest[13], digest[14], digest[15]
+        )
+        bytes.6 = (bytes.6 & 0x0F) | 0x50
+        bytes.8 = (bytes.8 & 0x3F) | 0x80
+        return UUID(uuid: bytes)
+    }
+
+    nonisolated static func stableID(for url: URL) -> UUID {
+        let canonical = url.standardizedFileURL.resolvingSymlinksInPath().path
+        return stableID(forCanonicalPath: canonical)
+    }
+
     init(url: URL) {
         let initialTab = LogTab()
         self.logTabs = [initialTab]
         self.activeLogTabID = initialTab.id
-        self.url = url.standardizedFileURL
+        let standardized = url.standardizedFileURL
+        self.id = Self.stableID(for: standardized)
+        self.url = standardized
         self.name = url.lastPathComponent
     }
 

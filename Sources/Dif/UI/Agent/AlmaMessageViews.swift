@@ -9,15 +9,54 @@ enum AlmaPathFormatter {
         try? NSRegularExpression(pattern: #"(?:(?:\.\./)+|(?<![A-Za-z0-9_:/])/)[^\s"'`,;)}\]<>]+"#)
     }()
 
+    private struct ShortenCacheKey: Hashable {
+        let repoRootPath: String?
+        let text: String
+    }
+
+    private final class ShortenCache: @unchecked Sendable {
+        static let shared = ShortenCache()
+        private let lock = NSLock()
+        private var entries: [ShortenCacheKey: String] = [:]
+        private var order: [ShortenCacheKey] = []
+        private let maxEntries = 4096
+
+        func get(_ key: ShortenCacheKey) -> String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ value: String, for key: ShortenCacheKey) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[key] == nil {
+                if order.count >= maxEntries {
+                    let oldest = order.removeFirst()
+                    entries.removeValue(forKey: oldest)
+                }
+                order.append(key)
+            }
+            entries[key] = value
+        }
+    }
+
     static func shortenPaths(in text: String, repoRootPath: String?) -> String {
         guard !text.isEmpty else { return text }
         guard text.contains("/") else { return text }
+        let cacheKey = ShortenCacheKey(repoRootPath: repoRootPath, text: text)
+        if let hit = ShortenCache.shared.get(cacheKey) {
+            return hit
+        }
         guard let regex = pathTokenRegex else { return text }
 
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         let matches = regex.matches(in: text, options: [], range: fullRange)
-        guard !matches.isEmpty else { return text }
+        guard !matches.isEmpty else {
+            ShortenCache.shared.set(text, for: cacheKey)
+            return text
+        }
 
         let mutable = NSMutableString(string: text)
         for match in matches.reversed() {
@@ -31,7 +70,9 @@ enum AlmaPathFormatter {
                 mutable.replaceCharacters(in: tokenRange, with: shortened)
             }
         }
-        return mutable as String
+        let result = mutable as String
+        ShortenCache.shared.set(result, for: cacheKey)
+        return result
     }
 
     static func shortenSinglePath(_ rawPath: String, repoRootPath: String?) -> String {
@@ -135,13 +176,13 @@ enum AlmaPathFormatter {
 // MARK: - Timeline Grouping Helper
 
 /// Grouped timeline unit inside an assistant turn.
-enum AlmaTimelineSegment: Identifiable {
+enum AlmaTimelineSegment: Identifiable, Sendable {
     case item(AgentTurnItem)
     case activityGroup(id: String, steps: [ActivityStep])
     case toolGroup(id: String, entries: [ToolCallEntry])
     case subagentGroup(id: String, entries: [SubagentEntry])
 
-    enum ActivityStep: Identifiable, Hashable {
+    enum ActivityStep: Identifiable, Hashable, Sendable {
         case thinking(itemID: UUID, text: String, durationSeconds: TimeInterval?)
         case toolCall(ToolCallEntry)
         case permissionDecision(
@@ -173,7 +214,7 @@ enum AlmaTimelineSegment: Identifiable {
         }
     }
 
-    struct SubagentEntry: Identifiable, Hashable {
+    struct SubagentEntry: Identifiable, Hashable, Sendable {
         var itemID: UUID
         var subagentID: String
         var title: String
@@ -192,7 +233,7 @@ enum AlmaTimelineSegment: Identifiable {
         var id: String { "\(itemID.uuidString)-\(subagentID)" }
     }
 
-    struct ToolCallEntry: Identifiable, Hashable {
+    struct ToolCallEntry: Identifiable, Hashable, Sendable {
         var itemID: UUID
         var callID: String
         var title: String
@@ -202,7 +243,60 @@ enum AlmaTimelineSegment: Identifiable {
         var status: ToolCallStatus
         var segmentKey: String?
         var durationMs: Int?
-        var createdAt: Date = Date()
+        var createdAt: Date
+        /// Cached formatted presentation derived once at initialization instead of re-decoding JSON on every property read.
+        let formattedCommand: FormattedCommandToolCall
+
+        init(
+            itemID: UUID,
+            callID: String,
+            title: String,
+            kind: String?,
+            input: String?,
+            output: String?,
+            status: ToolCallStatus,
+            segmentKey: String? = nil,
+            durationMs: Int? = nil,
+            createdAt: Date = Date()
+        ) {
+            self.itemID = itemID
+            self.callID = callID
+            self.title = title
+            self.kind = kind
+            self.input = input
+            self.output = output
+            self.status = status
+            self.segmentKey = segmentKey
+            self.durationMs = durationMs
+            self.createdAt = createdAt
+            self.formattedCommand = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+        }
+
+        static func == (lhs: ToolCallEntry, rhs: ToolCallEntry) -> Bool {
+            lhs.itemID == rhs.itemID
+                && lhs.callID == rhs.callID
+                && lhs.title == rhs.title
+                && lhs.kind == rhs.kind
+                && lhs.input == rhs.input
+                && lhs.output == rhs.output
+                && lhs.status == rhs.status
+                && lhs.segmentKey == rhs.segmentKey
+                && lhs.durationMs == rhs.durationMs
+                && lhs.createdAt == rhs.createdAt
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(itemID)
+            hasher.combine(callID)
+            hasher.combine(title)
+            hasher.combine(kind)
+            hasher.combine(input)
+            hasher.combine(output)
+            hasher.combine(status)
+            hasher.combine(segmentKey)
+            hasher.combine(durationMs)
+            hasher.combine(createdAt)
+        }
 
         var id: String { "\(itemID.uuidString)-\(callID)" }
 
@@ -212,10 +306,6 @@ enum AlmaTimelineSegment: Identifiable {
 
         var isWaitingApproval: Bool {
             status == .permissionRequested || status == .approvalRequested
-        }
-
-        var formattedCommand: FormattedCommandToolCall {
-            CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
         }
 
         var isCommandTool: Bool {
@@ -317,12 +407,56 @@ enum AlmaTimelineSegment: Identifiable {
             || normalizedTitle == "question"
     }
 
+    private struct GroupCacheKey: Hashable {
+        let items: [AgentTurnItem]
+        let hasAssistantMarkdownFallback: Bool
+        let toolDisclosureMode: Settings.AgentToolDisclosureMode
+    }
+
+    private final class GroupCache: @unchecked Sendable {
+        static let shared = GroupCache()
+        private let lock = NSLock()
+        private var entries: [GroupCacheKey: [AlmaTimelineSegment]] = [:]
+        private var order: [GroupCacheKey] = []
+        private let maxEntries = 1024
+
+        func get(_ key: GroupCacheKey) -> [AlmaTimelineSegment]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ value: [AlmaTimelineSegment], for key: GroupCacheKey) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[key] == nil {
+                if order.count >= maxEntries {
+                    let oldest = order.removeFirst()
+                    entries.removeValue(forKey: oldest)
+                }
+                order.append(key)
+            }
+            entries[key] = value
+        }
+    }
+
     static func group(
         _ items: [AgentTurnItem],
         isTurnActive: Bool = false,
         hasAssistantMarkdownFallback: Bool = false,
         toolDisclosureMode: Settings.AgentToolDisclosureMode = .collapsed
     ) -> [AlmaTimelineSegment] {
+        let cacheKey: GroupCacheKey? = !isTurnActive
+            ? GroupCacheKey(
+                items: items,
+                hasAssistantMarkdownFallback: hasAssistantMarkdownFallback,
+                toolDisclosureMode: toolDisclosureMode
+            )
+            : nil
+        if let cacheKey, let hit = GroupCache.shared.get(cacheKey) {
+            return hit
+        }
+
         // Collect pending runtimeRequest IDs & normalized titles so we avoid redundant double-nested approval/question cards.
         var pendingRequestIDs = Set<String>()
         var pendingRequestTitles = Set<String>()
@@ -512,6 +646,9 @@ enum AlmaTimelineSegment: Identifiable {
         }
         flushPendingSteps()
         flushPendingSubagents()
+        if let cacheKey {
+            GroupCache.shared.set(segments, for: cacheKey)
+        }
         return segments
     }
 
@@ -585,10 +722,91 @@ struct AlmaThreadTurnView: View, Equatable {
     @State private var copiedAssistantReply = false
     @State private var changedFilesExpanded = true
     @State private var showRollbackFilesSheet = false
+    @State private var showHistoricalProcessFold = false
     @State private var knownItemIDs: Set<UUID> = []
     @State private var knownFallbackThinking = false
     @State private var knownFallbackMarkdown = false
     @State private var hasMountedInitialContent = false
+
+    struct HistoricalProcessFoldResult {
+        let foldedSegments: [AlmaTimelineSegment]
+        let trailingSegments: [AlmaTimelineSegment]
+        let toolCount: Int
+        let stepCount: Int
+    }
+
+    /// Collapses multi-segment intermediate tool/thinking/prose preamble inside large completed turns
+    /// into a single expandable summary bar while leaving the final reply visible (similar to t3code `deriveTurnFolds`).
+    nonisolated static func deriveHistoricalProcessFold(
+        in segments: [AlmaTimelineSegment],
+        isTurnActive: Bool,
+        hasFallbackAssistantMarkdown: Bool
+    ) -> HistoricalProcessFoldResult? {
+        guard !isTurnActive, segments.count >= 3 else { return nil }
+
+        let splitIndex: Int
+        if hasFallbackAssistantMarkdown {
+            splitIndex = segments.count
+        } else {
+            guard let lastMarkdownIdx = segments.lastIndex(where: {
+                if case .item(let item) = $0, case .markdown(let text) = item.kind {
+                    return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                return false
+            }) else {
+                return nil
+            }
+            splitIndex = lastMarkdownIdx
+        }
+
+        guard splitIndex >= 2 else { return nil }
+        let prefix = Array(segments[..<splitIndex])
+        let trailing = Array(segments[splitIndex...])
+
+        var toolCount = 0
+        var stepCount = 0
+        var activityGroupCount = 0
+        for segment in prefix {
+            switch segment {
+            case .activityGroup(_, let steps):
+                activityGroupCount += 1
+                stepCount += steps.count
+                for step in steps {
+                    if case .toolCall = step { toolCount += 1 }
+                }
+            case .toolGroup(_, let entries):
+                activityGroupCount += 1
+                stepCount += entries.count
+                toolCount += entries.count
+            case .subagentGroup(_, let entries):
+                stepCount += entries.count
+            case .item(let item):
+                switch item.kind {
+                case .error, .userSteerMessage:
+                    return nil
+                case .runtimeRequest(_, _, _, _, let resolution) where resolution == nil:
+                    return nil
+                case .toolCall:
+                    toolCount += 1
+                    stepCount += 1
+                case .thinking, .runtimeRequest, .subagent, .markdown, .statusNote:
+                    stepCount += 1
+                }
+            }
+        }
+
+        // Only fold when there are multiple process blocks or dense tool/thinking activity before the final reply.
+        guard prefix.count >= 3 || activityGroupCount >= 2 || stepCount >= 8 else {
+            return nil
+        }
+
+        return HistoricalProcessFoldResult(
+            foldedSegments: prefix,
+            trailingSegments: trailing,
+            toolCount: toolCount,
+            stepCount: stepCount
+        )
+    }
 
     private var hasStructuredMarkdown: Bool {
         turn.items.contains {
@@ -677,7 +895,14 @@ struct AlmaThreadTurnView: View, Equatable {
     }
 
     var body: some View {
-        let preReplyIDs = trailingPreReplyItemIDs
+        let resolvedSegments = segments
+        let processFold = Self.deriveHistoricalProcessFold(
+            in: resolvedSegments,
+            isTurnActive: turn.status.isActive,
+            hasFallbackAssistantMarkdown: hasFallbackAssistantMarkdown
+        )
+        let visibleSegments = processFold?.trailingSegments ?? resolvedSegments
+        let preReplyIDs = turn.status.isActive ? trailingPreReplyItemIDs : []
         let followedItemIDs = itemsFollowedBySubsequentOperation
         let showsThinkingFallback = !hasStructuredThinking && !turn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let showsEmptyWaiting = turn.status.isActive && turn.items.isEmpty && turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -690,7 +915,7 @@ struct AlmaThreadTurnView: View, Equatable {
         let animateThinkingFallback = hasMountedInitialContent && turn.status.isActive && showsThinkingFallback && !knownFallbackThinking
         let animateMarkdownFallback = hasMountedInitialContent && turn.status.isActive && hasFallbackAssistantMarkdown && !knownFallbackMarkdown
         let layoutKey = SegmentLayoutKey(
-            segmentIDs: segments.map(\.id),
+            segmentIDs: resolvedSegments.map(\.id),
             isTurnActive: turn.status.isActive,
             hasChangedFiles: !turn.changedFiles.isEmpty,
             hasError: hasErrorBanner,
@@ -724,7 +949,15 @@ struct AlmaThreadTurnView: View, Equatable {
                     .transition(.opacity)
                 }
 
-                ForEach(segments) { segment in
+                if let processFold {
+                    historicalProcessFoldSection(
+                        processFold,
+                        preReplyIDs: preReplyIDs,
+                        followedItemIDs: followedItemIDs
+                    )
+                }
+
+                ForEach(visibleSegments) { segment in
                     let isNewCard = hasMountedInitialContent
                         && turn.status.isActive
                         && !segment.underlyingItemIDs.contains(where: knownItemIDs.contains)
@@ -732,30 +965,11 @@ struct AlmaThreadTurnView: View, Equatable {
                         animateInsertion: isNewCard,
                         isActiveStreaming: turn.status.isActive
                     ) {
-                        switch segment {
-                        case .activityGroup(_, let steps):
-                            AlmaActivityGroupView(
-                                steps: steps,
-                                repoRootPath: repoRootPath,
-                                fallbackThinkingDuration: turn.thinkingDurationSeconds
-                            )
-
-                        case .toolGroup(_, let entries):
-                            AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
-
-                        case .subagentGroup(_, let entries):
-                            AlmaSubagentGroupView(
-                                entries: entries,
-                                onOpenSubagent: onOpenSubagent
-                            )
-
-                        case .item(let item):
-                            itemView(
-                                for: item,
-                                keepExpandedWhileActive: preReplyIDs.contains(item.id),
-                                hasSubsequentOperation: followedItemIDs.contains(item.id)
-                            )
-                        }
+                        segmentView(
+                            for: segment,
+                            preReplyIDs: preReplyIDs,
+                            followedItemIDs: followedItemIDs
+                        )
                     }
                     .transition(.opacity)
                 }
@@ -887,6 +1101,99 @@ struct AlmaThreadTurnView: View, Equatable {
             if hasFallbackMarkdown { knownFallbackMarkdown = true }
             hasMountedInitialContent = true
         }
+    }
+
+    @ViewBuilder
+    private func segmentView(
+        for segment: AlmaTimelineSegment,
+        preReplyIDs: Set<UUID>,
+        followedItemIDs: Set<UUID>
+    ) -> some View {
+        switch segment {
+        case .activityGroup(_, let steps):
+            AlmaActivityGroupView(
+                steps: steps,
+                repoRootPath: repoRootPath,
+                fallbackThinkingDuration: turn.thinkingDurationSeconds
+            )
+
+        case .toolGroup(_, let entries):
+            AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
+
+        case .subagentGroup(_, let entries):
+            AlmaSubagentGroupView(
+                entries: entries,
+                onOpenSubagent: onOpenSubagent
+            )
+
+        case .item(let item):
+            itemView(
+                for: item,
+                keepExpandedWhileActive: preReplyIDs.contains(item.id),
+                hasSubsequentOperation: followedItemIDs.contains(item.id)
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func historicalProcessFoldSection(
+        _ fold: HistoricalProcessFoldResult,
+        preReplyIDs: Set<UUID>,
+        followedItemIDs: Set<UUID>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.almaDisclosureSpring) {
+                    showHistoricalProcessFold.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                        .font(.ui(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+
+                    let toolSuffix = fold.toolCount > 0
+                        ? L(" · \(fold.toolCount) tools", " · \(fold.toolCount) 次工具")
+                        : ""
+                    Text(
+                        showHistoricalProcessFold
+                            ? L("Hide earlier steps (\(fold.foldedSegments.count) blocks\(toolSuffix))", "收起前置过程（\(fold.foldedSegments.count) 段\(toolSuffix)）")
+                            : L("Earlier work (\(fold.foldedSegments.count) blocks\(toolSuffix))", "查看前置执行过程（\(fold.foldedSegments.count) 段\(toolSuffix)）")
+                    )
+                    .font(.ui(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    AlmaCollapsibleChevron(isExpanded: showHistoricalProcessFold)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            AlmaCollapsibleContent(isExpanded: showHistoricalProcessFold) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Rectangle()
+                        .fill(Color.difHairline)
+                        .frame(height: 0.75)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(fold.foldedSegments) { segment in
+                            segmentView(
+                                for: segment,
+                                preReplyIDs: preReplyIDs,
+                                followedItemIDs: followedItemIDs
+                            )
+                        }
+                    }
+                    .padding(8)
+                }
+            }
+        }
+        .almaGlassPanel(.activitySummary, cornerRadius: 10)
     }
 
     @ViewBuilder

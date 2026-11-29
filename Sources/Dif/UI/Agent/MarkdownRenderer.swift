@@ -196,40 +196,60 @@ enum MarkdownDocumentParser {
         }
     }
 
-    @MainActor
-    private static var inlineLinkCache: [String: String] = [:]
-    @MainActor
-    private static var inlineLinkOrder: [String] = []
-    @MainActor
-    private static var fileExistsCache: [String: (exists: Bool, at: CFAbsoluteTime)] = [:]
+    private final class LinkRewriteCache: @unchecked Sendable {
+        static let shared = LinkRewriteCache()
+        private let lock = NSLock()
+        private var inlineLinkCache: [String: String] = [:]
+        private var inlineLinkOrder: [String] = []
+        private var fileExistsCache: [String: (exists: Bool, at: CFAbsoluteTime)] = [:]
 
-    /// Cached UI fast-path around `rewriteRepoPathLinks` eliminating repeated regex scans and `stat()` syscalls during thread switches.
-    @MainActor
+        func rewrite(in text: String, repoRootPath: String?) -> String {
+            guard let repoRootPath, !repoRootPath.isEmpty else { return text }
+            let cacheKey = "\(repoRootPath)\0\(text)"
+
+            lock.lock()
+            if let hit = inlineLinkCache[cacheKey] {
+                lock.unlock()
+                return hit
+            }
+            lock.unlock()
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let rewritten = MarkdownDocumentParser.rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
+                lock.lock()
+                if let cached = fileExistsCache[path], (now - cached.at) < 5.0 {
+                    lock.unlock()
+                    return cached.exists
+                }
+                lock.unlock()
+
+                let exists = FileManager.default.fileExists(atPath: path)
+                lock.lock()
+                if fileExistsCache.count >= 2048 {
+                    fileExistsCache.removeAll(keepingCapacity: true)
+                }
+                fileExistsCache[path] = (exists, now)
+                lock.unlock()
+                return exists
+            }
+
+            lock.lock()
+            if inlineLinkCache[cacheKey] == nil {
+                if inlineLinkOrder.count >= 1024 {
+                    let oldest = inlineLinkOrder.removeFirst()
+                    inlineLinkCache.removeValue(forKey: oldest)
+                }
+                inlineLinkCache[cacheKey] = rewritten
+                inlineLinkOrder.append(cacheKey)
+            }
+            lock.unlock()
+            return rewritten
+        }
+    }
+
+    /// Cached thread-safe fast-path around `rewriteRepoPathLinks` eliminating repeated regex scans and `stat()` syscalls during thread switches and background prewarming.
     static func rewriteRepoPathLinksCached(in text: String, repoRootPath: String?) -> String {
-        guard let repoRootPath, !repoRootPath.isEmpty else { return text }
-        let cacheKey = "\(repoRootPath)\0\(text)"
-        if let hit = inlineLinkCache[cacheKey] {
-            return hit
-        }
-        let now = CFAbsoluteTimeGetCurrent()
-        let rewritten = rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
-            if let cached = fileExistsCache[path], (now - cached.at) < 5.0 {
-                return cached.exists
-            }
-            let exists = FileManager.default.fileExists(atPath: path)
-            if fileExistsCache.count >= 2048 {
-                fileExistsCache.removeAll(keepingCapacity: true)
-            }
-            fileExistsCache[path] = (exists, now)
-            return exists
-        }
-        if inlineLinkOrder.count >= 1024 {
-            let oldest = inlineLinkOrder.removeFirst()
-            inlineLinkCache.removeValue(forKey: oldest)
-        }
-        inlineLinkCache[cacheKey] = rewritten
-        inlineLinkOrder.append(cacheKey)
-        return rewritten
+        LinkRewriteCache.shared.rewrite(in: text, repoRootPath: repoRootPath)
     }
 
     /// Rewrites inline-code and bare repo file path tokens (e.g. `` `Sources/Dif/App/Store.swift:404` `` or
@@ -994,9 +1014,117 @@ final class MarkdownBlockCache: @unchecked Sendable {
 
     /// Pre-parses a batch of markdown strings (safe to invoke from background threads before mounting a long thread).
     func prewarm(markdowns: [String]) {
+        prewarm(markdowns: markdowns, repoRootPath: nil, mermaidAvailableWidth: nil)
+    }
+
+    /// Pre-parses blocks and warms inline link rewriting, syntax lexer spans, and Mermaid diagram layouts off the main thread.
+    func prewarm(
+        markdowns: [String],
+        repoRootPath: String?,
+        mermaidAvailableWidth: CGFloat? = nil
+    ) {
         for text in markdowns where !text.isEmpty {
-            _ = blocks(for: text)
+            let parsedBlocks = blocks(for: text)
+            prewarmNestedBlocks(
+                parsedBlocks,
+                repoRootPath: repoRootPath,
+                mermaidAvailableWidth: mermaidAvailableWidth
+            )
         }
+    }
+
+    private func prewarmNestedBlocks(
+        _ blocks: [MarkdownBlock],
+        repoRootPath: String?,
+        mermaidAvailableWidth: CGFloat?
+    ) {
+        for block in blocks {
+            switch block {
+            case .heading(_, let text), .paragraph(let text):
+                prewarmInlineText(text, repoRootPath: repoRootPath)
+            case .blockquote(let inner):
+                prewarmNestedBlocks(inner, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth)
+            case .list(_, _, let items):
+                for item in items {
+                    prewarmInlineText(item.text, repoRootPath: repoRootPath)
+                    if !item.children.isEmpty {
+                        prewarmNestedBlocks(item.children, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth)
+                    }
+                }
+            case .table(let headers, _, let rows):
+                for header in headers {
+                    prewarmInlineText(header, repoRootPath: repoRootPath)
+                }
+                for row in rows {
+                    for cell in row {
+                        prewarmInlineText(cell, repoRootPath: repoRootPath)
+                    }
+                }
+            case .codeBlock(let lang, let code):
+                let normalizedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                if normalizedLang == "mermaid" {
+                    MermaidDiagramParser.prewarm(source: code, availableWidth: mermaidAvailableWidth)
+                } else {
+                    MarkdownSyntaxSpanCache.shared.prewarm(code: code, rawLang: lang)
+                }
+            case .diffBlock, .thematicBreak:
+                break
+            }
+        }
+    }
+
+    private func prewarmInlineText(_ text: String, repoRootPath: String?) {
+        guard !text.isEmpty else { return }
+        let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: text)
+        _ = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
+    }
+}
+
+final class MarkdownSyntaxSpanCache: @unchecked Sendable {
+    static let shared = MarkdownSyntaxSpanCache()
+
+    private struct Key: Hashable {
+        let code: String
+        let lang: String
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: [[SyntaxSpan]]] = [:]
+    private var order: [Key] = []
+    private let maxEntries = 2048
+
+    func spans(for code: String, rawLang: String?, lines: [String], spec: LanguageSpec) -> [[SyntaxSpan]] {
+        let normalizedLang = rawLang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        let key = Key(code: code, lang: normalizedLang)
+        lock.lock()
+        if let hit = entries[key] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let computed = Highlighter.highlight(lines, language: spec)
+
+        lock.lock()
+        if entries[key] == nil {
+            if order.count >= maxEntries {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            order.append(key)
+            entries[key] = computed
+        }
+        lock.unlock()
+        return computed
+    }
+
+    func prewarm(code: String, rawLang: String?) {
+        guard !code.isEmpty else { return }
+        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: rawLang)
+        guard spec.family != .plain else { return }
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard lines.count <= 450 else { return }
+        _ = spans(for: code, rawLang: rawLang, lines: lines, spec: spec)
     }
 }
 
@@ -2057,7 +2185,7 @@ private struct MarkdownCodeBlockView: View {
             return plain
         }
 
-        let lineSpans = Highlighter.highlight(lines, language: spec)
+        let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
         var result = AttributedString()
 
         for index in lines.indices {

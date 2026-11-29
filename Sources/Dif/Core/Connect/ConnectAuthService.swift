@@ -141,6 +141,7 @@ enum ConnectAuthConstants {
     static let pairingCodeTTL: TimeInterval = 5 * 60
     static let accessTokenTTL: TimeInterval = 60 * 60 // 1 hour
     static let slidingSessionWindow: TimeInterval = 30 * 24 * 60 * 60 // 30 days
+    static let tokenRotationGraceWindow: TimeInterval = 30 // 30 seconds for concurrent/retried renewal races
     static let webSocketTicketTTL: TimeInterval = 120 // 2 minutes
     static let dpopMaxClockSkewSeconds: Int64 = 300
 
@@ -564,6 +565,12 @@ actor ConnectAuthService {
         var expiresAt: Date
     }
 
+    private struct RecentlyRotatedToken: Sendable {
+        var sessionId: String
+        var proofKeyThumbprint: String
+        var graceExpiresAt: Date
+    }
+
     private struct PersistedKeyState: Codable, Sendable {
         var environmentID: String
         var privateKeyBase64: String
@@ -577,6 +584,7 @@ actor ConnectAuthService {
 
     private var pairingCredentials: [String: StoredPairingCredential] = [:] // keyed by code
     private var sessionsByToken: [String: StoredSession] = [:]
+    private var recentlyRotatedTokens: [String: RecentlyRotatedToken] = [:] // keyed by prior token
     private var webSocketTickets: [String: StoredWebSocketTicket] = [:]
     private var approvedDevicesByThumbprint: [String: ConnectedClientDevice] = [:]
     private var consumedDPoPJTIs: [String: Date] = [:]
@@ -819,6 +827,9 @@ actor ConnectAuthService {
         for (token, session) in sessionsByToken where session.proofKeyThumbprint == proofKeyThumbprint {
             sessionsByToken.removeValue(forKey: token)
             removedSessions = true
+        }
+        for (oldToken, rotated) in recentlyRotatedTokens where rotated.proofKeyThumbprint == proofKeyThumbprint {
+            recentlyRotatedTokens.removeValue(forKey: oldToken)
         }
         if removedDevice || removedSessions {
             persistState()
@@ -1109,9 +1120,23 @@ actor ConnectAuthService {
         if form.scope != nil {
             throw ConnectAuthError.invalidRequest(reason: "invalid_scope")
         }
-        guard let existingSession = sessionsByToken[form.subject_token],
-              let thumbprint = existingSession.proofKeyThumbprint,
-              let renewalEnd = existingSession.renewalWindowExpiresAt,
+        let existingSession = sessionsByToken[form.subject_token]
+        let graceSession: StoredSession? = {
+            guard existingSession == nil,
+                  let rotated = recentlyRotatedTokens[form.subject_token],
+                  rotated.graceExpiresAt > now else {
+                return nil
+            }
+            return sessionsByToken.values.first(where: {
+                $0.sessionId == rotated.sessionId &&
+                $0.proofKeyThumbprint == rotated.proofKeyThumbprint &&
+                ($0.renewalWindowExpiresAt ?? .distantPast) > now
+            })
+        }()
+        let isGraceHit = (existingSession == nil && graceSession != nil)
+        guard let targetSession = existingSession ?? graceSession,
+              let thumbprint = targetSession.proofKeyThumbprint,
+              let renewalEnd = targetSession.renewalWindowExpiresAt,
               renewalEnd > now else {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
         }
@@ -1125,31 +1150,46 @@ actor ConnectAuthService {
         )
         try checkAndRecordReplay(thumbprint: proof.thumbprint, jti: proof.jti, now: now, consume: true)
 
-        // Rotate access token and slide the 30-day renewal window forward.
-        sessionsByToken.removeValue(forKey: form.subject_token)
-        let newToken = Self.randomTokenHex(byteCount: 32)
-        let newExpiresAt = now.addingTimeInterval(ConnectAuthConstants.accessTokenTTL)
-        let newRenewalEnd = now.addingTimeInterval(ConnectAuthConstants.slidingSessionWindow)
-        let renewedScopes = Self.upgradingStandardScopesIfNeeded(existingSession.scopes)
-        let renewedSession = StoredSession(
-            sessionId: existingSession.sessionId,
-            token: newToken,
-            subject: existingSession.subject,
-            method: .dpopAccessToken,
-            scopes: renewedScopes,
-            proofKeyThumbprint: thumbprint,
-            issuedAt: existingSession.issuedAt,
-            expiresAt: newExpiresAt,
-            renewalWindowExpiresAt: newRenewalEnd,
-            lastConnectedAt: now
-        )
-        sessionsByToken[newToken] = renewedSession
+        let responseSession: StoredSession
+        if isGraceHit {
+            var active = targetSession
+            active.lastConnectedAt = now
+            sessionsByToken[active.token] = active
+            responseSession = active
+        } else {
+            // Rotate access token, slide the 30-day renewal window forward, and keep a short grace window
+            // so concurrent or retried renewal requests still holding the prior token remain idempotent.
+            sessionsByToken.removeValue(forKey: form.subject_token)
+            recentlyRotatedTokens[form.subject_token] = RecentlyRotatedToken(
+                sessionId: targetSession.sessionId,
+                proofKeyThumbprint: thumbprint,
+                graceExpiresAt: now.addingTimeInterval(ConnectAuthConstants.tokenRotationGraceWindow)
+            )
+            let newToken = Self.randomTokenHex(byteCount: 32)
+            let newExpiresAt = now.addingTimeInterval(ConnectAuthConstants.accessTokenTTL)
+            let newRenewalEnd = now.addingTimeInterval(ConnectAuthConstants.slidingSessionWindow)
+            let renewedScopes = Self.upgradingStandardScopesIfNeeded(targetSession.scopes)
+            let renewedSession = StoredSession(
+                sessionId: targetSession.sessionId,
+                token: newToken,
+                subject: targetSession.subject,
+                method: .dpopAccessToken,
+                scopes: renewedScopes,
+                proofKeyThumbprint: thumbprint,
+                issuedAt: targetSession.issuedAt,
+                expiresAt: newExpiresAt,
+                renewalWindowExpiresAt: newRenewalEnd,
+                lastConnectedAt: now
+            )
+            sessionsByToken[newToken] = renewedSession
+            responseSession = renewedSession
+        }
         if var device = approvedDevicesByThumbprint[thumbprint] {
             device.lastSeenAt = now
             approvedDevicesByThumbprint[thumbprint] = device
         }
         persistState(now: now)
-        return try makeAccessTokenHTTPResponse(session: renewedSession, now: now)
+        return try makeAccessTokenHTTPResponse(session: responseSession, now: now)
     }
 
     private func makeAccessTokenHTTPResponse(session: StoredSession, now: Date) throws -> ConnectHTTPResponsePayload {
@@ -1338,6 +1378,7 @@ actor ConnectAuthService {
     private func purgeExpired(now: Date) {
         let replayTTL = Double(ConnectAuthConstants.dpopMaxClockSkewSeconds * 2)
         consumedDPoPJTIs = consumedDPoPJTIs.filter { now.timeIntervalSince($0.value) <= replayTTL }
+        recentlyRotatedTokens = recentlyRotatedTokens.filter { $0.value.graceExpiresAt > now }
         webSocketTickets = webSocketTickets.filter { $0.value.expiresAt > now }
         pairingCredentials = pairingCredentials.filter { !$0.value.consumed && $0.value.expiresAt > now }
     }

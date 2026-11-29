@@ -701,6 +701,9 @@ actor ConnectHTTPServer {
                 let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
                 return try await rpcRouter.handleProjectsSnapshot(principal: principal)
 
+            case let ("GET", path) where path.hasPrefix("/api/assets/"):
+                return await rpcRouter.resolveSignedAssetResponse(path: path)
+
             case ("GET", "/api/orchestration/shell"):
                 let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
                 return try await rpcRouter.handleOrchestrationShell(headers: req.headers, principal: principal)
@@ -878,6 +881,7 @@ actor ConnectHTTPServer {
 
         let framePartsParam = req.queryItems["frameParts"]
         let framePartsEnabled = framePartsParam == "1" || (framePartsParam != nil && framePartsParam != "0")
+        let connectionID = UUID().uuidString.lowercased()
         let writer = WebSocketWriter(connection: connection, framePartsEnabled: framePartsEnabled)
         let registry = StreamRegistry()
         let heartbeatTask = Task {
@@ -925,6 +929,7 @@ actor ConnectHTTPServer {
                             opcode: frame.opcode,
                             pendingFrameParts: &pendingFrameParts,
                             principal: principal,
+                            viewerId: connectionID,
                             send: sendRPC,
                             register: { id, task in await registry.register(id, task) },
                             cancel: { id in await registry.cancel(id) }
@@ -952,6 +957,7 @@ actor ConnectHTTPServer {
                             opcode: activeOpcode,
                             pendingFrameParts: &pendingFrameParts,
                             principal: principal,
+                            viewerId: connectionID,
                             send: sendRPC,
                             register: { id, task in await registry.register(id, task) },
                             cancel: { id in await registry.cancel(id) }
@@ -973,6 +979,7 @@ actor ConnectHTTPServer {
         opcode: WebSocketOpcode,
         pendingFrameParts: inout String,
         principal: ConnectAuthenticatedPrincipal,
+        viewerId: String,
         send: @escaping @Sendable (EffectRPCMessage) async -> Void,
         register: @escaping @Sendable (EffectRPCRequestID, Task<Void, Never>) async -> Void,
         cancel: @escaping @Sendable (EffectRPCRequestID) async -> Void
@@ -992,6 +999,7 @@ actor ConnectHTTPServer {
                 await processRPCFramePayload(
                     Data(completeText.utf8),
                     principal: principal,
+                    viewerId: viewerId,
                     send: send,
                     register: register,
                     cancel: cancel
@@ -1002,6 +1010,7 @@ actor ConnectHTTPServer {
         await processRPCFramePayload(
             payload,
             principal: principal,
+            viewerId: viewerId,
             send: send,
             register: register,
             cancel: cancel
@@ -1011,6 +1020,7 @@ actor ConnectHTTPServer {
     private func processRPCFramePayload(
         _ payload: Data,
         principal: ConnectAuthenticatedPrincipal,
+        viewerId: String,
         send: @escaping @Sendable (EffectRPCMessage) async -> Void,
         register: @escaping @Sendable (EffectRPCRequestID, Task<Void, Never>) async -> Void,
         cancel: @escaping @Sendable (EffectRPCRequestID) async -> Void
@@ -1031,7 +1041,8 @@ actor ConnectHTTPServer {
                 principal: principal,
                 send: send,
                 registerStreamTask: register,
-                cancelStreamTask: cancel
+                cancelStreamTask: cancel,
+                viewerId: viewerId
             )
         }
     }

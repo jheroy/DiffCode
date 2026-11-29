@@ -193,6 +193,94 @@ enum MermaidParseStatus: Equatable, Sendable {
     case unsupported(String?)
 }
 
+// MARK: - Parse & Layout Cache
+
+private final class MermaidRenderCache: @unchecked Sendable {
+    static let shared = MermaidRenderCache()
+    private let lock = NSLock()
+
+    private var parseEntries: [String: MermaidParseStatus] = [:]
+    private var parseOrder: [String] = []
+    private let maxParseEntries = 512
+
+    private var graphEntries: [MermaidDiagram: GraphLayoutResult] = [:]
+    private var graphOrder: [MermaidDiagram] = []
+    private let maxGraphEntries = 512
+
+    private var sequenceEntries: [MermaidSequenceDiagram: MermaidSequenceLayoutData] = [:]
+    private var sequenceOrder: [MermaidSequenceDiagram] = []
+    private let maxSequenceEntries = 256
+
+    func inspect(_ source: String, compute: () -> MermaidParseStatus) -> MermaidParseStatus {
+        lock.lock()
+        if let hit = parseEntries[source] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let parsed = compute()
+
+        lock.lock()
+        if parseEntries[source] == nil {
+            if parseOrder.count >= maxParseEntries {
+                let oldest = parseOrder.removeFirst()
+                parseEntries.removeValue(forKey: oldest)
+            }
+            parseOrder.append(source)
+            parseEntries[source] = parsed
+        }
+        lock.unlock()
+        return parsed
+    }
+
+    func graphLayout(for diagram: MermaidDiagram, compute: () -> GraphLayoutResult) -> GraphLayoutResult {
+        lock.lock()
+        if let hit = graphEntries[diagram] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let computed = compute()
+
+        lock.lock()
+        if graphEntries[diagram] == nil {
+            if graphOrder.count >= maxGraphEntries {
+                let oldest = graphOrder.removeFirst()
+                graphEntries.removeValue(forKey: oldest)
+            }
+            graphOrder.append(diagram)
+            graphEntries[diagram] = computed
+        }
+        lock.unlock()
+        return computed
+    }
+
+    func sequenceLayout(for diagram: MermaidSequenceDiagram, compute: () -> MermaidSequenceLayoutData) -> MermaidSequenceLayoutData {
+        lock.lock()
+        if let hit = sequenceEntries[diagram] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let computed = compute()
+
+        lock.lock()
+        if sequenceEntries[diagram] == nil {
+            if sequenceOrder.count >= maxSequenceEntries {
+                let oldest = sequenceOrder.removeFirst()
+                sequenceEntries.removeValue(forKey: oldest)
+            }
+            sequenceOrder.append(diagram)
+            sequenceEntries[diagram] = computed
+        }
+        lock.unlock()
+        return computed
+    }
+}
+
 // MARK: - Pure-Swift Mermaid Parser
 
 enum MermaidDiagramParser {
@@ -206,6 +294,19 @@ enum MermaidDiagramParser {
 
     /// Inspects Mermaid source to distinguish a parsed diagram from an incomplete streaming fence or unsupported type.
     static func inspect(_ source: String) -> MermaidParseStatus {
+        MermaidRenderCache.shared.inspect(source) {
+            computeInspect(source)
+        }
+    }
+
+    /// Pre-parses and pre-computes layout for a Mermaid block off the main thread.
+    static func prewarm(source: String, availableWidth: CGFloat? = nil) {
+        guard case let .parsed(diagram) = inspect(source) else { return }
+        let responsive = MermaidDiagramView.responsiveDiagram(for: diagram, availableWidth: availableWidth)
+        _ = MermaidDiagramView.preferredContentSize(for: responsive, zoomScale: 1.0)
+    }
+
+    private static func computeInspect(_ source: String) -> MermaidParseStatus {
         let cleanedLines = preprocessLines(source)
         guard !cleanedLines.isEmpty else {
             return .incomplete
@@ -493,6 +594,8 @@ enum MermaidDiagramParser {
 
         func registerNode(_ parsed: MermaidFlowNode) {
             let currentSubgraphID = subgraphStack.last.map { subgraphs[$0].id }
+            let stackIDs = subgraphStack.map { subgraphs[$0].id }
+            let ownerID: String?
             if var existing = nodeMap[parsed.id] {
                 // Upgrade bare placeholder label/shape when explicit definition appears.
                 if existing.label == existing.id && parsed.label != parsed.id {
@@ -507,21 +610,32 @@ enum MermaidDiagramParser {
                 }
                 if existing.subgraphID == nil, let sgID = currentSubgraphID {
                     existing.subgraphID = sgID
+                } else if let prevID = existing.subgraphID,
+                          let curID = currentSubgraphID,
+                          prevID != curID,
+                          stackIDs.contains(prevID) {
+                    existing.subgraphID = curID
                 }
+                ownerID = existing.subgraphID
                 nodeMap[parsed.id] = existing
             } else {
                 var inserted = parsed
                 if inserted.subgraphID == nil {
                     inserted.subgraphID = currentSubgraphID
                 }
+                ownerID = inserted.subgraphID
                 nodeMap[parsed.id] = inserted
                 nodeOrder.append(parsed.id)
             }
 
-            // Record node membership in all active nested subgraphs.
-            for sgIdx in subgraphStack {
-                if !subgraphs[sgIdx].nodeIDs.contains(parsed.id) {
-                    subgraphs[sgIdx].nodeIDs.append(parsed.id)
+            // Record node membership only along its owning subgraph ancestor chain,
+            // so referencing a node from another sibling subgraph doesn't pull it into both boxes.
+            if let ownerID, stackIDs.contains(ownerID) {
+                for sgIdx in subgraphStack {
+                    if !subgraphs[sgIdx].nodeIDs.contains(parsed.id) {
+                        subgraphs[sgIdx].nodeIDs.append(parsed.id)
+                    }
+                    if subgraphs[sgIdx].id == ownerID { break }
                 }
             }
         }
@@ -1200,26 +1314,42 @@ enum MermaidDiagramParser {
         var compositeStack: [(id: String, title: String, nodeIDs: [String])] = []
 
         func ensureStateNode(_ id: String, label: String? = nil, isStart: Bool = false, isEnd: Bool = false) {
+            let currentCompositeID = compositeStack.last?.id
+            let stackIDs = compositeStack.map(\.id)
+            let ownerID: String?
             if var existing = nodeMap[id] {
                 if let label, !label.isEmpty {
                     existing.label = label
                 }
+                if existing.subgraphID == nil, let currentCompositeID {
+                    existing.subgraphID = currentCompositeID
+                } else if let prevID = existing.subgraphID,
+                          let currentCompositeID,
+                          prevID != currentCompositeID,
+                          stackIDs.contains(prevID) {
+                    existing.subgraphID = currentCompositeID
+                }
+                ownerID = existing.subgraphID
                 nodeMap[id] = existing
             } else {
                 let shape: MermaidNodeShape = (isStart || isEnd) ? .circle : .rounded
+                ownerID = currentCompositeID
                 nodeMap[id] = MermaidFlowNode(
                     id: id,
                     label: label ?? id,
                     shape: shape,
-                    subgraphID: compositeStack.last?.id,
+                    subgraphID: currentCompositeID,
                     isStartTerminal: isStart,
                     isEndTerminal: isEnd
                 )
                 nodeOrder.append(id)
             }
-            for idx in compositeStack.indices {
-                if !compositeStack[idx].nodeIDs.contains(id) {
-                    compositeStack[idx].nodeIDs.append(id)
+            if let ownerID, stackIDs.contains(ownerID) {
+                for idx in compositeStack.indices {
+                    if !compositeStack[idx].nodeIDs.contains(id) {
+                        compositeStack[idx].nodeIDs.append(id)
+                    }
+                    if compositeStack[idx].id == ownerID { break }
                 }
             }
         }
@@ -1590,7 +1720,7 @@ enum MermaidDiagramParser {
 
 // MARK: - Graph Layout Engine (Flowchart / State / Class / ER)
 
-private struct GraphBoxNode {
+struct GraphBoxNode: Sendable {
     var id: String
     var title: String
     var subtitleLines: [String]
@@ -1602,7 +1732,7 @@ private struct GraphBoxNode {
     var layer: Int = 0
 }
 
-private struct GraphBoxEdge {
+struct GraphBoxEdge: Sendable {
     var from: String
     var to: String
     var label: String?
@@ -1610,23 +1740,47 @@ private struct GraphBoxEdge {
     var hasArrow: Bool
 }
 
-private struct GraphBoxSubgraph {
+struct GraphBoxSubgraph: Sendable {
     var id: String
     var title: String
+    var parentID: String? = nil
     var nodeIDs: [String]
     var frame: CGRect = .zero
 }
 
-private struct GraphLayoutResult {
+struct GraphCubicSegment: Sendable {
+    var start: CGPoint
+    var c1: CGPoint
+    var c2: CGPoint
+    var end: CGPoint
+}
+
+struct RoutedGraphEdge: Sendable {
+    var edgeIndex: Int
+    var from: String
+    var to: String
+    var label: String?
+    var wrappedLabel: String?
+    var style: MermaidEdgeStyle
+    var hasArrow: Bool
+    var segments: [GraphCubicSegment]
+    var endPoint: CGPoint
+    var endTangent: CGPoint
+    var labelPoint: CGPoint?
+    var pillRect: CGRect?
+}
+
+struct GraphLayoutResult: Sendable {
     var nodes: [GraphBoxNode]
     var nodeIndex: [String: Int]
     var edges: [GraphBoxEdge]
+    var routedEdges: [RoutedGraphEdge]
     var subgraphs: [GraphBoxSubgraph]
     var canvasSize: CGSize
     var direction: MermaidFlowDirection
 }
 
-private enum MermaidGraphLayoutEngine {
+enum MermaidGraphLayoutEngine {
     static func layoutFlowchart(_ flowchart: MermaidFlowchart, fontSize: CGFloat) -> GraphLayoutResult {
         let nodes: [GraphBoxNode] = flowchart.nodes.map { node in
             if node.isStartTerminal || node.isEndTerminal {
@@ -1655,7 +1809,7 @@ private enum MermaidGraphLayoutEngine {
             GraphBoxEdge(from: $0.from, to: $0.to, label: $0.label, style: $0.style, hasArrow: $0.hasArrow)
         }
         let subgraphs = flowchart.subgraphs.map {
-            GraphBoxSubgraph(id: $0.id, title: $0.title, nodeIDs: $0.nodeIDs)
+            GraphBoxSubgraph(id: $0.id, title: $0.title, parentID: $0.parentID, nodeIDs: $0.nodeIDs)
         }
         return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: subgraphs, direction: flowchart.direction, fontSize: fontSize)
     }
@@ -1871,13 +2025,32 @@ private enum MermaidGraphLayoutEngine {
 
         // Reverse layer traversal for BT / RL directions.
         let orderedLayerIndices: [Int] = direction.isReversed ? Array((0...maxLayer).reversed()) : Array(0...maxLayer)
+        var posOfLayer: [Int: Int] = [:]
+        for (posIdx, layerIdx) in orderedLayerIndices.enumerated() {
+            posOfLayer[layerIdx] = posIdx
+        }
 
-        let hasSubgraphs = !inputSubgraphs.isEmpty
-        let outerPad: CGFloat = hasSubgraphs ? 36 : 22
-        let layerGap: CGFloat = edges.contains(where: { !($0.label ?? "").isEmpty }) ? 64 : 46
-        let siblingGap: CGFloat = 28
+        let hasLabeledEdges = edges.contains(where: { !($0.label ?? "").isEmpty })
+        var outLabeledCounts: [Int: Int] = [:]
+        var inLabeledCounts: [Int: Int] = [:]
+        var pairCounts: [String: Int] = [:]
+        for edge in edges {
+            guard let u = nodeIndex[edge.from], let v = nodeIndex[edge.to], u != v else { continue }
+            let key = "\(u)->\(v)"
+            pairCounts[key, default: 0] += 1
+            if !(edge.label ?? "").isEmpty {
+                outLabeledCounts[u, default: 0] += 1
+                inLabeledCounts[v, default: 0] += 1
+            }
+        }
+        let hasMultiLabeledFan = outLabeledCounts.values.contains(where: { $0 >= 2 })
+            || inLabeledCounts.values.contains(where: { $0 >= 2 })
+            || pairCounts.values.contains(where: { $0 >= 2 })
 
-        // Measure each layer's primary thickness and total cross-axis span.
+        let baseLayerGap: CGFloat = hasLabeledEdges ? (hasMultiLabeledFan ? 82 : 70) : 46
+        let siblingGap: CGFloat = hasLabeledEdges ? (hasMultiLabeledFan ? 44 : 36) : 28
+
+        // Measure each layer's primary thickness.
         var layerThickness: [CGFloat] = []
         var layerCrossSpan: [CGFloat] = []
         for layerIdx in orderedLayerIndices {
@@ -1890,72 +2063,894 @@ private enum MermaidGraphLayoutEngine {
             layerCrossSpan.append(crossSum)
         }
 
-        let maxCrossSpan = max(layerCrossSpan.max() ?? 120, 120)
-        let totalPrimarySpan = layerThickness.reduce(0, +) + CGFloat(max(0, orderedLayerIndices.count - 1)) * layerGap
+        // Fast path when no subgraphs exist (plain flowcharts, class/ER diagrams).
+        if inputSubgraphs.isEmpty {
+            let outerPad: CGFloat = 22
+            let maxCrossSpan = max(layerCrossSpan.max() ?? 120, 120)
 
-        var primaryCursor = outerPad
-        for (posIdx, layerIdx) in orderedLayerIndices.enumerated() {
-            let ids = layers[layerIdx]
-            let thick = layerThickness[posIdx]
-            let span = layerCrossSpan[posIdx]
-            var crossCursor = outerPad + (maxCrossSpan - span) * 0.5
+            var primaryCursor = outerPad
+            for (posIdx, layerIdx) in orderedLayerIndices.enumerated() {
+                let ids = layers[layerIdx]
+                let thick = layerThickness[posIdx]
+                let span = layerCrossSpan[posIdx]
+                var crossCursor = outerPad + (maxCrossSpan - span) * 0.5
 
-            for idx in ids {
-                let sz = nodes[idx].size
-                if direction.isHorizontal {
-                    let x = primaryCursor + (thick - sz.width) * 0.5
-                    let y = crossCursor
-                    nodes[idx].frame = CGRect(origin: CGPoint(x: x, y: y), size: sz)
-                    crossCursor += sz.height + siblingGap
-                } else {
-                    let x = crossCursor
-                    let y = primaryCursor + (thick - sz.height) * 0.5
-                    nodes[idx].frame = CGRect(origin: CGPoint(x: x, y: y), size: sz)
-                    crossCursor += sz.width + siblingGap
+                for idx in ids {
+                    let sz = nodes[idx].size
+                    if direction.isHorizontal {
+                        let x = primaryCursor + (thick - sz.width) * 0.5
+                        let y = crossCursor
+                        nodes[idx].frame = CGRect(origin: CGPoint(x: x, y: y), size: sz)
+                        crossCursor += sz.height + siblingGap
+                    } else {
+                        let x = crossCursor
+                        let y = primaryCursor + (thick - sz.height) * 0.5
+                        nodes[idx].frame = CGRect(origin: CGPoint(x: x, y: y), size: sz)
+                        crossCursor += sz.width + siblingGap
+                    }
                 }
+                primaryCursor += thick + baseLayerGap
             }
-            primaryCursor += thick + layerGap
+
+            return finalizeGraphLayout(
+                nodes: nodes,
+                nodeIndex: nodeIndex,
+                edges: edges,
+                subgraphs: [],
+                posOfLayer: posOfLayer,
+                direction: direction
+            )
         }
 
-        // Compute subgraph bounding frames around member nodes.
+        // Subgraph-aware hierarchical layout:
+        // 1. Build subgraph tree, depth, and node ownership (deepest subgraph wins).
         var subgraphs = inputSubgraphs
+        var sgIndexByID: [String: Int] = [:]
+        for (idx, sg) in subgraphs.enumerated() {
+            sgIndexByID[sg.id] = idx
+        }
+        var parentOfSg: [Int?] = Array(repeating: nil, count: subgraphs.count)
+        for idx in subgraphs.indices {
+            if let pid = subgraphs[idx].parentID, let pIdx = sgIndexByID[pid], pIdx != idx {
+                parentOfSg[idx] = pIdx
+            }
+        }
+        var depthOfSg = Array(repeating: 0, count: subgraphs.count)
+        for idx in subgraphs.indices {
+            var d = 0
+            var cur = parentOfSg[idx]
+            var seen: Set<Int> = [idx]
+            while let p = cur, !seen.contains(p) {
+                seen.insert(p)
+                d += 1
+                cur = parentOfSg[p]
+            }
+            depthOfSg[idx] = d
+        }
+
+        // Assign each node to its deepest containing subgraph.
+        var ownerSubgraph: [Int?] = Array(repeating: nil, count: nodes.count)
+        for sgIdx in subgraphs.indices.sorted(by: {
+            if depthOfSg[$0] != depthOfSg[$1] { return depthOfSg[$0] > depthOfSg[$1] }
+            return $0 < $1
+        }) {
+            for nodeID in subgraphs[sgIdx].nodeIDs {
+                if let nIdx = nodeIndex[nodeID], ownerSubgraph[nIdx] == nil {
+                    ownerSubgraph[nIdx] = sgIdx
+                }
+            }
+        }
+
+        var directNodesOfSg: [[Int]] = Array(repeating: [], count: subgraphs.count)
+        var rootDirectNodes: [Int] = []
+        for nIdx in nodes.indices {
+            if let sgIdx = ownerSubgraph[nIdx] {
+                directNodesOfSg[sgIdx].append(nIdx)
+            } else {
+                rootDirectNodes.append(nIdx)
+            }
+        }
+
+        var childrenOfSg: [[Int]] = Array(repeating: [], count: subgraphs.count)
+        var rootSubgraphs: [Int] = []
+        for sgIdx in subgraphs.indices {
+            if let pIdx = parentOfSg[sgIdx] {
+                childrenOfSg[pIdx].append(sgIdx)
+            } else {
+                rootSubgraphs.append(sgIdx)
+            }
+        }
+
+        // Compute recursive node membership and primary-axis position bounds per subgraph.
+        var allNodesOfSg: [[Int]] = Array(repeating: [], count: subgraphs.count)
+        var sgMinPos: [Int?] = Array(repeating: nil, count: subgraphs.count)
+        var sgMaxPos: [Int?] = Array(repeating: nil, count: subgraphs.count)
+        var sgOrderKey: [Int] = Array(repeating: Int.max, count: subgraphs.count)
+
+        let bottomUpIndices = subgraphs.indices.sorted {
+            if depthOfSg[$0] != depthOfSg[$1] { return depthOfSg[$0] > depthOfSg[$1] }
+            return $0 > $1
+        }
+        for sgIdx in bottomUpIndices {
+            var collected = directNodesOfSg[sgIdx]
+            for child in childrenOfSg[sgIdx] {
+                collected.append(contentsOf: allNodesOfSg[child])
+            }
+            allNodesOfSg[sgIdx] = collected
+            if !collected.isEmpty {
+                sgOrderKey[sgIdx] = collected.min() ?? Int.max
+                let positions = collected.compactMap { posOfLayer[nodes[$0].layer] }
+                sgMinPos[sgIdx] = positions.min()
+                sgMaxPos[sgIdx] = positions.max()
+            }
+        }
+
         let sgPadX: CGFloat = 16
         let sgPadTop: CGFloat = 28
         let sgPadBottom: CGFloat = 14
-        for idx in subgraphs.indices.reversed() {
-            var unionRect: CGRect? = nil
-            for nodeID in subgraphs[idx].nodeIDs {
-                if let nIdx = nodeIndex[nodeID] {
-                    unionRect = unionRect.map { $0.union(nodes[nIdx].frame) } ?? nodes[nIdx].frame
+        let interSubgraphGap: CGFloat = 20
+        let sgTitleFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        let sgTitleMinWidths: [CGFloat] = subgraphs.map { sg in
+            let w = (sg.title as NSString).size(withAttributes: [.font: sgTitleFont]).width
+            return ceil(w) + 22
+        }
+
+        let primaryStartPad = direction.isHorizontal ? sgPadX : sgPadTop
+        let primaryEndPad = direction.isHorizontal ? sgPadX : sgPadBottom
+
+        func maxEnterPad(at posIdx: Int, in sgIndices: [Int]) -> CGFloat {
+            var best: CGFloat = 0
+            for s in sgIndices where sgMinPos[s] != nil {
+                let childPad = maxEnterPad(at: posIdx, in: childrenOfSg[s])
+                let ownPad = (sgMinPos[s] == posIdx) ? primaryStartPad : 0
+                if ownPad > 0 || childPad > 0 {
+                    best = max(best, ownPad + childPad)
                 }
             }
+            return best
+        }
+
+        func maxExitPad(at posIdx: Int, in sgIndices: [Int]) -> CGFloat {
+            var best: CGFloat = 0
+            for s in sgIndices where sgMaxPos[s] != nil {
+                let childPad = maxExitPad(at: posIdx, in: childrenOfSg[s])
+                let ownPad = (sgMaxPos[s] == posIdx) ? primaryEndPad : 0
+                if ownPad > 0 || childPad > 0 {
+                    best = max(best, ownPad + childPad)
+                }
+            }
+            return best
+        }
+
+        // Barycenter rank lookup for ordering sibling nodes inside the same layer & container.
+        var baryRank: [Int: Int] = [:]
+        for layerList in layers {
+            for (rank, nIdx) in layerList.enumerated() {
+                baryRank[nIdx] = rank
+            }
+        }
+
+        // 2. Primary-axis layer placement (layer-by-layer so title overhang on LR/RL is exact).
+        let outerPad: CGFloat = 24
+        var primaryStart = Array(repeating: CGFloat(0), count: orderedLayerIndices.count)
+        var nodePrimaryOrigin = Array(repeating: CGFloat(0), count: nodes.count)
+
+        func placePrimaryNodes(for posIdx: Int) {
+            let layerIdx = orderedLayerIndices[posIdx]
+            let thick = layerThickness[posIdx]
+            for nIdx in layers[layerIdx] {
+                let sz = direction.isHorizontal ? nodes[nIdx].size.width : nodes[nIdx].size.height
+                nodePrimaryOrigin[nIdx] = primaryStart[posIdx] + (thick - sz) * 0.5
+            }
+        }
+
+        if !orderedLayerIndices.isEmpty {
+            primaryStart[0] = outerPad + maxEnterPad(at: 0, in: rootSubgraphs)
+            placePrimaryNodes(for: 0)
+
+            for posIdx in 1..<orderedLayerIndices.count {
+                let exitPad = maxExitPad(at: posIdx - 1, in: rootSubgraphs)
+                let enterPad = maxEnterPad(at: posIdx, in: rootSubgraphs)
+
+                // If any horizontal subgraph ends at `posIdx - 1` and its title exceeds its node span,
+                // reserve the rightward overhang so the subgraph box doesn't intrude into `posIdx`.
+                var titleOverhang: CGFloat = 0
+                if direction.isHorizontal {
+                    for s in subgraphs.indices where sgMaxPos[s] == posIdx - 1 && !allNodesOfSg[s].isEmpty {
+                        let minX = allNodesOfSg[s].map { nodePrimaryOrigin[$0] }.min() ?? 0
+                        let maxX = allNodesOfSg[s].map { nodePrimaryOrigin[$0] + nodes[$0].size.width }.max() ?? 0
+                        let depthBoost = CGFloat(depthOfSg[s]) * sgPadX
+                        let naturalWidth = (maxX - minX) + sgPadX * 2
+                        let extra = sgTitleMinWidths[s] - naturalWidth
+                        if extra > 0 {
+                            titleOverhang = max(titleOverhang, extra + depthBoost)
+                        }
+                    }
+                }
+
+                let requiredClearance = (exitPad > 0 || enterPad > 0 || titleOverhang > 0)
+                    ? (exitPad + titleOverhang + enterPad + interSubgraphGap)
+                    : 0
+                let gap = max(baseLayerGap, requiredClearance)
+                primaryStart[posIdx] = primaryStart[posIdx - 1] + layerThickness[posIdx - 1] + gap
+                placePrimaryNodes(for: posIdx)
+            }
+        }
+
+        // 3. Cross-axis recursive lane/band placement.
+        struct CrossContainerResult {
+            var offsets: [Int: CGFloat] // nodeIdx -> relative cross origin inside container's inner area
+            var innerSpan: CGFloat
+            var totalSpan: CGFloat
+            var innerOffset: CGFloat // shift from container outer start to inner start
+        }
+
+        enum LaneItem {
+            case node(Int)
+            case subgraph(Int)
+
+            var isSubgraph: Bool {
+                if case .subgraph = self { return true }
+                return false
+            }
+        }
+
+        struct CrossLane {
+            var occupied: [(Int, Int)] = []
+            var items: [(item: LaneItem, orderKey: Int, minPos: Int, maxPos: Int, crossSize: CGFloat)] = []
+            var maxCrossSize: CGFloat = 0
+            var hasSubgraph: Bool = false
+        }
+
+        func nodeCrossSize(_ nIdx: Int) -> CGFloat {
+            direction.isHorizontal ? nodes[nIdx].size.height : nodes[nIdx].size.width
+        }
+
+        func layoutCrossContainer(_ sgIdx: Int?) -> CrossContainerResult {
+            let directNodes = sgIdx.map { directNodesOfSg[$0] } ?? rootDirectNodes
+            let activeChildren = (sgIdx.map { childrenOfSg[$0] } ?? rootSubgraphs)
+                .filter { !allNodesOfSg[$0].isEmpty && sgMinPos[$0] != nil && sgMaxPos[$0] != nil }
+
+            var offsets: [Int: CGFloat] = [:]
+            let innerSpan: CGFloat
+
+            if activeChildren.isEmpty {
+                // Leaf container: group direct nodes by layer, order by barycenter, center each layer.
+                var byPos: [Int: [Int]] = [:]
+                for nIdx in directNodes {
+                    let p = posOfLayer[nodes[nIdx].layer] ?? 0
+                    byPos[p, default: []].append(nIdx)
+                }
+                var spanByPos: [Int: CGFloat] = [:]
+                for (p, list) in byPos {
+                    let sorted = list.sorted { (baryRank[$0] ?? $0) < (baryRank[$1] ?? $1) }
+                    byPos[p] = sorted
+                    let sum = sorted.reduce(CGFloat(0)) { $0 + nodeCrossSize($1) }
+                        + CGFloat(max(0, sorted.count - 1)) * siblingGap
+                    spanByPos[p] = sum
+                }
+                let maxSpan = spanByPos.values.max() ?? 0
+                innerSpan = maxSpan
+                for (p, list) in byPos {
+                    let span = spanByPos[p] ?? 0
+                    var cursor = (maxSpan - span) * 0.5
+                    for nIdx in list {
+                        offsets[nIdx] = cursor
+                        cursor += nodeCrossSize(nIdx) + siblingGap
+                    }
+                }
+            } else {
+                var childResults: [Int: CrossContainerResult] = [:]
+                for child in activeChildren {
+                    childResults[child] = layoutCrossContainer(child)
+                }
+
+                var entries: [(item: LaneItem, orderKey: Int, minPos: Int, maxPos: Int, crossSize: CGFloat)] = []
+                for child in activeChildren {
+                    if let minP = sgMinPos[child], let maxP = sgMaxPos[child], let res = childResults[child] {
+                        entries.append((.subgraph(child), sgOrderKey[child], minP, maxP, res.totalSpan))
+                    }
+                }
+                for nIdx in directNodes {
+                    let p = posOfLayer[nodes[nIdx].layer] ?? 0
+                    entries.append((.node(nIdx), nIdx, p, p, nodeCrossSize(nIdx)))
+                }
+                entries.sort { $0.orderKey < $1.orderKey }
+
+                var lanes: [CrossLane] = []
+                for entry in entries {
+                    if let laneIdx = lanes.firstIndex(where: { lane in
+                        !lane.occupied.contains(where: { !(entry.maxPos < $0.0 || $0.1 < entry.minPos) })
+                    }) {
+                        lanes[laneIdx].occupied.append((entry.minPos, entry.maxPos))
+                        lanes[laneIdx].items.append(entry)
+                        lanes[laneIdx].maxCrossSize = max(lanes[laneIdx].maxCrossSize, entry.crossSize)
+                        lanes[laneIdx].hasSubgraph = lanes[laneIdx].hasSubgraph || entry.item.isSubgraph
+                    } else {
+                        lanes.append(CrossLane(
+                            occupied: [(entry.minPos, entry.maxPos)],
+                            items: [entry],
+                            maxCrossSize: entry.crossSize,
+                            hasSubgraph: entry.item.isSubgraph
+                        ))
+                    }
+                }
+
+                var cursor: CGFloat = 0
+                for laneIdx in lanes.indices {
+                    let laneHeight = lanes[laneIdx].maxCrossSize
+                    for entry in lanes[laneIdx].items {
+                        let itemStart = cursor + (laneHeight - entry.crossSize) * 0.5
+                        switch entry.item {
+                        case .node(let nIdx):
+                            offsets[nIdx] = itemStart
+                        case .subgraph(let child):
+                            if let childRes = childResults[child] {
+                                for (descIdx, descOffset) in childRes.offsets {
+                                    offsets[descIdx] = itemStart + childRes.innerOffset + descOffset
+                                }
+                            }
+                        }
+                    }
+                    if laneIdx + 1 < lanes.count {
+                        let gap = (lanes[laneIdx].hasSubgraph || lanes[laneIdx + 1].hasSubgraph)
+                            ? interSubgraphGap
+                            : siblingGap
+                        cursor += laneHeight + gap
+                    } else {
+                        cursor += laneHeight
+                    }
+                }
+                innerSpan = cursor
+            }
+
+            if let sgIdx {
+                if direction.isHorizontal {
+                    let total = sgPadTop + innerSpan + sgPadBottom
+                    return CrossContainerResult(offsets: offsets, innerSpan: innerSpan, totalSpan: total, innerOffset: sgPadTop)
+                } else {
+                    let natural = innerSpan + sgPadX * 2
+                    let total = max(natural, sgTitleMinWidths[sgIdx])
+                    let innerOff = (total - innerSpan) * 0.5
+                    return CrossContainerResult(offsets: offsets, innerSpan: innerSpan, totalSpan: total, innerOffset: innerOff)
+                }
+            } else {
+                return CrossContainerResult(offsets: offsets, innerSpan: innerSpan, totalSpan: innerSpan, innerOffset: 0)
+            }
+        }
+
+        let rootCrossResult = layoutCrossContainer(nil)
+        for nIdx in nodes.indices {
+            let primary = nodePrimaryOrigin[nIdx]
+            let cross = outerPad + (rootCrossResult.offsets[nIdx] ?? 0)
+            let sz = nodes[nIdx].size
+            if direction.isHorizontal {
+                nodes[nIdx].frame = CGRect(origin: CGPoint(x: primary, y: cross), size: sz)
+            } else {
+                nodes[nIdx].frame = CGRect(origin: CGPoint(x: cross, y: primary), size: sz)
+            }
+        }
+
+        // 4. Compute subgraph bounding frames bottom-up (wrapping direct nodes + child subgraph frames).
+        for sgIdx in bottomUpIndices {
+            var unionRect: CGRect? = nil
+            for nIdx in directNodesOfSg[sgIdx] {
+                unionRect = unionRect.map { $0.union(nodes[nIdx].frame) } ?? nodes[nIdx].frame
+            }
+            for child in childrenOfSg[sgIdx] where !subgraphs[child].frame.isEmpty {
+                unionRect = unionRect.map { $0.union(subgraphs[child].frame) } ?? subgraphs[child].frame
+            }
             if let rect = unionRect {
-                subgraphs[idx].frame = CGRect(
-                    x: rect.minX - sgPadX,
+                let rawWidth = rect.width + sgPadX * 2
+                let finalWidth = max(rawWidth, sgTitleMinWidths[sgIdx])
+                let x = direction.isHorizontal
+                    ? (rect.minX - sgPadX)
+                    : (rect.midX - finalWidth * 0.5)
+                subgraphs[sgIdx].frame = CGRect(
+                    x: x,
                     y: rect.minY - sgPadTop,
-                    width: rect.width + sgPadX * 2,
+                    width: finalWidth,
                     height: rect.height + sgPadTop + sgPadBottom
                 )
             }
         }
 
-        // Normalize canvas bounds so nothing clips at negative/outer edges (e.g. subgraphs or back-edge arcs).
-        let extraRightOrBottom: CGFloat = edges.contains(where: {
-            guard let u = nodeIndex[$0.from], let v = nodeIndex[$0.to] else { return false }
-            return nodes[v].layer <= nodes[u].layer
-        }) ? 32 : 0
+        // Sort subgraphs outer-before-inner for clean layered canvas rendering.
+        let sortedSubgraphs = subgraphs.indices.sorted {
+            if depthOfSg[$0] != depthOfSg[$1] { return depthOfSg[$0] < depthOfSg[$1] }
+            return $0 < $1
+        }.map { subgraphs[$0] }
+        subgraphs = sortedSubgraphs
 
-        let totalW = (direction.isHorizontal ? totalPrimarySpan : maxCrossSpan) + outerPad * 2 + (direction.isHorizontal ? 0 : extraRightOrBottom)
-        let totalH = (direction.isHorizontal ? maxCrossSpan : totalPrimarySpan) + outerPad * 2 + (direction.isHorizontal ? extraRightOrBottom : 0)
+        return finalizeGraphLayout(
+            nodes: nodes,
+            nodeIndex: nodeIndex,
+            edges: edges,
+            subgraphs: subgraphs,
+            posOfLayer: posOfLayer,
+            direction: direction
+        )
+    }
+
+    private static func finalizeGraphLayout(
+        nodes inputNodes: [GraphBoxNode],
+        nodeIndex: [String: Int],
+        edges: [GraphBoxEdge],
+        subgraphs inputSubgraphs: [GraphBoxSubgraph],
+        posOfLayer: [Int: Int],
+        direction: MermaidFlowDirection
+    ) -> GraphLayoutResult {
+        var nodes = inputNodes
+        var subgraphs = inputSubgraphs
+
+        // 1. Group parallel forward edges so multiple edges between the same (u, v) bow apart.
+        var forwardPairIndices: [String: [Int]] = [:]
+        for (edgeIdx, edge) in edges.enumerated() {
+            guard let u = nodeIndex[edge.from], let v = nodeIndex[edge.to], u != v else { continue }
+            let isBack = nodes[v].layer <= nodes[u].layer
+            if !isBack {
+                forwardPairIndices["\(u)->\(v)", default: []].append(edgeIdx)
+            }
+        }
+
+        // 2. Route each edge (self-loop, back-edge, skip-layer obstacle detour, parallel bow, or normal S-curve).
+        var routedEdges: [RoutedGraphEdge] = []
+        var backEdgeCounter = 0
+        var selfLoopCountByNode: [Int: Int] = [:]
+        var leftTopDetourCounter = 0
+        var rightBottomDetourCounter = 0
+
+        for (edgeIdx, edge) in edges.enumerated() {
+            guard let uIdx = nodeIndex[edge.from], let vIdx = nodeIndex[edge.to] else { continue }
+            let fromFrame = nodes[uIdx].frame
+            let toFrame = nodes[vIdx].frame
+            let isSelfLoop = (uIdx == vIdx)
+            let isBackEdge = (!isSelfLoop && nodes[vIdx].layer <= nodes[uIdx].layer)
+
+            var segments: [GraphCubicSegment] = []
+            var endPoint = CGPoint.zero
+            var endTangent = CGPoint(x: 0, y: 1)
+
+            if isSelfLoop {
+                let loopRank = selfLoopCountByNode[uIdx, default: 0]
+                selfLoopCountByNode[uIdx] = loopRank + 1
+                let bulge = 34 + CGFloat(loopRank) * 18
+                let start = CGPoint(x: fromFrame.maxX, y: fromFrame.midY - 6)
+                let end = CGPoint(x: fromFrame.maxX, y: fromFrame.midY + 6)
+                let c1 = CGPoint(x: fromFrame.maxX + bulge, y: fromFrame.midY - 20 - CGFloat(loopRank) * 8)
+                let c2 = CGPoint(x: fromFrame.maxX + bulge, y: fromFrame.midY + 20 + CGFloat(loopRank) * 8)
+                segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
+                endPoint = end
+                endTangent = CGPoint(x: -1, y: 0)
+            } else if isBackEdge {
+                let arcOffset = 28 + CGFloat(backEdgeCounter) * 18
+                backEdgeCounter += 1
+                if direction.isHorizontal {
+                    let start = CGPoint(x: fromFrame.midX, y: fromFrame.maxY)
+                    let end = CGPoint(x: toFrame.midX, y: toFrame.maxY)
+                    let dropY = max(fromFrame.maxY, toFrame.maxY) + arcOffset
+                    let c1 = CGPoint(x: start.x, y: dropY)
+                    let c2 = CGPoint(x: end.x, y: dropY)
+                    segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
+                    endPoint = end
+                    endTangent = CGPoint(x: 0, y: -1)
+                } else {
+                    let start = CGPoint(x: fromFrame.maxX, y: fromFrame.midY)
+                    let end = CGPoint(x: toFrame.maxX, y: toFrame.midY)
+                    let rightX = max(fromFrame.maxX, toFrame.maxX) + arcOffset
+                    let c1 = CGPoint(x: rightX, y: start.y)
+                    let c2 = CGPoint(x: rightX, y: end.y)
+                    segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
+                    endPoint = end
+                    endTangent = CGPoint(x: -1, y: 0)
+                }
+            } else {
+                let pairKey = "\(uIdx)->\(vIdx)"
+                let group = forwardPairIndices[pairKey] ?? [edgeIdx]
+                let groupPos = group.firstIndex(of: edgeIdx) ?? 0
+                let parallelOffset = CGFloat(groupPos) - CGFloat(group.count - 1) * 0.5
+                let hasParallel = group.count > 1
+
+                let fromPos = posOfLayer[nodes[uIdx].layer] ?? 0
+                let toPos = posOfLayer[nodes[vIdx].layer] ?? 0
+                let minP = min(fromPos, toPos)
+                let maxP = max(fromPos, toPos)
+                let hasLabel = !(edge.label ?? "").isEmpty
+
+                if direction.isHorizontal {
+                    let forward = toFrame.midX >= fromFrame.midX
+                    let portSpread = hasParallel ? parallelOffset * min(14, min(fromFrame.height, toFrame.height) * 0.25) : 0
+                    var start = CGPoint(x: forward ? fromFrame.maxX : fromFrame.minX, y: fromFrame.midY + portSpread)
+                    let end = CGPoint(x: forward ? toFrame.minX : toFrame.maxX, y: toFrame.midY + portSpread)
+
+                    // Check intermediate nodes when spanning >= 2 layers.
+                    let intermediateIndices: [Int] = (maxP - minP > 1)
+                        ? nodes.indices.filter { idx in
+                            guard idx != uIdx && idx != vIdx, let p = posOfLayer[nodes[idx].layer] else { return false }
+                            return p > minP && p < maxP
+                        }
+                        : []
+                    let blocking = intermediateIndices.filter {
+                        segmentIntersectsRect(start, end, nodes[$0].frame.insetBy(dx: -6, dy: -18))
+                    }
+
+                    if !blocking.isEmpty {
+                        var blockingUnion = nodes[blocking[0]].frame
+                        for idx in blocking.dropFirst() {
+                            blockingUnion = blockingUnion.union(nodes[idx].frame)
+                        }
+                        let clearance: CGFloat = hasLabel ? 36 : 24
+                        var topY = blockingUnion.minY - clearance
+                        var bottomY = blockingUnion.maxY + clearance
+
+                        var changed = true
+                        while changed {
+                            changed = false
+                            for idx in intermediateIndices {
+                                let f = nodes[idx].frame
+                                if topY >= f.minY - 18 && topY <= f.maxY + 18 {
+                                    topY = f.minY - clearance
+                                    changed = true
+                                }
+                                if bottomY >= f.minY - 18 && bottomY <= f.maxY + 18 {
+                                    bottomY = f.maxY + clearance
+                                    changed = true
+                                }
+                            }
+                        }
+
+                        let topCost = abs(start.y - topY) + abs(end.y - topY)
+                        let bottomCost = abs(start.y - bottomY) + abs(end.y - bottomY)
+                        let chooseTop = (topCost < bottomCost) || (abs(topCost - bottomCost) < 1 && end.y <= start.y)
+                        let chosenY: CGFloat
+                        if chooseTop {
+                            chosenY = topY - CGFloat(leftTopDetourCounter) * 24
+                            leftTopDetourCounter += 1
+                        } else {
+                            chosenY = bottomY + CGFloat(rightBottomDetourCounter) * 24
+                            rightBottomDetourCounter += 1
+                        }
+
+                        let exitedSide = nodes[uIdx].shape == .diamond || abs(chosenY - fromFrame.midY) > fromFrame.height * 0.45
+                        if exitedSide {
+                            start = CGPoint(x: fromFrame.midX, y: chosenY < fromFrame.midY ? fromFrame.minY : fromFrame.maxY)
+                        }
+                        let apex = CGPoint(x: blockingUnion.midX, y: chosenY)
+                        let c1 = exitedSide
+                            ? CGPoint(x: start.x, y: chosenY)
+                            : CGPoint(x: start.x + (apex.x - start.x) * 0.25, y: start.y + (chosenY - start.y) * 0.7)
+                        let c2 = CGPoint(x: apex.x - (apex.x - start.x) * 0.45, y: chosenY)
+                        let c3 = CGPoint(x: apex.x + (end.x - apex.x) * 0.45, y: chosenY)
+                        let c4 = CGPoint(x: end.x - (end.x - apex.x) * 0.45, y: end.y)
+                        segments = [
+                            GraphCubicSegment(start: start, c1: c1, c2: c2, end: apex),
+                            GraphCubicSegment(start: apex, c1: c3, c2: c4, end: end)
+                        ]
+                        endPoint = end
+                        let t = CGPoint(x: end.x - c4.x, y: end.y - c4.y)
+                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - apex.x, y: end.y - apex.y)
+                    } else {
+                        let dx = (end.x - start.x) * 0.45
+                        let bowY = hasParallel ? parallelOffset * 46 : 0
+                        let c1 = CGPoint(x: start.x + dx, y: start.y + bowY)
+                        let c2 = CGPoint(x: end.x - dx, y: end.y + bowY)
+                        segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
+                        endPoint = end
+                        let t = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
+                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - start.x, y: end.y - start.y)
+                    }
+                } else {
+                    let downward = toFrame.midY >= fromFrame.midY
+                    let portSpread = hasParallel ? parallelOffset * min(16, min(fromFrame.width, toFrame.width) * 0.25) : 0
+                    var start = CGPoint(x: fromFrame.midX + portSpread, y: downward ? fromFrame.maxY : fromFrame.minY)
+                    let end = CGPoint(x: toFrame.midX + portSpread, y: downward ? toFrame.minY : toFrame.maxY)
+
+                    let intermediateIndices: [Int] = (maxP - minP > 1)
+                        ? nodes.indices.filter { idx in
+                            guard idx != uIdx && idx != vIdx, let p = posOfLayer[nodes[idx].layer] else { return false }
+                            return p > minP && p < maxP
+                        }
+                        : []
+                    let blocking = intermediateIndices.filter {
+                        segmentIntersectsRect(start, end, nodes[$0].frame.insetBy(dx: -18, dy: -6))
+                    }
+
+                    if !blocking.isEmpty {
+                        var blockingUnion = nodes[blocking[0]].frame
+                        for idx in blocking.dropFirst() {
+                            blockingUnion = blockingUnion.union(nodes[idx].frame)
+                        }
+                        let clearance: CGFloat = hasLabel ? 40 : 24
+                        var leftX = blockingUnion.minX - clearance
+                        var rightX = blockingUnion.maxX + clearance
+
+                        var changed = true
+                        while changed {
+                            changed = false
+                            for idx in intermediateIndices {
+                                let f = nodes[idx].frame
+                                if leftX >= f.minX - 18 && leftX <= f.maxX + 18 {
+                                    leftX = f.minX - clearance
+                                    changed = true
+                                }
+                                if rightX >= f.minX - 18 && rightX <= f.maxX + 18 {
+                                    rightX = f.maxX + clearance
+                                    changed = true
+                                }
+                            }
+                        }
+
+                        let leftCost = abs(start.x - leftX) + abs(end.x - leftX)
+                        let rightCost = abs(start.x - rightX) + abs(end.x - rightX)
+                        let chooseLeft = (leftCost < rightCost) || (abs(leftCost - rightCost) < 1 && end.x <= start.x)
+                        let chosenX: CGFloat
+                        if chooseLeft {
+                            chosenX = leftX - CGFloat(leftTopDetourCounter) * 26
+                            leftTopDetourCounter += 1
+                        } else {
+                            chosenX = rightX + CGFloat(rightBottomDetourCounter) * 26
+                            rightBottomDetourCounter += 1
+                        }
+
+                        let exitedSide = nodes[uIdx].shape == .diamond || abs(chosenX - fromFrame.midX) > fromFrame.width * 0.45
+                        if exitedSide {
+                            start = CGPoint(x: chosenX < fromFrame.midX ? fromFrame.minX : fromFrame.maxX, y: fromFrame.midY)
+                        }
+                        let apex = CGPoint(x: chosenX, y: blockingUnion.midY)
+                        let c1 = exitedSide
+                            ? CGPoint(x: chosenX, y: start.y)
+                            : CGPoint(x: start.x + (chosenX - start.x) * 0.7, y: start.y + (apex.y - start.y) * 0.25)
+                        let c2 = CGPoint(x: chosenX, y: apex.y - (apex.y - start.y) * 0.45)
+                        let c3 = CGPoint(x: chosenX, y: apex.y + (end.y - apex.y) * 0.45)
+                        let c4 = CGPoint(x: end.x, y: end.y - (end.y - apex.y) * 0.45)
+                        segments = [
+                            GraphCubicSegment(start: start, c1: c1, c2: c2, end: apex),
+                            GraphCubicSegment(start: apex, c1: c3, c2: c4, end: end)
+                        ]
+                        endPoint = end
+                        let t = CGPoint(x: end.x - c4.x, y: end.y - c4.y)
+                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - apex.x, y: end.y - apex.y)
+                    } else {
+                        let dy = (end.y - start.y) * 0.45
+                        let bowX = hasParallel ? parallelOffset * 52 : 0
+                        let c1 = CGPoint(x: start.x + bowX, y: start.y + dy)
+                        let c2 = CGPoint(x: end.x + bowX, y: end.y - dy)
+                        segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
+                        endPoint = end
+                        let t = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
+                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - start.x, y: end.y - start.y)
+                    }
+                }
+            }
+
+            routedEdges.append(RoutedGraphEdge(
+                edgeIndex: edgeIdx,
+                from: edge.from,
+                to: edge.to,
+                label: edge.label,
+                wrappedLabel: nil,
+                style: edge.style,
+                hasArrow: edge.hasArrow,
+                segments: segments,
+                endPoint: endPoint,
+                endTangent: endTangent,
+                labelPoint: nil,
+                pillRect: nil
+            ))
+        }
+
+        // 3. Collision-aware edge label pill placement (avoiding all nodes and previously placed pills).
+        let pillFont = NSFont.systemFont(ofSize: 10, weight: .medium)
+        let pillLineHeight = ceil(pillFont.ascender - pillFont.descender + pillFont.leading + 2)
+        var placedPillRects: [CGRect] = []
+        let nodeObstacles = nodes.map { $0.frame.insetBy(dx: -4, dy: -4) }
+
+        for idx in routedEdges.indices {
+            guard let rawLabel = routedEdges[idx].label, !rawLabel.isEmpty else { continue }
+            let lines = wrapText(rawLabel, font: pillFont, maxWidth: 164)
+            let wrapped = lines.joined(separator: "\n")
+            var maxLineW: CGFloat = 0
+            for line in lines {
+                maxLineW = max(maxLineW, (line as NSString).size(withAttributes: [.font: pillFont]).width)
+            }
+            let pillSize = CGSize(
+                width: ceil(maxLineW) + 14,
+                height: max(pillLineHeight, CGFloat(lines.count) * pillLineHeight) + 6
+            )
+
+            let segs = routedEdges[idx].segments
+            let tCandidates: [CGFloat] = [0.5, 0.62, 0.38, 0.72, 0.28, 0.80, 0.20]
+            let nudgeSteps: [CGFloat] = [0, -18, 18, -36, 36, -54, 54]
+
+            var bestPoint = evaluateSegments(segs, at: 0.5)
+            var bestRect = CGRect(
+                x: bestPoint.x - pillSize.width * 0.5,
+                y: bestPoint.y - pillSize.height * 0.5,
+                width: pillSize.width,
+                height: pillSize.height
+            )
+            var bestPenalty = CGFloat.greatestFiniteMagnitude
+
+            searchLoop: for nudge in nudgeSteps {
+                for u in tCandidates {
+                    let basePt = evaluateSegments(segs, at: u)
+                    let pt = direction.isHorizontal
+                        ? CGPoint(x: basePt.x, y: basePt.y + nudge)
+                        : CGPoint(x: basePt.x + nudge, y: basePt.y)
+                    let rect = CGRect(
+                        x: pt.x - pillSize.width * 0.5,
+                        y: pt.y - pillSize.height * 0.5,
+                        width: pillSize.width,
+                        height: pillSize.height
+                    )
+                    let paddedRect = rect.insetBy(dx: -3, dy: -3)
+
+                    var penalty: CGFloat = abs(u - 0.5) * 4 + abs(nudge) * 0.2
+                    var collides = false
+                    for obs in nodeObstacles where paddedRect.intersects(obs) {
+                        collides = true
+                        let inter = paddedRect.intersection(obs)
+                        penalty += inter.width * inter.height * 10
+                    }
+                    for other in placedPillRects where paddedRect.intersects(other) {
+                        collides = true
+                        let inter = paddedRect.intersection(other)
+                        penalty += inter.width * inter.height * 10
+                    }
+
+                    if !collides {
+                        bestPoint = pt
+                        bestRect = rect
+                        bestPenalty = 0
+                        break searchLoop
+                    }
+                    if penalty < bestPenalty {
+                        bestPenalty = penalty
+                        bestPoint = pt
+                        bestRect = rect
+                    }
+                }
+            }
+
+            routedEdges[idx].wrappedLabel = wrapped
+            routedEdges[idx].labelPoint = bestPoint
+            routedEdges[idx].pillRect = bestRect
+            placedPillRects.append(bestRect)
+        }
+
+        // 4. Normalize canvas bounds across nodes, subgraphs, routed curves, and edge pills.
+        var contentBounds: CGRect? = nil
+        func includeRect(_ r: CGRect) {
+            contentBounds = contentBounds.map { $0.union(r) } ?? r
+        }
+        func includePoint(_ p: CGPoint) {
+            includeRect(CGRect(x: p.x - 4, y: p.y - 4, width: 8, height: 8))
+        }
+
+        for node in nodes {
+            includeRect(node.frame)
+        }
+        for sg in subgraphs where !sg.frame.isEmpty {
+            includeRect(sg.frame)
+        }
+        for edge in routedEdges {
+            for seg in edge.segments {
+                for step in 0...6 {
+                    includePoint(evalCubic(seg.start, seg.c1, seg.c2, seg.end, t: CGFloat(step) / 6.0))
+                }
+            }
+            if let pill = edge.pillRect {
+                includeRect(pill)
+            }
+        }
+
+        let canvasMargin: CGFloat = 20
+        if let bounds = contentBounds {
+            let dx = canvasMargin - bounds.minX
+            let dy = canvasMargin - bounds.minY
+            if abs(dx) > 0.01 || abs(dy) > 0.01 {
+                for i in nodes.indices {
+                    nodes[i].frame = nodes[i].frame.offsetBy(dx: dx, dy: dy)
+                }
+                for i in subgraphs.indices where !subgraphs[i].frame.isEmpty {
+                    subgraphs[i].frame = subgraphs[i].frame.offsetBy(dx: dx, dy: dy)
+                }
+                for i in routedEdges.indices {
+                    for s in routedEdges[i].segments.indices {
+                        routedEdges[i].segments[s].start.x += dx
+                        routedEdges[i].segments[s].start.y += dy
+                        routedEdges[i].segments[s].c1.x += dx
+                        routedEdges[i].segments[s].c1.y += dy
+                        routedEdges[i].segments[s].c2.x += dx
+                        routedEdges[i].segments[s].c2.y += dy
+                        routedEdges[i].segments[s].end.x += dx
+                        routedEdges[i].segments[s].end.y += dy
+                    }
+                    routedEdges[i].endPoint.x += dx
+                    routedEdges[i].endPoint.y += dy
+                    if let lp = routedEdges[i].labelPoint {
+                        routedEdges[i].labelPoint = CGPoint(x: lp.x + dx, y: lp.y + dy)
+                    }
+                    if let pr = routedEdges[i].pillRect {
+                        routedEdges[i].pillRect = pr.offsetBy(dx: dx, dy: dy)
+                    }
+                }
+            }
+            let totalW = bounds.width + canvasMargin * 2
+            let totalH = bounds.height + canvasMargin * 2
+            return GraphLayoutResult(
+                nodes: nodes,
+                nodeIndex: nodeIndex,
+                edges: edges,
+                routedEdges: routedEdges,
+                subgraphs: subgraphs,
+                canvasSize: CGSize(width: max(220, ceil(totalW)), height: max(120, ceil(totalH))),
+                direction: direction
+            )
+        }
 
         return GraphLayoutResult(
             nodes: nodes,
             nodeIndex: nodeIndex,
             edges: edges,
+            routedEdges: routedEdges,
             subgraphs: subgraphs,
-            canvasSize: CGSize(width: max(220, ceil(totalW)), height: max(120, ceil(totalH))),
+            canvasSize: CGSize(width: 220, height: 120),
             direction: direction
         )
+    }
+
+    private static func evalCubic(_ p0: CGPoint, _ c1: CGPoint, _ c2: CGPoint, _ p3: CGPoint, t: CGFloat) -> CGPoint {
+        let mt = 1 - t
+        let mt2 = mt * mt
+        let t2 = t * t
+        return CGPoint(
+            x: mt2 * mt * p0.x + 3 * mt2 * t * c1.x + 3 * mt * t2 * c2.x + t2 * t * p3.x,
+            y: mt2 * mt * p0.y + 3 * mt2 * t * c1.y + 3 * mt * t2 * c2.y + t2 * t * p3.y
+        )
+    }
+
+    private static func evaluateSegments(_ segments: [GraphCubicSegment], at u: CGFloat) -> CGPoint {
+        guard !segments.isEmpty else { return .zero }
+        if segments.count == 1 {
+            let s = segments[0]
+            return evalCubic(s.start, s.c1, s.c2, s.end, t: u)
+        }
+        let clamped = max(0, min(1, u))
+        let scaled = clamped * CGFloat(segments.count)
+        let idx = min(segments.count - 1, Int(scaled))
+        let localT = scaled - CGFloat(idx)
+        let s = segments[idx]
+        return evalCubic(s.start, s.c1, s.c2, s.end, t: localT)
+    }
+
+    private static func segmentIntersectsRect(_ p0: CGPoint, _ p1: CGPoint, _ rect: CGRect) -> Bool {
+        if rect.contains(p0) || rect.contains(p1) { return true }
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        var tMin: CGFloat = 0
+        var tMax: CGFloat = 1
+        let checks: [(CGFloat, CGFloat)] = [
+            (-dx, p0.x - rect.minX),
+            (dx, rect.maxX - p0.x),
+            (-dy, p0.y - rect.minY),
+            (dy, rect.maxY - p0.y),
+        ]
+        for (p, q) in checks {
+            if abs(p) < 1e-6 {
+                if q < 0 { return false }
+            } else {
+                let r = q / p
+                if p < 0 {
+                    if r > tMax { return false }
+                    if r > tMin { tMin = r }
+                } else {
+                    if r < tMin { return false }
+                    if r < tMax { tMax = r }
+                }
+            }
+        }
+        return tMin <= tMax
     }
 
     private static func positionMap(_ layer: [Int]) -> [Int: Double] {
@@ -2000,22 +2995,30 @@ struct MermaidDiagramView: View {
         }
     }
 
-    private static func graphLayout(for diagram: MermaidDiagram) -> GraphLayoutResult? {
+    private nonisolated static func graphLayout(for diagram: MermaidDiagram) -> GraphLayoutResult? {
         switch diagram {
         case .flowchart(let flowchart):
-            return MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12)
+            return MermaidRenderCache.shared.graphLayout(for: diagram) {
+                MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12)
+            }
         case .state(let stateDiagram):
-            return MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12)
+            return MermaidRenderCache.shared.graphLayout(for: diagram) {
+                MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12)
+            }
         case .classDiagram(let classDiagram):
-            return MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5)
+            return MermaidRenderCache.shared.graphLayout(for: diagram) {
+                MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5)
+            }
         case .erDiagram(let erDiagram):
-            return MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5)
+            return MermaidRenderCache.shared.graphLayout(for: diagram) {
+                MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5)
+            }
         case .sequence, .pie:
             return nil
         }
     }
 
-    static func preferredContentSize(for diagram: MermaidDiagram, zoomScale: CGFloat = 1.0) -> CGSize {
+    nonisolated static func preferredContentSize(for diagram: MermaidDiagram, zoomScale: CGFloat = 1.0) -> CGSize {
         if let graphLayout = graphLayout(for: diagram) {
             return CGSize(
                 width: ceil(graphLayout.canvasSize.width * zoomScale),
@@ -2024,7 +3027,9 @@ struct MermaidDiagramView: View {
         }
         switch diagram {
         case .sequence(let sequence):
-            let computed = MermaidSequenceCanvasView.computeLayout(for: sequence)
+            let computed = MermaidRenderCache.shared.sequenceLayout(for: sequence) {
+                MermaidSequenceCanvasView.computeLayout(for: sequence)
+            }
             return CGSize(
                 width: ceil(computed.size.width * zoomScale),
                 height: ceil(computed.size.height * zoomScale)
@@ -2038,7 +3043,7 @@ struct MermaidDiagramView: View {
 
     /// Converts overflowing horizontal flowcharts/state diagrams (`LR`/`RL`) into vertical (`TD`/`BT`)
     /// so inline diagrams fit constrained chat widths cleanly instead of clipping horizontally.
-    static func responsiveDiagram(for diagram: MermaidDiagram, availableWidth: CGFloat?) -> MermaidDiagram {
+    nonisolated static func responsiveDiagram(for diagram: MermaidDiagram, availableWidth: CGFloat?) -> MermaidDiagram {
         guard let availableWidth, availableWidth > 60 else { return diagram }
         switch diagram {
         case .flowchart(var fc) where fc.direction.isHorizontal:
@@ -2099,60 +3104,62 @@ private struct MermaidGraphCanvasView: View {
             }
 
             // 2. Edges & Arrowheads
-            var labelBadges: [(point: CGPoint, text: String)] = []
-            for (edgeIdx, edge) in layout.edges.enumerated() {
-                guard let uIdx = layout.nodeIndex[edge.from],
-                      let vIdx = layout.nodeIndex[edge.to] else { continue }
-                let fromFrame = layout.nodes[uIdx].frame
-                let toFrame = layout.nodes[vIdx].frame
+            for routed in layout.routedEdges {
+                guard let firstSeg = routed.segments.first else { continue }
+                var path = Path()
+                path.move(to: firstSeg.start)
+                for seg in routed.segments {
+                    path.addCurve(to: seg.end, control1: seg.c1, control2: seg.c2)
+                }
 
-                let geometry = buildEdgeGeometry(
-                    from: fromFrame,
-                    to: toFrame,
-                    isSelfLoop: uIdx == vIdx,
-                    isBackEdge: layout.nodes[vIdx].layer <= layout.nodes[uIdx].layer && uIdx != vIdx,
-                    offsetIndex: edgeIdx
-                )
-
-                let lineWidth: CGFloat = edge.style == .thick ? 2.4 : 1.35
-                let strokeStyle = edge.style == .dashed
+                let lineWidth: CGFloat = routed.style == .thick ? 2.4 : 1.35
+                let strokeStyle = routed.style == .dashed
                     ? StrokeStyle(lineWidth: lineWidth, lineCap: .round, dash: [5, 4])
                     : StrokeStyle(lineWidth: lineWidth, lineCap: .round)
-                let strokeColor = edge.style == .thick ? Color.difAccent.opacity(0.85) : Color.difText2.opacity(0.72)
+                let strokeColor = routed.style == .thick ? Color.difAccent.opacity(0.85) : Color.difText2.opacity(0.72)
 
-                context.stroke(geometry.path, with: .color(strokeColor), style: strokeStyle)
+                context.stroke(path, with: .color(strokeColor), style: strokeStyle)
 
-                if edge.hasArrow {
+                if routed.hasArrow {
                     drawArrowhead(
                         in: &context,
-                        tip: geometry.endPoint,
-                        fromTangent: geometry.endTangent,
+                        tip: routed.endPoint,
+                        fromTangent: routed.endTangent,
                         color: strokeColor
                     )
                 }
-
-                if let label = edge.label, !label.isEmpty {
-                    labelBadges.append((geometry.midPoint, label))
-                }
             }
 
-            // 3. Edge Label Pills (drawn above lines)
-            for badge in labelBadges {
-                let text = Text(badge.text)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(Color.difText)
-                let resolved = context.resolve(text)
-                let measured = resolved.measure(in: CGSize(width: 140, height: 48))
-                let pillRect = CGRect(
-                    x: badge.point.x - measured.width * 0.5 - 6,
-                    y: badge.point.y - measured.height * 0.5 - 2.5,
-                    width: measured.width + 12,
-                    height: measured.height + 5
-                )
+            // 3. Edge Label Pills (drawn above lines, collision-resolved during layout)
+            let pillLineHeight = ceil(NSFont.systemFont(ofSize: 10, weight: .medium).ascender - NSFont.systemFont(ofSize: 10, weight: .medium).descender + NSFont.systemFont(ofSize: 10, weight: .medium).leading + 2)
+            for routed in layout.routedEdges {
+                guard let label = routed.wrappedLabel ?? routed.label,
+                      !label.isEmpty,
+                      let point = routed.labelPoint,
+                      let pillRect = routed.pillRect else { continue }
                 let pillPath = Path(roundedRect: pillRect, cornerRadius: 5)
                 context.fill(pillPath, with: .color(Color.difPanel))
                 context.stroke(pillPath, with: .color(Color.difHairline), lineWidth: 0.85)
-                context.draw(resolved, at: badge.point, anchor: .center)
+                let lines = label.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                if lines.count <= 1 {
+                    let text = Text(label)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                    context.draw(context.resolve(text), at: point, anchor: .center)
+                } else {
+                    let totalH = CGFloat(lines.count) * pillLineHeight
+                    let firstCenterY = point.y - totalH * 0.5 + pillLineHeight * 0.5
+                    for (lineIdx, line) in lines.enumerated() {
+                        let lineText = Text(line)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.difText)
+                        context.draw(
+                            context.resolve(lineText),
+                            at: CGPoint(x: point.x, y: firstCenterY + CGFloat(lineIdx) * pillLineHeight),
+                            anchor: .center
+                        )
+                    }
+                }
             }
 
             // 4. Nodes
@@ -2273,99 +3280,6 @@ private struct MermaidGraphCanvasView: View {
         }
     }
 
-    private struct EdgeGeometry {
-        var path: Path
-        var midPoint: CGPoint
-        var endPoint: CGPoint
-        var endTangent: CGPoint
-    }
-
-    private func buildEdgeGeometry(
-        from: CGRect,
-        to: CGRect,
-        isSelfLoop: Bool,
-        isBackEdge: Bool,
-        offsetIndex: Int
-    ) -> EdgeGeometry {
-        if isSelfLoop {
-            let start = CGPoint(x: from.maxX, y: from.midY - 6)
-            let end = CGPoint(x: from.maxX, y: from.midY + 6)
-            let c1 = CGPoint(x: from.maxX + 34, y: from.midY - 20)
-            let c2 = CGPoint(x: from.maxX + 34, y: from.midY + 20)
-            var p = Path()
-            p.move(to: start)
-            p.addCurve(to: end, control1: c1, control2: c2)
-            let mid = cubicPoint(p0: start, c1: c1, c2: c2, p3: end, t: 0.5)
-            return EdgeGeometry(path: p, midPoint: mid, endPoint: end, endTangent: CGPoint(x: -1, y: 0))
-        }
-
-        if isBackEdge {
-            let arcOffset = 26 + CGFloat(offsetIndex % 3) * 12
-            if layout.direction.isHorizontal {
-                let start = CGPoint(x: from.midX, y: from.maxY)
-                let end = CGPoint(x: to.midX, y: to.maxY)
-                let dropY = max(from.maxY, to.maxY) + arcOffset
-                let c1 = CGPoint(x: start.x, y: dropY)
-                let c2 = CGPoint(x: end.x, y: dropY)
-                var p = Path()
-                p.move(to: start)
-                p.addCurve(to: end, control1: c1, control2: c2)
-                let mid = cubicPoint(p0: start, c1: c1, c2: c2, p3: end, t: 0.5)
-                return EdgeGeometry(path: p, midPoint: mid, endPoint: end, endTangent: CGPoint(x: 0, y: -1))
-            } else {
-                let start = CGPoint(x: from.maxX, y: from.midY)
-                let end = CGPoint(x: to.maxX, y: to.midY)
-                let rightX = max(from.maxX, to.maxX) + arcOffset
-                let c1 = CGPoint(x: rightX, y: start.y)
-                let c2 = CGPoint(x: rightX, y: end.y)
-                var p = Path()
-                p.move(to: start)
-                p.addCurve(to: end, control1: c1, control2: c2)
-                let mid = cubicPoint(p0: start, c1: c1, c2: c2, p3: end, t: 0.5)
-                return EdgeGeometry(path: p, midPoint: mid, endPoint: end, endTangent: CGPoint(x: -1, y: 0))
-            }
-        }
-
-        let start: CGPoint
-        let end: CGPoint
-        let c1: CGPoint
-        let c2: CGPoint
-
-        if layout.direction.isHorizontal {
-            let forward = to.midX >= from.midX
-            start = CGPoint(x: forward ? from.maxX : from.minX, y: from.midY)
-            end = CGPoint(x: forward ? to.minX : to.maxX, y: to.midY)
-            let dx = (end.x - start.x) * 0.45
-            c1 = CGPoint(x: start.x + dx, y: start.y)
-            c2 = CGPoint(x: end.x - dx, y: end.y)
-        } else {
-            let downward = to.midY >= from.midY
-            start = CGPoint(x: from.midX, y: downward ? from.maxY : from.minY)
-            end = CGPoint(x: to.midX, y: downward ? to.minY : to.maxY)
-            let dy = (end.y - start.y) * 0.45
-            c1 = CGPoint(x: start.x, y: start.y + dy)
-            c2 = CGPoint(x: end.x, y: end.y - dy)
-        }
-
-        var path = Path()
-        path.move(to: start)
-        path.addCurve(to: end, control1: c1, control2: c2)
-        let mid = cubicPoint(p0: start, c1: c1, c2: c2, p3: end, t: 0.5)
-        let tangent = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
-        let fallbackTangent = CGPoint(x: end.x - start.x, y: end.y - start.y)
-        let resolvedTangent = (hypot(tangent.x, tangent.y) > 0.01) ? tangent : fallbackTangent
-        return EdgeGeometry(path: path, midPoint: mid, endPoint: end, endTangent: resolvedTangent)
-    }
-
-    private func cubicPoint(p0: CGPoint, c1: CGPoint, c2: CGPoint, p3: CGPoint, t: CGFloat) -> CGPoint {
-        let mt = 1 - t
-        let mt2 = mt * mt
-        let t2 = t * t
-        let x = mt2 * mt * p0.x + 3 * mt2 * t * c1.x + 3 * mt * t2 * c2.x + t2 * t * p3.x
-        let y = mt2 * mt * p0.y + 3 * mt2 * t * c1.y + 3 * mt * t2 * c2.y + t2 * t * p3.y
-        return CGPoint(x: x, y: y)
-    }
-
     private func drawArrowhead(in context: inout GraphicsContext, tip: CGPoint, fromTangent: CGPoint, color: Color) {
         let len = hypot(fromTangent.x, fromTangent.y)
         guard len > 0.001 else { return }
@@ -2388,31 +3302,47 @@ private struct MermaidGraphCanvasView: View {
 
 // MARK: - Sequence Diagram Canvas
 
+private struct MermaidSequenceFlattenedRow: Sendable {
+    enum Kind: Sendable {
+        case message(number: Int?, fromIdx: Int, toIdx: Int, text: String, isDashed: Bool, hasArrow: Bool)
+        case note(position: MermaidNotePosition, participantIndices: [Int], text: String)
+    }
+    var kind: Kind
+    var y: CGFloat
+    var height: CGFloat
+}
+
+private struct MermaidSequenceBlockFrame: Sendable {
+    var kind: MermaidSequenceBlockKind
+    var label: String
+    var rect: CGRect
+    var dividerYs: [(y: CGFloat, label: String?)]
+}
+
+private struct MermaidSequenceLayoutData: Sendable {
+    var columnXs: [CGFloat]
+    var columnWidths: [CGFloat]
+    var headerTopY: CGFloat
+    var headerBottomY: CGFloat
+    var footerTopY: CGFloat
+    var rows: [MermaidSequenceFlattenedRow]
+    var blocks: [MermaidSequenceBlockFrame]
+    var size: CGSize
+}
+
 fileprivate struct MermaidSequenceCanvasView: View {
     let diagram: MermaidSequenceDiagram
     let zoomScale: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
 
-    fileprivate struct FlattenedRow {
-        enum Kind {
-            case message(number: Int?, fromIdx: Int, toIdx: Int, text: String, isDashed: Bool, hasArrow: Bool)
-            case note(position: MermaidNotePosition, participantIndices: [Int], text: String)
-        }
-        var kind: Kind
-        var y: CGFloat
-        var height: CGFloat
-    }
-
-    fileprivate struct BlockFrame {
-        var kind: MermaidSequenceBlockKind
-        var label: String
-        var rect: CGRect
-        var dividerYs: [(y: CGFloat, label: String?)]
-    }
+    fileprivate typealias FlattenedRow = MermaidSequenceFlattenedRow
+    fileprivate typealias BlockFrame = MermaidSequenceBlockFrame
 
     var body: some View {
-        let computed = Self.computeLayout(for: diagram)
+        let computed = MermaidRenderCache.shared.sequenceLayout(for: diagram) {
+            Self.computeLayout(for: diagram)
+        }
         let scaledSize = CGSize(
             width: ceil(computed.size.width * zoomScale),
             height: ceil(computed.size.height * zoomScale)
@@ -2589,18 +3519,9 @@ fileprivate struct MermaidSequenceCanvasView: View {
         context.fill(head, with: .color(color))
     }
 
-    fileprivate struct LayoutData {
-        var columnXs: [CGFloat]
-        var columnWidths: [CGFloat]
-        var headerTopY: CGFloat
-        var headerBottomY: CGFloat
-        var footerTopY: CGFloat
-        var rows: [FlattenedRow]
-        var blocks: [BlockFrame]
-        var size: CGSize
-    }
+    fileprivate typealias LayoutData = MermaidSequenceLayoutData
 
-    static func computeLayout(for diagram: MermaidSequenceDiagram) -> LayoutData {
+    nonisolated static func computeLayout(for diagram: MermaidSequenceDiagram) -> LayoutData {
         let pIndex = Dictionary(uniqueKeysWithValues: diagram.participants.enumerated().map { ($1.id, $0) })
         let titleFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
         let msgFont = NSFont.systemFont(ofSize: 11, weight: .medium)
@@ -2771,7 +3692,7 @@ fileprivate struct MermaidPieCanvasView: View {
         static let valueFontSize: CGFloat = 10.5
     }
 
-    static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0) -> CGSize {
+    nonisolated static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0) -> CGSize {
         let diameter = Metrics.radius * 2 * zoomScale
         let canvasSide = diameter + Metrics.canvasPad
         let legendWidth = chart.slices.isEmpty

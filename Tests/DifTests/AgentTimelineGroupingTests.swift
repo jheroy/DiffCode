@@ -695,4 +695,215 @@ final class AgentTimelineGroupingTests: XCTestCase {
             .idle
         )
     }
+
+    func testAdaptiveInitialWindowAndVolumeAwareSplit() {
+        let lightTurns = (0..<8).map { i in
+            AgentTurnRecord(userMessage: "q\(i)", assistantMarkdown: "short \(i)", status: .completed)
+        }
+        XCTAssertEqual(
+            AgentTimelineScrollView.adaptiveInitialWindowTurnCount(for: lightTurns),
+            AgentTimelineScrollView.initialWindowTurnCount
+        )
+        let lightSplit = AgentTimelineScrollView.splitWindowPrefixAndTailCount(for: lightTurns[2..<8])
+        XCTAssertEqual(lightSplit.lazyPrefixCount, 0)
+        XCTAssertEqual(lightSplit.eagerStartIndex, 0)
+
+        let heavyItems = (0..<40).map { idx in
+            AgentTurnItem(
+                kind: .toolCall(
+                    id: "call-\(idx)",
+                    title: "Read file \(idx)",
+                    kind: "read",
+                    input: "/Users/example/repo/Sources/Dif/File\(idx).swift",
+                    output: String(repeating: "x", count: 200),
+                    status: .outputAvailable,
+                    segmentKey: nil,
+                    durationMs: nil
+                )
+            )
+        }
+        let megaTurns = (0..<6).map { i in
+            AgentTurnRecord(
+                userMessage: "mega \(i)",
+                items: heavyItems,
+                assistantMarkdown: "done \(i)",
+                status: .completed
+            )
+        }
+        XCTAssertEqual(AgentTimelineScrollView.adaptiveInitialWindowTurnCount(for: megaTurns), 2)
+        let heavySplit = AgentTimelineScrollView.splitWindowPrefixAndTailCount(for: megaTurns[0..<6])
+        XCTAssertEqual(heavySplit.lazyPrefixCount, 4)
+        XCTAssertEqual(heavySplit.eagerStartIndex, 4)
+    }
+
+    func testTurnRenderWeightAvoidsDoubleCountingAndCollapsedPayloadBloat() {
+        let largeThinking = String(repeating: "t", count: 20_000)
+        let largeReply = String(repeating: "r", count: 3_000)
+        let largeToolInput = String(repeating: "i", count: 15_000)
+        let largeToolOutput = String(repeating: "o", count: 8_000)
+        let turnItems: [AgentTurnItem] = [
+            AgentTurnItem(kind: .thinking(text: largeThinking, isStreaming: false, durationSeconds: 2.0)),
+            AgentTurnItem(kind: .toolCall(
+                id: "call-big",
+                title: "Edit file",
+                kind: "edit",
+                input: largeToolInput,
+                output: largeToolOutput,
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )),
+            AgentTurnItem(kind: .markdown(text: largeReply))
+        ]
+        let heavyCollapsedTurns = (0..<4).map { idx in
+            AgentTurnRecord(
+                userMessage: "turn \(idx)",
+                thinkingText: largeThinking,
+                items: turnItems,
+                assistantMarkdown: largeReply,
+                status: .completed
+            )
+        }
+
+        let weight = AgentTimelineScrollView.turnRenderWeight(heavyCollapsedTurns[0])
+        XCTAssertLessThan(weight.chars, 4_000)
+        XCTAssertEqual(AgentTimelineScrollView.adaptiveInitialWindowTurnCount(for: heavyCollapsedTurns), 4)
+
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+                for: heavyCollapsedTurns,
+                rememberedWindowCount: 10
+            ),
+            4
+        )
+        let tenTurns = (0..<10).map { i in
+            AgentTurnRecord(userMessage: "q\(i)", assistantMarkdown: "a\(i)", status: .completed)
+        }
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+                for: tenTurns,
+                rememberedWindowCount: 9
+            ),
+            9
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedInitialWindowTurnCount(
+                for: tenTurns,
+                rememberedWindowCount: 1
+            ),
+            AgentTimelineScrollView.initialWindowTurnCount
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.adjustedWindowCountForTurnCountChange(
+                currentWindowCount: 1,
+                oldTurnCount: 1,
+                newTurnCount: 2
+            ),
+            2
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.adjustedWindowCountForTurnCountChange(
+                currentWindowCount: 6,
+                oldTurnCount: 8,
+                newTurnCount: 9
+            ),
+            7
+        )
+
+        // Multi-segment historical coding turn with >100 folded tool/thinking items should count by folded footprint.
+        var densePreambleItems: [AgentTurnItem] = []
+        for idx in 0..<30 {
+            densePreambleItems.append(AgentTurnItem(kind: .thinking(text: "step \(idx)", isStreaming: false, durationSeconds: 0.5)))
+            densePreambleItems.append(AgentTurnItem(kind: .toolCall(
+                id: "dense-\(idx)",
+                title: "Read \(idx)",
+                kind: "read",
+                input: String(repeating: "p", count: 500),
+                output: String(repeating: "o", count: 2000),
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )))
+            if idx % 10 == 0 {
+                densePreambleItems.append(AgentTurnItem(kind: .markdown(text: "Checking batch \(idx)")))
+            }
+        }
+        densePreambleItems.append(AgentTurnItem(kind: .markdown(text: "Final summary")))
+        let denseFoldedTurns = (0..<4).map { idx in
+            AgentTurnRecord(
+                userMessage: "dense \(idx)",
+                items: densePreambleItems,
+                assistantMarkdown: "Final summary",
+                status: .completed
+            )
+        }
+        let foldedWeight = AgentTimelineScrollView.turnRenderWeight(denseFoldedTurns[0])
+        XCTAssertEqual(foldedWeight.items, 2)
+        XCTAssertEqual(AgentTimelineScrollView.adaptiveInitialWindowTurnCount(for: denseFoldedTurns), 4)
+    }
+
+    func testHistoricalProcessFoldCollapsesDenseCompletedPreamble() {
+        let items: [AgentTurnItem] = [
+            AgentTurnItem(kind: .thinking(text: "Step 1", isStreaming: false, durationSeconds: 1.0)),
+            AgentTurnItem(kind: .toolCall(id: "c1", title: "Read A", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "Checking next file...")),
+            AgentTurnItem(kind: .toolCall(id: "c2", title: "Read B", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "Running build...")),
+            AgentTurnItem(kind: .toolCall(id: "c3", title: "Run build", kind: "execute", input: "swift build", output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "All checks passed!"))
+        ]
+        let segments = AlmaTimelineSegment.group(items, isTurnActive: false, hasAssistantMarkdownFallback: false)
+        let fold = AlmaThreadTurnView.deriveHistoricalProcessFold(
+            in: segments,
+            isTurnActive: false,
+            hasFallbackAssistantMarkdown: false
+        )
+        XCTAssertNotNil(fold)
+        XCTAssertEqual(fold?.foldedSegments.count, 5)
+        XCTAssertEqual(fold?.trailingSegments.count, 1)
+        XCTAssertEqual(fold?.toolCount, 3)
+
+        XCTAssertNil(
+            AlmaThreadTurnView.deriveHistoricalProcessFold(
+                in: segments,
+                isTurnActive: true,
+                hasFallbackAssistantMarkdown: false
+            )
+        )
+    }
+
+    func testToolCallEntryCachesFormattedCommandAndPrewarmsPipeline() {
+        let entry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "c-cache",
+            title: "run_command",
+            kind: "execute",
+            input: #"{"CommandLine":"swift build","toolSummary":"Build workspace"}"#,
+            output: nil,
+            status: .outputAvailable
+        )
+        XCTAssertTrue(entry.isCommandTool)
+        XCTAssertEqual(entry.displayTitle, "Build workspace")
+        XCTAssertEqual(entry.displayInput, "swift build")
+
+        let md = """
+        Check `Sources/Dif/Package.swift`
+
+        ```swift
+        let x = 42
+        ```
+
+        ```mermaid
+        flowchart LR
+            A --> B
+        ```
+        """
+        MarkdownBlockCache.shared.prewarm(markdowns: [md], repoRootPath: nil, mermaidAvailableWidth: 600)
+        XCTAssertFalse(MarkdownBlockCache.shared.blocks(for: md).isEmpty)
+        if case let .parsed(diagram) = MermaidDiagramParser.inspect("flowchart LR\n    A --> B") {
+            XCTAssertGreaterThan(MermaidDiagramView.preferredContentSize(for: diagram).width, 0)
+        } else {
+            XCTFail("Expected Mermaid diagram to parse")
+        }
+    }
 }

@@ -176,12 +176,50 @@ enum CommandToolFormatter {
         )
     }
 
+    private struct StringFormatCacheKey: Hashable {
+        let rawTitle: String
+        let rawKind: String?
+        let inputText: String?
+    }
+
+    private final class StringFormatCache: @unchecked Sendable {
+        static let shared = StringFormatCache()
+        private let lock = NSLock()
+        private var entries: [StringFormatCacheKey: FormattedCommandToolCall] = [:]
+        private var order: [StringFormatCacheKey] = []
+        private let maxEntries = 4096
+
+        func get(_ key: StringFormatCacheKey) -> FormattedCommandToolCall? {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries[key]
+        }
+
+        func set(_ value: FormattedCommandToolCall, for key: StringFormatCacheKey) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[key] == nil {
+                if order.count >= maxEntries {
+                    let oldest = order.removeFirst()
+                    entries.removeValue(forKey: oldest)
+                }
+                order.append(key)
+            }
+            entries[key] = value
+        }
+    }
+
     /// Formats a command tool call when `inputText` may be either raw JSON or an already-extracted command string.
     static func format(
         rawTitle: String,
         rawKind: String?,
         inputText: String?
     ) -> FormattedCommandToolCall {
+        let cacheKey = StringFormatCacheKey(rawTitle: rawTitle, rawKind: rawKind, inputText: inputText)
+        if let hit = StringFormatCache.shared.get(cacheKey) {
+            return hit
+        }
+
         let trimmedInput = inputText?.trimmingCharacters(in: .whitespacesAndNewlines)
         let decodedJSON: JSONValue? = {
             guard let trimmedInput,
@@ -193,12 +231,16 @@ enum CommandToolFormatter {
             return parsed
         }()
 
+        let formatted: FormattedCommandToolCall
         if let decodedJSON {
-            return format(rawTitle: rawTitle, rawKind: rawKind, rawInput: decodedJSON)
+            formatted = format(rawTitle: rawTitle, rawKind: rawKind, rawInput: decodedJSON)
+        } else {
+            let rawInputValue: JSONValue? = (trimmedInput?.isEmpty == false) ? .string(trimmedInput!) : nil
+            formatted = format(rawTitle: rawTitle, rawKind: rawKind, rawInput: rawInputValue)
         }
 
-        let rawInputValue: JSONValue? = (trimmedInput?.isEmpty == false) ? .string(trimmedInput!) : nil
-        return format(rawTitle: rawTitle, rawKind: rawKind, rawInput: rawInputValue)
+        StringFormatCache.shared.set(formatted, for: cacheKey)
+        return formatted
     }
 
     /// Extracts a concise human-readable description/summary from tool input or `_meta`.

@@ -212,6 +212,148 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(renewed.token_type, "DPoP")
     }
 
+    func testDPoPRenewalGraceWindowAndSecurityBounds() async throws {
+        let auth = ConnectAuthService(environmentID: "env-grace", persistToDisk: false)
+        let issued = await auth.issuePairingCredential(label: "Mobile", requiresConnectApproval: false)
+        let clientKey = P256.Signing.PrivateKey()
+        let attackerKey = P256.Signing.PrivateKey()
+        let tokenURL = "http://127.0.0.1:8080/oauth/token"
+        let baseNow = Date()
+
+        let bootstrapProof = try makeES256DPoPProof(
+            privateKey: clientKey,
+            method: "POST",
+            url: tokenURL,
+            iat: Int64(baseNow.timeIntervalSince1970)
+        )
+        let bootstrapBody = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(issued.credential)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)".utf8
+        )
+        let bootstrapResp = try await auth.handleOAuthToken(
+            body: bootstrapBody,
+            headers: ["DPoP": bootstrapProof],
+            requestURL: tokenURL,
+            now: baseNow
+        )
+        let initial = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: bootstrapResp.body)
+
+        // First renewal rotates initial.access_token -> rotated.access_token
+        let oldTokenRenewBody = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(initial.access_token)&subject_token_type=\(ConnectAuthConstants.accessTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)".utf8
+        )
+        let renewProof1 = try makeES256DPoPProof(
+            privateKey: clientKey,
+            method: "POST",
+            url: tokenURL,
+            iat: Int64(baseNow.timeIntervalSince1970)
+        )
+        let renewResp1 = try await auth.handleOAuthToken(
+            body: oldTokenRenewBody,
+            headers: ["DPoP": renewProof1],
+            requestURL: tokenURL,
+            now: baseNow
+        )
+        let rotated = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: renewResp1.body)
+        XCTAssertNotEqual(rotated.access_token, initial.access_token)
+
+        // Wrong DPoP key attempting to reuse prior token within grace window must fail with key_mismatch
+        let attackerProof = try makeES256DPoPProof(
+            privateKey: attackerKey,
+            method: "POST",
+            url: tokenURL,
+            iat: Int64(baseNow.timeIntervalSince1970)
+        )
+        do {
+            _ = try await auth.handleOAuthToken(
+                body: oldTokenRenewBody,
+                headers: ["DPoP": attackerProof],
+                requestURL: tokenURL,
+                now: baseNow.addingTimeInterval(1)
+            )
+            XCTFail("Expected key_mismatch for wrong DPoP key during grace window")
+        } catch let error as ConnectAuthError {
+            XCTAssertEqual(error.httpStatus, 401)
+            XCTAssertEqual(error.errorPayload.dpopFailureReason, "key_mismatch")
+        }
+
+        // Concurrent/retried renewal with prior token and valid fresh DPoP proof within grace window returns the same active token
+        let renewProof2 = try makeES256DPoPProof(
+            privateKey: clientKey,
+            method: "POST",
+            url: tokenURL,
+            iat: Int64(baseNow.timeIntervalSince1970)
+        )
+        let graceResp = try await auth.handleOAuthToken(
+            body: oldTokenRenewBody,
+            headers: ["DPoP": renewProof2],
+            requestURL: tokenURL,
+            now: baseNow.addingTimeInterval(1)
+        )
+        XCTAssertEqual(graceResp.status, 200)
+        let graceToken = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: graceResp.body)
+        XCTAssertEqual(graceToken.access_token, rotated.access_token)
+
+        // After the grace window expires, prior token must be rejected
+        let expiredProof = try makeES256DPoPProof(
+            privateKey: clientKey,
+            method: "POST",
+            url: tokenURL,
+            iat: Int64(baseNow.timeIntervalSince1970)
+        )
+        do {
+            _ = try await auth.handleOAuthToken(
+                body: oldTokenRenewBody,
+                headers: ["DPoP": expiredProof],
+                requestURL: tokenURL,
+                now: baseNow.addingTimeInterval(ConnectAuthConstants.tokenRotationGraceWindow + 1)
+            )
+            XCTFail("Expected invalid_credential after grace window expiry")
+        } catch let error as ConnectAuthError {
+            XCTAssertEqual(error.httpStatus, 401)
+            XCTAssertEqual(error.errorPayload.reason, "invalid_credential")
+            XCTAssertNil(error.errorPayload.dpopFailureReason)
+        }
+
+        // Revoking the device immediately invalidates any active grace window
+        let devices = await auth.listConnectedDevices()
+        let thumbprint = try XCTUnwrap(devices.first?.proofKeyThumbprint)
+        let newTokenRenewBody = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(rotated.access_token)&subject_token_type=\(ConnectAuthConstants.accessTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)".utf8
+        )
+        let renewProof3 = try makeES256DPoPProof(
+            privateKey: clientKey,
+            method: "POST",
+            url: tokenURL,
+            iat: Int64(baseNow.timeIntervalSince1970)
+        )
+        _ = try await auth.handleOAuthToken(
+            body: newTokenRenewBody,
+            headers: ["DPoP": renewProof3],
+            requestURL: tokenURL,
+            now: baseNow.addingTimeInterval(2)
+        )
+        let revoked = await auth.revokeConnectDevice(proofKeyThumbprint: thumbprint)
+        XCTAssertTrue(revoked)
+        let postRevokeProof = try makeES256DPoPProof(
+            privateKey: clientKey,
+            method: "POST",
+            url: tokenURL,
+            iat: Int64(baseNow.timeIntervalSince1970)
+        )
+        do {
+            _ = try await auth.handleOAuthToken(
+                body: newTokenRenewBody,
+                headers: ["DPoP": postRevokeProof],
+                requestURL: tokenURL,
+                now: baseNow.addingTimeInterval(3)
+            )
+            XCTFail("Expected invalid_credential after device revocation")
+        } catch let error as ConnectAuthError {
+            XCTAssertEqual(error.httpStatus, 401)
+            XCTAssertEqual(error.errorPayload.reason, "invalid_credential")
+        }
+    }
+
     // MARK: - 4. DPoP Proof & `ath` Validation on `wsTicket`
 
     func testDPoPAndWSTicketAthValidation() async throws {
@@ -1773,6 +1915,608 @@ final class ConnectProtocolTests: XCTestCase {
         )
         XCTAssertEqual(ntfyReq.value(forHTTPHeaderField: "Priority"), "4")
         XCTAssertEqual(ntfyReq.value(forHTTPHeaderField: "Click"), directLink)
+    }
+
+    func testProjectStableIDDeterminism() {
+        let a1 = Project.stableID(forCanonicalPath: "/tmp/example/repo-a")
+        let a2 = Project.stableID(for: URL(fileURLWithPath: "/tmp/example/repo-a/", isDirectory: true))
+        let b = Project.stableID(forCanonicalPath: "/tmp/example/repo-b")
+        XCTAssertEqual(a1, a2)
+        XCTAssertNotEqual(a1, b)
+        // RFC 4122 v5 nibble check
+        let uuidStr = a1.uuidString.lowercased()
+        let parts = uuidStr.split(separator: "-")
+        XCTAssertEqual(parts.count, 5)
+        XCTAssertTrue(parts[2].hasPrefix("5"))
+    }
+
+    func testShellSnapshotResolvesStaleNilAndClosedProjectMappings() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-connect-proj-map-\(UUID().uuidString)", isDirectory: true)
+        let openRepo = tempRoot.appendingPathComponent("OpenRepo", isDirectory: true)
+        let closedRepo = tempRoot.appendingPathComponent("ClosedRepo", isDirectory: true)
+        try FileManager.default.createDirectory(at: openRepo.appendingPathComponent("assets"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: closedRepo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let iconBytes = Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8)
+        try iconBytes.write(to: openRepo.appendingPathComponent("assets/icon.svg"))
+        let closedCustomPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02])
+
+        let store = ThreadStore(directoryURL: tempRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+
+        let openProjectID = Project.stableID(for: openRepo)
+        let staleRandomProjectID = UUID()
+
+        let staleThread = try XCTUnwrap(try await engine.execute(
+            .createThread(
+                id: UUID(),
+                title: "Stale Project ID Thread",
+                origin: .chat,
+                projectID: staleRandomProjectID,
+                repoRootPath: openRepo.path,
+                worktreePath: openRepo.path,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+
+        let nilIDThread = try XCTUnwrap(try await engine.execute(
+            .createThread(
+                id: UUID(),
+                title: "Nil Project ID Thread",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: openRepo.path,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+
+        let closedRepoThread = try XCTUnwrap(try await engine.execute(
+            .createThread(
+                id: UUID(),
+                title: "Closed Repo Thread",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: closedRepo.path,
+                worktreePath: closedRepo.path,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+
+        let auth = ConnectAuthService(environmentID: "env-proj-map", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                orchestration: engine,
+                listProjects: {
+                    [
+                        ConnectProjectSummary(
+                            id: openProjectID.uuidString.lowercased(),
+                            title: "OpenRepo",
+                            workspaceRoot: openRepo.path
+                        ),
+                    ]
+                },
+                projectCustomIconData: { root in
+                    let canonical = ConnectProjectFaviconResolver.canonicalPath(root)
+                    if canonical == ConnectProjectFaviconResolver.canonicalPath(closedRepo.path) {
+                        return closedCustomPNG
+                    }
+                    return nil
+                }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-map",
+            subject: "mobile-map",
+            method: .bearerAccessToken,
+            scopes: ["orchestration:read"],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let collector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(1), tag: "orchestration.subscribeShell", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await collector.cancel(id: .int(1))
+        let messages = await collector.snapshotMessages()
+        guard case .chunk(_, let chunks)? = messages.first,
+              let snapshot = chunks.first?["snapshot"] else {
+            XCTFail("Expected shell snapshot")
+            return
+        }
+
+        let projects = snapshot["projects"]?.arrayValue ?? []
+        let threads = snapshot["threads"]?.arrayValue ?? []
+        let expectedClosedID = Project.stableID(for: closedRepo).uuidString.lowercased()
+
+        let openProjectWire = projects.first(where: { $0["id"]?.stringValue == openProjectID.uuidString.lowercased() })
+        XCTAssertNotNil(openProjectWire)
+        XCTAssertEqual(openProjectWire?["faviconPath"]?.stringValue, "assets/icon.svg")
+
+        let closedProjectWire = projects.first(where: { $0["id"]?.stringValue == expectedClosedID })
+        XCTAssertNotNil(closedProjectWire)
+        XCTAssertEqual(closedProjectWire?["title"]?.stringValue, "ClosedRepo")
+        XCTAssertTrue(closedProjectWire?["faviconPath"]?.stringValue?.hasPrefix(".diffcode-custom-icon-") == true)
+
+        XCTAssertEqual(
+            threads.first(where: { $0["id"]?.stringValue == staleThread.id.uuidString.lowercased() })?["projectId"]?.stringValue,
+            openProjectID.uuidString.lowercased()
+        )
+        XCTAssertEqual(
+            threads.first(where: { $0["id"]?.stringValue == nilIDThread.id.uuidString.lowercased() })?["projectId"]?.stringValue,
+            openProjectID.uuidString.lowercased()
+        )
+        XCTAssertEqual(
+            threads.first(where: { $0["id"]?.stringValue == closedRepoThread.id.uuidString.lowercased() })?["projectId"]?.stringValue,
+            expectedClosedID
+        )
+
+        // Verify orchestration.getThreadLinkMetadata and orchestration.getThreadProjection resolve the same projectId
+        let metaCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(2),
+                tag: "orchestration.getThreadLinkMetadata",
+                payload: .object(["threadIds": .array([.string(staleThread.id.uuidString.lowercased())])]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await metaCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let metaMsgs = await metaCollector.snapshotMessages()
+        guard case .exit(_, .success(let metaVal))? = metaMsgs.first else {
+            XCTFail("Expected link metadata exit")
+            return
+        }
+        XCTAssertEqual(
+            metaVal[staleThread.id.uuidString.lowercased()]?["projectId"]?.stringValue,
+            openProjectID.uuidString.lowercased()
+        )
+
+        let projCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(3),
+                tag: "orchestration.getThreadProjection",
+                payload: .object(["threadId": .string(closedRepoThread.id.uuidString.lowercased())]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await projCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let projMsgs = await projCollector.snapshotMessages()
+        guard case .exit(_, .success(let projVal))? = projMsgs.first else {
+            XCTFail("Expected projection exit")
+            return
+        }
+        XCTAssertEqual(projVal["thread"]?["projectId"]?.stringValue, expectedClosedID)
+    }
+
+    func testProjectFaviconCreateURLAndAssetServing() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-connect-assets-\(UUID().uuidString)", isDirectory: true)
+        let customRepo = tempRoot.appendingPathComponent("CustomRepo", isDirectory: true)
+        let svgRepo = tempRoot.appendingPathComponent("SvgRepo", isDirectory: true)
+        let emptyRepo = tempRoot.appendingPathComponent("EmptyRepo", isDirectory: true)
+        try FileManager.default.createDirectory(at: customRepo, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: svgRepo.appendingPathComponent("public"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: emptyRepo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let customPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0xAA, 0xBB])
+        let svgData = Data("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 16 16\"></svg>".utf8)
+        try svgData.write(to: svgRepo.appendingPathComponent("public/favicon.svg"))
+
+        let auth = ConnectAuthService(environmentID: "env-assets", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                listProjects: {
+                    [
+                        ConnectProjectSummary(
+                            id: Project.stableID(for: customRepo).uuidString.lowercased(),
+                            title: "CustomRepo",
+                            workspaceRoot: customRepo.path,
+                            customIconData: customPNG
+                        ),
+                        ConnectProjectSummary(
+                            id: Project.stableID(for: svgRepo).uuidString.lowercased(),
+                            title: "SvgRepo",
+                            workspaceRoot: svgRepo.path
+                        ),
+                        ConnectProjectSummary(
+                            id: Project.stableID(for: emptyRepo).uuidString.lowercased(),
+                            title: "EmptyRepo",
+                            workspaceRoot: emptyRepo.path
+                        ),
+                    ]
+                }
+            )
+        )
+        let server = ConnectHTTPServer(authService: auth, rpcRouter: router)
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-assets",
+            subject: "mobile-assets",
+            method: .bearerAccessToken,
+            scopes: ["orchestration:read"],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        func createAssetURL(cwd: String, path: String? = nil) async throws -> JSONValue {
+            var resource: [String: JSONValue] = [
+                "_tag": .string("project-favicon"),
+                "cwd": .string(cwd),
+            ]
+            if let path { resource["path"] = .string(path) }
+            let collector = ConnectRPCTestCollector()
+            await router.handleRPCMessage(
+                .request(
+                    id: .int(10),
+                    tag: "assets.createUrl",
+                    payload: .object(["resource": .object(resource)]),
+                    headers: []
+                ),
+                principal: principal,
+                send: { msg in await collector.append(msg) },
+                registerStreamTask: { _, _ in },
+                cancelStreamTask: { _ in }
+            )
+            let msgs = await collector.snapshotMessages()
+            guard case .exit(_, .success(let result))? = msgs.first else {
+                XCTFail("Expected assets.createUrl success, got \(msgs)")
+                return .null
+            }
+            return result
+        }
+
+        // 1. Custom PNG icon
+        let customRes = try await createAssetURL(cwd: customRepo.path)
+        let customRelURL = try XCTUnwrap(customRes["relativeUrl"]?.stringValue)
+        XCTAssertTrue(customRelURL.hasPrefix("/api/assets/"))
+        XCTAssertTrue(customRelURL.hasSuffix("-project-icon.png"))
+        XCTAssertNotNil(customRes["fileRevision"]?.stringValue)
+        let customHTTP = await server.routeHTTPRequest(ParsedHTTPRequest(method: "GET", target: customRelURL, path: customRelURL, queryItems: [:], headers: [:], body: Data()))
+        XCTAssertEqual(customHTTP.status, 200)
+        XCTAssertEqual(customHTTP.headers["Content-Type"], "image/png")
+        XCTAssertEqual(customHTTP.body, customPNG)
+
+        // 2. Repo public/favicon.svg
+        let svgRes = try await createAssetURL(cwd: svgRepo.path, path: "public/favicon.svg")
+        let svgRelURL = try XCTUnwrap(svgRes["relativeUrl"]?.stringValue)
+        XCTAssertTrue(svgRelURL.hasPrefix("/api/assets/"))
+        XCTAssertTrue(svgRelURL.hasSuffix("-favicon.svg"))
+        XCTAssertEqual(svgRes["sourcePath"]?.stringValue, "public/favicon.svg")
+        let svgHTTP = await server.routeHTTPRequest(ParsedHTTPRequest(method: "GET", target: svgRelURL, path: svgRelURL, queryItems: [:], headers: [:], body: Data()))
+        XCTAssertEqual(svgHTTP.status, 200)
+        XCTAssertEqual(svgHTTP.headers["Content-Type"], "image/svg+xml")
+        XCTAssertEqual(svgHTTP.body, svgData)
+
+        // 3. Missing favicon returns t3code fallback marker & HTTP 404
+        let emptyRes = try await createAssetURL(cwd: emptyRepo.path)
+        let emptyRelURL = try XCTUnwrap(emptyRes["relativeUrl"]?.stringValue)
+        XCTAssertTrue(emptyRelURL.hasSuffix("/\(ConnectProjectFaviconResolver.fallbackMarker)"))
+        let emptyHTTP = await server.routeHTTPRequest(ParsedHTTPRequest(method: "GET", target: emptyRelURL, path: emptyRelURL, queryItems: [:], headers: [:], body: Data()))
+        XCTAssertEqual(emptyHTTP.status, 404)
+
+        // 4. Tampered token is rejected with 404
+        let tamperedPath = "/api/assets/tampered.sig/icon.png"
+        let tamperedHTTP = await server.routeHTTPRequest(ParsedHTTPRequest(method: "GET", target: tamperedPath, path: tamperedPath, queryItems: [:], headers: [:], body: Data()))
+        XCTAssertEqual(tamperedHTTP.status, 404)
+    }
+
+    func testUTF8StreamDecoderAndHistoryTail() throws {
+        var decoder = UTF8StreamDecoder()
+        let fullBytes = Array("A中文🧪B".utf8)
+        // Split right inside 3-byte "中" and 4-byte "🧪"
+        let part1 = decoder.decode(fullBytes[0..<2]) // "A" + 1st byte of "中"
+        let part2 = decoder.decode(fullBytes[2..<8]) // rest of "中" + "文" + 1st byte of "🧪"
+        let part3 = decoder.decode(fullBytes[8...])  // rest of "🧪" + "B"
+        XCTAssertEqual(part1 + part2 + part3 + decoder.flush(), "A中文🧪B")
+
+        let tail = ConnectTerminalHistory.retainedTail("abc中文🧪", maxBytes: 6)
+        // "🧪" (4 bytes) + "文" (3 bytes) > 6 -> retains "🧪" (4 bytes) on scalar boundary
+        XCTAssertEqual(tail, "🧪")
+    }
+
+    func testTerminalMetadataAndSessionRPCLifecycle() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-term-rpc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let auth = ConnectAuthService(environmentID: "env-term-1", persistToDisk: false)
+        let router = EffectRPCRouter(authService: auth)
+        let fullPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-term-1",
+            subject: "mobile",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: nil,
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let readOnlyPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-term-ro",
+            subject: "observer",
+            method: .bearerAccessToken,
+            scopes: ["terminal:read"],
+            proofKeyThumbprint: nil,
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // 1. subscribeTerminalMetadata returns initial empty snapshot
+        let metaCollector = ConnectRPCTestCollector()
+        let metaReqID: EffectRPCRequestID = .string("meta-1")
+        await router.handleRPCMessage(
+            .request(id: metaReqID, tag: "subscribeTerminalMetadata", payload: .object([:]), headers: []),
+            principal: readOnlyPrincipal,
+            send: { msg in await metaCollector.append(msg) },
+            registerStreamTask: { id, task in await metaCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await metaCollector.cancel(id: id) }
+        )
+        for _ in 0..<50 {
+            if await metaCollector.count() >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let initialMeta = await metaCollector.snapshotMessages()
+        XCTAssertEqual(initialMeta.count, 1)
+        if case let .chunk(_, values) = initialMeta[0] {
+            XCTAssertEqual(values.first?["type"]?.stringValue, "snapshot")
+            XCTAssertEqual(values.first?["terminals"]?.arrayValue?.count, 0)
+        } else {
+            XCTFail("Expected initial snapshot chunk from subscribeTerminalMetadata")
+        }
+
+        // 2. terminal.open requires terminal:operate scope
+        let scopeCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(100),
+                tag: "terminal.open",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                    "cwd": .string(tempDir.path),
+                ]),
+                headers: []
+            ),
+            principal: readOnlyPrincipal,
+            send: { msg in await scopeCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        if case let .exit(_, .failure(cause))? = (await scopeCollector.snapshotMessages()).first,
+           case let .fail(errJSON) = cause.first {
+            XCTAssertEqual(errJSON["_tag"]?.stringValue, "EnvironmentAuthorizationError")
+            XCTAssertEqual(errJSON["requiredScope"]?.stringValue, "terminal:operate")
+        } else {
+            XCTFail("Expected EnvironmentAuthorizationError for terminal.open without terminal:operate")
+        }
+
+        // 3. Missing cwd returns TerminalCwdNotFoundError
+        let missingCwdCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(101),
+                tag: "terminal.open",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                    "cwd": .string(tempDir.appendingPathComponent("does-not-exist").path),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await missingCwdCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        if case let .exit(_, .failure(cause))? = (await missingCwdCollector.snapshotMessages()).first,
+           case let .fail(errJSON) = cause.first {
+            XCTAssertEqual(errJSON["_tag"]?.stringValue, "TerminalCwdNotFoundError")
+        } else {
+            XCTFail("Expected TerminalCwdNotFoundError for missing cwd")
+        }
+
+        // 4. terminal.attach creates session, emits snapshot & metadata upsert, and streams output
+        let attachCollector = ConnectRPCTestCollector()
+        let attachReqID: EffectRPCRequestID = .string("attach-1")
+        await router.handleRPCMessage(
+            .request(
+                id: attachReqID,
+                tag: "terminal.attach",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                    "cwd": .string(tempDir.path),
+                    "cols": .int(100),
+                    "rows": .int(30),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await attachCollector.append(msg) },
+            registerStreamTask: { id, task in await attachCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await attachCollector.cancel(id: id) },
+            viewerId: "viewer-mobile-1"
+        )
+        for _ in 0..<50 {
+            if await attachCollector.count() >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let attachInitial = await attachCollector.snapshotMessages()
+        guard case let .chunk(_, snapValues)? = attachInitial.first else {
+            await router.shutdownTerminals()
+            return XCTFail("Expected snapshot chunk from terminal.attach")
+        }
+        XCTAssertEqual(snapValues.first?["type"]?.stringValue, "snapshot")
+        XCTAssertEqual(snapValues.first?["snapshot"]?["status"]?.stringValue, "running")
+        XCTAssertEqual(snapValues.first?["snapshot"]?["cols"]?.intValue, 100)
+        XCTAssertEqual(snapValues.first?["snapshot"]?["rows"]?.intValue, 30)
+
+        // 5. Write command & verify output + resize + clear + close
+        let writeCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(102),
+                tag: "terminal.write",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                    "data": .string("echo DIF_TERM_OK\n"),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await writeCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in },
+            viewerId: "viewer-mobile-1"
+        )
+        XCTAssertEqual((await writeCollector.snapshotMessages()).first, .exit(requestId: .int(102), exit: .success(value: .null)))
+
+        var sawOutput = false
+        for _ in 0..<100 {
+            let events = (await attachCollector.snapshotMessages()).compactMap { msg -> JSONValue? in
+                if case let .chunk(_, vals) = msg { return vals.first }
+                return nil
+            }
+            let combined = events
+                .filter { $0["type"]?.stringValue == "output" }
+                .compactMap { $0["data"]?.stringValue }
+                .joined()
+            if combined.contains("DIF_TERM_OK") {
+                sawOutput = true
+                break
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(sawOutput, "Expected PTY output containing DIF_TERM_OK")
+
+        // Resize & clear
+        let opCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(103),
+                tag: "terminal.resize",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                    "cols": .int(80),
+                    "rows": .int(24),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await opCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in },
+            viewerId: "viewer-mobile-1"
+        )
+        await router.handleRPCMessage(
+            .request(
+                id: .int(104),
+                tag: "terminal.clear",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await opCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+
+        // Close terminal and verify metadata remove event + closed event
+        await router.handleRPCMessage(
+            .request(
+                id: .int(105),
+                tag: "terminal.close",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await opCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        for _ in 0..<50 {
+            let metaEvents = (await metaCollector.snapshotMessages()).compactMap { msg -> String? in
+                if case let .chunk(_, vals) = msg { return vals.first?["type"]?.stringValue }
+                return nil
+            }
+            if metaEvents.contains("upsert") && metaEvents.contains("remove") {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let metaTypes = (await metaCollector.snapshotMessages()).compactMap { msg -> String? in
+            if case let .chunk(_, vals) = msg { return vals.first?["type"]?.stringValue }
+            return nil
+        }
+        XCTAssertTrue(metaTypes.contains("upsert"))
+        XCTAssertTrue(metaTypes.contains("remove"))
+
+        // Resume after close yields closed event
+        let resumeCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .string("attach-resume"),
+                tag: "terminal.attach",
+                payload: .object([
+                    "threadId": .string("thread-1"),
+                    "terminalId": .string("term-1"),
+                    "resume": .bool(true),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await resumeCollector.append(msg) },
+            registerStreamTask: { id, task in await resumeCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await resumeCollector.cancel(id: id) }
+        )
+        for _ in 0..<50 {
+            if await resumeCollector.count() >= 1 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let resumeMsgs = await resumeCollector.snapshotMessages()
+        if case let .chunk(_, vals)? = resumeMsgs.first {
+            XCTAssertEqual(vals.first?["type"]?.stringValue, "closed")
+        } else {
+            XCTFail("Expected closed event when resuming closed terminal")
+        }
+
+        await router.handleRPCMessage(
+            .interrupt(requestId: metaReqID),
+            principal: readOnlyPrincipal,
+            send: { msg in await metaCollector.append(msg) },
+            registerStreamTask: { id, task in await metaCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await metaCollector.cancel(id: id) }
+        )
+        await router.shutdownTerminals()
     }
 }
 

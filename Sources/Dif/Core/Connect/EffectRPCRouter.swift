@@ -269,38 +269,101 @@ enum EffectRPCCodec {
 
 // MARK: - Service Bridge & DTOs
 
+/// Matches `t3code`'s `ProjectIconOverride` / `ReceivedProjectIcon` union (`emoji` | `monogram` | `lucide`).
+enum ConnectProjectIcon: Codable, Equatable, Sendable {
+    case emoji(emoji: String)
+    case monogram(text: String, color: String)
+    case lucide(name: String, color: String)
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, emoji, text, name, color
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(String.self, forKey: .kind)
+        switch kind {
+        case "emoji":
+            self = .emoji(emoji: try container.decode(String.self, forKey: .emoji))
+        case "monogram":
+            self = .monogram(
+                text: try container.decode(String.self, forKey: .text),
+                color: try container.decode(String.self, forKey: .color)
+            )
+        case "lucide":
+            self = .lucide(
+                name: try container.decode(String.self, forKey: .name),
+                color: try container.decode(String.self, forKey: .color)
+            )
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .kind,
+                in: container,
+                debugDescription: "Unknown project icon kind: \(kind)"
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .emoji(emoji):
+            try container.encode("emoji", forKey: .kind)
+            try container.encode(emoji, forKey: .emoji)
+        case let .monogram(text, color):
+            try container.encode("monogram", forKey: .kind)
+            try container.encode(text, forKey: .text)
+            try container.encode(color, forKey: .color)
+        case let .lucide(name, color):
+            try container.encode("lucide", forKey: .kind)
+            try container.encode(name, forKey: .name)
+            try container.encode(color, forKey: .color)
+        }
+    }
+}
+
 struct ConnectProjectSummary: Codable, Equatable, Sendable {
     var id: String
     var title: String
     var workspaceRoot: String
     var defaultModelSelection: JSONValue?
+    var faviconPath: String?
+    var projectIcon: ConnectProjectIcon?
     var scripts: [JSONValue]
     var createdAt: String
     var updatedAt: String
     var deletedAt: String?
+    /// Local custom PNG bytes (excluded from wire JSON; served via `assets.createUrl` + `/api/assets/*`).
+    var customIconData: Data?
 
     init(
         id: String,
         title: String,
         workspaceRoot: String,
         defaultModelSelection: JSONValue? = nil,
+        faviconPath: String? = nil,
+        projectIcon: ConnectProjectIcon? = nil,
         scripts: [JSONValue] = [],
         createdAt: String = ConnectAuthService.isoString(Date()),
         updatedAt: String = ConnectAuthService.isoString(Date()),
-        deletedAt: String? = nil
+        deletedAt: String? = nil,
+        customIconData: Data? = nil
     ) {
         self.id = id
         self.title = title
         self.workspaceRoot = workspaceRoot
         self.defaultModelSelection = defaultModelSelection
+        self.faviconPath = faviconPath
+        self.projectIcon = projectIcon
         self.scripts = scripts
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.deletedAt = deletedAt
+        self.customIconData = customIconData
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, workspaceRoot, defaultModelSelection, scripts, createdAt, updatedAt, deletedAt
+        case id, title, workspaceRoot, defaultModelSelection, faviconPath, projectIcon, scripts, createdAt, updatedAt, deletedAt
     }
 
     func encode(to encoder: Encoder) throws {
@@ -309,6 +372,8 @@ struct ConnectProjectSummary: Codable, Equatable, Sendable {
         try container.encode(title, forKey: .title)
         try container.encode(workspaceRoot, forKey: .workspaceRoot)
         try container.encode(defaultModelSelection ?? .null, forKey: .defaultModelSelection)
+        try container.encode(faviconPath, forKey: .faviconPath)
+        try container.encode(projectIcon, forKey: .projectIcon)
         try container.encode(scripts, forKey: .scripts)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(updatedAt, forKey: .updatedAt)
@@ -394,6 +459,7 @@ struct ConnectServiceBridge: Sendable {
     var environmentLabel: String
     var serverVersion: String
     var listProjects: @Sendable () async -> [ConnectProjectSummary]
+    var projectCustomIconData: (@Sendable (_ workspaceRoot: String) async -> Data?)?
     var listProviders: @Sendable () async -> [ProviderHealthStatus]
     var listProviderModels: (@Sendable (_ status: ProviderHealthStatus) async -> [ProviderModelDescriptor])?
     var getTurnDiff: @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
@@ -404,6 +470,7 @@ struct ConnectServiceBridge: Sendable {
     var deleteScheduledTask: @Sendable (_ id: UUID) async throws -> Bool
     var runScheduledTaskNow: @Sendable (_ id: UUID) async throws -> Bool
     var getServerConfig: @Sendable () async -> JSONValue
+    var terminalManager: ConnectTerminalManager?
 
     init(
         orchestration: (any OrchestrationServiceProtocol)? = nil,
@@ -411,6 +478,7 @@ struct ConnectServiceBridge: Sendable {
         environmentLabel: String = Host.current().localizedName ?? "DiffCode Mac",
         serverVersion: String = "1.0.0",
         listProjects: @escaping @Sendable () async -> [ConnectProjectSummary] = { [] },
+        projectCustomIconData: (@Sendable (_ workspaceRoot: String) async -> Data?)? = nil,
         listProviders: @escaping @Sendable () async -> [ProviderHealthStatus] = { [] },
         listProviderModels: (@Sendable (_ status: ProviderHealthStatus) async -> [ProviderModelDescriptor])? = nil,
         getTurnDiff: @escaping @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult = { id, from, to in
@@ -424,13 +492,15 @@ struct ConnectServiceBridge: Sendable {
         upsertScheduledTask: @escaping @Sendable (_ task: ScheduledTaskRecord) async throws -> ScheduledTaskRecord = { $0 },
         deleteScheduledTask: @escaping @Sendable (_ id: UUID) async throws -> Bool = { _ in false },
         runScheduledTaskNow: @escaping @Sendable (_ id: UUID) async throws -> Bool = { _ in false },
-        getServerConfig: @escaping @Sendable () async -> JSONValue = { .object([:]) }
+        getServerConfig: @escaping @Sendable () async -> JSONValue = { .object([:]) },
+        terminalManager: ConnectTerminalManager? = nil
     ) {
         self.orchestration = orchestration
         self.relayService = relayService
         self.environmentLabel = environmentLabel
         self.serverVersion = serverVersion
         self.listProjects = listProjects
+        self.projectCustomIconData = projectCustomIconData
         self.listProviders = listProviders
         self.listProviderModels = listProviderModels
         self.getTurnDiff = getTurnDiff
@@ -441,6 +511,7 @@ struct ConnectServiceBridge: Sendable {
         self.deleteScheduledTask = deleteScheduledTask
         self.runScheduledTaskNow = runScheduledTaskNow
         self.getServerConfig = getServerConfig
+        self.terminalManager = terminalManager
     }
 }
 
@@ -452,13 +523,36 @@ actor EffectRPCRouter {
 
     private let authService: ConnectAuthService
     private let bridge: ConnectServiceBridge
+    private let assetSigner = ConnectAssetSigner()
     private var sequenceCounter: Int = 0
     private var listenPort: UInt16?
     private var launchedThreadIDByCommandID: [String: UUID] = [:]
+    private var ownedTerminalManager: ConnectTerminalManager?
 
     init(authService: ConnectAuthService, bridge: ConnectServiceBridge = ConnectServiceBridge()) {
         self.authService = authService
         self.bridge = bridge
+    }
+
+    private func resolveTerminalManager() async -> ConnectTerminalManager {
+        if let injected = bridge.terminalManager {
+            return injected
+        }
+        if let owned = ownedTerminalManager {
+            return owned
+        }
+        let created = await MainActor.run { ConnectTerminalManager() }
+        ownedTerminalManager = created
+        return created
+    }
+
+    func shutdownTerminals() async {
+        if let injected = bridge.terminalManager {
+            await injected.terminateAll()
+        }
+        if let owned = ownedTerminalManager {
+            await owned.terminateAll()
+        }
     }
 
     func setListenPort(_ port: UInt16?) {
@@ -522,9 +616,11 @@ actor EffectRPCRouter {
         guard principal.scopes.contains("orchestration:read") else {
             throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
         }
-        let projects = await bridge.listProjects()
+        let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
+            .filter { !Self.isEmptySideChatPlaceholder($0) }
+        let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
         let payload = JSONValue.object([
-            "projects": try JSONValue.fromEncodable(projects),
+            "projects": try JSONValue.fromEncodable(resolved.projects),
             "updatedAt": .string(ConnectAuthService.isoString(Date())),
         ])
         return ConnectHTTPResponsePayload(
@@ -572,11 +668,50 @@ actor EffectRPCRouter {
                 body: try JSONEncoder().encode(err)
             )
         }
-        let snapshot = try buildThreadBoundedSnapshot(thread: thread)
+        let snapshot = try await buildThreadBoundedSnapshot(thread: thread)
         return ConnectHTTPResponsePayload(
             status: 200,
             headers: ["Content-Type": "application/json"],
             body: try JSONEncoder().encode(snapshot)
+        )
+    }
+
+    /// Serves signed asset URLs (`/api/assets/<token>/<filename>`) used by `t3code` mobile for project favicons.
+    func resolveSignedAssetResponse(path: String) async -> ConnectHTTPResponsePayload {
+        let prefix = "/api/assets/"
+        guard path.hasPrefix(prefix) else {
+            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+        }
+        let suffix = String(path.dropFirst(prefix.count))
+        guard let slashIdx = suffix.firstIndex(of: "/"), slashIdx > suffix.startIndex else {
+            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+        }
+        let token = String(suffix[..<slashIdx])
+        let requestedFileName = String(suffix[suffix.index(after: slashIdx)...])
+        guard !requestedFileName.isEmpty,
+              requestedFileName != ConnectProjectFaviconResolver.fallbackMarker,
+              let claims = assetSigner.verifyToken(token),
+              claims.kind == "project-favicon" else {
+            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+        }
+
+        let customIcon = await resolveCustomIconData(forWorkspaceRoot: claims.cwd)
+        guard let resolved = ConnectProjectFaviconResolver.resolve(
+            workspaceRoot: claims.cwd,
+            customIconData: customIcon,
+            preferredFaviconPath: claims.path
+        ) else {
+            return ConnectHTTPResponsePayload(status: 404, headers: ["Content-Type": "text/plain"], body: Data("Not Found".utf8))
+        }
+
+        return ConnectHTTPResponsePayload(
+            status: 200,
+            headers: [
+                "Content-Type": resolved.mimeType,
+                "Cache-Control": "private, max-age=3600",
+                "X-Content-Type-Options": "nosniff",
+            ],
+            body: resolved.data
         )
     }
 
@@ -742,6 +877,9 @@ actor EffectRPCRouter {
         "scheduledTasks.subscribe",
         "orchestration.subscribeShell",
         "orchestration.subscribeThread",
+        "subscribeTerminalMetadata",
+        "terminal.attach",
+        "terminal.observe",
     ]
 
     func handleRPCMessage(
@@ -749,7 +887,8 @@ actor EffectRPCRouter {
         principal: ConnectAuthenticatedPrincipal,
         send: @escaping @Sendable (EffectRPCMessage) async -> Void,
         registerStreamTask: @escaping @Sendable (_ requestId: EffectRPCRequestID, _ task: Task<Void, Never>) async -> Void,
-        cancelStreamTask: @escaping @Sendable (_ requestId: EffectRPCRequestID) async -> Void
+        cancelStreamTask: @escaping @Sendable (_ requestId: EffectRPCRequestID) async -> Void,
+        viewerId: String = "default"
     ) async {
         switch message {
         case .ping:
@@ -767,18 +906,28 @@ actor EffectRPCRouter {
         case let .request(id, tag, payload, _, _, discard, _, _, _):
             if Self.streamingRPCTags.contains(tag) {
                 let task = Task {
-                    await self.handleStreamingRPC(id: id, tag: tag, payload: payload, principal: principal, send: send)
+                    await self.handleStreamingRPC(
+                        id: id,
+                        tag: tag,
+                        payload: payload,
+                        principal: principal,
+                        viewerId: viewerId,
+                        send: send
+                    )
                 }
                 await registerStreamTask(id, task)
                 return
             }
             do {
-                let value = try await handleUnaryRPC(tag: tag, payload: payload, principal: principal)
+                let value = try await handleUnaryRPC(tag: tag, payload: payload, principal: principal, viewerId: viewerId)
                 if discard == true {
                     await send(.exit(requestId: id, exit: .success(value: .null)))
                 } else {
                     await send(.exit(requestId: id, exit: .success(value: value)))
                 }
+            } catch let terminalError as ConnectTerminalError {
+                ConnectDiagLog.error("WS Terminal RPC failed tag=\(tag): \(terminalError)")
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: terminalError.rpcErrorJSON())])))
             } catch let authError as ConnectAuthError {
                 ConnectDiagLog.error("WS RPC failed tag=\(tag): \(authError)")
                 let defaultScope = Self.defaultScopeForRPC(tag)
@@ -799,6 +948,10 @@ actor EffectRPCRouter {
             return "orchestration:operate"
         case "server.listTextGeneratorModels":
             return "settings:write"
+        case "subscribeTerminalMetadata", "terminal.observe":
+            return "terminal:read"
+        case "terminal.open", "terminal.attach", "terminal.write", "terminal.resize", "terminal.clear", "terminal.close":
+            return "terminal:operate"
         default:
             return "orchestration:read"
         }
@@ -807,7 +960,8 @@ actor EffectRPCRouter {
     private func handleUnaryRPC(
         tag: String,
         payload: JSONValue,
-        principal: ConnectAuthenticatedPrincipal
+        principal: ConnectAuthenticatedPrincipal,
+        viewerId: String
     ) async throws -> JSONValue {
         switch tag {
         case "orchestration.dispatchCommand":
@@ -913,13 +1067,16 @@ actor EffectRPCRouter {
             var metadata: [String: JSONValue] = [:]
             if let orchestration = bridge.orchestration {
                 let allThreads = await orchestration.listThreads(includeArchived: true)
+                let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
                 let byID = Dictionary(uniqueKeysWithValues: allThreads.map { ($0.id.uuidString.lowercased(), $0) })
                 for rawID in requestedIDs {
                     let key = rawID.lowercased()
                     if let thread = byID[key] {
+                        let resolvedPID = resolved.projectIDByThreadID[thread.id]
+                            ?? thread.projectID?.uuidString.lowercased()
                         metadata[rawID] = .object([
                             "title": .string(thread.title),
-                            "projectId": thread.projectID.map { .string($0.uuidString.lowercased()) } ?? .null,
+                            "projectId": resolvedPID.map { .string($0) } ?? .null,
                         ])
                     }
                 }
@@ -956,7 +1113,7 @@ actor EffectRPCRouter {
                   let thread = await bridge.orchestration?.thread(id: threadID) else {
                 throw ConnectAuthError.invalidRequest(reason: "thread_not_found")
             }
-            return try buildV2ThreadProjection(thread: thread)
+            return try await buildV2ThreadProjection(thread: thread)
 
         case "orchestration.getTurnItem":
             guard principal.scopes.contains("orchestration:read") else {
@@ -969,7 +1126,7 @@ actor EffectRPCRouter {
                   let thread = await bridge.orchestration?.thread(id: threadID) else {
                 throw ConnectAuthError.invalidRequest(reason: "thread_not_found")
             }
-            let projection = try buildV2ThreadProjection(thread: thread)
+            let projection = try await buildV2ThreadProjection(thread: thread)
             let turnItems = projection["turnItems"]?.arrayValue ?? []
             guard let matched = turnItems.first(where: { $0["id"]?.stringValue == itemID }) else {
                 throw ConnectAuthError.invalidRequest(reason: "turn_item_not_found")
@@ -980,11 +1137,19 @@ actor EffectRPCRouter {
             guard principal.scopes.contains("orchestration:read") else {
                 throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
             }
-            let projects = await bridge.listProjects()
+            let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
+                .filter { !Self.isEmptySideChatPlaceholder($0) }
+            let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
             return .object([
-                "projects": try JSONValue.fromEncodable(projects),
+                "projects": try JSONValue.fromEncodable(resolved.projects),
                 "updatedAt": .string(ConnectAuthService.isoString(Date())),
             ])
+
+        case "assets.createUrl":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            return try await handleAssetsCreateURL(payload: payload)
 
         case "provider.list":
             guard principal.scopes.contains("orchestration:read") else {
@@ -1075,9 +1240,138 @@ actor EffectRPCRouter {
             }
             return .object(["serverTime": .string(ConnectAuthService.isoString(Date()))])
 
+        case "terminal.open":
+            guard principal.scopes.contains("terminal:operate") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "terminal:operate")
+            }
+            let (threadId, terminalId) = try Self.parseTerminalSessionIDs(payload)
+            guard let cwd = payload.objectValue?["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cwd.isEmpty else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_terminal_open_cwd")
+            }
+            let worktreePath = payload.objectValue?["worktreePath"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let cols = payload.objectValue?["cols"]?.intValue
+            let rows = payload.objectValue?["rows"]?.intValue
+            let env = Self.parseTerminalEnv(payload.objectValue?["env"])
+            let manager = await resolveTerminalManager()
+            return try await MainActor.run {
+                try manager.open(
+                    threadId: threadId,
+                    terminalId: terminalId,
+                    cwd: cwd,
+                    worktreePath: worktreePath,
+                    cols: cols,
+                    rows: rows,
+                    env: env
+                )
+            }
+
+        case "terminal.write":
+            guard principal.scopes.contains("terminal:operate") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "terminal:operate")
+            }
+            let (threadId, terminalId) = try Self.parseTerminalSessionIDs(payload)
+            guard let obj = payload.objectValue,
+                  let data = obj["data"]?.stringValue else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_terminal_write")
+            }
+            let binary = obj["binary"]?.boolValue ?? false
+            let reply = obj["reply"]?.boolValue ?? false
+            let expectedPid = obj["expectedPid"]?.intValue
+            let plainWrite = obj["plainWrite"]?.stringValue
+            if plainWrite == "abort" && data.isEmpty {
+                return .null
+            }
+            let manager = await resolveTerminalManager()
+            try await MainActor.run {
+                try manager.write(
+                    threadId: threadId,
+                    terminalId: terminalId,
+                    data: data,
+                    binary: binary,
+                    reply: reply,
+                    expectedPid: expectedPid,
+                    viewerId: viewerId
+                )
+            }
+            return .null
+
+        case "terminal.resize":
+            guard principal.scopes.contains("terminal:operate") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "terminal:operate")
+            }
+            let (threadId, terminalId) = try Self.parseTerminalSessionIDs(payload)
+            guard let obj = payload.objectValue,
+                  let cols = obj["cols"]?.intValue,
+                  let rows = obj["rows"]?.intValue,
+                  cols >= 1, cols <= 1000, rows >= 1, rows <= 500 else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_terminal_resize")
+            }
+            let manager = await resolveTerminalManager()
+            try await MainActor.run {
+                try manager.resize(
+                    threadId: threadId,
+                    terminalId: terminalId,
+                    cols: cols,
+                    rows: rows,
+                    viewerId: viewerId
+                )
+            }
+            return .null
+
+        case "terminal.clear":
+            guard principal.scopes.contains("terminal:operate") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "terminal:operate")
+            }
+            let (threadId, terminalId) = try Self.parseTerminalSessionIDs(payload)
+            let manager = await resolveTerminalManager()
+            try await MainActor.run {
+                try manager.clear(threadId: threadId, terminalId: terminalId)
+            }
+            return .null
+
+        case "terminal.close":
+            guard principal.scopes.contains("terminal:operate") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "terminal:operate")
+            }
+            guard let obj = payload.objectValue,
+                  let threadId = obj["threadId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !threadId.isEmpty else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_terminal_close")
+            }
+            let terminalId = obj["terminalId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            let manager = await resolveTerminalManager()
+            try await MainActor.run {
+                try manager.close(threadId: threadId, terminalId: terminalId)
+            }
+            return .null
+
         default:
             throw ConnectAuthError.invalidRequest(reason: "unsupported_method:\(tag)")
         }
+    }
+
+    private static func parseTerminalSessionIDs(_ payload: JSONValue) throws -> (threadId: String, terminalId: String) {
+        guard let obj = payload.objectValue,
+              let threadId = obj["threadId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !threadId.isEmpty,
+              let terminalId = obj["terminalId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !terminalId.isEmpty,
+              terminalId.count <= 128 else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_terminal_session_id")
+        }
+        return (threadId, terminalId)
+    }
+
+    private static func parseTerminalEnv(_ value: JSONValue?) -> [String: String]? {
+        guard let obj = value?.objectValue else { return nil }
+        var env: [String: String] = [:]
+        for (key, val) in obj.prefix(128) {
+            if let str = val.stringValue {
+                env[key] = str
+            }
+        }
+        return env
     }
 
     private func handleStreamingRPC(
@@ -1085,11 +1379,102 @@ actor EffectRPCRouter {
         tag: String,
         payload: JSONValue,
         principal: ConnectAuthenticatedPrincipal,
+        viewerId: String,
         send: @escaping @Sendable (EffectRPCMessage) async -> Void
     ) async {
-        guard principal.scopes.contains("orchestration:read") else {
-            let errJSON = ConnectAuthError.insufficientScope(requiredScope: "orchestration:read").rpcErrorJSON()
+        let requiredScope = Self.defaultScopeForRPC(tag)
+        guard principal.scopes.contains(requiredScope) else {
+            let errJSON = ConnectAuthError.insufficientScope(requiredScope: requiredScope).rpcErrorJSON(defaultScope: requiredScope)
             await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
+            return
+        }
+
+        if tag == "subscribeTerminalMetadata" {
+            let manager = await resolveTerminalManager()
+            let subscription = await MainActor.run { manager.subscribeMetadata() }
+            await send(.chunk(requestId: id, values: [subscription.initialEvent]))
+            await withTaskCancellationHandler {
+                for await event in subscription.stream {
+                    if Task.isCancelled { break }
+                    await send(.chunk(requestId: id, values: [event]))
+                }
+            } onCancel: {
+                Task { await subscription.cancel() }
+            }
+            await subscription.cancel()
+            if !Task.isCancelled {
+                await send(.exit(requestId: id, exit: .success(value: .null)))
+            }
+            return
+        }
+
+        if tag == "terminal.attach" || tag == "terminal.observe" {
+            do {
+                let (threadId, terminalId) = try Self.parseTerminalSessionIDs(payload)
+                let obj = payload.objectValue ?? [:]
+                let maxHistoryBytes = obj["maxHistoryBytes"]?.intValue
+                let manager = await resolveTerminalManager()
+                let attachResult: ConnectTerminalAttachResult
+                if tag == "terminal.attach" {
+                    let cwd = obj["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    let worktreePath = obj["worktreePath"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    let cols = obj["cols"]?.intValue
+                    let rows = obj["rows"]?.intValue
+                    let env = Self.parseTerminalEnv(obj["env"])
+                    let restartIfNotRunning = obj["restartIfNotRunning"]?.boolValue ?? false
+                    let resume = obj["resume"]?.boolValue ?? false
+                    attachResult = try await MainActor.run {
+                        try manager.attach(
+                            threadId: threadId,
+                            terminalId: terminalId,
+                            cwd: cwd,
+                            worktreePath: worktreePath,
+                            cols: cols,
+                            rows: rows,
+                            env: env,
+                            restartIfNotRunning: restartIfNotRunning,
+                            resume: resume,
+                            maxHistoryBytes: maxHistoryBytes,
+                            viewerId: viewerId
+                        )
+                    }
+                } else {
+                    attachResult = try await MainActor.run {
+                        try manager.observe(
+                            threadId: threadId,
+                            terminalId: terminalId,
+                            maxHistoryBytes: maxHistoryBytes
+                        )
+                    }
+                }
+                await send(.chunk(requestId: id, values: [attachResult.initialEvent]))
+                await withTaskCancellationHandler {
+                    for await event in attachResult.stream {
+                        if Task.isCancelled { break }
+                        if let snapshotSeq = attachResult.snapshotSequence,
+                           let seq = event["sequence"]?.intValue,
+                           let type = event["type"]?.stringValue,
+                           type != "restarted", type != "closed", type != "error",
+                           seq <= snapshotSeq {
+                            continue
+                        }
+                        await send(.chunk(requestId: id, values: [event]))
+                    }
+                } onCancel: {
+                    Task { await attachResult.cancel() }
+                }
+                await attachResult.cancel()
+                if !Task.isCancelled {
+                    await send(.exit(requestId: id, exit: .success(value: .null)))
+                }
+            } catch let terminalError as ConnectTerminalError {
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: terminalError.rpcErrorJSON())])))
+            } catch let authError as ConnectAuthError {
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: authError.rpcErrorJSON(defaultScope: requiredScope))])))
+            } catch {
+                let errJSON = ConnectAuthError.internalError(reason: error.localizedDescription).rpcErrorJSON(defaultScope: requiredScope)
+                await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: errJSON)])))
+            }
             return
         }
 
@@ -1164,6 +1549,9 @@ actor EffectRPCRouter {
         if tag == "orchestration.subscribeShell" {
             do {
                 let snapshot = try await buildShellSnapshot()
+                let initialProjectIDs = Set(
+                    snapshot["projects"]?.arrayValue?.compactMap { $0["id"]?.stringValue?.lowercased() } ?? []
+                )
                 await send(.chunk(requestId: id, values: [
                     .object(["kind": .string("snapshot"), "snapshot": snapshot]),
                     .object(["kind": .string("synchronized")]),
@@ -1172,6 +1560,7 @@ actor EffectRPCRouter {
                     try await streamShellUpdates(
                         orchestration: orchestration,
                         requestID: id,
+                        initialProjectIDs: initialProjectIDs,
                         send: send
                     )
                 }
@@ -1231,6 +1620,7 @@ actor EffectRPCRouter {
     private func streamShellUpdates(
         orchestration: any OrchestrationServiceProtocol,
         requestID: EffectRPCRequestID,
+        initialProjectIDs: Set<String> = [],
         send: @escaping @Sendable (EffectRPCMessage) async -> Void
     ) async throws {
         let stream = await orchestration.eventStream(for: nil)
@@ -1242,6 +1632,7 @@ actor EffectRPCRouter {
             }
             continuation.finish()
         }
+        var knownProjectIDs = initialProjectIDs
         var pendingFlushTasks: [UUID: Task<Void, Never>] = [:]
         var lastDeltaPushAtByThread: [UUID: Date] = [:]
         defer {
@@ -1256,8 +1647,11 @@ actor EffectRPCRouter {
             case let .event(event):
                 switch event {
                 case .threadCreated, .threadUpdated, .threadSnapshot, .threadDeleted:
-                    if let chunkItem = try? serializeShellEvent(event) {
-                        await send(.chunk(requestId: requestID, values: [chunkItem]))
+                    if let result = try? await serializeShellEvents(event, knownProjectIDs: knownProjectIDs) {
+                        knownProjectIDs = result.knownProjectIDs
+                        if !result.events.isEmpty {
+                            await send(.chunk(requestId: requestID, values: result.events))
+                        }
                     }
                 case let .turnStarted(threadID, _),
                      let .turnFinished(threadID, _),
@@ -1267,8 +1661,11 @@ actor EffectRPCRouter {
                     pendingFlushTasks.removeValue(forKey: threadID)?.cancel()
                     lastDeltaPushAtByThread[threadID] = Date()
                     if let thread = await orchestration.thread(id: threadID),
-                       let chunkItem = try? serializeShellEvent(.threadUpdated(thread)) {
-                        await send(.chunk(requestId: requestID, values: [chunkItem]))
+                       let result = try? await serializeShellEvents(.threadUpdated(thread), knownProjectIDs: knownProjectIDs) {
+                        knownProjectIDs = result.knownProjectIDs
+                        if !result.events.isEmpty {
+                            await send(.chunk(requestId: requestID, values: result.events))
+                        }
                     }
                 case let .turnDelta(threadID, _, _):
                     let now = Date()
@@ -1277,8 +1674,11 @@ actor EffectRPCRouter {
                         pendingFlushTasks.removeValue(forKey: threadID)?.cancel()
                         lastDeltaPushAtByThread[threadID] = now
                         if let thread = await orchestration.thread(id: threadID),
-                           let chunkItem = try? serializeShellEvent(.threadUpdated(thread)) {
-                            await send(.chunk(requestId: requestID, values: [chunkItem]))
+                           let result = try? await serializeShellEvents(.threadUpdated(thread), knownProjectIDs: knownProjectIDs) {
+                            knownProjectIDs = result.knownProjectIDs
+                            if !result.events.isEmpty {
+                                await send(.chunk(requestId: requestID, values: result.events))
+                            }
                         }
                     } else if pendingFlushTasks[threadID] == nil {
                         pendingFlushTasks[threadID] = Task {
@@ -1294,8 +1694,11 @@ actor EffectRPCRouter {
                 pendingFlushTasks.removeValue(forKey: threadID)
                 lastDeltaPushAtByThread[threadID] = Date()
                 if let thread = await orchestration.thread(id: threadID),
-                   let chunkItem = try? serializeShellEvent(.threadUpdated(thread)) {
-                    await send(.chunk(requestId: requestID, values: [chunkItem]))
+                   let result = try? await serializeShellEvents(.threadUpdated(thread), knownProjectIDs: knownProjectIDs) {
+                    knownProjectIDs = result.knownProjectIDs
+                    if !result.events.isEmpty {
+                        await send(.chunk(requestId: requestID, values: result.events))
+                    }
                 }
             }
         }
@@ -1315,7 +1718,7 @@ actor EffectRPCRouter {
 
         if let initialThread = await orchestration.thread(id: threadID) {
             let now = Date()
-            let bounded = try buildThreadBoundedSnapshot(thread: initialThread, compactIds: compactIds, now: now)
+            let bounded = try await buildThreadBoundedSnapshot(thread: initialThread, compactIds: compactIds, now: now)
             var chunkObj = bounded.objectValue ?? [:]
             chunkObj["kind"] = .string("snapshot")
             await send(.chunk(requestId: requestID, values: [
@@ -1351,7 +1754,7 @@ actor EffectRPCRouter {
             hasSentSynchronized: Bool
         ) async throws -> (ProjectionDiffState?, Bool) {
             if !hasSentSynchronized || emittedState == nil {
-                let bounded = try buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds, now: now)
+                let bounded = try await buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds, now: now)
                 var chunkObj = bounded.objectValue ?? [:]
                 chunkObj["kind"] = .string("snapshot")
                 var chunks: [JSONValue] = [.object(chunkObj)]
@@ -1363,7 +1766,7 @@ actor EffectRPCRouter {
                 return (nextState, true)
             }
 
-            let nextProjection = try buildV2ThreadProjection(thread: thread, now: now)
+            let nextProjection = try await buildV2ThreadProjection(thread: thread, now: now)
             let nextState = ProjectionDiffState(projection: nextProjection)
             if let previous = emittedState,
                let domainEvents = diffProjectionEvents(
@@ -1378,7 +1781,7 @@ actor EffectRPCRouter {
                 return (nextState, hasSentSynchronized)
             } else {
                 // Fallback to full snapshot when items were removed or reordered (e.g. rollback).
-                let bounded = try buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds, now: now)
+                let bounded = try await buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds, now: now)
                 var chunkObj = bounded.objectValue ?? [:]
                 chunkObj["kind"] = .string("snapshot")
                 await send(.chunk(requestId: requestID, values: [.object(chunkObj)]))
@@ -2044,6 +2447,217 @@ actor EffectRPCRouter {
         ])
     }
 
+    // MARK: - Assets (`assets.createUrl` & Project Resolution)
+
+    private func resolveCustomIconData(forWorkspaceRoot workspaceRoot: String) async -> Data? {
+        let canonical = ConnectProjectFaviconResolver.canonicalPath(workspaceRoot)
+        let projects = await bridge.listProjects()
+        if let matched = projects.first(where: { ConnectProjectFaviconResolver.canonicalPath($0.workspaceRoot) == canonical }),
+           let data = matched.customIconData, !data.isEmpty {
+            return data
+        }
+        if let loader = bridge.projectCustomIconData,
+           let data = await loader(canonical), !data.isEmpty {
+            return data
+        }
+        return nil
+    }
+
+    private func handleAssetsCreateURL(payload: JSONValue) async throws -> JSONValue {
+        guard let resource = payload.objectValue?["resource"]?.objectValue,
+              let tag = resource["_tag"]?.stringValue else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_asset_resource")
+        }
+        guard tag == "project-favicon" else {
+            throw ConnectAuthError.invalidRequest(reason: "unsupported_asset_resource")
+        }
+        guard let cwd = resource["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !cwd.isEmpty else {
+            throw ConnectAuthError.invalidRequest(reason: "missing_project_cwd")
+        }
+        let preferredPath = resource["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let customIcon = await resolveCustomIconData(forWorkspaceRoot: cwd)
+        let resolved = ConnectProjectFaviconResolver.resolve(
+            workspaceRoot: cwd,
+            customIconData: customIcon,
+            preferredFaviconPath: preferredPath
+        )
+
+        let expiresAt = ConnectProjectFaviconResolver.bucketedExpiryMs()
+        let claims = ConnectAssetClaims(
+            v: 1,
+            kind: "project-favicon",
+            cwd: cwd,
+            path: resolved?.sourcePath ?? preferredPath,
+            exp: expiresAt
+        )
+        let token = try assetSigner.issueToken(for: claims)
+        let fileName = resolved?.fileName ?? ConnectProjectFaviconResolver.fallbackMarker
+        let encodedFileName = fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileName
+        var response: [String: JSONValue] = [
+            "relativeUrl": .string("/api/assets/\(token)/\(encodedFileName)"),
+            "expiresAt": .int(Int(expiresAt)),
+        ]
+        if let resolved {
+            response["sourcePath"] = .string(resolved.sourcePath)
+            response["fileRevision"] = .string(resolved.fileRevision)
+        }
+        return .object(response)
+    }
+
+    private func enrichProjectSummary(_ summary: ConnectProjectSummary) async -> ConnectProjectSummary {
+        var copy = Self.sanitizedProjectSummary(summary)
+        if copy.customIconData == nil, let loader = bridge.projectCustomIconData {
+            copy.customIconData = await loader(copy.workspaceRoot)
+        }
+        if let resolved = ConnectProjectFaviconResolver.resolve(
+            workspaceRoot: copy.workspaceRoot,
+            customIconData: copy.customIconData,
+            preferredFaviconPath: copy.faviconPath
+        ) {
+            copy.faviconPath = resolved.sourcePath
+        }
+        return copy
+    }
+
+    private func resolveProjectsAndThreadMappings(
+        threads: [AgentThreadRecord]
+    ) async -> (projects: [ConnectProjectSummary], projectIDByThreadID: [UUID: String]) {
+        let baseRaw = await bridge.listProjects()
+        var projects: [ConnectProjectSummary] = []
+        projects.reserveCapacity(baseRaw.count)
+        for summary in baseRaw {
+            projects.append(await enrichProjectSummary(summary))
+        }
+
+        var projectByID: [String: ConnectProjectSummary] = [:]
+        var projectByCanonicalRoot: [String: ConnectProjectSummary] = [:]
+        for project in projects {
+            let pid = project.id.lowercased()
+            if projectByID[pid] == nil {
+                projectByID[pid] = project
+            }
+            let canonical = ConnectProjectFaviconResolver.canonicalPath(project.workspaceRoot)
+            if projectByCanonicalRoot[canonical] == nil {
+                projectByCanonicalRoot[canonical] = project
+            }
+        }
+
+        let fallbackProjectID = "00000000-0000-0000-0000-000000000000"
+        var needsFallbackProject = false
+        var projectIDByThreadID: [UUID: String] = [:]
+        projectIDByThreadID.reserveCapacity(threads.count)
+
+        for thread in threads {
+            if let pid = thread.projectID?.uuidString.lowercased(),
+               projectByID[pid] != nil {
+                projectIDByThreadID[thread.id] = pid
+                continue
+            }
+
+            if let wt = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                let canonicalWT = ConnectProjectFaviconResolver.canonicalPath(wt)
+                if let matched = projectByCanonicalRoot[canonicalWT] {
+                    projectIDByThreadID[thread.id] = matched.id.lowercased()
+                    continue
+                }
+            }
+
+            if let repo = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                let canonicalRepo = ConnectProjectFaviconResolver.canonicalPath(repo)
+                if let matched = projectByCanonicalRoot[canonicalRepo] {
+                    projectIDByThreadID[thread.id] = matched.id.lowercased()
+                    continue
+                }
+            }
+
+            if let rootPath = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                let canonicalRoot = ConnectProjectFaviconResolver.canonicalPath(rootPath)
+                if let existing = projectByCanonicalRoot[canonicalRoot] {
+                    projectIDByThreadID[thread.id] = existing.id.lowercased()
+                    continue
+                }
+                let syntheticID = Project.stableID(forCanonicalPath: canonicalRoot).uuidString.lowercased()
+                let title = URL(fileURLWithPath: rootPath).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    ?? "Project"
+                let rawSynthetic = ConnectProjectSummary(
+                    id: syntheticID,
+                    title: title,
+                    workspaceRoot: rootPath,
+                    createdAt: ConnectAuthService.isoString(thread.createdAt),
+                    updatedAt: ConnectAuthService.isoString(thread.updatedAt)
+                )
+                let enriched = await enrichProjectSummary(rawSynthetic)
+                projects.append(enriched)
+                projectByID[syntheticID] = enriched
+                projectByCanonicalRoot[canonicalRoot] = enriched
+                projectIDByThreadID[thread.id] = syntheticID
+                continue
+            }
+
+            needsFallbackProject = true
+            projectIDByThreadID[thread.id] = fallbackProjectID
+        }
+
+        if needsFallbackProject && projectByID[fallbackProjectID] == nil {
+            let bridgeConfig = await bridge.getServerConfig()
+            let fallbackRoot = Self.resolveServerCwd(bridgeConfig: bridgeConfig, projects: projects)
+            let fallback = ConnectProjectSummary(
+                id: fallbackProjectID,
+                title: "Workspace",
+                workspaceRoot: fallbackRoot
+            )
+            projects.append(fallback)
+        }
+
+        return (projects, projectIDByThreadID)
+    }
+
+    private func resolveThreadProjectAssignment(
+        for thread: AgentThreadRecord
+    ) async -> (projectID: String, synthesizedProject: ConnectProjectSummary?) {
+        let baseRaw = await bridge.listProjects()
+        let baseProjects = baseRaw.map(Self.sanitizedProjectSummary)
+        if let pid = thread.projectID?.uuidString.lowercased(),
+           baseProjects.contains(where: { $0.id.lowercased() == pid }) {
+            return (pid, nil)
+        }
+        if let wt = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            let canonicalWT = ConnectProjectFaviconResolver.canonicalPath(wt)
+            if let matched = baseProjects.first(where: { ConnectProjectFaviconResolver.canonicalPath($0.workspaceRoot) == canonicalWT }) {
+                return (matched.id.lowercased(), nil)
+            }
+        }
+        if let repo = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            let canonicalRepo = ConnectProjectFaviconResolver.canonicalPath(repo)
+            if let matched = baseProjects.first(where: { ConnectProjectFaviconResolver.canonicalPath($0.workspaceRoot) == canonicalRepo }) {
+                return (matched.id.lowercased(), nil)
+            }
+        }
+        if let rootPath = thread.repoRootPath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            let canonicalRoot = ConnectProjectFaviconResolver.canonicalPath(rootPath)
+            let syntheticID = Project.stableID(forCanonicalPath: canonicalRoot).uuidString.lowercased()
+            let title = URL(fileURLWithPath: rootPath).lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                ?? "Project"
+            let rawSynthetic = ConnectProjectSummary(
+                id: syntheticID,
+                title: title,
+                workspaceRoot: rootPath,
+                createdAt: ConnectAuthService.isoString(thread.createdAt),
+                updatedAt: ConnectAuthService.isoString(thread.updatedAt)
+            )
+            let enriched = await enrichProjectSummary(rawSynthetic)
+            return (syntheticID, enriched)
+        }
+        let fallbackID = "00000000-0000-0000-0000-000000000000"
+        let bridgeConfig = await bridge.getServerConfig()
+        let fallbackRoot = Self.resolveServerCwd(bridgeConfig: bridgeConfig, projects: baseProjects)
+        let fallback = ConnectProjectSummary(id: fallbackID, title: "Workspace", workspaceRoot: fallbackRoot)
+        return (fallbackID, fallback)
+    }
+
     // MARK: - Snapshot & Command Translation
 
     private static func isEmptySideChatPlaceholder(_ thread: AgentThreadRecord) -> Bool {
@@ -2051,29 +2665,35 @@ actor EffectRPCRouter {
     }
 
     private func buildShellSnapshot() async throws -> JSONValue {
-        let projects = await bridge.listProjects().map(Self.sanitizedProjectSummary)
         let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
             .filter { !Self.isEmptySideChatPlaceholder($0) }
-        let activeThreads = allThreads.filter { !$0.isArchived }.map(shellThreadJSON)
-        let archivedThreads = allThreads.filter { $0.isArchived }.map(shellThreadJSON)
+        let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
+        let activeThreads = allThreads
+            .filter { !$0.isArchived }
+            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id]) }
+        let archivedThreads = allThreads
+            .filter { $0.isArchived }
+            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id]) }
         return .object([
             "schemaVersion": .int(1),
             "snapshotSequence": .int(nextSequence()),
-            "projects": try JSONValue.fromEncodable(projects),
+            "projects": try JSONValue.fromEncodable(resolved.projects),
             "threads": .array(activeThreads),
             "archivedThreads": .array(archivedThreads),
         ])
     }
 
     private func buildArchivedShellSnapshot() async throws -> JSONValue {
-        let projects = await bridge.listProjects().map(Self.sanitizedProjectSummary)
         let allThreads = (await bridge.orchestration?.listThreads(includeArchived: true) ?? [])
             .filter { !Self.isEmptySideChatPlaceholder($0) }
-        let archivedThreads = allThreads.filter { $0.isArchived }.map(shellThreadJSON)
+        let resolved = await resolveProjectsAndThreadMappings(threads: allThreads)
+        let archivedThreads = allThreads
+            .filter { $0.isArchived }
+            .map { shellThreadJSON($0, resolvedProjectID: resolved.projectIDByThreadID[$0.id]) }
         return .object([
             "schemaVersion": .int(1),
             "snapshotSequence": .int(nextSequence()),
-            "projects": try JSONValue.fromEncodable(projects),
+            "projects": try JSONValue.fromEncodable(resolved.projects),
             "threads": .array(archivedThreads),
         ])
     }
@@ -2093,8 +2713,8 @@ actor EffectRPCRouter {
         thread: AgentThreadRecord,
         compactIds: Bool = false,
         now: Date = Date()
-    ) throws -> JSONValue {
-        let projection = try buildV2ThreadProjection(thread: thread, now: now)
+    ) async throws -> JSONValue {
+        let projection = try await buildV2ThreadProjection(thread: thread, now: now)
         var snapshot: [String: JSONValue] = [
             "snapshotSequence": .int(nextSequence()),
             "projection": projection,
@@ -2108,9 +2728,9 @@ actor EffectRPCRouter {
         return .object(snapshot)
     }
 
-    private func buildV2ThreadProjection(thread: AgentThreadRecord, now: Date = Date()) throws -> JSONValue {
+    private func buildV2ThreadProjection(thread: AgentThreadRecord, now: Date = Date()) async throws -> JSONValue {
         let threadID = thread.id.uuidString.lowercased()
-        let projectID = (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+        let projectID = await resolveThreadProjectAssignment(for: thread).projectID
         let driver = Self.wireDriverKind(thread.modelSelection.provider)
         let instanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: driver)
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
@@ -2845,9 +3465,10 @@ actor EffectRPCRouter {
         }
     }
 
-    private func shellThreadJSON(_ thread: AgentThreadRecord) -> JSONValue {
+    private func shellThreadJSON(_ thread: AgentThreadRecord, resolvedProjectID: String? = nil) -> JSONValue {
         let threadID = thread.id.uuidString.lowercased()
-        let projectID = (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
+        let projectID = resolvedProjectID
+            ?? (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
         let driver = Self.wireDriverKind(thread.modelSelection.provider)
         let instanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: driver)
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
@@ -3019,27 +3640,42 @@ actor EffectRPCRouter {
         }
     }
 
-    private func serializeShellEvent(_ event: OrchestrationEvent) throws -> JSONValue? {
+    private func serializeShellEvents(
+        _ event: OrchestrationEvent,
+        knownProjectIDs: Set<String>
+    ) async throws -> (events: [JSONValue], knownProjectIDs: Set<String>) {
+        var nextKnown = knownProjectIDs
         switch event {
         case let .threadCreated(thread), let .threadUpdated(thread), let .threadSnapshot(thread):
             if Self.isEmptySideChatPlaceholder(thread) {
-                return nil
+                return ([], nextKnown)
             }
-            return .object([
+            let assignment = await resolveThreadProjectAssignment(for: thread)
+            var out: [JSONValue] = []
+            if let synthesized = assignment.synthesizedProject,
+               nextKnown.insert(synthesized.id.lowercased()).inserted {
+                out.append(.object([
+                    "kind": .string("project.updated"),
+                    "sequence": .int(nextSequence()),
+                    "project": try JSONValue.fromEncodable(synthesized),
+                ]))
+            }
+            out.append(.object([
                 "kind": .string("thread.updated"),
                 "sequence": .int(nextSequence()),
                 "location": .string(thread.isArchived ? "archive" : "active"),
-                "thread": shellThreadJSON(thread),
-            ])
+                "thread": shellThreadJSON(thread, resolvedProjectID: assignment.projectID),
+            ]))
+            return (out, nextKnown)
         case let .threadDeleted(threadID):
-            return .object([
+            return ([.object([
                 "kind": .string("thread.removed"),
                 "sequence": .int(nextSequence()),
                 "location": .string("active"),
                 "threadId": .string(threadID.uuidString.lowercased()),
-            ])
+            ])], nextKnown)
         default:
-            return nil
+            return ([], nextKnown)
         }
     }
 
@@ -3055,9 +3691,10 @@ actor EffectRPCRouter {
         if let commandID,
            let existingThreadID = launchedThreadIDByCommandID[commandID],
            let existing = await orchestration.thread(id: existingThreadID) {
-            return try .object([
+            let projection = try await buildV2ThreadProjection(thread: existing)
+            return .object([
                 "threadId": .string(existing.id.uuidString.lowercased()),
-                "projection": buildV2ThreadProjection(thread: existing),
+                "projection": projection,
                 "resumed": .bool(true),
                 "sequence": .int(nextSequence()),
             ])
@@ -3103,9 +3740,10 @@ actor EffectRPCRouter {
 
         if let existing = existingThread {
             if !reuseExisting, commandID != nil, existing.turns.count > 0 {
-                return try .object([
+                let projection = try await buildV2ThreadProjection(thread: existing)
+                return .object([
                     "threadId": .string(existing.id.uuidString.lowercased()),
-                    "projection": buildV2ThreadProjection(thread: existing),
+                    "projection": projection,
                     "resumed": .bool(true),
                     "sequence": .int(nextSequence()),
                 ])
@@ -3154,9 +3792,10 @@ actor EffectRPCRouter {
         guard let finalThread = await orchestration.thread(id: threadID) else {
             throw ConnectAuthError.internalError(reason: "thread_not_found_after_launch")
         }
-        return try .object([
+        let projection = try await buildV2ThreadProjection(thread: finalThread)
+        return .object([
             "threadId": .string(finalThread.id.uuidString.lowercased()),
-            "projection": buildV2ThreadProjection(thread: finalThread),
+            "projection": projection,
             "resumed": .bool(false),
             "sequence": .int(nextSequence()),
         ])

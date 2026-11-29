@@ -641,4 +641,243 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertTrue(emptyBaseline.isFinite)
         XCTAssertGreaterThan(emptyBaseline, 8)
     }
+
+    // MARK: - Mermaid Subgraph Layout Non-Overlap Tests
+
+    private func assertCleanGraphLayout(_ layout: GraphLayoutResult, file: StaticString = #filePath, line: UInt = #line) {
+        let canvasRect = CGRect(origin: .zero, size: layout.canvasSize)
+
+        // All nodes pairwise disjoint and inside canvas
+        for i in layout.nodes.indices {
+            XCTAssertFalse(layout.nodes[i].frame.isEmpty, "Node \(layout.nodes[i].id) has empty frame", file: file, line: line)
+            XCTAssertTrue(canvasRect.contains(layout.nodes[i].frame), "Node \(layout.nodes[i].id) clips canvas \(canvasRect)", file: file, line: line)
+            for j in (i + 1)..<layout.nodes.count {
+                XCTAssertFalse(
+                    layout.nodes[i].frame.intersects(layout.nodes[j].frame),
+                    "Nodes \(layout.nodes[i].id) and \(layout.nodes[j].id) overlap: \(layout.nodes[i].frame) vs \(layout.nodes[j].frame)",
+                    file: file,
+                    line: line
+                )
+            }
+        }
+
+        // All subgraphs inside canvas, contain their nodes, and sibling subgraphs don't overlap
+        for sg in layout.subgraphs where !sg.frame.isEmpty {
+            XCTAssertTrue(canvasRect.contains(sg.frame), "Subgraph \(sg.id) clips canvas \(canvasRect)", file: file, line: line)
+            for nodeID in sg.nodeIDs {
+                if let idx = layout.nodeIndex[nodeID] {
+                    XCTAssertTrue(
+                        sg.frame.contains(layout.nodes[idx].frame),
+                        "Subgraph \(sg.id) frame \(sg.frame) does not contain member node \(nodeID) \(layout.nodes[idx].frame)",
+                        file: file,
+                        line: line
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        layout.nodes[idx].frame.minY - sg.frame.minY,
+                        24,
+                        "Node \(nodeID) overlaps subgraph \(sg.id) title area",
+                        file: file,
+                        line: line
+                    )
+                }
+            }
+        }
+
+        // Sibling / unrelated subgraphs (no ancestor-descendant relationship) must not intersect
+        for i in layout.subgraphs.indices {
+            for j in (i + 1)..<layout.subgraphs.count {
+                let a = layout.subgraphs[i]
+                let b = layout.subgraphs[j]
+                guard !a.frame.isEmpty, !b.frame.isEmpty else { continue }
+                let aSet = Set(a.nodeIDs)
+                let bSet = Set(b.nodeIDs)
+                if aSet.isDisjoint(with: bSet) {
+                    XCTAssertFalse(
+                        a.frame.intersects(b.frame),
+                        "Disjoint subgraphs \(a.id) \(a.frame) and \(b.id) \(b.frame) overlap",
+                        file: file,
+                        line: line
+                    )
+                }
+            }
+        }
+
+        // Edge label pills must stay inside canvas, avoid all nodes, and avoid other pills
+        let pills: [(Int, CGRect)] = layout.routedEdges.compactMap { e in
+            guard let pill = e.pillRect else { return nil }
+            return (e.edgeIndex, pill)
+        }
+        for (edgeIdx, pill) in pills {
+            XCTAssertTrue(canvasRect.contains(pill), "Edge pill #\(edgeIdx) \(pill) clips canvas \(canvasRect)", file: file, line: line)
+            for node in layout.nodes {
+                XCTAssertFalse(
+                    pill.intersects(node.frame),
+                    "Edge pill #\(edgeIdx) \(pill) overlaps node \(node.id) \(node.frame)",
+                    file: file,
+                    line: line
+                )
+            }
+        }
+        for i in pills.indices {
+            for j in (i + 1)..<pills.count {
+                XCTAssertFalse(
+                    pills[i].1.intersects(pills[j].1),
+                    "Edge pills #\(pills[i].0) \(pills[i].1) and #\(pills[j].0) \(pills[j].1) overlap",
+                    file: file,
+                    line: line
+                )
+            }
+        }
+    }
+
+    func testMermaidParallelSubgraphsWithUnevenDepthsDoNotOverlapInLRAndTD() throws {
+        let lrSource = """
+        flowchart LR
+            subgraph Dif["本项目 (Dif · SwiftUI)"]
+                D1["内存全量 threads 数组"] --> D2["尾部 6 轮走非懒加载 VStack"] --> D3["每段/每单元格建 NSTextView + 同步测基线"] --> D4["工具卡片/Mermaid/Minimap 同步重算"]
+            end
+            subgraph T3["t3code (Web · React)"]
+                T1["SQLite 窗口快照 (≤10 轮 / ≤500 项 / ≤1MB) + 剥离工具大输出"] --> T2["LegendList 虚拟滚动 + 旧轮中间过程默认折叠"] --> T3N["WASM Markdown/高亮 + 50MB LRU + 复用实例/Quiet Atoms"]
+            end
+            subgraph Alma["Alma (Electron · React)"]
+                A1["SQLite 外置图片瘦身 + ETag 32MB 缓存"] --> A2["react-virtuoso 虚拟滚动 + 静态高度估算"] --> A3["工具卡默认折叠懒挂载 + Shiki 异步高亮 + content-visibility"]
+            end
+        """
+
+        guard case let .flowchart(lrChart)? = MermaidDiagramParser.parse(lrSource) else {
+            return XCTFail("Expected parsed LR flowchart")
+        }
+        let lrLayout = MermaidGraphLayoutEngine.layoutFlowchart(lrChart, fontSize: 12)
+        assertCleanGraphLayout(lrLayout)
+        XCTAssertEqual(lrLayout.subgraphs.count, 3)
+
+        var tdChart = lrChart
+        tdChart.direction = .td
+        let tdLayout = MermaidGraphLayoutEngine.layoutFlowchart(tdChart, fontSize: 12)
+        assertCleanGraphLayout(tdLayout)
+        XCTAssertEqual(tdLayout.subgraphs.count, 3)
+    }
+
+    func testMermaidNestedSequentialAndCrossSubgraphLayoutsDoNotOverlap() throws {
+        // 1. Nested subgraphs: Outer wraps Inner1 & Inner2 without overlapping headers
+        let nestedSource = """
+        flowchart TD
+            subgraph Outer["外层系统 (Outer System)"]
+                subgraph Inner1["前端链路"]
+                    U1[请求] --> U2[鉴权]
+                end
+                subgraph Inner2["后端链路"]
+                    B1[网关] --> B2[存储]
+                end
+                U2 --> B1
+            end
+        """
+        guard case let .flowchart(nestedChart)? = MermaidDiagramParser.parse(nestedSource) else {
+            return XCTFail("Expected nested flowchart")
+        }
+        let nestedLayout = MermaidGraphLayoutEngine.layoutFlowchart(nestedChart, fontSize: 12)
+        assertCleanGraphLayout(nestedLayout)
+        let byID = Dictionary(uniqueKeysWithValues: nestedLayout.subgraphs.map { ($0.id, $0) })
+        let outerFrame = try XCTUnwrap(byID["Outer"]?.frame)
+        let inner1Frame = try XCTUnwrap(byID["Inner1"]?.frame)
+        let inner2Frame = try XCTUnwrap(byID["Inner2"]?.frame)
+        XCTAssertTrue(outerFrame.contains(inner1Frame))
+        XCTAssertTrue(outerFrame.contains(inner2Frame))
+        XCTAssertGreaterThanOrEqual(inner1Frame.minY - outerFrame.minY, 24)
+        XCTAssertGreaterThanOrEqual(inner2Frame.minY - outerFrame.minY, 24)
+        XCTAssertFalse(inner1Frame.intersects(inner2Frame))
+
+        // 2. Cross-subgraph edge reference should not pull node into both sibling subgraphs
+        let crossRefSource = """
+        flowchart LR
+            subgraph S1["阶段一"]
+                A[输入] --> B[核心节点]
+            end
+            subgraph S2["阶段二"]
+                B --> C[输出]
+            end
+        """
+        guard case let .flowchart(crossChart)? = MermaidDiagramParser.parse(crossRefSource) else {
+            return XCTFail("Expected cross-ref flowchart")
+        }
+        XCTAssertEqual(crossChart.subgraphs[0].nodeIDs, ["A", "B"])
+        XCTAssertEqual(crossChart.subgraphs[1].nodeIDs, ["C"])
+        let crossLayout = MermaidGraphLayoutEngine.layoutFlowchart(crossChart, fontSize: 12)
+        assertCleanGraphLayout(crossLayout)
+
+        // 3. Ungrouped intermediate node outside subgraph must not overlap subgraph box
+        let mixedSource = """
+        flowchart LR
+            subgraph Core["核心链路 (Core)"]
+                A([客户端请求]) --> B{鉴权校验?}
+                B --> C[业务服务]
+                B --> D[缓存]
+                C ==> E((完成))
+            end
+            C --> F[审计日志] --> E
+        """
+        guard case let .flowchart(mixedChart)? = MermaidDiagramParser.parse(mixedSource) else {
+            return XCTFail("Expected mixed flowchart")
+        }
+        let mixedLayout = MermaidGraphLayoutEngine.layoutFlowchart(mixedChart, fontSize: 12)
+        assertCleanGraphLayout(mixedLayout)
+        let fIdx = try XCTUnwrap(mixedLayout.nodeIndex["F"])
+        let coreFrame = try XCTUnwrap(mixedLayout.subgraphs.first?.frame)
+        XCTAssertFalse(coreFrame.intersects(mixedLayout.nodes[fIdx].frame))
+    }
+
+    func testMermaidCompositeStateDiagramLayoutDoesNotOverlap() throws {
+        let stateSource = """
+        stateDiagram-v2
+            direction LR
+            [*] --> Active
+            state Active {
+                state SubA {
+                    Idle --> Running
+                }
+                state SubB {
+                    Paused --> Resumed
+                }
+            }
+            Active --> [*]
+        """
+        guard case let .state(stateDiagram)? = MermaidDiagramParser.parse(stateSource) else {
+            return XCTFail("Expected parsed stateDiagram-v2")
+        }
+        let layout = MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12)
+        assertCleanGraphLayout(layout)
+    }
+
+    func testMermaidSkipLayerDiamondParallelEdgesAndLabelsDoNotOverlap() throws {
+        let source = """
+        flowchart TD
+            T[Thread 记录] --> P{"projectID 在当前项目?"}
+            P -->|是| M[匹配现有 Project]
+            P -->|否| W{"worktreePath / repoRootPath 匹配?"}
+            W -->|匹配已打开项目| M
+            W -->|未打开但有路径| S["合成 ConnectProjectSummary (稳定 UUIDv5)"]
+            W -->|无路径| F[兜底 Workspace 项目]
+            M --> R[ConnectProjectFaviconResolver]
+            S --> R
+            R -->|"1. 本地缓存 / 图标文件"| A["assets.createUrl -> /api/assets/token/icon.png"]
+            R -->|"2. 仓库 favicon / AppIcon.icns"| A
+            R -->|"3. 无图标"| Z["返回 project-favicon-missing (移动端渲染首字母徽标)"]
+        """
+        guard case let .flowchart(chart)? = MermaidDiagramParser.parse(source) else {
+            return XCTFail("Expected parsed flowchart")
+        }
+        let layout = MermaidGraphLayoutEngine.layoutFlowchart(chart, fontSize: 12)
+        assertCleanGraphLayout(layout)
+
+        // Skip-layer edge P -> M must use 2 detour segments around W diamond
+        let skipEdge = try XCTUnwrap(layout.routedEdges.first { $0.from == "P" && $0.to == "M" })
+        XCTAssertEqual(skipEdge.segments.count, 2)
+
+        // Parallel edges R -> A must have distinct label pill rects
+        let parallelPills = layout.routedEdges
+            .filter { $0.from == "R" && $0.to == "A" }
+            .compactMap(\.pillRect)
+        XCTAssertEqual(parallelPills.count, 2)
+        XCTAssertFalse(parallelPills[0].intersects(parallelPills[1]))
+    }
 }

@@ -110,20 +110,26 @@ if [ -z "${SDKROOT:-}" ] && [ "$(xcode-select -p 2>/dev/null || true)" = "/Libra
     fi
 fi
 
+BUILD_SYSTEM_ARGS=()
+# SwiftTerm >= 1.12 ships Shaders.metal; SwiftPM's default swiftbuild backend invokes `metal`,
+# which is absent from CommandLineTools. Fall back to `--build-system native` when `metal` is missing.
+if ! xcrun --find metal >/dev/null 2>&1; then
+    BUILD_SYSTEM_ARGS=(--build-system native)
+fi
+
+ARCH_ARGS=()
 if [ "${UNIVERSAL:-0}" = "1" ]; then
-    swift build -c "$CONFIG" --product "$PRODUCT" --arch arm64 --arch x86_64
-    BIN_DIR="$(swift build -c "$CONFIG" --product "$PRODUCT" --arch arm64 --arch x86_64 --show-bin-path)"
+    ARCH_ARGS=(--arch arm64 --arch x86_64)
 elif [ -n "${ARCH:-}" ]; then
     case "$ARCH" in
         arm64|x86_64) ;;
         *) echo "error: ARCH must be arm64 or x86_64" >&2; exit 1 ;;
     esac
-    swift build -c "$CONFIG" --product "$PRODUCT" --arch "$ARCH"
-    BIN_DIR="$(swift build -c "$CONFIG" --product "$PRODUCT" --arch "$ARCH" --show-bin-path)"
-else
-    swift build -c "$CONFIG" --product "$PRODUCT"
-    BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
+    ARCH_ARGS=(--arch "$ARCH")
 fi
+
+swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product "$PRODUCT" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
+BIN_DIR="$(swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product "$PRODUCT" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 
 REUSE_BUNDLE=0
 if [ "$INCREMENTAL" = "1" ] && [ -d "$APP/Contents/MacOS" ] && [ -f "$APP/Contents/Info.plist" ]; then
