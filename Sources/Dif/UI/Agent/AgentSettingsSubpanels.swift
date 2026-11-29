@@ -54,20 +54,45 @@ private enum AgentSettingsQRHelper {
 }
 
 private enum AgentSettingsThoughtOptions {
-    static let levels: [String] = ["low", "medium", "high", "xhigh", "max"]
+    static func resolvedModelDescriptor(
+        provider: T3ProviderKind,
+        modelID: String?,
+        availableModels: [ProviderModelDescriptor]
+    ) -> ProviderModelDescriptor? {
+        let scoped = availableModels.filter { $0.provider == provider }
+        let baseModels = AgentModelDisplayHelpers.baseModels(from: scoped, selectedModelID: nil)
+        return AgentModelDisplayHelpers.matchingBaseDescriptor(
+            selectedID: modelID,
+            provider: provider,
+            baseModels: baseModels,
+            rawAvailableModels: scoped
+        ) ?? baseModels.first(where: \.isDefault) ?? baseModels.first
+    }
 
-    static func displayLabel(for raw: String?) -> String {
+    static func choices(
+        provider: T3ProviderKind,
+        modelID: String?,
+        availableModels: [ProviderModelDescriptor]
+    ) -> [(value: String, label: String)] {
+        let descriptor = resolvedModelDescriptor(
+            provider: provider,
+            modelID: modelID,
+            availableModels: availableModels
+        )
+        return AgentModelDisplayHelpers.reasoningChoices(for: descriptor, provider: provider)
+    }
+
+    static func displayLabel(
+        for raw: String?,
+        choices: [(value: String, label: String)]
+    ) -> String {
         guard let raw = ProviderInstanceConfig.nonEmpty(raw) else {
             return L("Provider Default", "跟随模型默认")
         }
-        switch raw.lowercased() {
-        case "xhigh":
-            return L("XHigh", "超高 (XHigh)")
-        case "max":
-            return L("Max", "最高 (Max)")
-        default:
-            return AgentModelDisplayHelpers.friendlyReasoningLabel(raw)
-        }
+        return AgentModelDisplayHelpers.friendlyReasoningLabel(
+            raw,
+            fallback: choices.first(where: { $0.value.caseInsensitiveCompare(raw) == .orderedSame })?.label
+        )
     }
 }
 
@@ -115,49 +140,73 @@ struct ThreadTitleSettingsSection: View {
             }
 
             if settings.autoGenerateThreadTitles {
+                let selectedInstance: ProviderInstanceConfig? = {
+                    guard let currentSelection else { return nil }
+                    if let instID = currentSelection.instanceID,
+                       let exact = enabledInstances.first(where: { $0.id == instID && $0.kind == currentSelection.provider }) {
+                        return exact
+                    }
+                    return enabledInstances.first(where: { $0.kind == currentSelection.provider })
+                }()
+
                 AgentSettingsRow(title: L("Title model", "标题生成模型")) {
                     HStack(spacing: 6) {
                         Menu {
-                            Button {
+                            AlignedMenuChoiceRow(
+                                title: L("Follow Active Thread Model", "跟随当前会话模型"),
+                                isSelected: currentSelection == nil
+                            ) {
                                 settings.threadTitleModelSelection = nil
                                 settings.save()
-                            } label: {
-                                HStack {
-                                    Text(L("Follow Active Thread Model", "跟随当前会话模型"))
-                                    if currentSelection == nil {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
+                            } icon: {
+                                Image(systemName: "sparkles")
                             }
 
                             Divider()
 
-                            if enabledInstances.isEmpty {
+                            if viewModel.providerInstances.isEmpty {
                                 ForEach(T3ProviderKind.allCases) { kind in
                                     titleProviderMenuItem(
+                                        instance: nil,
                                         kind: kind,
                                         instanceID: nil,
                                         label: kind.displayName,
                                         customModelIDs: [],
+                                        disabledModelIDs: [],
                                         currentSelection: currentSelection
                                     )
                                 }
+                            } else if enabledInstances.isEmpty {
+                                Text(L("No enabled providers (enable one in Providers)", "暂无已启用的 Provider（请先在 Provider 设置中启用）"))
                             } else {
                                 ForEach(enabledInstances) { instance in
                                     let displayTitle = instance.label == instance.kind.displayName
                                         ? instance.label
                                         : "\(instance.label) (\(instance.kind.displayName))"
                                     titleProviderMenuItem(
+                                        instance: instance,
                                         kind: instance.kind,
                                         instanceID: instance.id,
                                         label: displayTitle,
                                         customModelIDs: instance.customModelIDs,
+                                        disabledModelIDs: instance.disabledModelIDs,
                                         currentSelection: currentSelection
                                     )
                                 }
                             }
                         } label: {
                             HStack(spacing: 6) {
+                                if let currentSelection {
+                                    ProviderIconView(
+                                        instance: selectedInstance,
+                                        kind: currentSelection.provider,
+                                        size: 13
+                                    )
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.ui(size: 11))
+                                        .foregroundStyle(Color.difAccent)
+                                }
                                 Text(titleModelSummary(currentSelection, instances: enabledInstances))
                                     .font(.ui(size: 11.5))
                                     .foregroundStyle(Color.difText)
@@ -174,6 +223,7 @@ struct ThreadTitleSettingsSection: View {
                             .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
                         }
                         .menuStyle(.borderlessButton)
+                        .difHelp(L("Select model used to generate thread titles", "选择用于自动生成会话标题的 AI 模型"))
 
                         IconButton(
                             symbol: "arrow.clockwise",
@@ -205,6 +255,7 @@ struct ThreadTitleSettingsSection: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(!hasCustom)
+                        .difHelp(L("Restore default built-in title instructions", "恢复为系统默认的标题生成提示词"))
                     }
 
                     ZStack(alignment: .topLeading) {
@@ -242,94 +293,110 @@ struct ThreadTitleSettingsSection: View {
 
     @ViewBuilder
     private func titleProviderMenuItem(
+        instance: ProviderInstanceConfig?,
         kind: T3ProviderKind,
         instanceID: String?,
         label: String,
         customModelIDs: [String],
+        disabledModelIDs: [String],
         currentSelection: ModelSelection?
     ) -> some View {
+        let disabledSet = Set(disabledModelIDs)
         let baseModels = AgentModelDisplayHelpers.baseModels(
-            from: viewModel.availableModels.filter { $0.provider == kind },
-            selectedModelID: currentSelection?.modelID
+            from: viewModel.availableModels.filter { $0.provider == kind && !disabledSet.contains($0.id) },
+            selectedModelID: nil
         )
         let extraCustomIDs = customModelIDs
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { customID in
-                !customID.isEmpty && !baseModels.contains(where: { $0.id == customID })
+                !customID.isEmpty
+                    && !disabledSet.contains(customID)
+                    && !baseModels.contains(where: { $0.id == customID })
             }
         let isMatchingInstance = currentSelection?.provider == kind
             && (instanceID == nil || currentSelection?.instanceID == nil || currentSelection?.instanceID == instanceID)
+        let providerNSImage = ProviderIconService.shared.iconNSImage(for: instance, kind: kind, size: 16)
 
         if baseModels.isEmpty && extraCustomIDs.isEmpty {
-            Button {
+            AlignedMenuChoiceRow(
+                title: label,
+                isSelected: isMatchingInstance && currentSelection?.modelID == nil
+            ) {
                 settings.threadTitleModelSelection = ModelSelection(
                     provider: kind,
                     instanceID: instanceID,
                     modelID: nil
                 )
                 settings.save()
-            } label: {
-                HStack {
-                    Text(label)
-                    if isMatchingInstance && currentSelection?.modelID == nil {
-                        Image(systemName: "checkmark")
-                    }
-                }
+            } icon: {
+                Image(nsImage: providerNSImage)
             }
         } else {
-            Menu(label) {
-                Button {
+            Menu {
+                AlignedMenuChoiceRow(
+                    title: L("Provider Default", "Provider 默认模型"),
+                    isSelected: isMatchingInstance && currentSelection?.modelID == nil
+                ) {
                     settings.threadTitleModelSelection = ModelSelection(
                         provider: kind,
                         instanceID: instanceID,
                         modelID: nil
                     )
                     settings.save()
-                } label: {
-                    HStack {
-                        Text(L("Provider Default", "Provider 默认模型"))
-                        if isMatchingInstance && currentSelection?.modelID == nil {
-                            Image(systemName: "checkmark")
-                        }
-                    }
+                } icon: {
+                    Image(nsImage: providerNSImage)
                 }
 
                 Divider()
 
                 ForEach(baseModels) { model in
-                    Button {
-                        settings.threadTitleModelSelection = ModelSelection(
+                    let resolvedName = instance?.displayName(forModelID: model.id, defaultName: model.name) ?? model.name
+                    let isModelSelected = isMatchingInstance && AgentModelDisplayHelpers.isModelMatch(
+                        model,
+                        selectedID: currentSelection?.modelID,
+                        availableModels: viewModel.availableModels
+                    )
+                    AlignedMenuChoiceRow(
+                        title: resolvedName,
+                        isSelected: isModelSelected
+                    ) {
+                        var updated = ModelSelection(
                             provider: kind,
                             instanceID: instanceID,
-                            modelID: model.id
+                            modelID: model.id,
+                            reasoningEffort: currentSelection?.provider == kind ? currentSelection?.reasoningEffort : nil,
+                            options: currentSelection?.provider == kind ? (currentSelection?.options ?? []) : []
                         )
+                        updated = AgentModelDisplayHelpers.normalizedBaseSelection(updated, availableModels: viewModel.availableModels)
+                        settings.threadTitleModelSelection = updated
                         settings.save()
-                    } label: {
-                        HStack {
-                            Text(model.name)
-                            if isMatchingInstance && currentSelection?.modelID == model.id {
-                                Image(systemName: "checkmark")
-                            }
-                        }
+                    } icon: {
+                        Image(nsImage: providerNSImage)
                     }
                 }
 
                 ForEach(extraCustomIDs, id: \.self) { customID in
-                    Button {
+                    let resolvedCustom = instance?.displayName(forModelID: customID, defaultName: customID) ?? customID
+                    let rowTitle = resolvedCustom == customID ? "\(customID) (\(L("custom", "自定义")))" : resolvedCustom
+                    AlignedMenuChoiceRow(
+                        title: rowTitle,
+                        isSelected: isMatchingInstance && currentSelection?.modelID == customID
+                    ) {
                         settings.threadTitleModelSelection = ModelSelection(
                             provider: kind,
                             instanceID: instanceID,
                             modelID: customID
                         )
                         settings.save()
-                    } label: {
-                        HStack {
-                            Text("\(customID) (\(L("custom", "自定义")))")
-                            if isMatchingInstance && currentSelection?.modelID == customID {
-                                Image(systemName: "checkmark")
-                            }
-                        }
+                    } icon: {
+                        Image(nsImage: providerNSImage)
                     }
+                }
+            } label: {
+                Label {
+                    Text(isMatchingInstance ? "\(label) ✓" : label)
+                } icon: {
+                    Image(nsImage: providerNSImage)
                 }
             }
         }
@@ -342,14 +409,16 @@ struct ThreadTitleSettingsSection: View {
         guard let selection else {
             return L("Follow Active Thread Model", "跟随当前会话模型")
         }
-        let instanceLabel = selection.instanceID
-            .flatMap { id in instances.first(where: { $0.id == id })?.label }
-            ?? selection.provider.displayName
-        if let modelID = ProviderInstanceConfig.nonEmpty(selection.modelID) {
-            if let desc = viewModel.availableModels.first(where: { $0.id == modelID && $0.provider == selection.provider }) {
-                return "\(instanceLabel) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
-            }
-            return "\(instanceLabel) · \(modelID)"
+        let instance = selection.instanceID
+            .flatMap { id in instances.first(where: { $0.id == id && $0.kind == selection.provider }) }
+            ?? instances.first(where: { $0.kind == selection.provider })
+        let instanceLabel = instance?.label ?? selection.provider.displayName
+        if let resolved = AgentModelDisplayHelpers.resolvedModelDisplayName(
+            for: selection,
+            instance: instance,
+            availableModels: viewModel.availableModels
+        ) {
+            return "\(instanceLabel) · \(resolved)"
         }
         return "\(instanceLabel) · \(L("Default", "默认"))"
     }
@@ -425,6 +494,7 @@ struct AgentSettingsPanel: View {
     @State private var notifyDrafts: [DirectNotifyConfig] = DirectNotifyChannel.allCases.map {
         DirectNotifyConfig(channel: $0)
     }
+    @State private var editingCustomDefaultModelID = false
 
     private var activeSection: Section {
         Section(rawValue: selectedSectionRaw) ?? .defaults
@@ -523,6 +593,7 @@ struct AgentSettingsPanel: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Switch to \(section.title) settings", "切换到“\(section.title)”设置面板"))
                 }
             }
             .padding(10)
@@ -584,28 +655,47 @@ struct AgentSettingsPanel: View {
 
     private var defaultsSection: some View {
         let currentProvider = T3ProviderKind(rawValue: settings.defaultAgentProviderRaw) ?? .agy
+        let enabledInstances = viewModel.providerInstances.filter(\.isEnabled)
         let configuredProviders: [T3ProviderKind] = {
             var seen: Set<T3ProviderKind> = []
             var list: [T3ProviderKind] = []
-            for instance in viewModel.providerInstances where instance.isEnabled {
+            for instance in enabledInstances {
                 if seen.insert(instance.kind).inserted {
                     list.append(instance.kind)
                 }
             }
-            if !list.contains(currentProvider) {
+            if !list.contains(currentProvider), viewModel.providerInstances.isEmpty {
                 list.append(currentProvider)
             }
-            return list.isEmpty ? T3ProviderKind.allCases : list
+            return list
         }()
-        let providerModels = AgentModelDisplayHelpers.baseModels(
-            from: viewModel.availableModels.filter { $0.provider == currentProvider },
-            selectedModelID: settings.defaultAgentModelID
-        )
-        let customModelIDs = viewModel.providerInstances
-            .filter { $0.kind == currentProvider && $0.isEnabled }
+        let effectiveProvider: T3ProviderKind? = configuredProviders.contains(currentProvider)
+            ? currentProvider
+            : configuredProviders.first
+        let activeInstancesForProvider = effectiveProvider.map { target in
+            enabledInstances.filter { $0.kind == target }
+        } ?? []
+        let disabledIDsForProvider: Set<String> = {
+            guard !activeInstancesForProvider.isEmpty else { return [] }
+            // Keep model visible in defaults if ANY enabled instance of this provider keeps it enabled.
+            var commonDisabled = Set(activeInstancesForProvider[0].disabledModelIDs)
+            for inst in activeInstancesForProvider.dropFirst() {
+                commonDisabled.formIntersection(inst.disabledModelIDs)
+            }
+            return commonDisabled
+        }()
+        let providerModels: [ProviderModelDescriptor] = if let effectiveProvider {
+            AgentModelDisplayHelpers.baseModels(
+                from: viewModel.availableModels.filter { $0.provider == effectiveProvider && !disabledIDsForProvider.contains($0.id) },
+                selectedModelID: nil
+            )
+        } else {
+            []
+        }
+        let customModelIDs = activeInstancesForProvider
             .flatMap(\.customModelIDs)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { !$0.isEmpty && !disabledIDsForProvider.contains($0) }
         let defaultPersonaName: String = {
             if let savedID = settings.defaultAgentPersonaID,
                let match = viewModel.availablePersonas.first(where: { $0.id == savedID }) {
@@ -621,46 +711,276 @@ struct AgentSettingsPanel: View {
             AgentSettingsSectionHeader(title: L("New Thread Defaults", "新会话默认设置"))
 
             VStack(alignment: .leading, spacing: 10) {
+                let effectiveInstance = effectiveProvider.flatMap { kind in
+                    viewModel.providerInstances.first(where: { $0.isEnabled && $0.kind == kind })
+                        ?? viewModel.providerInstances.first(where: { $0.kind == kind })
+                }
+
                 AgentSettingsRow(title: L("Default Provider", "默认 Provider")) {
                     HStack(spacing: 6) {
                         Menu {
-                            ForEach(configuredProviders) { kind in
-                                Button {
-                                    settings.defaultAgentProviderRaw = kind.rawValue
-                                    settings.defaultAgentModelID = nil
-                                    settings.save()
-                                    if viewModel.selectedThread == nil {
-                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                    }
-                                    loadModelsIfMissing(for: kind)
-                                } label: {
-                                    HStack {
-                                        Text(kind.displayName)
-                                        if currentProvider == kind {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
-                            if configuredProviders.count < T3ProviderKind.allCases.count {
-                                Divider()
-                                ForEach(T3ProviderKind.allCases.filter { !configuredProviders.contains($0) }) { kind in
-                                    Button {
+                            if configuredProviders.isEmpty {
+                                Text(L("No enabled providers (enable one in Providers)", "暂无已启用的 Provider（请先在 Provider 设置中启用）"))
+                            } else {
+                                ForEach(configuredProviders) { kind in
+                                    let inst = viewModel.providerInstances.first(where: { $0.isEnabled && $0.kind == kind })
+                                    AlignedMenuChoiceRow(
+                                        title: kind.displayName,
+                                        isSelected: effectiveProvider == kind
+                                    ) {
                                         settings.defaultAgentProviderRaw = kind.rawValue
                                         settings.defaultAgentModelID = nil
+                                        let nextChoices = AgentSettingsThoughtOptions.choices(
+                                            provider: kind,
+                                            modelID: nil,
+                                            availableModels: viewModel.availableModels
+                                        )
+                                        if let curThought = settings.defaultAgentThoughtLevel,
+                                           !nextChoices.contains(where: { $0.value.caseInsensitiveCompare(curThought) == .orderedSame }) {
+                                            settings.defaultAgentThoughtLevel = nil
+                                        }
                                         settings.save()
                                         if viewModel.selectedThread == nil {
                                             viewModel.selectedModelSelection = settings.defaultAgentModelSelection
                                         }
                                         loadModelsIfMissing(for: kind)
-                                    } label: {
-                                        Text("\(kind.displayName) (\(L("disabled/unconfigured", "未启用")))")
+                                    } icon: {
+                                        Image(nsImage: ProviderIconService.shared.iconNSImage(for: inst, kind: kind, size: 16))
                                     }
                                 }
                             }
                         } label: {
                             HStack(spacing: 6) {
-                                Text(currentProvider.displayName)
+                                if let effectiveProvider {
+                                    ProviderIconView(instance: effectiveInstance, kind: effectiveProvider, size: 13)
+                                }
+                                Text(effectiveProvider?.displayName ?? L("No enabled providers", "暂无已启用的 Provider"))
+                                    .font(.ui(size: 11.5))
+                                    .foregroundStyle(effectiveProvider == nil ? Color.difText3 : Color.difText)
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(width: UI.s(236), height: UI.s(24))
+                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .difHelp(L("Choose default AI provider for new threads", "选择新建会话默认使用的 AI Provider"))
+
+                        IconButton(
+                            symbol: "arrow.clockwise",
+                            help: L("Refresh models", "刷新模型"),
+                            size: 11.5
+                        ) {
+                            viewModel.onRefreshProviders?()
+                        }
+                    }
+                }
+
+                AgentSettingsRow(title: L("Default Model", "默认模型")) {
+                    let resolvedKind = effectiveProvider ?? .agy
+                    let defaultSel = ModelSelection(
+                        provider: resolvedKind,
+                        instanceID: effectiveInstance?.id,
+                        modelID: settings.defaultAgentModelID,
+                        reasoningEffort: settings.defaultAgentThoughtLevel
+                    )
+                    let displayLabel = AgentModelDisplayHelpers.resolvedModelDisplayName(
+                        for: defaultSel,
+                        instance: effectiveInstance,
+                        availableModels: viewModel.availableModels
+                    ) ?? L("Provider Default", "Provider 默认")
+
+                    HStack(spacing: 6) {
+                        if editingCustomDefaultModelID {
+                            TextField(
+                                L("Provider default", "使用 Provider 默认"),
+                                text: Binding(
+                                    get: { settings.defaultAgentModelID ?? "" },
+                                    set: { raw in
+                                        settings.defaultAgentModelID = ProviderInstanceConfig.nonEmpty(raw)
+                                        settings.save()
+                                        if viewModel.selectedThread == nil {
+                                            viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                        }
+                                    }
+                                )
+                            )
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                            .frame(width: UI.s(204))
+                            .onSubmit {
+                                editingCustomDefaultModelID = false
+                            }
+
+                            IconButton(
+                                symbol: "checkmark",
+                                help: L("Done editing model ID", "完成编辑模型 ID"),
+                                size: 11
+                            ) {
+                                editingCustomDefaultModelID = false
+                            }
+                        } else {
+                            Menu {
+                                let instNSImage = ProviderIconService.shared.iconNSImage(for: effectiveInstance, kind: resolvedKind, size: 16)
+                                AlignedMenuChoiceRow(
+                                    title: L("Provider Default", "Provider 默认"),
+                                    isSelected: settings.defaultAgentModelID == nil
+                                ) {
+                                    settings.defaultAgentModelID = nil
+                                    settings.save()
+                                    if viewModel.selectedThread == nil {
+                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                    }
+                                } icon: {
+                                    Image(nsImage: instNSImage)
+                                }
+
+                                if !providerModels.isEmpty || !customModelIDs.isEmpty {
+                                    Divider()
+                                }
+
+                                ForEach(providerModels) { model in
+                                    let label = effectiveInstance?.displayName(forModelID: model.id, defaultName: model.name) ?? model.name
+                                    let isSelected = AgentModelDisplayHelpers.isModelMatch(
+                                        model,
+                                        selectedID: settings.defaultAgentModelID,
+                                        availableModels: viewModel.availableModels
+                                    )
+                                    AlignedMenuChoiceRow(
+                                        title: label,
+                                        isSelected: isSelected
+                                    ) {
+                                        settings.defaultAgentModelID = model.id
+                                        let nextChoices = AgentSettingsThoughtOptions.choices(
+                                            provider: resolvedKind,
+                                            modelID: model.id,
+                                            availableModels: viewModel.availableModels
+                                        )
+                                        if let curThought = settings.defaultAgentThoughtLevel,
+                                           !nextChoices.contains(where: { $0.value.caseInsensitiveCompare(curThought) == .orderedSame }) {
+                                            settings.defaultAgentThoughtLevel = nil
+                                        }
+                                        settings.save()
+                                        if viewModel.selectedThread == nil {
+                                            viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                        }
+                                    } icon: {
+                                        Image(nsImage: instNSImage)
+                                    }
+                                }
+
+                                ForEach(Array(Set(customModelIDs)).sorted(), id: \.self) { customID in
+                                    if !providerModels.contains(where: { $0.id == customID }) {
+                                        let alias = effectiveInstance?.displayName(forModelID: customID, defaultName: customID) ?? customID
+                                        let rowTitle = alias == customID ? "\(customID) (\(L("custom", "自定义")))" : alias
+                                        AlignedMenuChoiceRow(
+                                            title: rowTitle,
+                                            isSelected: settings.defaultAgentModelID == customID
+                                        ) {
+                                            settings.defaultAgentModelID = customID
+                                            settings.save()
+                                            if viewModel.selectedThread == nil {
+                                                viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                            }
+                                        } icon: {
+                                            Image(nsImage: instNSImage)
+                                        }
+                                    }
+                                }
+
+                                Divider()
+
+                                Button {
+                                    editingCustomDefaultModelID = true
+                                } label: {
+                                    Label(L("Enter Custom Model ID…", "手动输入模型 ID…"), systemImage: "pencil")
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    ProviderIconView(instance: effectiveInstance, kind: resolvedKind, size: 13)
+                                    Text(displayLabel)
+                                        .font(.ui(size: 11.5))
+                                        .foregroundStyle(settings.defaultAgentModelID == nil ? Color.difText2 : Color.difText)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    Spacer(minLength: 4)
+                                    Image(systemName: "chevron.up.chevron.down")
+                                        .font(.ui(size: 9.5, weight: .semibold))
+                                        .foregroundStyle(Color.difText3)
+                                }
+                                .padding(.horizontal, 9)
+                                .frame(width: UI.s(204), height: UI.s(24))
+                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .difHelp(L("Choose default model for new threads", "选择新建会话默认使用的模型"))
+
+                            IconButton(
+                                symbol: "pencil",
+                                help: L("Enter raw model ID manually", "手动输入模型 ID"),
+                                size: 11
+                            ) {
+                                editingCustomDefaultModelID = true
+                            }
+                        }
+                    }
+                }
+
+                AgentSettingsRow(title: L("Default Thought Level", "默认思考深度")) {
+                    let resolvedKind = effectiveProvider ?? .agy
+                    let thoughtChoices = AgentSettingsThoughtOptions.choices(
+                        provider: resolvedKind,
+                        modelID: settings.defaultAgentModelID,
+                        availableModels: viewModel.availableModels
+                    )
+                    if thoughtChoices.isEmpty {
+                        HStack(spacing: 6) {
+                            Text(L("Not configurable for this model", "当前模型无独立思考强度档位"))
+                                .font(.ui(size: 11.5))
+                                .foregroundStyle(Color.difText3)
+                            Spacer(minLength: 4)
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(width: UI.s(236), height: UI.s(24))
+                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip.opacity(0.6)))
+                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+                    } else {
+                        let currentValidThought: String? = {
+                            guard let raw = settings.defaultAgentThoughtLevel else { return nil }
+                            return thoughtChoices.first(where: { $0.value.caseInsensitiveCompare(raw) == .orderedSame })?.value
+                        }()
+                        Menu {
+                            AlignedMenuPlainChoiceRow(
+                                title: L("Provider Default", "跟随模型默认"),
+                                isSelected: currentValidThought == nil
+                            ) {
+                                settings.defaultAgentThoughtLevel = nil
+                                settings.save()
+                                if viewModel.selectedThread == nil {
+                                    viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                }
+                            }
+                            Divider()
+                            ForEach(thoughtChoices, id: \.value) { choice in
+                                AlignedMenuPlainChoiceRow(
+                                    title: choice.label,
+                                    isSelected: currentValidThought?.caseInsensitiveCompare(choice.value) == .orderedSame
+                                ) {
+                                    settings.defaultAgentThoughtLevel = choice.value
+                                    settings.save()
+                                    if viewModel.selectedThread == nil {
+                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(AgentSettingsThoughtOptions.displayLabel(for: currentValidThought, choices: thoughtChoices))
                                     .font(.ui(size: 11.5))
                                     .foregroundStyle(Color.difText)
                                 Spacer(minLength: 4)
@@ -674,184 +994,35 @@ struct AgentSettingsPanel: View {
                             .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
                         }
                         .menuStyle(.borderlessButton)
-
-                        IconButton(
-                            symbol: "arrow.clockwise",
-                            help: L("Refresh models", "刷新模型"),
-                            size: 11.5
-                        ) {
-                            viewModel.onRefreshProviders?()
-                        }
+                        .difHelp(L("Choose default thinking/reasoning effort", "选择默认思考深度 / 推理强度"))
                     }
-                }
-
-                AgentSettingsRow(title: L("Default Model ID", "默认模型 ID")) {
-                    HStack(spacing: 6) {
-                        TextField(
-                            L("Provider default", "使用 Provider 默认"),
-                            text: Binding(
-                                get: { settings.defaultAgentModelID ?? "" },
-                                set: { raw in
-                                    settings.defaultAgentModelID = ProviderInstanceConfig.nonEmpty(raw)
-                                    settings.save()
-                                    if viewModel.selectedThread == nil {
-                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                    }
-                                }
-                            )
-                        )
-                        .textFieldStyle(.roundedBorder)
-                        .font(.code(11))
-                        .frame(width: UI.s(182))
-
-                        Menu {
-                            Button {
-                                settings.defaultAgentModelID = nil
-                                settings.save()
-                                if viewModel.selectedThread == nil {
-                                    viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                }
-                            } label: {
-                                HStack {
-                                    Text(L("Provider Default", "Provider 默认"))
-                                    if settings.defaultAgentModelID == nil {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-
-                            if !providerModels.isEmpty || !customModelIDs.isEmpty {
-                                Divider()
-                            }
-
-                            ForEach(providerModels) { model in
-                                Button {
-                                    settings.defaultAgentModelID = model.id
-                                    settings.save()
-                                    if viewModel.selectedThread == nil {
-                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                    }
-                                } label: {
-                                    HStack {
-                                        Text(model.name)
-                                        if settings.defaultAgentModelID == model.id {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
-
-                            ForEach(Array(Set(customModelIDs)).sorted(), id: \.self) { customID in
-                                if !providerModels.contains(where: { $0.id == customID }) {
-                                    Button {
-                                        settings.defaultAgentModelID = customID
-                                        settings.save()
-                                        if viewModel.selectedThread == nil {
-                                            viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                        }
-                                    } label: {
-                                        HStack {
-                                            Text("\(customID) (\(L("custom", "自定义")))")
-                                            if settings.defaultAgentModelID == customID {
-                                                Image(systemName: "checkmark")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "list.bullet")
-                                .font(.ui(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.difText2)
-                                .frame(width: UI.s(26), height: UI.s(24))
-                                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
-                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
-                        }
-                        .menuStyle(.borderlessButton)
-                        .help(L("Pick from discovered models", "从已发现模型中选择"))
-                    }
-                }
-
-                AgentSettingsRow(title: L("Default Thought Level", "默认思考深度")) {
-                    Menu {
-                        Button {
-                            settings.defaultAgentThoughtLevel = nil
-                            settings.save()
-                            if viewModel.selectedThread == nil {
-                                viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                            }
-                        } label: {
-                            HStack {
-                                Text(L("Provider Default", "跟随模型默认"))
-                                if settings.defaultAgentThoughtLevel == nil {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                        Divider()
-                        ForEach(AgentSettingsThoughtOptions.levels, id: \.self) { level in
-                            Button {
-                                settings.defaultAgentThoughtLevel = level
-                                settings.save()
-                                if viewModel.selectedThread == nil {
-                                    viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                }
-                            } label: {
-                                HStack {
-                                    Text(AgentSettingsThoughtOptions.displayLabel(for: level))
-                                    if settings.defaultAgentThoughtLevel?.caseInsensitiveCompare(level) == .orderedSame {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(AgentSettingsThoughtOptions.displayLabel(for: settings.defaultAgentThoughtLevel))
-                                .font(.ui(size: 11.5))
-                                .foregroundStyle(Color.difText)
-                            Spacer(minLength: 4)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.ui(size: 9.5, weight: .semibold))
-                                .foregroundStyle(Color.difText3)
-                        }
-                        .padding(.horizontal, 9)
-                        .frame(width: UI.s(236), height: UI.s(24))
-                        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
-                    }
-                    .menuStyle(.borderlessButton)
                 }
 
                 AgentSettingsRow(title: L("Default Persona", "默认人设")) {
                     Menu {
-                        Button {
+                        AlignedMenuChoiceRow(
+                            title: L("Built-in Default", "内置默认"),
+                            isSelected: settings.defaultAgentPersonaID == nil
+                        ) {
                             settings.defaultAgentPersonaID = nil
                             settings.save()
                             viewModel.selectedPersonaID = viewModel.availablePersonas.first(where: \.isDefault)?.id ?? "soul-engineer"
-                        } label: {
-                            HStack {
-                                Text(L("Built-in Default", "内置默认"))
-                                if settings.defaultAgentPersonaID == nil {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
+                        } icon: {
+                            Image(systemName: "sparkles")
                         }
                         if !viewModel.availablePersonas.isEmpty {
                             Divider()
                         }
                         ForEach(viewModel.availablePersonas) { persona in
-                            Button {
+                            AlignedMenuChoiceRow(
+                                title: persona.name,
+                                isSelected: settings.defaultAgentPersonaID == persona.id
+                            ) {
                                 settings.defaultAgentPersonaID = persona.id
                                 settings.save()
                                 viewModel.selectedPersonaID = persona.id
-                            } label: {
-                                HStack {
-                                    Text(persona.name)
-                                    if settings.defaultAgentPersonaID == persona.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
+                            } icon: {
+                                Image(systemName: persona.isDefault ? "sparkles" : "person.crop.circle")
                             }
                         }
                     } label: {
@@ -872,6 +1043,7 @@ struct AgentSettingsPanel: View {
                         .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
                     }
                     .menuStyle(.borderlessButton)
+                    .difHelp(L("Choose default persona for new threads", "选择新建会话默认使用的 Agent 人设"))
                 }
             }
 
@@ -899,8 +1071,31 @@ struct AgentSettingsPanel: View {
                 .frame(width: UI.s(236))
             }
 
-            Text(L("These defaults apply to newly created agent threads and scheduled tasks.",
-                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务。"))
+            AgentSettingsRow(title: L("Thread display width", "会话显示宽度")) {
+                GlassTextSegmentedPicker(
+                    options: [
+                        (AgentChatWidthMode.narrow, L("Narrow", "窄")),
+                        (.comfortable, L("Comfortable", "舒适")),
+                        (.full, L("Full", "全宽")),
+                    ],
+                    selection: Binding(
+                        get: { settings.agentChatWidthMode },
+                        set: { mode in
+                            settings.agentChatWidthMode = mode
+                            settings.save()
+                            viewModel.chatWidthMode = mode
+                            viewModel.onChangeChatWidthMode?(mode)
+                        }
+                    ),
+                    fontSize: 11,
+                    horizontalPadding: 8,
+                    verticalPadding: 4
+                )
+                .frame(width: UI.s(236))
+            }
+
+            Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width.",
+                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务。右侧栏模式固定使用全宽。"))
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -996,6 +1191,7 @@ struct AgentSettingsPanel: View {
                         newTaskName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || newPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
+                    .difHelp(L("Create scheduled task or heartbeat", "创建新的定时任务或 Heartbeat"))
                 }
             }
             .padding(11)
@@ -1076,6 +1272,7 @@ struct AgentSettingsPanel: View {
                                 .liquidGlassControl(.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Trigger this scheduled task now", "立即执行一次该定时任务"))
 
                         Button {
                             viewModel.onDeleteScheduledTask?(task.id)
@@ -1153,6 +1350,7 @@ struct AgentSettingsPanel: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Rescan Skills from disk", "重新扫描本地与内置 Skills"))
             }
 
             if grouped.isEmpty {
@@ -1226,6 +1424,7 @@ struct AgentSettingsPanel: View {
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
+                .difHelp(isExpanded ? L("Collapse skill details", "收起 Skill 详情") : L("Expand skill details", "展开查看 Skill 详情"))
             }
 
             if isExpanded {
@@ -1290,6 +1489,7 @@ struct AgentSettingsPanel: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Rescan Personas & Skills", "重新扫描人设与 Skills"))
             }
 
             HStack(spacing: 8) {
@@ -1326,6 +1526,7 @@ struct AgentSettingsPanel: View {
                             .liquidGlassControl(.neutral, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Install default templates and open custom personas folder", "打开自定义人设目录并初始化默认模板"))
                 }
             }
             .padding(9)
@@ -1416,6 +1617,7 @@ struct AgentSettingsPanel: View {
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(isDefault)
+                                    .difHelp(isDefault ? L("Already the default persona", "当前已是默认人设") : L("Set as default persona for new threads", "设为新会话的默认人设"))
 
                                     Button {
                                         viewModel.selectedPersonaID = persona.id
@@ -1429,6 +1631,7 @@ struct AgentSettingsPanel: View {
                                             .liquidGlassControl(isActive ? .neutral : .accent, in: Capsule())
                                     }
                                     .buttonStyle(.plain)
+                                    .difHelp(L("Apply this persona to the current thread", "将此人设应用到当前会话"))
 
                                     Button {
                                         expandedPersonaID = isExpanded ? nil : persona.id
@@ -1439,6 +1642,7 @@ struct AgentSettingsPanel: View {
                                             .frame(width: 20, height: 20)
                                     }
                                     .buttonStyle(.plain)
+                                    .difHelp(isExpanded ? L("Collapse persona prompt", "收起人设提示词") : L("Expand persona prompt preview", "展开预览人设提示词"))
                                 }
                             }
                         }
@@ -1593,6 +1797,7 @@ struct AgentSettingsPanel: View {
                             .liquidGlassControl(.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Generate a new pairing QR code", "生成新的一次性配对二维码"))
                 }
                 Spacer(minLength: 0)
             }
@@ -1634,6 +1839,7 @@ struct AgentSettingsPanel: View {
                                 .foregroundStyle(Color.difText2)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Copy endpoint WebSocket URL", "复制该端点 WebSocket URL"))
                     }
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difPanel))
@@ -1694,8 +1900,23 @@ struct AgentSettingsPanel: View {
                             .liquidGlassControl(.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Save and apply Relay configuration", "保存并应用 Relay 中继配置"))
                 }
                 .font(.ui(size: 11))
+
+                if let activeRelay = endpoints.first(where: { $0.kind == "relay" }) {
+                    Text(L("Active Quick Tunnel: \(activeRelay.baseURL.absoluteString)",
+                           "当前公网隧道：\(activeRelay.baseURL.absoluteString)"))
+                        .font(.code(10.5))
+                        .foregroundStyle(Color.difAdded)
+                        .textSelection(.enabled)
+                }
+
+                Text(L("Note: T3 Mobile connects to DiffCode either directly on LAN/Tailscale (scan the QR code above) or via an active cloudflared tunnel. Cached 'Route: T3 Connect' entries from the standalone T3 Code app will show HTTP 530 tunnel_down unless T3 Code itself is running.",
+                       "说明：在同一个局域网/Tailscale 下请扫描上方二维码直连 DiffCode；若在移动端选择旧的 T3 Connect 云端主机条目且未运行原版 T3 Code 桌面端，Relay 会返回 HTTP 530 tunnel_down。开启 cloudflared 可为 DiffCode 启动公网临时隧道。"))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
@@ -1756,6 +1977,7 @@ struct AgentSettingsPanel: View {
                                 .liquidGlassControl(.neutral, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Send a test push notification", "发送一条测试推送消息"))
 
                         Button {
                             let updated = notifyDrafts[notifyIndex]
@@ -1778,6 +2000,7 @@ struct AgentSettingsPanel: View {
                                 .liquidGlassControl(.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Save notification channel settings", "保存当前推送渠道配置"))
                     }
                     .font(.ui(size: 11))
                 }
@@ -1821,6 +2044,7 @@ struct AgentSettingsPanel: View {
                         .liquidGlassControl(.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Approve pairing request for this device", "批准该设备接入"))
             } else {
                 Text(L("Approved", "已批准"))
                     .font(.ui(size: 10.5, weight: .medium))
@@ -1838,6 +2062,7 @@ struct AgentSettingsPanel: View {
                     .liquidGlassControl(.destructive, in: Capsule())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Revoke device access", "撤销该设备的配对授权"))
         }
         .padding(9)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
@@ -1861,6 +2086,7 @@ struct AgentSettingsPanel: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Re-check macOS TCC permission states", "重新检测 macOS 系统权限状态"))
             }
 
             tccRow(
@@ -1938,6 +2164,7 @@ struct AgentSettingsPanel: View {
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Open macOS Privacy & Security settings for \(title)", "打开 macOS 系统设置中的\(title)权限页"))
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
@@ -1956,10 +2183,13 @@ struct ProvidersSettingsPanel: View {
     @State private var draft: ProviderInstanceConfig?
     @State private var originalSnapshot: ProviderInstanceConfig?
     @State private var endpointText = ""
+    @State private var websiteText = ""
     @State private var launchArgsText = ""
     @State private var autoCompactText = ""
 
     @State private var newCustomModelID = ""
+    @State private var editingAliasModelID: String?
+    @State private var editingAliasText = ""
     @State private var newEnvKey = ""
     @State private var newEnvValue = ""
 
@@ -1975,11 +2205,17 @@ struct ProvidersSettingsPanel: View {
 
     @State private var feedbackMessage: String?
     @State private var feedbackIsError = false
+    @State private var testingQuotaInstanceID: String?
+    @State private var usageScriptError: String?
 
     private var isDirty: Bool {
         guard let draft, let originalSnapshot else { return false }
         let originalURL = originalSnapshot.endpointURL?.absoluteString ?? ""
         if endpointText.trimmingCharacters(in: .whitespacesAndNewlines) != originalURL {
+            return true
+        }
+        let originalWebsite = originalSnapshot.websiteURL?.absoluteString ?? ""
+        if websiteText.trimmingCharacters(in: .whitespacesAndNewlines) != originalWebsite {
             return true
         }
         return normalizedForComparison(draft) != normalizedForComparison(originalSnapshot)
@@ -2024,8 +2260,19 @@ struct ProvidersSettingsPanel: View {
         if viewModel.providerInstances.isEmpty {
             let configs = await ProviderRegistry.shared.loadConfigs()
             viewModel.providerInstances = configs
+            if viewModel.availableModels.isEmpty {
+                let cached = await ProviderRegistry.shared.cachedModels(for: configs)
+                if !cached.isEmpty {
+                    viewModel.availableModels = cached
+                }
+            }
             if viewModel.availableProviders.isEmpty {
                 viewModel.availableProviders = await ProviderRegistry.shared.probeAllHealth(configs: configs)
+            }
+        } else if viewModel.availableModels.isEmpty {
+            let cached = await ProviderRegistry.shared.cachedModels(for: viewModel.providerInstances)
+            if !cached.isEmpty {
+                viewModel.availableModels = cached
             }
         }
         if selectedInstanceID == nil, let first = viewModel.providerInstances.first {
@@ -2058,7 +2305,11 @@ struct ProvidersSettingsPanel: View {
                         Button {
                             addNewInstance(kind: kind)
                         } label: {
-                            Text(kind.displayName)
+                            Label {
+                                Text(kind.displayName)
+                            } icon: {
+                                Image(nsImage: ProviderIconService.shared.iconNSImage(for: nil, kind: kind, size: 16))
+                            }
                         }
                     }
                 } label: {
@@ -2075,7 +2326,7 @@ struct ProvidersSettingsPanel: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help(L("Add provider instance", "新增 Provider 实例"))
+                .difHelp(L("Add provider instance", "新增 Provider 实例"))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -2112,6 +2363,8 @@ struct ProvidersSettingsPanel: View {
                         .fill(statusDotColor(enabled: instance.isEnabled, status: status))
                         .frame(width: 7, height: 7)
                 }
+
+                ProviderIconView(instance: instance, kind: instance.kind, size: 18)
 
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
@@ -2150,6 +2403,7 @@ struct ProvidersSettingsPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .difHelp(L("Inspect and configure \(instance.label)", "点击查看并配置 \(instance.label)"))
     }
 
     // MARK: Detail Pane
@@ -2165,6 +2419,7 @@ struct ProvidersSettingsPanel: View {
                         connectionAndBinarySection(currentDraft)
                         providerSpecificSection(currentDraft)
                         modelsSection(currentDraft)
+                        quotaSettingsSection(currentDraft)
                         environmentVariablesSection(currentDraft)
                     }
                     .padding(18)
@@ -2173,6 +2428,11 @@ struct ProvidersSettingsPanel: View {
                 Rectangle().fill(Color.difHairline).frame(height: 1)
 
                 actionFooter(currentDraft)
+            }
+            .task(id: currentDraft.id) {
+                if viewModel.quotaByInstanceID[currentDraft.id] == nil {
+                    viewModel.onRefreshProviderQuota?(currentDraft.id, false)
+                }
             }
         } else {
             VStack(spacing: 8) {
@@ -2188,20 +2448,115 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func detailHeaderCard(_ currentDraft: ProviderInstanceConfig) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(currentDraft.kind.displayName)
-                    .font(.code(10, weight: .semibold))
-                    .foregroundStyle(Color.difAccent)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveURL = URL(string: trimmedURL) ?? currentDraft.endpointURL
+        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveWebsite = Self.normalizedWebsiteURL(from: trimmedWebsite) ?? currentDraft.websiteURL
+        let previewInstance: ProviderInstanceConfig = {
+            var copy = currentDraft
+            copy.endpointURL = effectiveURL
+            copy.websiteURL = effectiveWebsite
+            return copy
+        }()
+        let faviconTargetURL = previewInstance.resolvedFaviconSourceURL
+        let isFetchingFavicon = ProviderIconService.shared.isFetchingFavicon(for: faviconTargetURL)
 
-                Text(currentDraft.id)
-                    .font(.code(10.5))
-                    .foregroundStyle(Color.difText3)
-                    .textSelection(.enabled)
-                    .lineLimit(1)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                ProviderIconView(instance: previewInstance, kind: currentDraft.kind, size: 30)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(currentDraft.kind.displayName)
+                            .font(.code(10, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+
+                        Text(currentDraft.id)
+                            .font(.code(10.5))
+                            .foregroundStyle(Color.difText3)
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                    }
+
+                    HStack(spacing: 6) {
+                        Button {
+                            Task { @MainActor in
+                                if let pngData = await EntityIconUtils.pickCustomIconPNGData(
+                                    title: L("Choose Provider Icon", "选择 Provider 图标")
+                                ) {
+                                    draft?.customIconData = pngData
+                                    if let updated = draft {
+                                        persistIconAndAliasesIfClean(updated, announce: L("Updated provider icon", "已更新 Provider 图标"))
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(L("Change Icon…", "修改图标…"), systemImage: "photo")
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(21))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Upload custom provider icon image", "选择自定义 Provider 图标图片"))
+
+                        if previewInstance.isCustomEndpointInstance && faviconTargetURL != nil {
+                            Button {
+                                Task { @MainActor in
+                                    let ok = await ProviderIconService.shared.fetchFaviconIfNeeded(
+                                        for: faviconTargetURL,
+                                        forceRefresh: true
+                                    )
+                                    feedbackMessage = ok
+                                        ? L("Fetched domain icon", "已从域名获取图标")
+                                        : L("No domain favicon found; using monogram", "未获取到域名图标，已使用字母图标")
+                                    feedbackIsError = false
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isFetchingFavicon {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .scaleEffect(0.45)
+                                            .frame(width: 10, height: 10)
+                                    } else {
+                                        Image(systemName: "globe")
+                                            .font(.ui(size: 10))
+                                    }
+                                    Text(L("Fetch Domain Icon", "获取域名图标"))
+                                        .font(.ui(size: 10.5, weight: .medium))
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(21))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isFetchingFavicon)
+                            .difHelp(L("Fetch favicon automatically from endpoint domain", "从接口域名自动获取站点图标"))
+                        }
+
+                        if currentDraft.customIconData != nil {
+                            Button {
+                                draft?.customIconData = nil
+                                if let updated = draft {
+                                    persistIconAndAliasesIfClean(updated, announce: L("Restored default icon", "已恢复默认图标"))
+                                }
+                            } label: {
+                                Label(L("Reset Icon", "恢复默认"), systemImage: "arrow.counterclockwise")
+                                    .font(.ui(size: 10.5, weight: .medium))
+                                    .foregroundStyle(Color.difText2)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: UI.s(21))
+                                    .liquidGlassControl(.neutral, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Restore built-in default provider icon", "恢复为默认 Provider 图标"))
+                        }
+                    }
+                }
 
                 Spacer()
 
@@ -2296,6 +2651,7 @@ struct ProvidersSettingsPanel: View {
             }
             .buttonStyle(.plain)
             .disabled(isProbing)
+            .difHelp(L("Check CLI/endpoint reachability and authentication status", "检测该 Provider 可用性、登录与接口连通性"))
         }
         .padding(11)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
@@ -2303,55 +2659,68 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func connectionAndBinarySection(_ currentDraft: ProviderInstanceConfig) -> some View {
+        let isHTTPAPI = currentDraft.kind == .openAIAPI || currentDraft.kind == .anthropicAPI
         let authOptions = relevantAuthMethods(for: currentDraft.kind, including: currentDraft.authMethod)
-        let endpointTitle = currentDraft.kind == .opencode
-            ? L("Server URL", "服务器 URL")
-            : L("Endpoint / Base URL", "Endpoint / Base URL")
-        let endpointPlaceholder = currentDraft.kind == .opencode
-            ? "http://127.0.0.1:4096"
-            : "https://..."
+        let endpointTitle: String = switch currentDraft.kind {
+        case .opencode: L("Server URL", "服务器 URL")
+        case .openAIAPI, .anthropicAPI: L("Base URL", "API Base URL")
+        default: L("Endpoint / Base URL", "Endpoint / Base URL")
+        }
+        let endpointPlaceholder: String = switch currentDraft.kind {
+        case .opencode: "http://127.0.0.1:4096"
+        case .openAIAPI: "https://api.openai.com/v1"
+        case .anthropicAPI: "https://api.anthropic.com/v1"
+        default: "https://..."
+        }
         let urlTrimmed = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasInvalidURL = !urlTrimmed.isEmpty && URL(string: urlTrimmed)?.scheme == nil
 
         return VStack(alignment: .leading, spacing: 10) {
-            AgentSettingsSectionHeader(title: L("Executable, Endpoint & Auth", "可执行路径、端点与认证"))
+            AgentSettingsSectionHeader(
+                title: isHTTPAPI
+                    ? L("Endpoint & Authentication", "端点与认证")
+                    : L("Executable, Endpoint & Auth", "可执行路径、端点与认证")
+            )
 
-            AgentSettingsRow(title: L("Binary Path", "可执行文件路径")) {
-                HStack(spacing: 6) {
-                    TextField(
-                        defaultBinaryPlaceholder(for: currentDraft.kind),
-                        text: Binding(
-                            get: { draft?.executablePath ?? "" },
-                            set: { draft?.executablePath = ProviderInstanceConfig.nonEmpty($0) }
+            if !isHTTPAPI {
+                AgentSettingsRow(title: L("Binary Path", "可执行文件路径")) {
+                    HStack(spacing: 6) {
+                        TextField(
+                            defaultBinaryPlaceholder(for: currentDraft.kind),
+                            text: Binding(
+                                get: { draft?.executablePath ?? "" },
+                                set: { draft?.executablePath = ProviderInstanceConfig.nonEmpty($0) }
+                            )
                         )
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .font(.code(11))
-                    .frame(width: UI.s(188))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(188))
 
-                    Button {
-                        pickExecutable { path in
-                            draft?.executablePath = path
-                        }
-                    } label: {
-                        Text(L("Browse…", "浏览…"))
-                            .font(.ui(size: 10.5, weight: .medium))
-                            .padding(.horizontal, 8)
-                            .frame(height: UI.s(22))
-                            .liquidGlassControl(.neutral, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-
-                    if currentDraft.executablePath != nil {
                         Button {
-                            draft?.executablePath = nil
+                            pickExecutable { path in
+                                draft?.executablePath = path
+                            }
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.ui(size: 11.5))
-                                .foregroundStyle(Color.difText3)
+                            Text(L("Browse…", "浏览…"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.neutral, in: Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help(L("Reset to automatic", "恢复自动检测"))
+                        .difHelp(L("Choose custom CLI executable binary", "手动选择 CLI 可执行文件路径"))
+
+                        if currentDraft.executablePath != nil {
+                            Button {
+                                draft?.executablePath = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.ui(size: 11.5))
+                                    .foregroundStyle(Color.difText3)
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("Reset to automatic", "恢复自动检测"))
+                        }
                     }
                 }
             }
@@ -2378,6 +2747,39 @@ struct ProvidersSettingsPanel: View {
                 }
             }
 
+            if isHTTPAPI || currentDraft.kind == .acpCustom || currentDraft.isCustomEndpointInstance {
+                let webTrimmed = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parsedWebsite = Self.normalizedWebsiteURL(from: webTrimmed)
+                let hasInvalidWebsite = !webTrimmed.isEmpty && parsedWebsite == nil
+                VStack(alignment: .leading, spacing: 3) {
+                    AgentSettingsRow(title: L("Website URL (Icon)", "官网地址（获取图标）")) {
+                        TextField("https://example.com", text: $websiteText)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.code(11))
+                            .frame(width: UI.s(260))
+                            .onChange(of: websiteText) { _, newValue in
+                                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if trimmed.isEmpty {
+                                    draft?.websiteURL = nil
+                                } else if let parsed = Self.normalizedWebsiteURL(from: trimmed) {
+                                    draft?.websiteURL = parsed
+                                }
+                            }
+                    }
+                    if hasInvalidWebsite {
+                        Text(L("Enter a valid website domain or URL (e.g. https://inceptionlabs.ai)", "请输入有效官网域名或 URL（如 https://inceptionlabs.ai）"))
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(Color.difRemoved)
+                    } else {
+                        Text(L("Optional official site URL used to fetch the provider icon when the API host has no favicon.",
+                               "可选官网地址：当 API 域名本身没有 favicon 时，将从此地址抓取官网图标。"))
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(Color.difText3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
             AgentSettingsRow(title: L("Auth Mode", "认证方式")) {
                 Picker("", selection: draftBinding(\.authMethod, fallback: currentDraft)) {
                     ForEach(authOptions) { method in
@@ -2389,14 +2791,16 @@ struct ProvidersSettingsPanel: View {
                 .frame(width: UI.s(260))
             }
 
-            AgentSettingsRow(title: L("Launch Arguments", "启动参数")) {
-                TextField(L("Optional extra CLI flags", "可选额外 CLI 参数"), text: $launchArgsText)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.code(11))
-                    .frame(width: UI.s(260))
-                    .onChange(of: launchArgsText) { _, newValue in
-                        draft?.customArguments = Self.splitArguments(newValue)
-                    }
+            if !isHTTPAPI {
+                AgentSettingsRow(title: L("Launch Arguments", "启动参数")) {
+                    TextField(L("Optional extra CLI flags", "可选额外 CLI 参数"), text: $launchArgsText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                        .onChange(of: launchArgsText) { _, newValue in
+                            draft?.customArguments = Self.splitArguments(newValue)
+                        }
+                }
             }
         }
     }
@@ -2595,6 +2999,7 @@ struct ProvidersSettingsPanel: View {
                             .liquidGlassControl(.neutral, in: Capsule())
                         }
                         .menuStyle(.borderlessButton)
+                        .difHelp(L("Browse agents registered in ACP registry", "从 ACP 官方注册表中浏览并选择 Agent"))
                         .task(id: currentDraft.id) {
                             if currentDraft.kind == .acpCustom && acpRegistryAgents.isEmpty && !isLoadingRegistry {
                                 loadACPRegistry()
@@ -2615,6 +3020,57 @@ struct ProvidersSettingsPanel: View {
                         .font(.code(11))
                         .frame(width: UI.s(260))
                 }
+
+            case .openAIAPI:
+                AgentSettingsRow(title: L("API Protocol", "API 协议模式")) {
+                    GlassTextSegmentedPicker(
+                        options: [
+                            (ProviderAPIWireProtocol.openAIChat, L("Chat Completions", "Chat 对话协议")),
+                            (ProviderAPIWireProtocol.openAIResponses, L("Responses (Reasoning)", "Responses 推理协议")),
+                        ],
+                        selection: Binding(
+                            get: {
+                                let raw = draft?.apiProtocol ?? .auto
+                                return raw == .openAIChat ? .openAIChat : .openAIResponses
+                            },
+                            set: { draft?.apiProtocol = $0 }
+                        ),
+                        fontSize: 11,
+                        horizontalPadding: 9,
+                        verticalPadding: 4
+                    )
+                    .frame(width: UI.s(260))
+                }
+                AgentSettingsRow(title: "API Key") {
+                    SecureField("sk-...", text: optionalStringBinding(\.apiKey))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+                Text(L("Supports OpenAI / ChatGPT Responses (reasoning) and generic OpenAI-compatible Chat Completions endpoints.",
+                       "兼容标准 ChatGPT Chat Completions 与 OpenAI Responses（Reasoning）协议及第三方中转/本地网关。"))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+
+            case .anthropicAPI:
+                AgentSettingsRow(title: L("API Protocol", "API 协议模式")) {
+                    Text("Anthropic Messages (/v1/messages)")
+                        .font(.code(11))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: UI.s(260), alignment: .leading)
+                }
+                AgentSettingsRow(title: "API Key") {
+                    SecureField("sk-ant-...", text: optionalStringBinding(\.apiKey))
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .frame(width: UI.s(260))
+                }
+                Text(L("Streams Anthropic /v1/messages responses with extended thinking blocks and optional custom proxy Base URL.",
+                       "支持 Anthropic /v1/messages 流式输出与 Thinking 思考块，可填写自定义中转 Base URL。"))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -2624,12 +3080,40 @@ struct ProvidersSettingsPanel: View {
             ?? viewModel.availableModels.filter { $0.provider == currentDraft.kind }
         let baseDiscovered = AgentModelDisplayHelpers.baseModels(from: fetched, selectedModelID: nil)
         let isLoading = loadingModelsInstanceID == currentDraft.id
+        let disabledSet = Set(currentDraft.disabledModelIDs)
+
+        struct SelectableModelRow: Identifiable {
+            let id: String
+            let name: String
+            let isDefault: Bool
+            let isCustom: Bool
+        }
+
+        var rows: [SelectableModelRow] = []
+        var seenIDs: Set<String> = []
+        let customSet = Set(currentDraft.customModelIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        for customID in currentDraft.customModelIDs {
+            let trimmed = customID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seenIDs.insert(trimmed).inserted else { continue }
+            rows.append(SelectableModelRow(id: trimmed, name: trimmed, isDefault: false, isCustom: true))
+        }
+        for model in baseDiscovered {
+            guard seenIDs.insert(model.id).inserted else { continue }
+            rows.append(SelectableModelRow(
+                id: model.id,
+                name: model.name,
+                isDefault: model.isDefault,
+                isCustom: customSet.contains(model.id)
+            ))
+        }
+
+        let enabledCount = rows.filter { !disabledSet.contains($0.id) }.count
 
         return VStack(alignment: .leading, spacing: 10) {
-            AgentSettingsSectionHeader(title: L("Custom & Discovered Models", "自定义与已发现模型"))
+            AgentSettingsSectionHeader(title: L("Models & Visibility", "模型列表与启用控制"))
 
             HStack(spacing: 8) {
-                TextField(L("Add custom model ID (e.g. claude-sonnet-4-5)", "添加自定义模型 ID"), text: $newCustomModelID)
+                TextField(L("Add custom model ID (e.g. gpt-5 / claude-sonnet-4-6)", "添加自定义模型 ID"), text: $newCustomModelID)
                     .textFieldStyle(.roundedBorder)
                     .font(.code(11))
                     .onSubmit {
@@ -2647,39 +3131,41 @@ struct ProvidersSettingsPanel: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .difHelp(L("Add custom model ID to this provider", "将输入的自定义模型 ID 添加到此 Provider"))
             }
 
-            if !currentDraft.customModelIDs.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(currentDraft.customModelIDs, id: \.self) { modelID in
-                            HStack(spacing: 5) {
-                                Text(modelID)
-                                    .font(.code(10.5))
-                                    .foregroundStyle(Color.difText)
-                                Button {
-                                    draft?.customModelIDs.removeAll { $0 == modelID }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.ui(size: 8.5, weight: .bold))
-                                        .foregroundStyle(Color.difText3)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(Color.difSelection.opacity(0.5)))
-                            .overlay(Capsule().strokeBorder(Color.difAccent.opacity(0.3), lineWidth: 0.75))
-                        }
-                    }
-                }
-            }
-
-            HStack {
-                Text(L("Discovered models (\(baseDiscovered.count))", "已发现模型 (\(baseDiscovered.count))"))
+            HStack(spacing: 8) {
+                Text(L("Enabled \(enabledCount) / \(rows.count) models", "已勾选 \(enabledCount) / \(rows.count) 个模型"))
                     .font(.ui(size: 11.5, weight: .medium))
                     .foregroundStyle(Color.difText2)
                 Spacer()
+                if !rows.isEmpty {
+                    Button {
+                        setAllModelsEnabled(true, allIDs: rows.map(\.id))
+                    } label: {
+                        Text(L("Select All", "全选"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(21))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Enable all listed models in picker", "全选并启用列表中的所有模型"))
+
+                    Button {
+                        setAllModelsEnabled(false, allIDs: rows.map(\.id))
+                    } label: {
+                        Text(L("Unselect All", "全不选"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(21))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Disable all listed models in picker", "取消勾选列表中的所有模型"))
+                }
                 Button {
                     fetchModels(for: currentDraft)
                 } label: {
@@ -2702,6 +3188,7 @@ struct ProvidersSettingsPanel: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isLoading)
+                .difHelp(L("Fetch latest available models from provider", "从 Provider 拉取最新可用模型列表"))
             }
 
             if let modelLoadError, !modelLoadError.isEmpty {
@@ -2711,27 +3198,363 @@ struct ProvidersSettingsPanel: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if !baseDiscovered.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(baseDiscovered) { model in
-                            HStack(spacing: 4) {
-                                Text(model.name)
-                                    .font(.ui(size: 10.5, weight: .medium))
-                                    .foregroundStyle(Color.difText2)
-                                if model.isDefault {
-                                    Text(L("default", "默认"))
-                                        .font(.code(8.5, weight: .bold))
-                                        .foregroundStyle(Color.difAccent)
+            if rows.isEmpty {
+                Text(L("No models loaded yet. Click \"Fetch Models\" or add a custom model ID above.",
+                       "暂无模型，请点击“获取模型”或手动添加模型 ID。"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 3) {
+                        ForEach(rows) { row in
+                            let isChecked = !disabledSet.contains(row.id)
+                            let customAlias = ProviderInstanceConfig.nonEmpty(currentDraft.modelDisplayNames[row.id])
+                            let effectiveDisplayName = customAlias ?? row.name
+                            let isEditingAlias = editingAliasModelID == row.id
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 8) {
+                                    Button {
+                                        toggleModelEnabled(modelID: row.id)
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                                                .font(.ui(size: 13, weight: .medium))
+                                                .foregroundStyle(isChecked ? Color.difAccent : Color.difText3)
+                                            Text(effectiveDisplayName)
+                                                .font(.ui(size: 11.5, weight: isChecked ? .medium : .regular))
+                                                .foregroundStyle(isChecked ? Color.difText : Color.difText3)
+                                                .lineLimit(1)
+                                            if customAlias != nil {
+                                                Text(L("aliased", "已改名"))
+                                                    .font(.code(8.5, weight: .semibold))
+                                                    .foregroundStyle(Color.difAccent)
+                                                    .padding(.horizontal, 4.5)
+                                                    .padding(.vertical, 0.5)
+                                                    .background(Capsule().fill(Color.difSelection.opacity(0.6)))
+                                            }
+                                            if effectiveDisplayName != row.id {
+                                                Text(row.id)
+                                                    .font(.code(10))
+                                                    .foregroundStyle(Color.difText3)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                            }
+                                            Spacer(minLength: 4)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .difHelp(isChecked ? L("Click to hide \(row.id) from model picker", "点击在模型选择器中隐藏 \(row.id)") : L("Click to show \(row.id) in model picker", "点击在模型选择器中显示 \(row.id)"))
+
+                                    if row.isDefault {
+                                        Text(L("default", "默认"))
+                                            .font(.code(8.5, weight: .bold))
+                                            .foregroundStyle(Color.difAccent)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.difChip))
+                                    }
+
+                                    if row.isCustom {
+                                        Text(L("custom", "自定义"))
+                                            .font(.code(8.5, weight: .semibold))
+                                            .foregroundStyle(Color.difText2)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.difChip))
+                                    }
+
+                                    Button {
+                                        if isEditingAlias {
+                                            editingAliasModelID = nil
+                                            editingAliasText = ""
+                                        } else {
+                                            editingAliasModelID = row.id
+                                            editingAliasText = customAlias ?? ""
+                                        }
+                                    } label: {
+                                        Image(systemName: isEditingAlias ? "checkmark.circle.fill" : "pencil")
+                                            .font(.ui(size: 10, weight: .semibold))
+                                            .foregroundStyle(isEditingAlias || customAlias != nil ? Color.difAccent : Color.difText3)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(L("Set custom display name", "自定义显示名称"))
+
+                                    if customAlias != nil {
+                                        Button {
+                                            setModelDisplayAlias(nil, forModelID: row.id)
+                                        } label: {
+                                            Image(systemName: "arrow.counterclockwise")
+                                                .font(.ui(size: 9.5, weight: .semibold))
+                                                .foregroundStyle(Color.difText3)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(L("Restore original name (\(row.name))", "恢复原名称（\(row.name)）"))
+                                    }
+
+                                    if row.isCustom {
+                                        Button {
+                                            removeCustomModelID(row.id)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.ui(size: 9, weight: .bold))
+                                                .foregroundStyle(Color.difText3)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(L("Remove custom model", "移除自定义模型"))
+                                    }
+                                }
+
+                                if isEditingAlias {
+                                    HStack(spacing: 6) {
+                                        TextField(row.name, text: $editingAliasText)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.ui(size: 11))
+                                            .onSubmit {
+                                                setModelDisplayAlias(editingAliasText, forModelID: row.id)
+                                                editingAliasModelID = nil
+                                            }
+                                        Button {
+                                            setModelDisplayAlias(editingAliasText, forModelID: row.id)
+                                            editingAliasModelID = nil
+                                        } label: {
+                                            Text(L("Apply", "确定"))
+                                                .font(.ui(size: 10.5, weight: .semibold))
+                                                .foregroundStyle(Color.difAccent)
+                                                .padding(.horizontal, 8)
+                                                .frame(height: UI.s(20))
+                                                .liquidGlassControl(.accent, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .difHelp(L("Apply custom display name for this model", "应用该模型的自定义显示名称"))
+                                    }
+                                    .padding(.leading, 21)
                                 }
                             }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.difChip))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isChecked ? Color.difSelection.opacity(0.24) : Color.clear)
+                            )
                         }
                     }
+                    .padding(6)
                 }
+                .frame(maxHeight: UI.s(220))
+                .glassRecessed(cornerRadius: 8)
             }
+        }
+    }
+
+    private func quotaSettingsSection(_ currentDraft: ProviderInstanceConfig) -> some View {
+        let catalog = ProviderQuotaService.defaultCatalog(for: currentDraft.kind)
+        let snapshot = viewModel.quotaByInstanceID[currentDraft.id]
+        let fetchedItems = snapshot?.items ?? []
+
+        struct QuotaToggleRow: Identifiable {
+            let id: String
+            let title: String
+            let brandIcon: ProviderQuotaIconBrand?
+            let liveValue: String?
+        }
+
+        var rows: [QuotaToggleRow] = []
+        var seen: Set<String> = []
+        let fetchedMap = Dictionary(uniqueKeysWithValues: fetchedItems.map { ($0.id, $0) })
+
+        for cat in catalog where seen.insert(cat.id).inserted {
+            let live = fetchedMap[cat.id]
+            let liveVal: String? = live.flatMap {
+                if let vt = $0.valueText, !vt.isEmpty { return vt }
+                if let pct = $0.effectiveRemainingPercent { return L("Remaining \(Int(pct.rounded()))%", "剩余 \(Int(pct.rounded()))%") }
+                return nil
+            }
+            rows.append(QuotaToggleRow(
+                id: cat.id,
+                title: cat.title,
+                brandIcon: cat.brandIcon,
+                liveValue: liveVal
+            ))
+        }
+        for item in fetchedItems where seen.insert(item.id).inserted {
+            let liveVal: String? = {
+                if let vt = item.valueText, !vt.isEmpty { return vt }
+                if let pct = item.effectiveRemainingPercent { return L("Remaining \(Int(pct.rounded()))%", "剩余 \(Int(pct.rounded()))%") }
+                return nil
+            }()
+            rows.append(QuotaToggleRow(
+                id: item.id,
+                title: item.title,
+                brandIcon: item.brandIcon,
+                liveValue: liveVal
+            ))
+        }
+
+        let isTestingQuota = testingQuotaInstanceID == currentDraft.id || viewModel.refreshingQuotaInstanceIDs.contains(currentDraft.id)
+        let hiddenSet = Set(currentDraft.hiddenQuotaItemIDs)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                AgentSettingsSectionHeader(title: L("Usage & Quota Limits", "用量与配额显示"))
+                Spacer()
+                Button {
+                    testOrRefreshQuota(for: currentDraft)
+                } label: {
+                    HStack(spacing: 4) {
+                        if isTestingQuota {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.5)
+                                .frame(width: 10, height: 10)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.ui(size: 10, weight: .semibold))
+                        }
+                        Text(ProviderInstanceConfig.nonEmpty(currentDraft.usageScript) != nil
+                             ? L("Run Script", "执行脚本")
+                             : L("Fetch Quota", "获取用量"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 9)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isTestingQuota)
+                .difHelp(L("Fetch or test provider quota script now", "立即测试脚本或刷新最新配额用量"))
+            }
+
+            if !rows.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(rows) { row in
+                        let isVisible = !hiddenSet.contains(row.id)
+                        Button {
+                            toggleQuotaVisibility(id: row.id)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: isVisible ? "checkmark.square.fill" : "square")
+                                    .font(.ui(size: 13))
+                                    .foregroundStyle(isVisible ? Color.difAccent : Color.difText3)
+                                if let brand = row.brandIcon {
+                                    ProviderQuotaBrandGlyphView(brand: brand, size: 13)
+                                }
+                                Text(row.title)
+                                    .font(.ui(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color.difText)
+                                Spacer()
+                                if let live = row.liveValue {
+                                    Text(live)
+                                        .font(.code(10.5))
+                                        .foregroundStyle(Color.difText2)
+                                } else {
+                                    Text(row.id)
+                                        .font(.code(10))
+                                        .foregroundStyle(Color.difText3)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(isVisible ? L("Show in bottom quota bar (click to hide)", "当前已在底部配额栏显示，点击隐藏") : L("Hidden in bottom quota bar (click to show)", "当前已在底部配额栏隐藏，点击显示"))
+                    }
+                }
+                .glassRecessed(cornerRadius: 8)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(L("Custom Usage Script (JSON stdout)", "自定义用量获取脚本（输出 JSON 字符串）"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                    Spacer()
+                    Button {
+                        draft?.usageScript = ProviderQuotaService.exampleUsageScript()
+                    } label: {
+                        Text(L("Insert Example", "填入示例"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 8)
+                            .frame(height: UI.s(20))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Insert an example shell script returning quota JSON", "插入示例脚本（输出标准配额 JSON 格式）"))
+
+                    if ProviderInstanceConfig.nonEmpty(draft?.usageScript) != nil {
+                        Button {
+                            draft?.usageScript = nil
+                            usageScriptError = nil
+                        } label: {
+                            Text(L("Clear", "清空"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .foregroundStyle(Color.difRemoved)
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(20))
+                                .liquidGlassControl(.destructive, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Clear custom usage script and restore built-in fetcher", "清空自定义脚本并恢复内置用量获取"))
+                    }
+                }
+
+                TextEditor(text: Binding(
+                    get: { draft?.usageScript ?? "" },
+                    set: { draft?.usageScript = $0.isEmpty ? nil : $0 }
+                ))
+                .font(.code(11))
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .frame(minHeight: UI.s(68), maxHeight: UI.s(120))
+                .glassRecessed(cornerRadius: 7)
+
+                if let err = usageScriptError ?? snapshot?.errorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difRemoved)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text(L(
+                    "Optional zsh script returning JSON, e.g. {\"items\":[{\"id\":\"bal\",\"label\":\"Balance\",\"value\":\"$12.5\",\"remainingPercent\":80}]}. Env: DIF_ENDPOINT_URL, DIF_API_KEY, DIF_PROVIDER_ID, DIF_ISOLATED_HOME.",
+                    "可选 zsh 脚本（标准输出返回 JSON），支持数组或 {\"items\":[{\"id\",\"label\",\"value\",\"remainingPercent\",\"resetAt\"}]} 等格式；可读取 DIF_ENDPOINT_URL、DIF_API_KEY、DIF_PROVIDER_ID 等环境变量。留空时内置 Provider 自动使用官方配额接口。"
+                ))
+                .font(.ui(size: 10))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func toggleQuotaVisibility(id: String) {
+        guard var copy = draft else { return }
+        if copy.hiddenQuotaItemIDs.contains(id) {
+            copy.hiddenQuotaItemIDs.removeAll { $0 == id }
+        } else {
+            copy.hiddenQuotaItemIDs.append(id)
+        }
+        draft = copy
+    }
+
+    private func testOrRefreshQuota(for currentDraft: ProviderInstanceConfig) {
+        let clean = normalizedForComparison(currentDraft)
+        testingQuotaInstanceID = clean.id
+        usageScriptError = nil
+        Task { @MainActor in
+            defer { testingQuotaInstanceID = nil }
+            let snap: ProviderQuotaSnapshot
+            if let script = ProviderInstanceConfig.nonEmpty(clean.usageScript),
+               let onTest = viewModel.onTestProviderUsageScript {
+                snap = await onTest(clean, script)
+            } else {
+                snap = await ProviderQuotaService.shared.fetchQuota(for: clean, forceRefresh: true)
+                viewModel.quotaByInstanceID[clean.id] = snap
+            }
+            usageScriptError = snap.errorMessage
         }
     }
 
@@ -2768,6 +3591,7 @@ struct ProvidersSettingsPanel: View {
                                     .foregroundStyle(Color.difRemoved)
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Remove environment variable \(key)", "删除环境变量 \(key)"))
                         }
                     }
                 }
@@ -2793,6 +3617,7 @@ struct ProvidersSettingsPanel: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .difHelp(L("Add environment variable override", "添加新的环境变量覆盖项"))
             }
         }
     }
@@ -2841,6 +3666,7 @@ struct ProvidersSettingsPanel: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Discard unsaved changes to this provider", "放弃未保存修改并还原"))
             }
 
             Button {
@@ -2854,6 +3680,7 @@ struct ProvidersSettingsPanel: View {
                     .liquidGlassControl(.accent, in: Capsule())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Save provider configuration", "保存当前 Provider 配置"))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -2867,15 +3694,19 @@ struct ProvidersSettingsPanel: View {
         feedbackMessage = nil
         modelLoadError = nil
         registryError = nil
+        usageScriptError = nil
     }
 
     private func loadDraft(from instance: ProviderInstanceConfig) {
         draft = instance
         originalSnapshot = instance
         endpointText = instance.endpointURL?.absoluteString ?? ""
+        websiteText = instance.websiteURL?.absoluteString ?? ""
         launchArgsText = instance.customArguments.joined(separator: " ")
         autoCompactText = instance.autoCompactWindow.map(String.init) ?? ""
         newCustomModelID = ""
+        editingAliasModelID = nil
+        editingAliasText = ""
         newEnvKey = ""
         newEnvValue = ""
     }
@@ -2895,11 +3726,36 @@ struct ProvidersSettingsPanel: View {
         copy.acpSource = ProviderInstanceConfig.nonEmpty(copy.acpSource)
         copy.acpRegistryAgentID = ProviderInstanceConfig.nonEmpty(copy.acpRegistryAgentID)
         copy.acpAuthMethodID = ProviderInstanceConfig.nonEmpty(copy.acpAuthMethodID)
+        copy.usageScript = ProviderInstanceConfig.nonEmpty(copy.usageScript)
+        copy.hiddenQuotaItemIDs = Array(
+            Set(copy.hiddenQuotaItemIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        var cleanAliases: [String: String] = [:]
+        for (k, v) in copy.modelDisplayNames {
+            if let cleaned = ProviderInstanceConfig.nonEmpty(v) {
+                cleanAliases[k] = cleaned
+            }
+        }
+        copy.modelDisplayNames = cleanAliases
         let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
         if copy.id == draft?.id {
             copy.endpointURL = trimmedURL.isEmpty ? nil : (URL(string: trimmedURL) ?? copy.endpointURL)
+            copy.websiteURL = trimmedWebsite.isEmpty ? nil : (Self.normalizedWebsiteURL(from: trimmedWebsite) ?? copy.websiteURL)
         }
         return copy
+    }
+
+    private static func normalizedWebsiteURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("://") {
+            guard let url = URL(string: trimmed), let host = url.host, !host.isEmpty else { return nil }
+            return url
+        }
+        guard trimmed.contains("."), !trimmed.contains(" ") else { return nil }
+        guard let url = URL(string: "https://\(trimmed)"), let host = url.host, !host.isEmpty else { return nil }
+        return url
     }
 
     private func addNewInstance(kind: T3ProviderKind) {
@@ -2913,12 +3769,29 @@ struct ProvidersSettingsPanel: View {
         }
         let sameKindCount = viewModel.providerInstances.filter { $0.kind == kind }.count
         let label = sameKindCount == 0 ? kind.displayName : "\(kind.displayName) #\(sameKindCount + 1)"
+        let defaultAuth: ProviderAuthMethod = switch kind {
+        case .agy: .oauthPersonal
+        case .openAIAPI, .anthropicAPI: .apiKey
+        default: .cliLogin
+        }
+        let defaultEndpoint: URL? = switch kind {
+        case .openAIAPI: OpenAICompatibleAPIDriver.defaultBaseURL
+        case .anthropicAPI: AnthropicAPIDriver.defaultBaseURL
+        default: nil
+        }
+        let defaultProto: ProviderAPIWireProtocol? = switch kind {
+        case .openAIAPI: .openAIResponses
+        case .anthropicAPI: .anthropicMessages
+        default: nil
+        }
         let created = ProviderInstanceConfig(
             id: candidateID,
             kind: kind,
             label: label,
-            authMethod: kind == .agy ? .oauthPersonal : .cliLogin,
-            acpSource: kind == .acpCustom ? "registry" : nil
+            authMethod: defaultAuth,
+            endpointURL: defaultEndpoint,
+            acpSource: kind == .acpCustom ? "registry" : nil,
+            apiProtocol: defaultProto
         )
         saveInstanceToModelAndRegistry(created, announce: L("Added \(label)", "已新增 \(label)"))
         selectInstance(created)
@@ -2933,6 +3806,12 @@ struct ProvidersSettingsPanel: View {
                 return
             }
         }
+        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedWebsite.isEmpty, Self.normalizedWebsiteURL(from: trimmedWebsite) == nil {
+            feedbackMessage = L("Invalid website URL format", "官网地址格式无效")
+            feedbackIsError = true
+            return
+        }
         if currentDraft.kind == .claude, let window = currentDraft.autoCompactWindow {
             if window < 100_000 || window > 1_000_000 {
                 feedbackMessage = L("Auto-compact window must be 100,000–1,000,000", "自动压缩阈值需在 100,000–1,000,000 之间")
@@ -2943,6 +3822,11 @@ struct ProvidersSettingsPanel: View {
         let clean = normalizedForComparison(currentDraft)
         saveInstanceToModelAndRegistry(clean, announce: L("Saved changes", "已保存设置"))
         loadDraft(from: clean)
+        if clean.isCustomEndpointInstance, let faviconSourceURL = clean.resolvedFaviconSourceURL {
+            Task { @MainActor in
+                _ = await ProviderIconService.shared.fetchFaviconIfNeeded(for: faviconSourceURL, forceRefresh: false)
+            }
+        }
     }
 
     private func saveInstanceToModelAndRegistry(_ config: ProviderInstanceConfig, announce: String) {
@@ -3034,6 +3918,7 @@ struct ProvidersSettingsPanel: View {
                     localProbedStatuses[id] = status
                 }
             }
+            viewModel.onRefreshProviders?()
         }
     }
 
@@ -3086,7 +3971,64 @@ struct ProvidersSettingsPanel: View {
         if !(draft?.customModelIDs.contains(trimmed) ?? false) {
             draft?.customModelIDs.append(trimmed)
         }
+        draft?.disabledModelIDs.removeAll { $0 == trimmed }
         newCustomModelID = ""
+        if let updated = draft {
+            persistVisibilityImmediatelyIfClean(updated)
+        }
+    }
+
+    private func removeCustomModelID(_ modelID: String) {
+        draft?.customModelIDs.removeAll { $0 == modelID }
+        draft?.disabledModelIDs.removeAll { $0 == modelID }
+        if let updated = draft {
+            persistVisibilityImmediatelyIfClean(updated)
+        }
+    }
+
+    private func toggleModelEnabled(modelID: String) {
+        guard var updated = draft else { return }
+        if let idx = updated.disabledModelIDs.firstIndex(of: modelID) {
+            updated.disabledModelIDs.remove(at: idx)
+        } else {
+            updated.disabledModelIDs.append(modelID)
+        }
+        draft = updated
+        persistVisibilityImmediatelyIfClean(updated)
+    }
+
+    private func setAllModelsEnabled(_ enabled: Bool, allIDs: [String]) {
+        guard var updated = draft else { return }
+        updated.disabledModelIDs = enabled ? [] : allIDs
+        draft = updated
+        persistVisibilityImmediatelyIfClean(updated)
+    }
+
+    private func persistVisibilityImmediatelyIfClean(_ updated: ProviderInstanceConfig) {
+        persistIconAndAliasesIfClean(updated, announce: L("Updated model list", "已更新可用模型列表"))
+    }
+
+    private func setModelDisplayAlias(_ rawName: String?, forModelID modelID: String) {
+        guard var updated = draft else { return }
+        if let cleaned = ProviderInstanceConfig.nonEmpty(rawName) {
+            updated.modelDisplayNames[modelID] = cleaned
+        } else {
+            updated.modelDisplayNames.removeValue(forKey: modelID)
+        }
+        draft = updated
+        persistIconAndAliasesIfClean(updated, announce: L("Updated model display name", "已更新模型显示名称"))
+    }
+
+    private func persistIconAndAliasesIfClean(_ updated: ProviderInstanceConfig, announce: String) {
+        // Only patch icons/visibility/aliases onto the validated originalSnapshot so dirty unsaved fields (e.g. URL/API key) stay uncommitted in draft.
+        if var orig = originalSnapshot {
+            orig.customModelIDs = updated.customModelIDs
+            orig.disabledModelIDs = updated.disabledModelIDs
+            orig.customIconData = updated.customIconData
+            orig.modelDisplayNames = updated.modelDisplayNames
+            originalSnapshot = orig
+            saveInstanceToModelAndRegistry(orig, announce: announce)
+        }
     }
 
     private func addEnvironmentVariable() {
@@ -3158,6 +4100,7 @@ struct ProvidersSettingsPanel: View {
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Choose directory via Finder", "通过访达选择本地目录"))
         }
     }
 
@@ -3199,6 +4142,8 @@ struct ProvidersSettingsPanel: View {
         case .kiro: return "kiro-cli"
         case .fx: return "fx"
         case .acpCustom: return L("Automatic / executable", "自动或自定义路径")
+        case .openAIAPI: return "openai-api"
+        case .anthropicAPI: return "anthropic-api"
         }
     }
 
@@ -3206,6 +4151,8 @@ struct ProvidersSettingsPanel: View {
         var methods: [ProviderAuthMethod] = switch kind {
         case .agy:
             [.oauthPersonal, .oauthBusiness, .geminiApiKey, .agentPlatform]
+        case .openAIAPI, .anthropicAPI:
+            [.apiKey, .none]
         default:
             [.cliLogin, .apiKey, .none]
         }

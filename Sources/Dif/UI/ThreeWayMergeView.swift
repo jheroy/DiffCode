@@ -277,6 +277,7 @@ struct ThreeWayMergeView: View {
                     .menuStyle(.borderlessButton)
                     .menuIndicator(.hidden)
                     .fixedSize()
+                    .difHelp(L("Bulk conflict resolution options", "批量冲突处理与重置选项"))
                 }
 
                 Divider().frame(height: 16)
@@ -620,6 +621,7 @@ private struct ConflictedFilesSidebar: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Inspect and resolve conflicts in \(item.path)", "切换并解决 \(item.path) 的合并冲突"))
                         .contextMenu {
                             if !item.isResolved {
                                 Button(L("Accept Left (HEAD)", "采用左侧 (HEAD)")) {
@@ -682,6 +684,7 @@ private struct MergeToolbarChoiceButton: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
+        .difHelp(L("Resolve active conflict using \(title)", "使用“\(title)”策略解决当前冲突"))
     }
 }
 
@@ -738,6 +741,7 @@ private struct NonTextConflictView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(item.title)
                 }
             }
         }
@@ -779,6 +783,7 @@ private struct ImageConflictView: View {
                         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.difRemoved.opacity(0.12)))
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Delete the conflicted file from working tree", "从工作区删除此冲突文件"))
             }
         }
         .padding(28)
@@ -820,6 +825,7 @@ private struct ImageConflictView: View {
                             .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(tint))
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("\(actionTitle) for this conflicted image", "解决图片冲突：\(actionTitle)"))
                 }
             }
         }

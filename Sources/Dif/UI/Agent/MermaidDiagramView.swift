@@ -2035,6 +2035,30 @@ struct MermaidDiagramView: View {
             return .zero
         }
     }
+
+    /// Converts overflowing horizontal flowcharts/state diagrams (`LR`/`RL`) into vertical (`TD`/`BT`)
+    /// so inline diagrams fit constrained chat widths cleanly instead of clipping horizontally.
+    static func responsiveDiagram(for diagram: MermaidDiagram, availableWidth: CGFloat?) -> MermaidDiagram {
+        guard let availableWidth, availableWidth > 60 else { return diagram }
+        switch diagram {
+        case .flowchart(var fc) where fc.direction.isHorizontal:
+            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0).width
+            if naturalWidth + 24 > availableWidth {
+                fc.direction = (fc.direction == .rl) ? .bt : .td
+                return .flowchart(fc)
+            }
+            return diagram
+        case .state(var sd) where sd.flowchart.direction.isHorizontal:
+            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0).width
+            if naturalWidth + 24 > availableWidth {
+                sd.flowchart.direction = (sd.flowchart.direction == .rl) ? .bt : .td
+                return .state(sd)
+            }
+            return diagram
+        default:
+            return diagram
+        }
+    }
 }
 
 // MARK: - Flowchart / State / Class / ER Canvas
@@ -2886,6 +2910,7 @@ struct MermaidFullscreenPreviewSheet: View {
                                 .padding(5)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Zoom out diagram", "缩小图表"))
 
                         Text("\(Int((zoom * 100).rounded()))%")
                             .font(.code(11))
@@ -2900,6 +2925,7 @@ struct MermaidFullscreenPreviewSheet: View {
                                 .padding(5)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Zoom in diagram", "放大图表"))
 
                         Button {
                             zoom = 1.0
@@ -2908,9 +2934,10 @@ struct MermaidFullscreenPreviewSheet: View {
                                 .font(.code(10.5, weight: .medium))
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
-                                .background(Capsule().fill(Color.difChip))
+                                .almaGlassChip()
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Reset diagram zoom to 100%", "重置缩放为 100%"))
                     }
                     .foregroundStyle(Color.difText2)
                 }
@@ -2927,9 +2954,10 @@ struct MermaidFullscreenPreviewSheet: View {
                     .foregroundStyle(Color.difText2)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.difChip))
+                    .almaGlassChip()
                 }
                 .buttonStyle(.plain)
+                .difHelp(showSource ? L("Switch back to rendered diagram view", "切换回图表渲染视图") : L("Inspect Mermaid diagram source code", "查看 Mermaid 图表源码"))
 
                 Button(action: onOpenInBrowser) {
                     HStack(spacing: 4) {
@@ -2941,9 +2969,10 @@ struct MermaidFullscreenPreviewSheet: View {
                     .foregroundStyle(Color.difAccent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Capsule().fill(Color.difSelection.opacity(0.7)))
+                    .almaGlassChip(tint: .difAccent)
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Preview diagram in default web browser", "在默认浏览器中预览图表"))
 
                 Button(action: onCopy) {
                     Image(systemName: "doc.on.doc")
@@ -2961,13 +2990,14 @@ struct MermaidFullscreenPreviewSheet: View {
                         .font(.ui(size: 10, weight: .bold))
                         .foregroundStyle(Color.difText2)
                         .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.difChip))
+                        .almaGlassChip()
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Close preview", "关闭预览"))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(Color.difPanel)
+            .background(.ultraThinMaterial)
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 

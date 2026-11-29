@@ -243,6 +243,7 @@ final class ViewerModel: CodeCanvasDelegate {
     var vimCursorLine = 1
     var vimCursorColumn = 1
     var vimCommandFocusToken = 0
+    var selectionOverlay: ViewerSelectionOverlay? = nil
 
     var vimCommandBuffer: String {
         if case .commandLine(_, let buffer) = vimMode { return buffer }
@@ -555,11 +556,22 @@ final class ViewerModel: CodeCanvasDelegate {
         container.show(document, mode: canvasMode, preserveScroll: false)
         container.canvas.setFolding(enabled: settings.collapseUnchanged, expandedSegments: expandedFoldSegments)
         container.canvas.showsRevertButtons = canRevertHunks
+        if let doc = document, editor == nil, !doc.isJSONNormalized, !doc.isGroupFiltered {
+            beginEditing(doc, caret: nil)
+        }
         container.canvas.editor = editor
         container.canvas.isLSPEnabled = isCurrentDocumentLSPEnabled
-        if let doc = document { position(doc) }
+        if let doc = document, !isLoading { position(doc) }
         refreshLineDiff()
         observeFocusChanges()
+    }
+
+    /// Releases the reference to a dismantled `CodeScrollContainer` (e.g. `.replaceViewer` swap-out)
+    /// so an incoming file load never consumes `pendingLine` on an unmounted container.
+    func detach(_ candidate: CodeScrollContainer) {
+        if container === candidate {
+            container = nil
+        }
     }
 
     /// Current right-pane caret position (0-based line, 0-based UTF-16 column).
@@ -584,13 +596,13 @@ final class ViewerModel: CodeCanvasDelegate {
         var request = rawRequest
         if let settings { request.semantic = settings.semanticDiffOptions }
         if request == self.request && loadedGroupHunks == highlightedGroupHunks {
-            if let line, document != nil, !isLoading {
+            if let line, document != nil, !isLoading, container != nil {
                 let current = currentCaretPosition()
                 if line != current.row + 1 {
                     onRecordJump?(current.row, current.column)
                 }
                 reveal(line: line, column: column)
-            } else if line != nil {
+            } else if let line {
                 pendingLine = line
                 pendingColumn = column
             }
@@ -612,11 +624,16 @@ final class ViewerModel: CodeCanvasDelegate {
             }
             if self.request == request {
                 if let line {
-                    let pos = currentCaretPosition()
-                    if line != pos.row + 1 {
-                        onRecordJump?(pos.row, pos.column)
+                    if container != nil {
+                        let pos = currentCaretPosition()
+                        if line != pos.row + 1 {
+                            onRecordJump?(pos.row, pos.column)
+                        }
+                        reveal(line: line, column: column)
+                    } else {
+                        pendingLine = line
+                        pendingColumn = column
                     }
-                    reveal(line: line, column: column)
                 }
                 ensureLSPSyncedAfterEarlyReturn()
                 reloadIfStale(base: baseStamp)
@@ -687,6 +704,11 @@ final class ViewerModel: CodeCanvasDelegate {
         blameTask?.cancel()
         closeLSPDocument()
         clearSymbolOccurrenceState()
+        findVisible = false
+        findOrigin = nil
+        findCount = 0
+        findIndex = 0
+        selectionOverlay = nil
         annotationHover = nil
         request = nil
         endEditing()
@@ -825,11 +847,12 @@ final class ViewerModel: CodeCanvasDelegate {
     /// Initial viewport: the requested line, else the first change (as IntelliJ does).
     private func position(_ doc: DiffDocument) {
         guard let container else {
+            // Preserve `pendingLine`/`pendingColumn` while the canvas host is not mounted yet (e.g. `.replaceViewer`
+            // hiding the viewer until a link is clicked) so `attach(_:)` consumes them once the view mounts.
             if let line = pendingLine {
-                let col = pendingColumn
-                pendingLine = nil
-                pendingColumn = nil
-                reveal(line: line, column: col)
+                let index = max(0, line - 1)
+                vimCursorLine = index + 1
+                vimCursorColumn = max(1, (pendingColumn ?? 0) + 1)
             }
             return
         }
@@ -915,9 +938,12 @@ final class ViewerModel: CodeCanvasDelegate {
             container.canvas.reportVimStateIfNeeded(force: true)
         }
         container.canvas.focusLine = (.right, index)
-        container.scroll(toRow: container.canvas.row(forLine: index, side: .right), fraction: 0.35, animated: false)
         detachedFromFocus = true
         refreshLineDiff(side: .right, line: index)
+        container.whenLaidOut { [weak self, weak doc, weak container] in
+            guard let self, let doc, let container, self.document === doc else { return }
+            container.scroll(toRow: container.canvas.row(forLine: index, side: .right), fraction: 0.35, animated: false)
+        }
     }
 
     func stepDifference(_ delta: Int) {
@@ -1788,6 +1814,12 @@ final class ViewerModel: CodeCanvasDelegate {
         if abs(magnification) > 0.18 {
             changeFontSize(by: magnification > 0 ? 1 : -1)
             magnification = 0
+        }
+    }
+
+    func canvas(_ canvas: CodeCanvasView, didUpdateSelection selection: ViewerSelectionOverlay?) {
+        if selectionOverlay != selection {
+            selectionOverlay = selection
         }
     }
 }

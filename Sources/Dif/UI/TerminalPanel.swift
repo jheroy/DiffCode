@@ -63,6 +63,7 @@ struct TerminalPanel: View {
                 .liquidGlassControl(.accent, in: Capsule())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Open a new integrated terminal in \(project.name) (⌘T)", "在 \(project.name) 中新建终端 (⌘T)"))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

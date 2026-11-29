@@ -81,7 +81,7 @@ extension AppStore {
         return [
             // File
             AppCommand(id: "project.add", title: L("Add Project…", "添加项目…"), symbol: "plus.rectangle.on.folder", group: .file,
-                       key: "n", modifiers: .command) { [weak self] in self?.presentAddProject() },
+                       key: AppEnvironment.isAppStore ? "n" : "", modifiers: AppEnvironment.isAppStore ? .command : []) { [weak self] in self?.presentAddProject() },
             AppCommand(id: "git.refresh", title: L("Refresh", "刷新"), symbol: "arrow.clockwise", group: .file) { [weak self] in self?.refreshCurrent() },
             // Edits are written on their own a moment after typing stops; this writes them now.
             AppCommand(id: "file.save", title: L("Save", "保存"), symbol: "square.and.arrow.down", group: .file,
@@ -130,7 +130,13 @@ extension AppStore {
             AppCommand(id: "view.agent", title: L("Toggle Agent Workspace", "显示/隐藏 Agent 工作区"), symbol: "bubble.left.and.sparkles",
                        group: .view, key: "i", modifiers: [.command, .option], separatorBefore: true) { [weak self] in self?.toggleAgentPane() },
             AppCommand(id: "agent.newThread", title: L("New Agent Thread", "新建 Agent 会话"), symbol: "plus.bubble",
-                       group: .view) { [weak self] in self?.createAgentThreadAndOpenPane() },
+                       group: .view, key: AppEnvironment.isAppStore ? "" : "n", modifiers: AppEnvironment.isAppStore ? [] : .command) { [weak self] in
+                self?.createAgentThreadShortcut()
+            },
+            AppCommand(id: "agent.newThreadInProject", title: L("New Agent Thread in Project…", "在项目 / Worktree 中新建会话…"), symbol: "folder.badge.plus",
+                       group: .view, key: AppEnvironment.isAppStore ? "" : "n", modifiers: AppEnvironment.isAppStore ? [] : [.command, .shift]) { [weak self] in
+                self?.presentNewAgentThreadProjectPicker()
+            },
             AppCommand(id: "agent.layoutRightPane", title: L("Agent Layout: Right Sidebar", "Agent 布局：右侧边栏"), symbol: "sidebar.right",
                        group: .view) { [weak self] in self?.setAgentLayoutMode(.rightPane) },
             AppCommand(id: "agent.layoutReplaceViewer", title: L("Agent Layout: Center Stage", "Agent 布局：主视图居中"), symbol: "rectangle.inset.filled",
@@ -362,6 +368,7 @@ extension AppStore {
                 "ai.reviewChanges",
                 "view.agent",
                 "agent.newThread",
+                "agent.newThreadInProject",
                 "agent.layoutRightPane",
                 "agent.layoutReplaceViewer",
                 "agent.layoutDetachedWindow",

@@ -9,7 +9,8 @@ final class StandaloneWindowGroupingTests: XCTestCase {
         branch: String = "main",
         path: String,
         isWorktree: Bool = false,
-        parentID: UUID? = nil
+        parentID: UUID? = nil,
+        customIconData: Data? = nil
     ) -> WorkspaceProjectItem {
         WorkspaceProjectItem(
             id: id,
@@ -17,7 +18,8 @@ final class StandaloneWindowGroupingTests: XCTestCase {
             branch: branch,
             path: path,
             isWorktree: isWorktree,
-            parentID: parentID
+            parentID: parentID,
+            customIconData: customIconData
         )
     }
 
@@ -38,9 +40,10 @@ final class StandaloneWindowGroupingTests: XCTestCase {
     }
 
     func testHidesProjectsWithZeroUnsettledThreads() {
+        let iconData = Data([0x89, 0x50, 0x4E, 0x47])
         let idleA = makeProject(name: "IdleA", path: "/repos/idle-a")
         let idleB = makeProject(name: "IdleB", path: "/repos/idle-b")
-        let activeC = makeProject(name: "ActiveC", path: "/repos/active-c")
+        let activeC = makeProject(name: "ActiveC", path: "/repos/active-c", customIconData: iconData)
 
         let threadC = makeThread(title: "Fix sidebar", projectID: activeC.id)
 
@@ -52,6 +55,7 @@ final class StandaloneWindowGroupingTests: XCTestCase {
 
         XCTAssertEqual(groups.count, 1)
         XCTAssertEqual(groups.first?.project?.id, activeC.id)
+        XCTAssertEqual(groups.first?.project?.customIconData, iconData)
         XCTAssertEqual(groups.first?.title, "ActiveC")
         XCTAssertEqual(groups.first?.threads.map(\.id), [threadC.id])
     }

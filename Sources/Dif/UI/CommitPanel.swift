@@ -241,9 +241,7 @@ struct CommitPanel: View {
     }
 
     private func aiCommitHelp(included: Int) -> String {
-        let provider = store.settings.aiProvider(for: .commit)
-        let model = store.settings.aiModel(for: provider, task: .commit)
-        let agentDesc = model.map { "\(provider.displayName) · \($0)" } ?? provider.displayName
+        let agentDesc = store.aiTaskAgentDescription(for: .commit)
         if project.isGeneratingCommitMessage {
             return L("Generating commit message with \(agentDesc)… Click to cancel",
                      "正在使用 \(agentDesc) 生成提交信息… 点击取消")

@@ -104,7 +104,7 @@ extension AppStore {
         ) { [weak self, weak project] in
             guard let self, let project, project.activeLogTabID == targetTabID else { return }
             if project.id == self.selectedProjectID, project.tab == .log {
-                self.commitSelectionChanged(project, force: forceCommitReload)
+                self.commitSelectionChanged(project, force: forceCommitReload, revealViewer: false)
             } else {
                 project.loadSelectedCommit(force: forceCommitReload) {}
             }
@@ -530,6 +530,8 @@ extension AppStore {
         guard project.id == selectedProjectID, project.tab == .changes, let comparison = project.comparison,
               let id = project.compareSelectedID,
               let change = project.compareChanges.first(where: { ChangeRow.fileID($0.path) == id }) else { return }
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()
         project.browsedPath = nil
         showCompared(change, with: comparison, in: project)
@@ -565,14 +567,11 @@ extension AppStore {
                 return
             }
         }
-        let ordered = ChangeTree.orderedFiles(changes: project.compareChanges, flat: settings.flatList,
-                                              filter: project.filter, splitUnversioned: true)
-        if let first = ordered.first {
-            project.compareSelectedID = ChangeRow.fileID(first.path)
-            showCompared(first, with: comparison, in: project)
-        } else if !project.isLoadingCompare {
+        if !project.isLoadingCompare {
             project.compareSelectedID = nil
-            viewer.clear()
+            if project.compareChanges.isEmpty || viewer.request?.root != project.url {
+                viewer.clear()
+            }
         }
     }
 

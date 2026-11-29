@@ -158,7 +158,7 @@ final class AutomationAndSkillsTests: XCTestCase {
         XCTAssertTrue(matches.contains(where: { $0.name == "plan-weave" }))
 
         let preamble = await registry.buildContextPreamble(for: .codex, activeSkillNames: ["global-output-style"])
-        XCTAssertTrue(preamble.contains("diffcode://open?path="))
+        XCTAssertTrue(preamble.contains("file://<absPath>#L<line>"))
     }
 
     func testAlmaPersonasBuiltInAndLocalDiscovery() async throws {
@@ -210,7 +210,7 @@ final class AutomationAndSkillsTests: XCTestCase {
             repoRootPath: fakeRepo.path
         )
         XCTAssertTrue(combinedPrompt.contains("Alma Coding Partner"))
-        XCTAssertTrue(combinedPrompt.contains("diffcode://open?path="))
+        XCTAssertTrue(combinedPrompt.contains("file://<absPath>#L<line>"))
         XCTAssertTrue(combinedPrompt.contains("Speak Before Acting"))
 
         let reminder = await registry.buildPersonaTurnReminder(personaID: "soul-engineer", repoRootPath: fakeRepo.path)

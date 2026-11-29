@@ -74,13 +74,129 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             throw ProviderDriverError.unavailableInAppStore
         }
         let workDir = cwd ?? FileManager.default.temporaryDirectory
-        let conn = try await connectOrSpawnServer(config: config, cwd: workDir)
-        defer {
-            Task { await conn.close() }
+
+        // OpenCode v2.4+ CLI exposes all configured/authenticated provider slugs directly via `opencode models`.
+        var merged: [ProviderModelDescriptor] = []
+        var seen: Set<String> = []
+        if config.endpointURL == nil, let exe = resolveExecutablePath(config: config) {
+            if let cliModels = try? await listModelsViaCLI(executable: exe, config: config, cwd: workDir),
+               !cliModels.isEmpty {
+                for model in cliModels where seen.insert(model.id).inserted {
+                    merged.append(model)
+                }
+            }
         }
-        let data = try await conn.get(path: "/api/provider", queryItems: [URLQueryItem(name: "directory", value: workDir.path)])
-        let json = try JSONValue.decode(from: data)
-        return Self.parseProviderModels(from: json)
+
+        if merged.isEmpty {
+            let conn = try await connectOrSpawnServer(config: config, cwd: workDir)
+            defer {
+                Task { await conn.close() }
+            }
+            let query = [URLQueryItem(name: "directory", value: workDir.path)]
+            for apiPath in ["/api/provider", "/api/model", "/api/config"] {
+                if let data = try? await conn.get(path: apiPath, queryItems: query),
+                   let json = try? JSONValue.decode(from: data) {
+                    for model in Self.parseProviderModels(from: json) where seen.insert(model.id).inserted {
+                        merged.append(model)
+                    }
+                }
+            }
+            // Do not fall back to local `opencode models` CLI when pointing at a remote gateway endpoint.
+            if merged.isEmpty, config.endpointURL == nil, let exe = resolveExecutablePath(config: config),
+               let cliModels = try? await listModelsViaCLI(executable: exe, config: config, cwd: workDir) {
+                for model in cliModels where seen.insert(model.id).inserted {
+                    merged.append(model)
+                }
+            }
+        }
+
+        return merged
+    }
+
+    private func listModelsViaCLI(
+        executable: String,
+        config: ProviderInstanceConfig,
+        cwd: URL
+    ) async throws -> [ProviderModelDescriptor] {
+        let env = Self.buildEnvironment(config: config, serverPassword: config.serverPassword)
+        let proc = try InteractiveLineProcess(
+            executable: executable,
+            arguments: ["models"],
+            environment: env,
+            workingDirectory: cwd
+        )
+        proc.closeStdin()
+
+        return try await withThrowingTaskGroup(of: [ProviderModelDescriptor].self) { group in
+            group.addTask {
+                var rawLines: [String] = []
+                for await data in proc.lines {
+                    let line = String(decoding: data, as: UTF8.self)
+                    rawLines.append(line)
+                }
+                guard proc.terminationStatus == 0 else {
+                    return []
+                }
+                let joined = rawLines.joined(separator: "\n")
+                return Self.parseCLIModelsOutput(joined)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+                proc.terminate()
+                throw ProviderDriverError.timedOut(.opencode, operation: "opencode models")
+            }
+            defer {
+                group.cancelAll()
+                proc.terminate()
+            }
+            return try await group.next() ?? []
+        }
+    }
+
+    func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
+        guard !AppEnvironment.isAppStore else { return [] }
+        let realHome = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
+        var commandDirs: [URL] = [realHome.appendingPathComponent(".config/opencode/commands", isDirectory: true)]
+        var skillDirs: [URL] = [
+            realHome.appendingPathComponent(".config/opencode/skills", isDirectory: true),
+            realHome.appendingPathComponent(".agents/skills", isDirectory: true),
+        ]
+        if let cwd {
+            commandDirs.append(cwd.appendingPathComponent(".opencode/commands", isDirectory: true))
+            skillDirs.append(cwd.appendingPathComponent(".opencode/skills", isDirectory: true))
+            skillDirs.append(cwd.appendingPathComponent(".agents/skills", isDirectory: true))
+        }
+
+        var remoteCommands: [ProviderSlashCommandDescriptor] = []
+        if let endpoint = config.endpointURL {
+            let password = Self.resolvedServerPassword(config: config, generateIfMissing: false) ?? ""
+            let conn = OpenCodeServerConnection(baseURL: endpoint, password: password, ownedProcess: nil)
+            for path in ["/command", "/api/command"] {
+                guard let data = try? await conn.get(path: path),
+                      let json = try? JSONDecoder().decode(JSONValue.self, from: data),
+                      let arr = json.arrayValue else { continue }
+                for entry in arr {
+                    if let name = entry["name"]?.stringValue, !name.isEmpty {
+                        remoteCommands.append(ProviderSlashCommandDescriptor(
+                            name: name,
+                            description: entry["description"]?.stringValue ?? "",
+                            source: .providerCommand
+                        ))
+                    }
+                }
+                if !remoteCommands.isEmpty { break }
+            }
+        }
+
+        let dirCommands = ProviderRegistry.ProviderCommandDiscovery.scanMarkdownCommands(in: commandDirs)
+        let dirSkills = ProviderRegistry.ProviderCommandDiscovery.scanSkillDirectories(skillDirs)
+        let builtins: [ProviderSlashCommandDescriptor] = [
+            ProviderSlashCommandDescriptor(name: "compact", description: "Compact OpenCode session history"),
+            ProviderSlashCommandDescriptor(name: "clear", description: "Start a fresh OpenCode context"),
+            ProviderSlashCommandDescriptor(name: "undo", description: "Undo last OpenCode message and file edits"),
+            ProviderSlashCommandDescriptor(name: "redo", description: "Redo last undone OpenCode action"),
+        ]
+        return ProviderRegistry.ProviderCommandDiscovery.merge([remoteCommands, dirCommands, dirSkills, builtins])
     }
 
     func startSession(
@@ -242,78 +358,198 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         return URL(string: String(trimmed[range]))
     }
 
+    static func makeModelRef(from selection: ModelSelection?) -> JSONValue? {
+        guard let raw = ProviderInstanceConfig.nonEmpty(selection?.modelID) else {
+            return nil
+        }
+        let split = raw.split(separator: "/", maxSplits: 1).map(String.init)
+        var obj: [String: JSONValue]
+        if split.count == 2 {
+            obj = [
+                "providerID": .string(split[0]),
+                "id": .string(split[1]),
+            ]
+        } else {
+            obj = ["id": .string(raw)]
+        }
+        if let effort = ProviderInstanceConfig.nonEmpty(selection?.reasoningEffort) {
+            obj["variant"] = .string(effort)
+        }
+        return .object(obj)
+    }
+
+    static func makeSessionCreateBody(
+        cwd: URL,
+        modelSelection: ModelSelection?,
+        runtimeMode: RuntimeMode
+    ) -> JSONValue {
+        var obj: [String: JSONValue] = [
+            "location": .object(["directory": .string(cwd.path)]),
+            "permissions": .array([
+                .object([
+                    "action": .string("*"),
+                    "resource": .string("*"),
+                    "effect": .string(runtimeMode == .fullAccess ? "allow" : "ask"),
+                ]),
+            ]),
+        ]
+        if let modelRef = makeModelRef(from: modelSelection) {
+            obj["model"] = modelRef
+        }
+        return .object(obj)
+    }
+
     static func makePromptRequestBody(
         prompt: String,
         attachments: [ChatAttachment] = [],
-        modelSelection: ModelSelection?,
-        interactionMode: InteractionMode
+        modelSelection _: ModelSelection? = nil,
+        interactionMode _: InteractionMode = .default,
+        delivery: String? = nil
     ) -> JSONValue {
-        var parts: [JSONValue] = [
-            .object(["type": .string("text"), "text": .string(prompt)]),
-        ]
+        var textSegments: [String] = []
+        let trimmedPrompt = prompt.trimmingCharacters(in: .newlines)
+        if !trimmedPrompt.isEmpty {
+            textSegments.append(trimmedPrompt)
+        }
+
+        var files: [JSONValue] = []
         for att in attachments {
-            if let path = att.path {
-                parts.append(.object([
-                    "type": .string("file"),
-                    "mime": .string(att.mimeType ?? "text/plain"),
-                    "filename": .string(att.name),
-                    "url": .string(URL(fileURLWithPath: path).absoluteString),
-                ]))
+            if let path = att.path, !path.isEmpty {
+                if FileManager.default.fileExists(atPath: path) {
+                    files.append(.object([
+                        "uri": .string(URL(fileURLWithPath: path).absoluteString),
+                        "name": .string(att.name),
+                    ]))
+                }
             } else if let inline = att.inlineText, !inline.isEmpty {
-                parts.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
+                textSegments.append("[\(att.name)]\n\(inline)")
             }
         }
 
-        var body: [String: JSONValue] = ["parts": .array(parts)]
-        if let modelID = modelSelection?.modelID, !modelID.isEmpty {
-            let split = modelID.split(separator: "/", maxSplits: 1).map(String.init)
-            if split.count == 2 {
-                body["model"] = .object([
-                    "providerID": .string(split[0]),
-                    "modelID": .string(split[1]),
-                ])
-            } else {
-                body["model"] = .object(["modelID": .string(modelID)])
-            }
+        var body: [String: JSONValue] = [
+            "text": .string(textSegments.joined(separator: "\n\n")),
+        ]
+        if !files.isEmpty {
+            body["files"] = .array(files)
         }
-        if interactionMode == .plan {
-            body["agent"] = .string("plan")
+        if let delivery, !delivery.isEmpty {
+            body["delivery"] = .string(delivery)
         }
         return .object(body)
     }
 
     static func parseProviderModels(from json: JSONValue) -> [ProviderModelDescriptor] {
-        let providersArray: [JSONValue]
-        if let dataArr = json["data"]?.arrayValue {
-            providersArray = dataArr
-        } else if let allArr = json["all"]?.arrayValue {
-            providersArray = allArr
-        } else if let directArr = json.arrayValue {
-            providersArray = directArr
-        } else {
-            providersArray = []
-        }
-
         var descriptors: [ProviderModelDescriptor] = []
         var seen: Set<String> = []
-        for providerEntry in providersArray {
-            let providerID = providerEntry["id"]?.stringValue ?? "opencode"
-            if let modelsDict = providerEntry["models"]?.objectValue {
-                for (key, modelObj) in modelsDict {
-                    let modelID = modelObj["id"]?.stringValue ?? key
-                    let fullID = modelID.contains("/") ? modelID : "\(providerID)/\(modelID)"
-                    guard seen.insert(fullID).inserted else { continue }
-                    let name = modelObj["name"]?.stringValue ?? fullID
-                    let ctx = modelObj["limit"]?["context"]?.intValue
-                    descriptors.append(ProviderModelDescriptor(
-                        id: fullID,
-                        name: name,
-                        provider: .opencode,
-                        isDefault: descriptors.isEmpty,
-                        contextWindow: ctx
-                    ))
+
+        func appendDescriptor(id rawID: String, providerID: String?, name: String?, contextWindow: Int?) {
+            let fullID = (rawID.contains("/") || providerID == nil || providerID!.isEmpty)
+                ? rawID
+                : "\(providerID!)/\(rawID)"
+            guard !fullID.isEmpty, seen.insert(fullID).inserted else { return }
+            descriptors.append(ProviderModelDescriptor(
+                id: fullID,
+                name: (name?.isEmpty == false ? name! : fullID),
+                provider: .opencode,
+                isDefault: descriptors.isEmpty,
+                contextWindow: contextWindow ?? ProviderRegistry.defaultContextWindow(for: .opencode, modelID: fullID)
+            ))
+        }
+
+        func ingestProviderDict(_ dict: [String: JSONValue]) {
+            for key in dict.keys.sorted() {
+                guard let entry = dict[key]?.objectValue else { continue }
+                let pid = entry["id"]?.stringValue ?? key
+                if let modelsDict = entry["models"]?.objectValue {
+                    for mKey in modelsDict.keys.sorted() {
+                        guard let modelObj = modelsDict[mKey] else { continue }
+                        let modelID = modelObj["id"]?.stringValue ?? mKey
+                        appendDescriptor(
+                            id: modelID,
+                            providerID: pid,
+                            name: modelObj["name"]?.stringValue,
+                            contextWindow: modelObj["limit"]?["context"]?.intValue
+                        )
+                    }
                 }
             }
+        }
+
+        let entries = json["data"]?.arrayValue ?? json["all"]?.arrayValue ?? json.arrayValue ?? []
+        for entry in entries {
+            // /api/config returns document entries wrapping `info.providers`.
+            if let infoProviders = entry["info"]?["providers"]?.objectValue {
+                ingestProviderDict(infoProviders)
+            }
+            if let infoProvider = entry["info"]?["provider"]?.objectValue {
+                ingestProviderDict(infoProvider)
+            }
+            // /api/model returns flat model entries `{id, providerID, name, limit}`.
+            if let pid = entry["providerID"]?.stringValue, let mid = entry["id"]?.stringValue {
+                appendDescriptor(
+                    id: mid,
+                    providerID: pid,
+                    name: entry["name"]?.stringValue,
+                    contextWindow: entry["limit"]?["context"]?.intValue
+                )
+            }
+            // Legacy/v1 provider objects wrapping `models`.
+            if let modelsDict = entry["models"]?.objectValue {
+                let providerID = entry["id"]?.stringValue ?? "opencode"
+                for key in modelsDict.keys.sorted() {
+                    guard let modelObj = modelsDict[key] else { continue }
+                    let modelID = modelObj["id"]?.stringValue ?? key
+                    appendDescriptor(
+                        id: modelID,
+                        providerID: providerID,
+                        name: modelObj["name"]?.stringValue,
+                        contextWindow: modelObj["limit"]?["context"]?.intValue
+                    )
+                }
+            }
+        }
+
+        if let providerDict = (json["provider"] ?? json["providers"])?.objectValue {
+            ingestProviderDict(providerDict)
+        }
+        return descriptors
+    }
+
+    /// Parses newline-delimited `provider/model` slugs produced by `opencode models`.
+    static func parseCLIModelsOutput(_ raw: String) -> [ProviderModelDescriptor] {
+        var descriptors: [ProviderModelDescriptor] = []
+        var seen: Set<String> = []
+        for rawLine in raw.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.hasPrefix("DESCRIPTION"),
+                  !trimmed.hasPrefix("USAGE"),
+                  !trimmed.hasPrefix("GLOBAL"),
+                  !trimmed.hasPrefix("/"),
+                  !trimmed.hasPrefix("."),
+                  !trimmed.hasPrefix("~"),
+                  !trimmed.hasPrefix("-"),
+                  !trimmed.contains("://"),
+                  !trimmed.contains("\\"),
+                  trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  trimmed.contains("/"),
+                  let firstScalar = trimmed.unicodeScalars.first,
+                  CharacterSet.alphanumerics.contains(firstScalar) else {
+                continue
+            }
+            let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+            guard segments.count >= 2,
+                  segments.allSatisfy({ !$0.isEmpty }),
+                  seen.insert(trimmed).inserted else {
+                continue
+            }
+            descriptors.append(ProviderModelDescriptor(
+                id: trimmed,
+                name: trimmed,
+                provider: .opencode,
+                isDefault: descriptors.isEmpty,
+                contextWindow: ProviderRegistry.defaultContextWindow(for: .opencode, modelID: trimmed)
+            ))
         }
         return descriptors
     }
@@ -322,9 +558,108 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
     static func parseSSEEventPayload(_ json: JSONValue) -> (sessionID: String?, deltas: [ProviderStreamDelta]) {
         let type = json["type"]?.stringValue ?? ""
         let data = json["data"] ?? json["properties"] ?? json
-        let sid = data["sessionID"]?.stringValue ?? data["part"]?["sessionID"]?.stringValue
+        let sid = data["sessionID"]?.stringValue
+            ?? data["part"]?["sessionID"]?.stringValue
+            ?? data["form"]?["sessionID"]?.stringValue
 
         switch type {
+        // OpenCode v2.x native text & reasoning events
+        case "session.text.delta":
+            let deltaText = data["delta"]?.stringValue ?? ""
+            return (sid, deltaText.isEmpty ? [] : [.messageDelta(deltaText)])
+
+        case "session.text.ended":
+            let text = data["text"]?.stringValue ?? ""
+            return (sid, text.isEmpty ? [] : [.messageDelta(text)])
+
+        case "session.reasoning.delta":
+            let deltaText = data["delta"]?.stringValue ?? ""
+            return (sid, deltaText.isEmpty ? [] : [.thinkingDelta(deltaText)])
+
+        case "session.reasoning.ended":
+            let text = data["text"]?.stringValue ?? ""
+            return (sid, text.isEmpty ? [] : [.thinkingDelta(text)])
+
+        case "session.tool.input.started":
+            let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
+            let name = data["name"]?.stringValue ?? "tool"
+            return (sid, [.toolCallStarted(id: id, title: name, kind: nil, input: nil, segmentKey: nil)])
+
+        case "session.tool.called":
+            let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
+            let name = data["name"]?.stringValue
+            let input = data["input"]?.compactText()
+            return (sid, [.toolCallUpdated(id: id, title: name, status: .inputAvailable, input: input, output: nil)])
+
+        case "session.tool.success":
+            let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
+            let contentOutput = Self.extractV2ContentText(data["content"]) ?? data["output"]?.compactText()
+            return (sid, [.toolCallUpdated(id: id, title: nil, status: .outputAvailable, input: nil, output: contentOutput)])
+
+        case "session.tool.failed":
+            let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
+            let errText = data["error"]?["message"]?.stringValue ?? data["error"]?.compactText()
+            return (sid, [.toolCallUpdated(id: id, title: nil, status: .outputError, input: nil, output: errText)])
+
+        case "question.asked":
+            let reqID = data["id"]?.stringValue ?? "oc-question-\(UUID().uuidString)"
+            let rawQuestions = data["questions"]?.arrayValue ?? []
+            let questions: [UserInputQuestion] = rawQuestions.enumerated().compactMap { idx, q in
+                guard let qText = ProviderInstanceConfig.nonEmpty(q["question"]?.stringValue) else { return nil }
+                let header = ProviderInstanceConfig.nonEmpty(q["header"]?.stringValue) ?? "Question \(idx + 1)"
+                let opts = (q["options"]?.arrayValue ?? []).compactMap { opt -> UserInputQuestion.Option? in
+                    guard let oLabel = ProviderInstanceConfig.nonEmpty(opt["label"]?.stringValue) else { return nil }
+                    return UserInputQuestion.Option(
+                        id: oLabel,
+                        label: oLabel,
+                        description: ProviderInstanceConfig.nonEmpty(opt["description"]?.stringValue)
+                    )
+                }
+                let qID = ProviderInstanceConfig.nonEmpty(q["id"]?.stringValue) ?? "\(header):\(idx)"
+                return UserInputQuestion(
+                    id: qID,
+                    header: header,
+                    question: qText,
+                    isMultiSelect: q["multiple"]?.boolValue ?? false,
+                    isSecret: false,
+                    options: opts,
+                    allowCustomAnswer: q["custom"]?.boolValue ?? true,
+                    isRequired: false
+                )
+            }
+            guard !questions.isEmpty else { return (sid, []) }
+            let title = questions.first?.header ?? L("Question", "交互提问")
+            return (sid, [.userInputRequested(id: reqID, title: title, questions: questions)])
+
+        case "form.created":
+            let form = data["form"] ?? data
+            let formID = form["id"]?.stringValue ?? "oc-form-\(UUID().uuidString)"
+            let formTitle = form["title"]?.stringValue
+            let fields = form["fields"]?.arrayValue ?? []
+            let questions: [UserInputQuestion] = fields.compactMap { field in
+                guard let key = field["key"]?.stringValue, !key.isEmpty else { return nil }
+                let label = field["label"]?.stringValue ?? key
+                let fieldType = field["type"]?.stringValue ?? "text"
+                let opts: [UserInputQuestion.Option] = (field["options"]?.arrayValue ?? []).compactMap { opt in
+                    guard let oLabel = opt["label"]?.stringValue ?? opt["value"]?.stringValue else { return nil }
+                    return UserInputQuestion.Option(
+                        id: opt["value"]?.stringValue ?? oLabel,
+                        label: oLabel,
+                        description: opt["description"]?.stringValue
+                    )
+                }
+                return UserInputQuestion(
+                    id: key,
+                    header: formTitle,
+                    question: label,
+                    isMultiSelect: fieldType == "multiselect",
+                    options: opts
+                )
+            }
+            guard !questions.isEmpty else { return (sid, []) }
+            return (sid, [.userInputRequested(id: formID, title: formTitle, questions: questions)])
+
+        // OpenCode v1 fallback events
         case "message.part.delta":
             let deltaText = data["delta"]?.stringValue ?? ""
             let partType = data["partType"]?.stringValue ?? data["field"]?.stringValue ?? "text"
@@ -341,7 +676,8 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                 let name = part["tool"]?.stringValue ?? "tool"
                 let state = part["state"]
                 let rawStatus = state?["status"]?.stringValue ?? "running"
-                let input = state?["input"]?.compactText()
+                let inputObj = state?["input"]
+                let input = inputObj?.compactText()
                 let output = (state?["output"] ?? state?["error"])?.compactText()
                 let status: ToolCallStatus
                 switch rawStatus {
@@ -349,6 +685,43 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                 case "error": status = .outputError
                 case "pending": status = .inputStreaming
                 default: status = .inputAvailable
+                }
+                if name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "task" {
+                    let meta = state?["metadata"]
+                    let childSID = meta?["sessionId"]?.stringValue ?? meta?["sessionID"]?.stringValue
+                    let role = inputObj?["subagent_type"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let desc = inputObj?["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let promptText = inputObj?["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let modelText = inputObj?["model"]?["modelID"]?.stringValue
+                        ?? inputObj?["model"]?.stringValue
+                        ?? meta?["model"]?.stringValue
+                    let subStatus: AgentSubagentStatus = {
+                        switch rawStatus {
+                        case "completed": return .completed
+                        case "error": return .failed
+                        case "pending": return .pending
+                        default: return .running
+                        }
+                    }()
+                    let title = AgentThreadRecord.resolvedSubagentFallbackTitle(
+                        title: desc,
+                        role: role,
+                        prompt: promptText,
+                        agentType: role ?? "opencode-task"
+                    ).title
+                    return (sid, [.subagentUpdated(SubagentUpdatePayload(
+                        subagentID: id,
+                        parentToolCallID: id,
+                        childSessionID: childSID,
+                        title: title,
+                        role: role,
+                        agentType: role ?? "task",
+                        modelID: modelText,
+                        status: subStatus,
+                        prompt: promptText,
+                        resultText: subStatus == .completed ? output : nil,
+                        errorMessage: subStatus == .failed ? output : nil
+                    ))])
                 }
                 if rawStatus == "pending" || rawStatus == "running" {
                     return (sid, [.toolCallStarted(id: id, title: name, kind: nil, input: input, segmentKey: nil)])
@@ -359,28 +732,36 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
 
         case "permission.asked", "permission.requested":
             let reqID = data["id"]?.stringValue ?? "oc-perm-\(UUID().uuidString)"
-            let title = data["permission"]?.stringValue ?? data["title"]?.stringValue ?? "Permission"
-            let patterns = (data["patterns"]?.arrayValue ?? []).compactMap(\.stringValue)
+            let action = data["action"]?.stringValue ?? data["permission"]?.stringValue ?? data["title"]?.stringValue ?? "Permission"
+            let targets = ((data["resources"]?.arrayValue ?? data["patterns"]?.arrayValue) ?? []).compactMap(\.stringValue)
             return (sid, [.permissionRequested(
                 id: reqID,
-                title: title,
-                kind: title,
-                detail: patterns.isEmpty ? nil : patterns.joined(separator: ", "),
+                title: action,
+                kind: action,
+                detail: targets.isEmpty ? nil : targets.joined(separator: "\n"),
                 rawCommand: nil,
-                targetPaths: patterns
+                targetPaths: targets
             )])
 
-        case "session.step.ended":
+        case "session.step.ended", "session.step.failed":
             if let tokens = data["tokens"] {
+                let rawInput = tokens["input"]?.intValue ?? tokens["inputTokens"]?.intValue
+                let cachedRead = tokens["cache"]?["read"]?.intValue ?? tokens["cachedReadTokens"]?.intValue
+                let cacheWrite = tokens["cache"]?["write"]?.intValue ?? tokens["cachedWriteTokens"]?.intValue
+                let used = data["used"]?.intValue ?? tokens["used"]?.intValue ?? {
+                    guard rawInput != nil || cachedRead != nil || cacheWrite != nil else { return nil }
+                    return (rawInput ?? 0) + (cachedRead ?? 0) + (cacheWrite ?? 0)
+                }()
                 let usage = MessageTraceUsage(
-                    inputTokens: tokens["input"]?.intValue ?? tokens["inputTokens"]?.intValue,
+                    inputTokens: rawInput,
                     outputTokens: tokens["output"]?.intValue ?? tokens["outputTokens"]?.intValue,
-                    cachedInputTokens: tokens["cache"]?["read"]?.intValue ?? tokens["cachedReadTokens"]?.intValue,
-                    cacheWriteInputTokens: tokens["cache"]?["write"]?.intValue ?? tokens["cachedWriteTokens"]?.intValue,
+                    cachedInputTokens: cachedRead,
+                    cacheWriteInputTokens: cacheWrite,
                     reasoningTokens: tokens["reasoning"]?.intValue ?? tokens["thoughtTokens"]?.intValue,
                     totalTokens: tokens["total"]?.intValue ?? tokens["totalTokens"]?.intValue,
                     contextWindowTokens: data["size"]?.intValue ?? data["contextWindow"]?.intValue ?? tokens["size"]?.intValue ?? tokens["contextWindow"]?.intValue,
-                    usedContextTokens: data["used"]?.intValue ?? tokens["used"]?.intValue
+                    usedContextTokens: used,
+                    inputIncludesCachedTokens: false
                 )
                 return (sid, [.usageUpdated(usage)])
             }
@@ -393,12 +774,29 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             return (sid, [.turnCompleted(stopReason: "cancelled")])
 
         case "session.execution.failed":
-            let msg = data["error"]?["message"]?.stringValue ?? data["message"]?.stringValue ?? "OpenCode execution failed"
+            let msg = data["error"]?["message"]?.stringValue
+                ?? data["error"]?["response"]?["body"]?.stringValue
+                ?? data["message"]?.stringValue
+                ?? "OpenCode execution failed"
             return (sid, [.turnFailed(msg)])
 
         default:
             return (sid, [])
         }
+    }
+
+    private static func extractV2ContentText(_ content: JSONValue?) -> String? {
+        if let arr = content?.arrayValue {
+            let texts = arr.compactMap { part -> String? in
+                if part["type"]?.stringValue == "text", let text = part["text"]?.stringValue {
+                    return text
+                }
+                return nil
+            }
+            let joined = texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return joined.isEmpty ? nil : joined
+        }
+        return content?.compactText()
     }
 }
 
@@ -471,6 +869,8 @@ fileprivate actor OpenCodeServerConnection {
     let password: String
     private let ownedProcess: InteractiveLineProcess?
     private let urlSession: URLSession
+    private var isClosed = false
+    private var inFlightRequests = 0
 
     init(baseURL: URL, password: String, ownedProcess: InteractiveLineProcess?) {
         self.baseURL = baseURL
@@ -484,21 +884,19 @@ fileprivate actor OpenCodeServerConnection {
     func verifyServer() async throws {
         var lastError: Error?
         for _ in 0..<25 {
-            do {
-                let data = try await get(path: "/api/server/info")
-                let text = String(decoding: data, as: UTF8.self)
-                if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
-                    throw ProviderDriverError.protocolError(.opencode, detail: "Server returned HTML instead of OpenCode v2 JSON")
-                }
-                return
-            } catch {
-                lastError = error
-                // Fallback to /api/provider if /api/server/info differs on minor 2.x build.
-                if let _ = try? await get(path: "/api/provider") {
+            for probePath in ["/api/info", "/api/provider"] {
+                do {
+                    let data = try await get(path: probePath)
+                    let text = String(decoding: data, as: UTF8.self)
+                    if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+                        throw ProviderDriverError.protocolError(.opencode, detail: "Server returned HTML instead of OpenCode v2 JSON")
+                    }
                     return
+                } catch {
+                    lastError = error
                 }
-                try? await Task.sleep(nanoseconds: 150_000_000)
             }
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
         throw lastError ?? ProviderDriverError.timedOut(.opencode, operation: "server readiness")
     }
@@ -521,26 +919,52 @@ fileprivate actor OpenCodeServerConnection {
         return req
     }
 
+    private func acquireURLSession() throws -> URLSession {
+        guard !isClosed else { throw CancellationError() }
+        inFlightRequests += 1
+        return urlSession
+    }
+
+    private func releaseURLSession() {
+        inFlightRequests = max(0, inFlightRequests - 1)
+        if isClosed && inFlightRequests == 0 {
+            urlSession.invalidateAndCancel()
+        }
+    }
+
     func get(path: String, queryItems: [URLQueryItem] = []) async throws -> Data {
+        let session = try acquireURLSession()
+        defer { releaseURLSession() }
         let req = makeRequest(method: "GET", path: path, queryItems: queryItems)
-        let (data, resp) = try await urlSession.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         try validateHTTP(resp, data: data)
         return data
     }
 
     func post(path: String, queryItems: [URLQueryItem] = [], json: JSONValue? = nil) async throws -> Data {
+        let session = try acquireURLSession()
+        defer { releaseURLSession() }
         let body = try json?.encodedData()
         let req = makeRequest(method: "POST", path: path, queryItems: queryItems, body: body)
-        let (data, resp) = try await urlSession.data(for: req)
+        let (data, resp) = try await session.data(for: req)
         try validateHTTP(resp, data: data)
         return data
     }
 
     func streamSSE(path: String) async throws -> URLSession.AsyncBytes {
+        let session = try acquireURLSession()
+        defer { releaseURLSession() }
         var req = makeRequest(method: "GET", path: path, accept: "text/event-stream")
         req.timeoutInterval = 3600
-        let (bytes, resp) = try await urlSession.bytes(for: req)
-        try validateHTTP(resp, data: Data())
+        let (bytes, resp) = try await session.bytes(for: req)
+        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            var errData = Data()
+            for try await b in bytes {
+                errData.append(b)
+                if errData.count >= 1024 { break }
+            }
+            try validateHTTP(http, data: errData)
+        }
         return bytes
     }
 
@@ -553,7 +977,15 @@ fileprivate actor OpenCodeServerConnection {
     }
 
     func close() {
-        urlSession.invalidateAndCancel()
+        isClosed = true
+        urlSession.getAllTasks { tasks in
+            for task in tasks {
+                task.cancel()
+            }
+        }
+        if inFlightRequests == 0 {
+            urlSession.invalidateAndCancel()
+        }
         ownedProcess?.terminate()
     }
 }
@@ -562,10 +994,21 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
     let provider: T3ProviderKind = .opencode
     private(set) var sessionID: String = ""
 
+    private struct StreamTurnTracker {
+        var streamedTextKeys: Set<String> = []
+        var streamedReasoningKeys: Set<String> = []
+        var thinkingStart: Date?
+    }
+
     private let connection: OpenCodeServerConnection
     private let cwd: URL
     private var runtimeMode: RuntimeMode
     private var modelSelection: ModelSelection?
+    private var appliedModelSelection: ModelSelection?
+    private var appliedInteractionMode: InteractionMode = .default
+    private var formMultiSelectFieldsByID: [String: Set<String>] = [:]
+    private var questionKeysByRequestID: [String: [String]] = [:]
+    private var childSubagentIDBySessionID: [String: String] = [:]
     private let lock = NSLock()
 
     fileprivate init(
@@ -578,14 +1021,36 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         self.cwd = cwd
         self.runtimeMode = initialRuntimeMode
         self.modelSelection = initialModelSelection
+        self.appliedModelSelection = initialModelSelection
     }
 
-    private func beginPromptState(runtimeMode: RuntimeMode, modelSelection: ModelSelection?) -> ModelSelection? {
+    private func beginPromptState(runtimeMode: RuntimeMode, modelSelection: ModelSelection?) -> (
+        selection: ModelSelection?,
+        modelChanged: Bool,
+        appliedInteractionMode: InteractionMode
+    ) {
         lock.lock()
         defer { lock.unlock() }
         self.runtimeMode = runtimeMode
-        if let modelSelection { self.modelSelection = modelSelection }
-        return self.modelSelection
+        let previousApplied = self.appliedModelSelection
+        if let modelSelection {
+            self.modelSelection = modelSelection
+        }
+        let target = self.modelSelection
+        let modelChanged = target != previousApplied && OpenCodeDriver.makeModelRef(from: target) != nil
+        return (target, modelChanged, self.appliedInteractionMode)
+    }
+
+    private func markAppliedModel(_ selection: ModelSelection?) {
+        lock.lock()
+        self.appliedModelSelection = selection
+        lock.unlock()
+    }
+
+    private func markAppliedInteractionMode(_ mode: InteractionMode) {
+        lock.lock()
+        self.appliedInteractionMode = mode
+        lock.unlock()
     }
 
     private func setModelSelection(_ selection: ModelSelection) {
@@ -600,12 +1065,52 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         return modelSelection
     }
 
+    private func recordFormMultiSelectFields(formID: String, fields: Set<String>) {
+        lock.lock()
+        formMultiSelectFieldsByID[formID] = fields
+        lock.unlock()
+    }
+
+    private func takeFormMultiSelectFields(formID: String) -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return formMultiSelectFieldsByID.removeValue(forKey: formID) ?? []
+    }
+
+    private func recordQuestionKeys(requestID: String, keys: [String]) {
+        lock.lock()
+        questionKeysByRequestID[requestID] = keys
+        lock.unlock()
+    }
+
+    private func takeQuestionKeys(requestID: String) -> [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return questionKeysByRequestID.removeValue(forKey: requestID)
+    }
+
+    private func registerChildSubagent(childSessionID: String, subagentID: String) {
+        lock.lock()
+        childSubagentIDBySessionID[childSessionID] = subagentID
+        lock.unlock()
+    }
+
+    private func subagentID(forChildSessionID childSessionID: String) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return childSubagentIDBySessionID[childSessionID]
+    }
+
     func initializeSession(resumeSessionID: String?) async throws {
         if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
             sessionID = resume
             return
         }
-        let body: JSONValue = .object(["directory": .string(cwd.path)])
+        let body = OpenCodeDriver.makeSessionCreateBody(
+            cwd: cwd,
+            modelSelection: currentModelSelection(),
+            runtimeMode: runtimeMode
+        )
         let data = try await connection.post(path: "/api/session", json: body)
         let json = try JSONValue.decode(from: data)
         let sid = json["data"]?["id"]?.stringValue ?? json["id"]?.stringValue ?? ""
@@ -613,6 +1118,7 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
             throw ProviderDriverError.protocolError(.opencode, detail: "POST /api/session returned no id")
         }
         sessionID = sid
+        markAppliedModel(currentModelSelection())
     }
 
     func sendPrompt(
@@ -623,31 +1129,49 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         modelSelection: ModelSelection?,
         onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
     ) async throws {
-        let activeSelection = beginPromptState(runtimeMode: runtimeMode, modelSelection: modelSelection)
-
+        let state = beginPromptState(runtimeMode: runtimeMode, modelSelection: modelSelection)
         let sid = sessionID
         onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
 
         let sseBytes = try await connection.streamSSE(path: "/api/event")
+
+        if state.modelChanged, let modelRef = OpenCodeDriver.makeModelRef(from: state.selection) {
+            _ = try? await connection.post(
+                path: "/api/session/\(sid)/model",
+                json: .object(["model": modelRef])
+            )
+            markAppliedModel(state.selection)
+        }
+        if interactionMode != state.appliedInteractionMode {
+            _ = try? await connection.post(
+                path: "/api/session/\(sid)/agent",
+                json: .object(["agent": .string(interactionMode == .plan ? "plan" : "build")])
+            )
+            markAppliedInteractionMode(interactionMode)
+        }
+
         let body = OpenCodeDriver.makePromptRequestBody(
             prompt: prompt,
             attachments: attachments,
-            modelSelection: activeSelection,
-            interactionMode: interactionMode
+            modelSelection: state.selection,
+            interactionMode: interactionMode,
+            delivery: nil
         )
-        _ = try await connection.post(path: "/api/session/\(sid)/prompt_async", json: body)
+        _ = try await connection.post(path: "/api/session/\(sid)/prompt", json: body)
 
         var parser = SSEFrameParser()
+        var tracker = StreamTurnTracker()
         var byteChunk = Data()
         byteChunk.reserveCapacity(1024)
 
         for try await byte in sseBytes {
+            try Task.checkCancellation()
             byteChunk.append(byte)
             if byte == 0x0A || byteChunk.count >= 512 {
                 let frames = parser.append(byteChunk)
                 byteChunk.removeAll(keepingCapacity: true)
                 for frame in frames {
-                    if let done = try processSSEFrame(frame, sessionID: sid, onDelta: onDelta), done {
+                    if let done = try processSSEFrame(frame, sessionID: sid, tracker: &tracker, onDelta: onDelta), done {
                         return
                     }
                 }
@@ -655,13 +1179,13 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         }
         if !byteChunk.isEmpty {
             for frame in parser.append(byteChunk) {
-                if let done = try processSSEFrame(frame, sessionID: sid, onDelta: onDelta), done {
+                if let done = try processSSEFrame(frame, sessionID: sid, tracker: &tracker, onDelta: onDelta), done {
                     return
                 }
             }
         }
         for frame in parser.finish() {
-            if let done = try processSSEFrame(frame, sessionID: sid, onDelta: onDelta), done {
+            if let done = try processSSEFrame(frame, sessionID: sid, tracker: &tracker, onDelta: onDelta), done {
                 return
             }
         }
@@ -672,18 +1196,111 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
     private func processSSEFrame(
         _ frame: SSEFrameParser.Frame,
         sessionID: String,
+        tracker: inout StreamTurnTracker,
         onDelta: @Sendable (ProviderStreamDelta) -> Void
     ) throws -> Bool? {
         guard let json = try? JSONValue.decode(from: Data(frame.data.utf8)) else { return nil }
+        let type = json["type"]?.stringValue ?? ""
+        let data = json["data"] ?? json["properties"] ?? json
         let parsed = OpenCodeDriver.parseSSEEventPayload(json)
-        if let eventSID = parsed.sessionID, eventSID != sessionID {
+        if type == "session.created",
+           let info = data["info"] ?? data.objectValue.map({ _ in data }),
+           let createdID = info["id"]?.stringValue, !createdID.isEmpty,
+           let parentID = info["parentID"]?.stringValue, parentID == sessionID {
+            let subID = "oc-child:\(createdID)"
+            registerChildSubagent(childSessionID: createdID, subagentID: subID)
+            let childTitle = info["title"]?.stringValue
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: subID,
+                childSessionID: createdID,
+                title: childTitle,
+                agentType: "opencode-session",
+                status: .running
+            )))
             return false
         }
+        if let eventSID = parsed.sessionID, eventSID != sessionID {
+            if let mappedSubID = subagentID(forChildSessionID: eventSID) {
+                for delta in parsed.deltas {
+                    if let childEvent = delta.subagentChildEvent {
+                        onDelta(.subagentChildEvent(subagentID: mappedSubID, childSessionID: eventSID, event: childEvent))
+                    }
+                }
+            }
+            return false
+        }
+
+        func finishThinkingIfNeeded() {
+            guard let start = tracker.thinkingStart else { return }
+            tracker.thinkingStart = nil
+            onDelta(.thinkingFinished(durationSeconds: max(0, Date().timeIntervalSince(start))))
+        }
+
+        // Deduplicate block-ended text/reasoning when streaming deltas already delivered the content.
+        if type == "session.text.delta",
+           let msgID = data["assistantMessageID"]?.stringValue {
+            let ordinal = data["ordinal"]?.intValue ?? 0
+            tracker.streamedTextKeys.insert("\(msgID):\(ordinal)")
+        } else if type == "session.text.ended",
+                  let msgID = data["assistantMessageID"]?.stringValue {
+            let ordinal = data["ordinal"]?.intValue ?? 0
+            if tracker.streamedTextKeys.contains("\(msgID):\(ordinal)") {
+                return false
+            }
+        } else if type == "session.reasoning.delta",
+                  let msgID = data["assistantMessageID"]?.stringValue {
+            let ordinal = data["ordinal"]?.intValue ?? 0
+            tracker.streamedReasoningKeys.insert("\(msgID):\(ordinal)")
+        } else if type == "session.reasoning.ended",
+                  let msgID = data["assistantMessageID"]?.stringValue {
+            let ordinal = data["ordinal"]?.intValue ?? 0
+            if tracker.streamedReasoningKeys.contains("\(msgID):\(ordinal)") {
+                finishThinkingIfNeeded()
+                return false
+            }
+        }
+
+        if type == "form.created" {
+            let form = data["form"] ?? data
+            if let formID = form["id"]?.stringValue {
+                let multiKeys = Set((form["fields"]?.arrayValue ?? []).compactMap { field -> String? in
+                    guard field["type"]?.stringValue == "multiselect" else { return nil }
+                    return field["key"]?.stringValue
+                })
+                recordFormMultiSelectFields(formID: formID, fields: multiKeys)
+            }
+        }
+
         for delta in parsed.deltas {
-            onDelta(delta)
-            if case .turnCompleted = delta { return true }
-            if case .turnFailed(let detail) = delta {
+            if case let .subagentUpdated(payload) = delta,
+               let childSID = payload.childSessionID, !childSID.isEmpty {
+                registerChildSubagent(childSessionID: childSID, subagentID: payload.subagentID)
+            }
+            if case let .userInputRequested(reqID, _, questions) = delta, type == "question.asked" {
+                recordQuestionKeys(requestID: reqID, keys: questions.map(\.id))
+            }
+            switch delta {
+            case .thinkingDelta:
+                if tracker.thinkingStart == nil {
+                    tracker.thinkingStart = Date()
+                }
+                onDelta(delta)
+                if type == "session.reasoning.ended" {
+                    finishThinkingIfNeeded()
+                }
+            case .messageDelta, .toolCallStarted:
+                finishThinkingIfNeeded()
+                onDelta(delta)
+            case .turnCompleted:
+                finishThinkingIfNeeded()
+                onDelta(delta)
+                return true
+            case .turnFailed(let detail):
+                finishThinkingIfNeeded()
+                onDelta(delta)
                 throw ProviderDriverError.protocolError(.opencode, detail: detail)
+            default:
+                onDelta(delta)
             }
         }
         return false
@@ -693,38 +1310,70 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         let body = OpenCodeDriver.makePromptRequestBody(
             prompt: prompt,
             modelSelection: currentModelSelection(),
-            interactionMode: .default
+            interactionMode: .default,
+            delivery: "steer"
         )
-        _ = try await connection.post(path: "/api/session/\(sessionID)/prompt_async", json: body)
+        _ = try await connection.post(path: "/api/session/\(sessionID)/prompt", json: body)
     }
 
     func interrupt() async throws {
-        _ = try? await connection.post(path: "/api/session/\(sessionID)/abort")
+        _ = try? await connection.post(path: "/api/session/\(sessionID)/interrupt")
     }
 
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {
-        let reply: String
+        let decisionValue: String
         switch decision {
-        case .allowOnce, .submitAnswers: reply = "once"
-        case .allowAlways: reply = "always"
-        case .denyOnce, .denyAlways, .cancel: reply = "reject"
+        case .allowOnce, .allowAlways, .submitAnswers:
+            decisionValue = "once"
+        case .denyOnce, .denyAlways, .cancel:
+            decisionValue = "reject"
         }
         _ = try await connection.post(
-            path: "/api/permission/\(requestID)/reply",
-            json: .object(["reply": .string(reply)])
+            path: "/api/session/\(sessionID)/permission/\(requestID)/reply",
+            json: .object(["decision": .string(decisionValue)])
         )
     }
 
     func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {
-        let payload = JSONValue.object(answers.mapValues { .array($0.map { .string($0) }) })
+        if let questionKeys = takeQuestionKeys(requestID: requestID) {
+            let answerLists: [JSONValue] = questionKeys.map { qKey in
+                let cleaned = (answers[qKey] ?? [])
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                return .array(cleaned.map { .string($0) })
+            }
+            let body = JSONValue.object(["answers": .array(answerLists)])
+            do {
+                _ = try await connection.post(path: "/api/question/\(requestID)/reply", json: body)
+            } catch {
+                _ = try await connection.post(path: "/question/\(requestID)/reply", json: body)
+            }
+            return
+        }
+        let multiFields = takeFormMultiSelectFields(formID: requestID)
+        var answerObj: [String: JSONValue] = [:]
+        for (key, vals) in answers {
+            let trimmed = vals.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            if multiFields.contains(key) {
+                answerObj[key] = .array(trimmed.map { .string($0) })
+            } else if !trimmed.isEmpty {
+                answerObj[key] = .string(trimmed.joined(separator: ", "))
+            }
+        }
         _ = try await connection.post(
             path: "/api/session/\(sessionID)/form/\(requestID)/reply",
-            json: .object(["answers": payload])
+            json: .object(["answer": .object(answerObj)])
         )
     }
 
     func updateModelSelection(_ selection: ModelSelection) async throws {
         setModelSelection(selection)
+        guard !sessionID.isEmpty, let modelRef = OpenCodeDriver.makeModelRef(from: selection) else { return }
+        _ = try await connection.post(
+            path: "/api/session/\(sessionID)/model",
+            json: .object(["model": modelRef])
+        )
+        markAppliedModel(selection)
     }
 
     func close() async {
@@ -1295,7 +1944,7 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         case .grok: return "grok"
         case .kiro: return "kiro-cli"
         case .fx: return "fx"
-        case .acpCustom: return nil
+        case .acpCustom, .openAIAPI, .anthropicAPI: return nil
         case .agy: return "agy"
         case .codex: return "codex-acp"
         case .claude: return "claude-agent-acp"
@@ -1627,7 +2276,9 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
         await stateActor.respondToPermission(requestID: requestID, decision: decision)
     }
 
-    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {
+        await stateActor.respondToUserInput(requestID: requestID, answers: answers)
+    }
 
     func updateModelSelection(_ selection: ModelSelection) async throws {
         await stateActor.updateModelSelection(selection)
@@ -1651,6 +2302,10 @@ private actor GenericACPSessionActor {
     private var rpc: JSONRPCConnection?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
     private var pendingPermissions: [String: CheckedContinuation<RuntimeRequestDecision, Never>] = [:]
+    private var pendingUserInputs: [String: CheckedContinuation<[String: [String]], Never>] = [:]
+    private var promptGeneration: UInt64 = 0
+    private var activePromptSlot: (generation: UInt64, task: Task<Result<JSONValue, Error>, Never>)?
+    private var turnCancelled = false
 
     init(
         provider: T3ProviderKind,
@@ -1784,16 +2439,46 @@ private actor GenericACPSessionActor {
                 promptBlocks.append(.object(["type": .string("text"), "text": .string(inline)]))
             }
         }
-        let resp = try await withTaskCancellationHandler {
-            defer { drainPendingPermissions() }
-            return try await rpc.request(
-                method: "session/prompt",
-                params: .object(["sessionId": .string(sessionID), "prompt": .array(promptBlocks)])
+
+        turnCancelled = false
+        promptGeneration &+= 1
+        let initialGeneration = promptGeneration
+        let initialTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+            guard let self else { return .failure(CancellationError()) }
+            return await self.executeSessionPromptTask(
+                rpc: rpc,
+                sessionID: sessionID,
+                promptBlocks: promptBlocks,
+                generation: initialGeneration,
+                signal: nil
             )
+        }
+        activePromptSlot = (initialGeneration, initialTask)
+
+        let resp: JSONValue = try await withTaskCancellationHandler {
+            defer { drainPendingPermissions() }
+            while let current = activePromptSlot {
+                let result = await current.task.value
+                if turnCancelled || Task.isCancelled {
+                    activePromptSlot = nil
+                    throw CancellationError()
+                }
+                if promptGeneration != current.generation {
+                    // Superseded by an in-flight steer prompt; keep turn open for the replacement prompt.
+                    continue
+                }
+                activePromptSlot = nil
+                switch result {
+                case .success(let value):
+                    return value
+                case .failure(let error):
+                    throw error
+                }
+            }
+            throw CancellationError()
         } onCancel: {
             Task { [weak self] in
-                await self?.interrupt()
-                await self?.drainPendingPermissions()
+                await self?.cancelActiveTurn()
             }
         }
         if let usage = AntigravityDriver.parseUsage(from: resp["usage"]) {
@@ -1806,14 +2491,83 @@ private actor GenericACPSessionActor {
         guard let rpc, let sessionID else {
             throw ProviderDriverError.sessionNotStarted(provider)
         }
+        guard activePromptSlot != nil, !turnCancelled else {
+            throw ProviderDriverError.protocolError(provider, detail: "Turn already completed before steer could be delivered.")
+        }
+        promptGeneration &+= 1
+        let steerGen = promptGeneration
+        let promptBlocks: [JSONValue] = [.object(["type": .string("text"), "text": .string(prompt)])]
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let signal = ACPDispatchOnceSignal(cont)
+            let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+                guard let self else {
+                    signal.fail(CancellationError())
+                    return .failure(CancellationError())
+                }
+                await self.interrupt()
+                return await self.executeSessionPromptTask(
+                    rpc: rpc,
+                    sessionID: sessionID,
+                    promptBlocks: promptBlocks,
+                    generation: steerGen,
+                    signal: signal
+                )
+            }
+            self.activePromptSlot = (steerGen, steerTask)
+        }
+    }
+
+    private func cancelActiveTurn() async {
+        turnCancelled = true
+        let slotTask = activePromptSlot?.task
+        activePromptSlot = nil
+        slotTask?.cancel()
         await interrupt()
-        _ = try await rpc.request(
-            method: "session/prompt",
-            params: .object([
-                "sessionId": .string(sessionID),
-                "prompt": .array([.object(["type": .string("text"), "text": .string(prompt)])]),
-            ])
-        )
+        drainPendingPermissions()
+    }
+
+    private func executeSessionPromptTask(
+        rpc: JSONRPCConnection,
+        sessionID: String,
+        promptBlocks: [JSONValue],
+        generation: UInt64,
+        signal: ACPDispatchOnceSignal?
+    ) async -> Result<JSONValue, Error> {
+        defer {
+            signal?.fail(CancellationError())
+        }
+        let maxAttempts = 8
+        for attempt in 0..<maxAttempts {
+            if turnCancelled || Task.isCancelled || promptGeneration != generation {
+                return .failure(CancellationError())
+            }
+            do {
+                let response = try await rpc.request(
+                    method: "session/prompt",
+                    params: .object([
+                        "sessionId": .string(sessionID),
+                        "prompt": .array(promptBlocks),
+                    ]),
+                    onDispatched: {
+                        signal?.succeed()
+                    }
+                )
+                return .success(response)
+            } catch {
+                if attempt + 1 < maxAttempts,
+                   !turnCancelled,
+                   !Task.isCancelled,
+                   promptGeneration == generation,
+                   AntigravityDriver.isBusyPromptRPCError(error) {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    continue
+                }
+                signal?.fail(error)
+                return .failure(error)
+            }
+        }
+        return .failure(CancellationError())
     }
 
     func interrupt() async {
@@ -1824,6 +2578,12 @@ private actor GenericACPSessionActor {
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) {
         if let cont = pendingPermissions.removeValue(forKey: requestID) {
             cont.resume(returning: decision)
+        }
+    }
+
+    func respondToUserInput(requestID: String, answers: [String: [String]]) {
+        if let cont = pendingUserInputs.removeValue(forKey: requestID) {
+            cont.resume(returning: answers)
         }
     }
 
@@ -1844,10 +2604,46 @@ private actor GenericACPSessionActor {
         let perms = pendingPermissions
         pendingPermissions.removeAll()
         for (_, cont) in perms { cont.resume(returning: .cancel) }
+        let inputs = pendingUserInputs
+        pendingUserInputs.removeAll()
+        for (_, cont) in inputs { cont.resume(returning: [:]) }
     }
 
     private func handleNotification(method: String, params: JSONValue?) {
         guard method == "session/update", let onDelta = activeDeltaHandler else { return }
+        if let notifSID = params?["sessionId"]?.stringValue,
+           let rootSID = sessionID,
+           !notifSID.isEmpty,
+           notifSID != rootSID {
+            let subID = "acp-child:\(notifSID)"
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: subID,
+                childSessionID: notifSID,
+                agentType: provider.rawValue,
+                status: .running
+            )))
+            for delta in AntigravityDriver.parseSessionUpdate(params) {
+                switch delta {
+                case .thinkingDelta(let text):
+                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .thinkingDelta(text)))
+                case .thinkingFinished(let dur):
+                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .thinkingFinished(durationSeconds: dur)))
+                case .messageDelta(let text):
+                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .messageDelta(text)))
+                case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
+                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .toolCallStarted(id: id, title: title, kind: kind, input: input, segmentKey: segmentKey)))
+                case .toolCallUpdated(let id, let title, let status, let input, let output):
+                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .toolCallUpdated(id: id, title: title, status: status, input: input, output: output)))
+                case .usageUpdated(let usage):
+                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .usageUpdated(usage)))
+                case .statusNote(let note):
+                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .statusNote(note)))
+                default:
+                    break
+                }
+            }
+            return
+        }
         for delta in AntigravityDriver.parseSessionUpdate(params) {
             onDelta(delta)
         }
@@ -1859,6 +2655,24 @@ private actor GenericACPSessionActor {
             let raw = ACPTransport.makeReadTextFileReply(id: id.foundationValue, params: params?.foundationObject, repoRoot: cwd)
             return JSONValue.fromAny(raw)
         case "session/request_permission":
+            if let interaction = AntigravityDriver.extractInteractionUserInput(from: params) {
+                let requestID = interaction.requestID
+                activeDeltaHandler?(.userInputRequested(id: requestID, title: interaction.title, questions: interaction.questions))
+                let answers: [String: [String]] = await withCheckedContinuation { cont in
+                    pendingUserInputs[requestID] = cont
+                }
+                if let chosen = answers[requestID]?.first, !chosen.isEmpty {
+                    let options = params?["options"]?.arrayValue ?? []
+                    let match = options.first {
+                        ($0["optionId"]?.stringValue ?? $0["id"]?.stringValue) == chosen
+                            || $0["name"]?.stringValue == chosen
+                    }
+                    if let optionID = match?["optionId"]?.stringValue ?? match?["id"]?.stringValue {
+                        return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(optionID)])])
+                    }
+                }
+                return .object(["outcome": .object(["outcome": .string("cancelled")])])
+            }
             let options = params?["options"]?.arrayValue ?? []
             if runtimeMode == .fullAccess {
                 return selectOption(options: options, allow: true)
@@ -1886,6 +2700,21 @@ private actor GenericACPSessionActor {
             }
             let allow = decision == .allowOnce || decision == .allowAlways || decision == .submitAnswers
             return selectOption(options: options, allow: allow)
+
+        case "elicitation/create":
+            guard let form = AntigravityDriver.parseAskQuestionElicitationForm(from: params) else {
+                return .object(["action": .string("cancel")])
+            }
+            let requestID = "elicit-\(UUID().uuidString)"
+            activeDeltaHandler?(.userInputRequested(id: requestID, title: form.title, questions: form.questions))
+            let answers: [String: [String]] = await withCheckedContinuation { cont in
+                pendingUserInputs[requestID] = cont
+            }
+            if answers.isEmpty {
+                return .object(["action": .string("cancel")])
+            }
+            return AntigravityDriver.buildAskQuestionElicitationResponse(form: form, answers: answers)
+
         default:
             return nil
         }

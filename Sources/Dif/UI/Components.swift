@@ -1964,7 +1964,7 @@ struct GlassSegmentedControl<Value: Hashable, OptionLabel: View>: View {
                         hoveredValue = nil
                     }
                 }
-                .help(option.help ?? "")
+                .difHelp(option.help)
                 .matchedGeometryEffect(id: option.value, in: activeNamespace, isSource: true)
             }
         }
@@ -1990,11 +1990,12 @@ struct GlassTextSegmentedPicker<Value: Hashable>: View {
     var fontSize: CGFloat = 12
     var horizontalPadding: CGFloat = 10
     var verticalPadding: CGFloat = 4.5
+    var helps: [Value: String] = [:]
 
     var body: some View {
         GlassSegmentedControl(
             options: options.map { item in
-                .init(item.value) { isSelected, isHovering in
+                .init(item.value, help: helps[item.value]) { isSelected, isHovering in
                     Text(item.title)
                         .font(.ui(size: fontSize, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(isSelected ? Color.difText : (isHovering ? Color.difText : Color.difText2))
@@ -2076,5 +2077,108 @@ extension View {
     ) -> some View {
         let _ = hovering
         return self.liquidGlassControl(role, in: Capsule(), isVisible: isSelected)
+    }
+
+    /// Attaches a macOS hover tooltip across both SwiftUI buttons and AppKit-backed `Menu` controls
+    /// (such as `.menuStyle(.borderlessButton)` whose `SwiftUIPopupButton` ignores SwiftUI `.help`).
+    @ViewBuilder
+    func difHelp(_ text: String?) -> some View {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            self
+        } else {
+            self
+                .help(trimmed)
+                .background(DifControlToolTipBridge(text: trimmed))
+        }
+    }
+}
+
+/// Propagates tooltip text onto sibling AppKit `NSControl` hosts (e.g., `SwiftUIPopupButton`
+/// created by SwiftUI `.menuStyle(.borderlessButton)`) so menu triggers reliably display native
+/// macOS hover tooltips without intercepting clicks or hit-testing.
+private struct DifControlToolTipBridge: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> BridgeView {
+        BridgeView(text: text)
+    }
+
+    func updateNSView(_ view: BridgeView, context: Context) {
+        if view.text != text {
+            view.text = text
+        }
+        view.applyToolTipIfNeeded()
+    }
+
+    final class BridgeView: NSView {
+        var text: String
+
+        init(text: String) {
+            self.text = text
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in
+                self?.applyToolTipIfNeeded()
+            }
+        }
+
+        override func layout() {
+            super.layout()
+            applyToolTipIfNeeded()
+        }
+
+        func applyToolTipIfNeeded() {
+            guard let host = superview, let container = host.superview else { return }
+            let hostFrame = host.frame
+            guard !hostFrame.isEmpty else { return }
+
+            // Match the nearest sibling AppKit control container covering the same frame so
+            // adjacent buttons or menus never receive each other's tooltip text.
+            var bestMatch: (view: NSView, distance: CGFloat)?
+            for sibling in container.subviews where sibling !== host {
+                let sf = sibling.frame
+                guard abs(sf.width - hostFrame.width) <= 16,
+                      abs(sf.height - hostFrame.height) <= 16,
+                      sf.insetBy(dx: -8, dy: -6).intersects(hostFrame),
+                      Self.containsControl(in: sibling) else { continue }
+                let distance = hypot(sf.midX - hostFrame.midX, sf.midY - hostFrame.midY)
+                guard distance <= 12 else { continue }
+                if let current = bestMatch {
+                    if distance < current.distance {
+                        bestMatch = (sibling, distance)
+                    }
+                } else {
+                    bestMatch = (sibling, distance)
+                }
+            }
+            if let target = bestMatch?.view {
+                Self.assignToolTip(text, in: target)
+            }
+        }
+
+        private static func containsControl(in view: NSView) -> Bool {
+            if view is NSControl { return true }
+            return view.subviews.contains(where: containsControl(in:))
+        }
+
+        private static func assignToolTip(_ tip: String, in view: NSView) {
+            if let control = view as? NSControl, control.toolTip != tip {
+                control.toolTip = tip
+            }
+            for child in view.subviews {
+                assignToolTip(tip, in: child)
+            }
+        }
     }
 }

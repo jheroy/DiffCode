@@ -249,6 +249,7 @@ private struct ChoiceRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .difHelp(choice.detail.isEmpty ? choice.title : "\(choice.title) — \(choice.detail)")
     }
 }
 
@@ -311,6 +312,7 @@ struct DialogButton: View {
             .liquidGlassControl(.neutral, in: Capsule())
         }
         .buttonStyle(.plain)
+        .difHelp("\(title) (\(keys))")
     }
 
     private var foregroundColor: Color {
@@ -440,6 +442,7 @@ private struct WorktreeFormView: View {
                     }
                     .buttonStyle(.plain)
                     .onHover { chooseHovering = $0 }
+                    .difHelp(L("Choose parent folder for worktree", "选择 Worktree 父目录"))
                 }
                 Text(pathError ?? " ")
                     .font(.ui(size: 11))

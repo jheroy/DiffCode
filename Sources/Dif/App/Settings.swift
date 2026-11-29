@@ -15,7 +15,7 @@ final class Settings {
     /// The commit message box, including its button row; dragged by the line above it.
     static let commitBoxRange: ClosedRange<Double> = 96...640
     /// Width bounds for the right-side Agent Workspace pane (Direct edition only).
-    static let agentPaneRange: ClosedRange<Double> = 320...640
+    static let agentPaneRange: ClosedRange<Double> = 320...1400
     /// Default prompt template describing the commit message format for AI generation.
     nonisolated static let defaultCommitMessageFormat = """
     ## 提交格式
@@ -212,14 +212,22 @@ final class Settings {
     var aiCommitProvider: AgentProvider
     /// Preferred model ID per provider rawValue for Commit Message generation (`nil`/absent means provider default).
     var aiCommitModels: [String: String]
+    /// Unified Agent-style model selection JSON for Commit Message generation.
+    var aiCommitModelSelectionJSON: String
     /// Selected local AI agent provider for AI Hunk Grouping (Direct edition only).
     var aiGroupingProvider: AgentProvider
     /// Preferred model ID per provider rawValue for AI Hunk Grouping (`nil`/absent means provider default).
     var aiGroupingModels: [String: String]
+    /// Unified Agent-style model selection JSON for AI Hunk Grouping.
+    var aiGroupingModelSelectionJSON: String
     /// Selected local AI agent provider for AI Code Review (Direct edition only).
     var aiReviewProvider: AgentProvider
     /// Preferred model ID per provider rawValue for AI Code Review (`nil`/absent means provider default).
     var aiReviewModels: [String: String]
+    /// Unified Agent-style model selection JSON for AI Code Review.
+    var aiReviewModelSelectionJSON: String
+    /// Per-project custom icon PNG bytes encoded as base64, keyed by canonical repository path.
+    var projectCustomIcons: [String: String]
     /// Space/comma-separated glob patterns restricting which files enter AI grouping (empty means all files).
     var aiGroupingIncludePatterns: String
     /// When enabled, test files (`*_test.go`, `*Tests.swift`, `tests/...`, etc.) are excluded from AI grouping.
@@ -230,9 +238,12 @@ final class Settings {
     var commitMessageFormat: String
 
     // MARK: Agent Workspace, Connect & Skills (Direct edition only)
+    var listVisible: Bool
     var agentPaneVisible: Bool
     var agentPaneWidth: Double
     var agentLayoutMode: AgentWorkspaceLayoutMode
+    var agentChatWidthMode: AgentChatWidthMode
+    var agentActiveTurnSendPreference: ActiveTurnSendPreference
     var connectAutoStart: Bool
     var connectPort: Int
     var relayConfigJSON: String
@@ -242,9 +253,11 @@ final class Settings {
     var defaultAgentModelID: String?
     var defaultAgentThoughtLevel: String?
     var defaultAgentPersonaID: String?
+    var agentRuntimeModesByProvider: [String: String]
     var autoGenerateThreadTitles: Bool
     var threadTitleInstructions: String
     var threadTitleModelSelectionJSON: String
+    var openedAgentWorktreePaths: [String]
 
     var relayConfiguration: RelayConfiguration {
         get {
@@ -318,6 +331,106 @@ final class Settings {
         }
     }
 
+    /// Resolves the unified Agent-style `ModelSelection` for `task`, falling back to legacy `aiProvider`/`aiModel` settings when unset.
+    func aiTaskModelSelection(for task: AITask) -> ModelSelection {
+        let json: String
+        switch task {
+        case .commit: json = aiCommitModelSelectionJSON
+        case .grouping: json = aiGroupingModelSelectionJSON
+        case .review: json = aiReviewModelSelectionJSON
+        }
+        if !json.isEmpty,
+           let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(ModelSelection.self, from: data) {
+            return decoded
+        }
+        let legacyProvider = aiProvider(for: task)
+        return ModelSelection(
+            provider: T3ProviderKind(legacy: legacyProvider),
+            instanceID: nil,
+            modelID: aiModel(for: legacyProvider, task: task),
+            reasoningEffort: nil
+        )
+    }
+
+    /// Persists the unified `ModelSelection` for `task` and keeps legacy 3-provider fields synced when applicable.
+    func setAITaskModelSelection(_ selection: ModelSelection, for task: AITask) {
+        let json: String
+        if let data = try? JSONEncoder().encode(selection),
+           let encoded = String(data: data, encoding: .utf8) {
+            json = encoded
+        } else {
+            json = ""
+        }
+        switch task {
+        case .commit:
+            aiCommitModelSelectionJSON = json
+        case .grouping:
+            aiGroupingModelSelectionJSON = json
+        case .review:
+            aiReviewModelSelectionJSON = json
+        }
+        if let legacy = selection.provider.legacyAgentProvider {
+            let trimmed = selection.modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedModel = (trimmed?.isEmpty == false) ? trimmed : nil
+            switch task {
+            case .commit:
+                aiCommitProvider = legacy
+                if let normalizedModel {
+                    aiCommitModels[legacy.rawValue] = normalizedModel
+                } else {
+                    aiCommitModels.removeValue(forKey: legacy.rawValue)
+                }
+            case .grouping:
+                aiGroupingProvider = legacy
+                if let normalizedModel {
+                    aiGroupingModels[legacy.rawValue] = normalizedModel
+                } else {
+                    aiGroupingModels.removeValue(forKey: legacy.rawValue)
+                }
+            case .review:
+                aiReviewProvider = legacy
+                if let normalizedModel {
+                    aiReviewModels[legacy.rawValue] = normalizedModel
+                } else {
+                    aiReviewModels.removeValue(forKey: legacy.rawValue)
+                }
+            }
+        }
+        save()
+    }
+
+    /// Canonical storage key for a repository/project custom icon.
+    static func canonicalProjectIconKey(forRepoPath path: String) -> String {
+        URL(fileURLWithPath: path, isDirectory: true)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+    }
+
+    /// Returns custom PNG icon bytes configured for `path`, or `nil` when using the default monogram avatar.
+    func projectCustomIconData(forRepoPath path: String) -> Data? {
+        let key = Self.canonicalProjectIconKey(forRepoPath: path)
+        let b64 = projectCustomIcons[key] ?? projectCustomIcons[path]
+        guard let b64, !b64.isEmpty else { return nil }
+        return Data(base64Encoded: b64)
+    }
+
+    /// Persists or clears custom PNG icon bytes for the repository at `path`.
+    func setProjectCustomIconData(_ data: Data?, forRepoPath path: String) {
+        let key = Self.canonicalProjectIconKey(forRepoPath: path)
+        if let data, !data.isEmpty {
+            projectCustomIcons[key] = data.base64EncodedString()
+            if key != path {
+                projectCustomIcons.removeValue(forKey: path)
+            }
+        } else {
+            projectCustomIcons.removeValue(forKey: key)
+            projectCustomIcons.removeValue(forKey: path)
+        }
+        save()
+    }
+
     /// Legacy compatibility accessor pointing to the commit provider.
     var aiAgentProvider: AgentProvider {
         get { aiCommitProvider }
@@ -344,14 +457,17 @@ final class Settings {
     func setAIProvider(_ provider: AgentProvider, for task: AITask) {
         switch task {
         case .commit:
-            guard aiCommitProvider != provider else { return }
+            guard aiCommitProvider != provider || !aiCommitModelSelectionJSON.isEmpty else { return }
             aiCommitProvider = provider
+            aiCommitModelSelectionJSON = ""
         case .grouping:
-            guard aiGroupingProvider != provider else { return }
+            guard aiGroupingProvider != provider || !aiGroupingModelSelectionJSON.isEmpty else { return }
             aiGroupingProvider = provider
+            aiGroupingModelSelectionJSON = ""
         case .review:
-            guard aiReviewProvider != provider else { return }
+            guard aiReviewProvider != provider || !aiReviewModelSelectionJSON.isEmpty else { return }
             aiReviewProvider = provider
+            aiReviewModelSelectionJSON = ""
         }
         save()
     }
@@ -373,28 +489,32 @@ final class Settings {
     func setAIModel(_ model: String?, for provider: AgentProvider, task: AITask = .commit) {
         let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (trimmed?.isEmpty == false) ? trimmed : nil
+        let clearSelectionJSONIfMatching = aiTaskModelSelection(for: task).provider.legacyAgentProvider == provider
         switch task {
         case .commit:
-            if aiCommitModels[provider.rawValue] == normalized { return }
+            if aiCommitModels[provider.rawValue] == normalized && !clearSelectionJSONIfMatching { return }
             if let normalized {
                 aiCommitModels[provider.rawValue] = normalized
             } else {
                 aiCommitModels.removeValue(forKey: provider.rawValue)
             }
+            if clearSelectionJSONIfMatching { aiCommitModelSelectionJSON = "" }
         case .grouping:
-            if aiGroupingModels[provider.rawValue] == normalized { return }
+            if aiGroupingModels[provider.rawValue] == normalized && !clearSelectionJSONIfMatching { return }
             if let normalized {
                 aiGroupingModels[provider.rawValue] = normalized
             } else {
                 aiGroupingModels.removeValue(forKey: provider.rawValue)
             }
+            if clearSelectionJSONIfMatching { aiGroupingModelSelectionJSON = "" }
         case .review:
-            if aiReviewModels[provider.rawValue] == normalized { return }
+            if aiReviewModels[provider.rawValue] == normalized && !clearSelectionJSONIfMatching { return }
             if let normalized {
                 aiReviewModels[provider.rawValue] = normalized
             } else {
                 aiReviewModels.removeValue(forKey: provider.rawValue)
             }
+            if clearSelectionJSONIfMatching { aiReviewModelSelectionJSON = "" }
         }
         save()
     }
@@ -526,10 +646,14 @@ final class Settings {
         let legacyModels = defaults.dictionary(forKey: "aiAgentModels") as? [String: String] ?? [:]
         aiCommitProvider = AgentProvider(rawValue: defaults.string(forKey: "aiCommitProvider") ?? "") ?? legacyProvider
         aiCommitModels = defaults.dictionary(forKey: "aiCommitModels") as? [String: String] ?? legacyModels
+        aiCommitModelSelectionJSON = defaults.string(forKey: "aiCommitModelSelectionJSON") ?? ""
         aiGroupingProvider = AgentProvider(rawValue: defaults.string(forKey: "aiGroupingProvider") ?? "") ?? legacyProvider
         aiGroupingModels = defaults.dictionary(forKey: "aiGroupingModels") as? [String: String] ?? legacyModels
+        aiGroupingModelSelectionJSON = defaults.string(forKey: "aiGroupingModelSelectionJSON") ?? ""
         aiReviewProvider = AgentProvider(rawValue: defaults.string(forKey: "aiReviewProvider") ?? "") ?? legacyProvider
         aiReviewModels = defaults.dictionary(forKey: "aiReviewModels") as? [String: String] ?? legacyModels
+        aiReviewModelSelectionJSON = defaults.string(forKey: "aiReviewModelSelectionJSON") ?? ""
+        projectCustomIcons = defaults.dictionary(forKey: "projectCustomIcons") as? [String: String] ?? [:]
         aiGroupingIncludePatterns = defaults.string(forKey: "aiGroupingIncludePatterns") ?? ""
         aiGroupingExcludeTestFiles = defaults.bool(forKey: "aiGroupingExcludeTestFiles")
         let rawBlacklists = defaults.dictionary(forKey: "aiGroupingBlacklists") as? [String: [String]] ?? [:]
@@ -552,6 +676,7 @@ final class Settings {
             commitMessageFormat = Self.defaultCommitMessageFormat
         }
         projectsHeight = (defaults.object(forKey: "projectsHeight") as? Double).map { max(0, $0) }
+        listVisible = defaults.object(forKey: "listVisible") as? Bool ?? false
         agentPaneVisible = AppEnvironment.isAppStore ? false : defaults.bool(forKey: "agentPaneVisible")
         let paneWidth = defaults.object(forKey: "agentPaneWidth") as? Double ?? 420
         agentPaneWidth = min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, paneWidth))
@@ -559,6 +684,10 @@ final class Settings {
         agentLayoutMode = AppEnvironment.isAppStore
             ? .rightPane
             : (AgentWorkspaceLayoutMode(rawValue: rawLayoutMode) ?? .rightPane)
+        let rawChatWidth = defaults.string(forKey: "agentChatWidthMode") ?? ""
+        agentChatWidthMode = AgentChatWidthMode(rawValue: rawChatWidth) ?? .comfortable
+        let rawSendPref = defaults.string(forKey: "agentActiveTurnSendPreference") ?? ""
+        agentActiveTurnSendPreference = ActiveTurnSendPreference(rawValue: rawSendPref) ?? .steer
         connectAutoStart = defaults.bool(forKey: "connectAutoStart")
         let savedPort = defaults.object(forKey: "connectPort") as? Int ?? 0
         connectPort = min(65535, max(0, savedPort))
@@ -570,9 +699,11 @@ final class Settings {
         defaultAgentModelID = defaults.string(forKey: "defaultAgentModelID").flatMap { $0.isEmpty ? nil : $0 }
         defaultAgentThoughtLevel = defaults.string(forKey: "defaultAgentThoughtLevel").flatMap { $0.isEmpty ? nil : $0 }
         defaultAgentPersonaID = defaults.string(forKey: "defaultAgentPersonaID").flatMap { $0.isEmpty ? nil : $0 }
+        agentRuntimeModesByProvider = defaults.dictionary(forKey: "agentRuntimeModesByProvider") as? [String: String] ?? [:]
         autoGenerateThreadTitles = defaults.object(forKey: "autoGenerateThreadTitles") as? Bool ?? true
         threadTitleInstructions = defaults.string(forKey: "threadTitleInstructions") ?? ""
         threadTitleModelSelectionJSON = defaults.string(forKey: "threadTitleModelSelectionJSON") ?? ""
+        openedAgentWorktreePaths = defaults.stringArray(forKey: "openedAgentWorktreePaths") ?? []
     }
 
     func save() {
@@ -611,10 +742,14 @@ final class Settings {
         defaults.set(lspIdleTimeout.rawValue, forKey: "lspIdleTimeoutSeconds")
         defaults.set(aiCommitProvider.rawValue, forKey: "aiCommitProvider")
         defaults.set(aiCommitModels, forKey: "aiCommitModels")
+        defaults.set(aiCommitModelSelectionJSON, forKey: "aiCommitModelSelectionJSON")
         defaults.set(aiGroupingProvider.rawValue, forKey: "aiGroupingProvider")
         defaults.set(aiGroupingModels, forKey: "aiGroupingModels")
+        defaults.set(aiGroupingModelSelectionJSON, forKey: "aiGroupingModelSelectionJSON")
         defaults.set(aiReviewProvider.rawValue, forKey: "aiReviewProvider")
         defaults.set(aiReviewModels, forKey: "aiReviewModels")
+        defaults.set(aiReviewModelSelectionJSON, forKey: "aiReviewModelSelectionJSON")
+        defaults.set(projectCustomIcons, forKey: "projectCustomIcons")
         defaults.set(aiGroupingIncludePatterns, forKey: "aiGroupingIncludePatterns")
         defaults.set(aiGroupingExcludeTestFiles, forKey: "aiGroupingExcludeTestFiles")
         defaults.set(aiGroupingBlacklists, forKey: "aiGroupingBlacklists")
@@ -626,9 +761,12 @@ final class Settings {
             defaults.set(commitMessageFormat, forKey: "commitMessageFormat")
         }
         defaults.set(projectsHeight, forKey: "projectsHeight")  // nil removes the key
+        defaults.set(listVisible, forKey: "listVisible")
         defaults.set(agentPaneVisible, forKey: "agentPaneVisible")
         defaults.set(min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, agentPaneWidth)), forKey: "agentPaneWidth")
         defaults.set(agentLayoutMode.rawValue, forKey: "agentLayoutMode")
+        defaults.set(agentChatWidthMode.rawValue, forKey: "agentChatWidthMode")
+        defaults.set(agentActiveTurnSendPreference.rawValue, forKey: "agentActiveTurnSendPreference")
         defaults.set(connectAutoStart, forKey: "connectAutoStart")
         defaults.set(min(65535, max(0, connectPort)), forKey: "connectPort")
         defaults.set(relayConfigJSON, forKey: "relayConfigJSON")
@@ -638,11 +776,30 @@ final class Settings {
         defaults.set(defaultAgentModelID, forKey: "defaultAgentModelID")
         defaults.set(defaultAgentThoughtLevel, forKey: "defaultAgentThoughtLevel")
         defaults.set(defaultAgentPersonaID, forKey: "defaultAgentPersonaID")
+        defaults.set(agentRuntimeModesByProvider, forKey: "agentRuntimeModesByProvider")
         defaults.set(autoGenerateThreadTitles, forKey: "autoGenerateThreadTitles")
         defaults.set(threadTitleInstructions, forKey: "threadTitleInstructions")
         defaults.set(threadTitleModelSelectionJSON, forKey: "threadTitleModelSelectionJSON")
+        defaults.set(openedAgentWorktreePaths, forKey: "openedAgentWorktreePaths")
         // Not the language: it is written when chosen, so that quitting never puts back a stale one over a
         // choice made since in System Settings.
+    }
+
+    /// Returns the last-selected permission policy (`RuntimeMode`) remembered for `provider`, defaulting to `.approvalRequired`.
+    func runtimeMode(for provider: T3ProviderKind) -> RuntimeMode {
+        guard let raw = agentRuntimeModesByProvider[provider.rawValue],
+              let mode = RuntimeMode(rawValue: raw),
+              mode != .disabled else {
+            return .approvalRequired
+        }
+        return mode
+    }
+
+    /// Persists the preferred execution permission policy (`RuntimeMode`) for `provider`.
+    func setRuntimeMode(_ mode: RuntimeMode, for provider: T3ProviderKind) {
+        guard mode != .disabled else { return }
+        agentRuntimeModesByProvider[provider.rawValue] = mode.rawValue
+        save()
     }
 
     /// Restores the AI commit message format template to its built-in default and persists it.

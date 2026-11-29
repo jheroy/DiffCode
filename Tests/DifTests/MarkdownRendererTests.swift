@@ -217,12 +217,40 @@ final class MarkdownRendererTests: XCTestCase {
             fileExists: { existing.contains($0) }
         )
 
-        XCTAssertTrue(rewritten.contains("[`Sources/Dif/App/Store.swift:404`](diffcode://open?path=/tmp/fake-repo/Sources/Dif/App/Store.swift&line=404&root=/tmp/fake-repo)"))
-        XCTAssertTrue(rewritten.contains("[file.swift:42](diffcode://open?path=/tmp/fake-repo/file.swift&line=42&root=/tmp/fake-repo)"))
-        XCTAssertTrue(rewritten.contains("[Sources/Dif/App/Store.swift:12:4](diffcode://open?path=/tmp/fake-repo/Sources/Dif/App/Store.swift&line=12&column=4&root=/tmp/fake-repo)"))
+        XCTAssertTrue(rewritten.contains("[`Sources/Dif/App/Store.swift:404`](file:///tmp/fake-repo/Sources/Dif/App/Store.swift#L404)"))
+        XCTAssertTrue(rewritten.contains("[file.swift:42](file:///tmp/fake-repo/file.swift#L42)"))
+        XCTAssertTrue(rewritten.contains("[Sources/Dif/App/Store.swift:12:4](file:///tmp/fake-repo/Sources/Dif/App/Store.swift#L12:4)"))
         XCTAssertTrue(rewritten.contains("Skip missing/file.swift:10"))
         XCTAssertTrue(rewritten.contains("https://example.com/file.swift:42"))
         XCTAssertTrue(rewritten.contains("[already](diffcode://open?path=file.swift)"))
+
+        let hashInput = "See `Sources/Dif/App/Store.swift#L88` and file.swift#L19-L25."
+        let hashRewritten = MarkdownDocumentParser.rewriteRepoPathLinks(
+            in: hashInput,
+            repoRootPath: repoRoot,
+            fileExists: { existing.contains($0) }
+        )
+        XCTAssertTrue(hashRewritten.contains("[`Sources/Dif/App/Store.swift#L88`](file:///tmp/fake-repo/Sources/Dif/App/Store.swift#L88)"))
+        XCTAssertTrue(hashRewritten.contains("[file.swift#L19-L25](file:///tmp/fake-repo/file.swift#L19)"))
+    }
+
+    func testNormalizeInlineHTMLBreaksPreservesInlineCodeAndLinks() throws {
+        let raw = "lockTransferGames<br>[checkTransferRules](file:///tmp/a.go#L20) <br /> `keep<br>tag` & \\<br> & [u](https://example.com/a<br>b)"
+        let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: raw)
+        XCTAssertEqual(
+            normalized,
+            "lockTransferGames\n[checkTransferRules](file:///tmp/a.go#L20)\n`keep<br>tag` & \\<br> & [u](https://example.com/a<br>b)"
+        )
+
+        let cell = "[lockTransferGames](file:///tmp/sql.go#L10)<br>[checkTransferRules](file:///tmp/sql.go#L25)"
+        let cellNormalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: cell)
+        let attr = try AttributedString(
+            markdown: cellNormalized,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        )
+        XCTAssertEqual(String(attr.characters), "lockTransferGames\ncheckTransferRules")
+        let links = attr.runs.compactMap { $0[AttributeScopes.FoundationAttributes.LinkAttribute.self]?.absoluteString }
+        XCTAssertEqual(links, ["file:///tmp/sql.go#L10", "file:///tmp/sql.go#L25"])
     }
 
     // MARK: - Mermaid Parser Tests

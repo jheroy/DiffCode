@@ -193,6 +193,20 @@ final class OrchestrationEngineTests: XCTestCase {
         ))
         let steered = await session.steeredPrompts
         XCTAssertEqual(steered, ["Focus on tests"])
+        let steeredThread = await engine.thread(id: thread.id)
+        let steerItems = steeredThread?.turns.first?.items ?? []
+        XCTAssertTrue(steerItems.contains { item in
+            if case .userSteerMessage(let text, _, _, _) = item.kind {
+                return text == "Focus on tests"
+            }
+            return false
+        })
+        XCTAssertFalse(steerItems.contains { item in
+            if case .statusNote(let text, _) = item.kind {
+                return text.hasPrefix("Steered:")
+            }
+            return false
+        })
 
         // Queue two follow-up messages, edit, reorder, remove one
         let rawAfterQ1 = try await engine.execute(.dispatchMessage(
@@ -806,6 +820,748 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertEqual(side.personaID, "architect")
     }
 
+    func testSteerFallbackQueuesWhenBusyAndStartsImmediatelyWhenCompletedConcurrently() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Steer Fallback Test",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .autoAcceptEdits,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        // 1. Steer rejected while Turn 1 is still active -> queued cleanly and drained after Turn 1 finishes.
+        session.holdPromptGate = true
+        session.steerHandler = { _ in
+            throw ProviderDriverError.protocolError(.agy, detail: "Steer busy")
+        }
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Initial turn",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await session.startedPrompts.count == 1 }
+
+        let queuedFallback = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Queued after steer decline",
+            attachments: [],
+            mode: .steerActive
+        ))
+        XCTAssertEqual(queuedFallback?.queuedMessages.map(\.text), ["Queued after steer decline"])
+
+        session.holdPromptGate = false
+        session.releaseCurrentPrompt()
+        try await waitUntil {
+            let current = await engine.thread(id: thread.id)
+            return current?.isRunning == false && current?.turns.count == 2
+        }
+        let rawAfterDrain = await engine.thread(id: thread.id)
+        let afterDrain = try XCTUnwrap(rawAfterDrain)
+        XCTAssertEqual(afterDrain.turns.map(\.userMessage), ["Initial turn", "Queued after steer decline"])
+        XCTAssertTrue(afterDrain.queuedMessages.isEmpty)
+
+        // 2. Steer fails because the active turn finishes concurrently -> starts a fresh turn immediately.
+        session.holdPromptGate = true
+        session.steerHandler = { [weak session, weak engine] _ in
+            session?.holdPromptGate = false
+            session?.releaseCurrentPrompt()
+            let deadline = Date().addingTimeInterval(2.0)
+            while Date() < deadline {
+                if await engine?.thread(id: thread.id)?.isRunning == false { break }
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+            throw ProviderDriverError.protocolError(.agy, detail: "Turn already completed")
+        }
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Race turn 3",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await session.startedPrompts.count == 3 }
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Continuation turn 4",
+            attachments: [],
+            mode: .steerActive
+        ))
+        try await waitUntil {
+            let current = await engine.thread(id: thread.id)
+            return current?.isRunning == false && current?.turns.count == 4
+        }
+        let rawAfterRace = await engine.thread(id: thread.id)
+        let afterRace = try XCTUnwrap(rawAfterRace)
+        XCTAssertEqual(afterRace.turns.last?.userMessage, "Continuation turn 4")
+        XCTAssertTrue(afterRace.queuedMessages.isEmpty)
+    }
+
+    func testRuntimeQuestionResolutionCompletesOpenQuestionToolCallAndSuppressesDuplicateTimelineCard() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+        session.engineBridge = engine
+        session.emitQuestionRequest = true
+
+        let rawThread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Question Tool Sync",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .autoAcceptEdits,
+            interactionMode: .default
+        ))
+        let thread = try XCTUnwrap(rawThread)
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Ask me a choice",
+            attachments: [],
+            mode: .startImmediately
+        ))
+
+        try await waitUntil {
+            await engine.thread(id: thread.id)?.latestTurnStatus == .waitingApproval
+        }
+
+        let rawWaiting = await engine.thread(id: thread.id)
+        let waiting = try XCTUnwrap(rawWaiting)
+        let waitingTurn = try XCTUnwrap(waiting.turns.first)
+
+        // While ask_question is pending, timeline grouping hides the redundant raw JSON "Run ask_question" box.
+        let pendingSegments = AlmaTimelineSegment.group(waitingTurn.items, isTurnActive: true)
+        let hasVisibleAskTool = pendingSegments.contains { seg in
+            if case let .item(it) = seg, case let .toolCall(_, title, _, _, _, _, _, _) = it.kind {
+                return title.lowercased().contains("ask_question")
+            }
+            return false
+        }
+        XCTAssertFalse(hasVisibleAskTool)
+
+        // Resolve with custom "Other" answer (no preset chosen) -> finishes ask_question tool call & continues turn!
+        _ = try await engine.execute(.resolveRuntimeRequest(
+            threadID: thread.id,
+            requestID: "q-ask-1",
+            resolution: RuntimeRequestResolution(
+                decision: .submitAnswers,
+                answers: ["q-single": ["Custom Answer"], "q-multi": ["Custom Multi"]]
+            )
+        ))
+
+        try await waitUntil {
+            await engine.thread(id: thread.id)?.isRunning == false
+        }
+
+        let rawFinal = await engine.thread(id: thread.id)
+        let final = try XCTUnwrap(rawFinal)
+        let finalTurn = try XCTUnwrap(final.turns.first)
+        let askToolStatus: ToolCallStatus? = finalTurn.items.compactMap {
+            if case let .toolCall(id, _, _, _, _, status, _, _) = $0.kind, id == "tc-ask-1" {
+                return status
+            }
+            return nil
+        }.first
+        XCTAssertEqual(askToolStatus, .outputAvailable)
+        let resolvedReq: RuntimeRequestResolution? = finalTurn.items.compactMap {
+            if case let .runtimeRequest(id, _, _, _, res) = $0.kind, id == "q-ask-1" {
+                return res
+            }
+            return nil
+        }.first ?? nil
+        XCTAssertEqual(resolvedReq?.decision, .submitAnswers)
+        XCTAssertEqual(resolvedReq?.answers["q-single"], ["Custom Answer"])
+    }
+
+    func testSubagentChildThreadCreationTranscriptSyncAndTitlePropagation() async throws {
+        let storeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-subagent-orch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeDir) }
+
+        let threadStore = ThreadStore(directoryURL: storeDir)
+        let session = MockProviderSession(provider: .agy)
+        session.customDeltaEmitter = { onDelta in
+            onDelta(.toolCallStarted(id: "call_inv_1", title: "Running invoke_subagent", kind: "other", input: "{}", segmentKey: "other"))
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "call_inv_1",
+                parentToolCallID: "call_inv_1",
+                childSessionID: "b0e5d3d9-9137-4f86-ab6d-3b058b051812",
+                title: "HelloWorld 测试助手",
+                role: "HelloWorld 测试助手",
+                agentType: "self",
+                modelID: "gemini-4-hydrogen-high",
+                status: .running,
+                prompt: "请直接回复 helloworld"
+            )))
+            let snap = SubagentChildSnapshot(
+                items: [
+                    AgentTurnItem(kind: .thinking(text: "Replying directly as asked.", isStreaming: false, durationSeconds: 0.4)),
+                    AgentTurnItem(kind: .toolCall(id: "c-tool-1", title: "send_message", kind: "other", input: "{}", output: "sent", status: .outputAvailable, segmentKey: "other", durationMs: 120)),
+                    AgentTurnItem(kind: .markdown(text: "helloworld")),
+                ],
+                assistantMarkdown: "helloworld",
+                thinkingText: "Replying directly as asked.",
+                prompt: "请直接回复 helloworld",
+                modelID: "gemini-4-hydrogen-high",
+                usage: MessageTraceUsage(inputTokens: 1600, outputTokens: 13, cachedInputTokens: 400, totalTokens: 2013, toolCallsCount: 1, stepsCount: 1, durationMs: 1200),
+                statusOverride: .completed,
+                resultText: "helloworld"
+            )
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "call_inv_1",
+                parentToolCallID: "call_inv_1",
+                childSessionID: "b0e5d3d9-9137-4f86-ab6d-3b058b051812",
+                title: "HelloWorld 测试助手",
+                role: "HelloWorld 测试助手",
+                agentType: "self",
+                modelID: "gemini-4-hydrogen-high",
+                status: .completed,
+                prompt: "请直接回复 helloworld",
+                resultText: "helloworld",
+                usage: snap.usage,
+                durationMs: 1200
+            )))
+            onDelta(.subagentChildEvent(
+                subagentID: "call_inv_1",
+                childSessionID: "b0e5d3d9-9137-4f86-ab6d-3b058b051812",
+                event: .snapshot(snap)
+            ))
+        }
+
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let engine = OrchestrationEngine(
+            threadStore: threadStore,
+            driverLookup: { _ in driver }
+        )
+        let collector = EventCollector()
+        let stream = await engine.eventStream(for: nil)
+        let listenTask = Task {
+            for await event in stream { await collector.append(event) }
+        }
+        defer { listenTask.cancel() }
+
+        let parent = try await engine.execute(.createThread(
+            id: nil,
+            title: "Main Session",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: "/tmp",
+            worktreePath: "/tmp",
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen-high"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let parentID = try XCTUnwrap(parent?.id)
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: parentID,
+            text: "Start subagent",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            guard let t = await engine.thread(id: parentID) else { return false }
+            return !t.isRunning && !(t.subagentEntries.isEmpty)
+        }
+
+        let rawUpdatedParent = await engine.thread(id: parentID)
+        let updatedParent = try XCTUnwrap(rawUpdatedParent)
+        let entries = updatedParent.subagentEntries
+        XCTAssertEqual(entries.count, 1)
+        let entry = entries[0]
+        XCTAssertEqual(entry.status, .completed)
+        XCTAssertEqual(entry.resultText, "helloworld")
+        XCTAssertEqual(entry.childSessionID, "b0e5d3d9-9137-4f86-ab6d-3b058b051812")
+        let childID = try XCTUnwrap(entry.childThreadID)
+
+        // Provisional raw `invoke_subagent` toolCall item must not duplicate alongside the .subagent card.
+        let parentItems = updatedParent.turns.first?.items ?? []
+        XCTAssertFalse(parentItems.contains { if case .toolCall(let tid, _, _, _, _, _, _, _) = $0.kind { return tid == "call_inv_1" }; return false })
+
+        // Verify persisted child `.subagent` thread holds full conversation items.
+        let rawChildThread = await engine.thread(id: childID)
+        let childThread = try XCTUnwrap(rawChildThread)
+        XCTAssertEqual(childThread.origin, .subagent)
+        XCTAssertEqual(childThread.parentThreadID, parentID)
+        XCTAssertFalse(childThread.isRunning)
+        XCTAssertEqual(childThread.turns.count, 1)
+        XCTAssertEqual(childThread.turns[0].userMessage, "请直接回复 helloworld")
+        XCTAssertEqual(childThread.turns[0].assistantMarkdown, "helloworld")
+        XCTAssertTrue(childThread.turns[0].items.contains { if case .thinking = $0.kind { return true }; return false })
+        XCTAssertTrue(childThread.turns[0].items.contains { if case .toolCall(let tid, _, _, _, _, _, _, _) = $0.kind { return tid == "c-tool-1" }; return false })
+
+        // Generated title update on child thread must propagate automatically to parent turn's `.subagent` card.
+        try await engine.applyGeneratedThreadTitle(
+            id: childID,
+            title: "HelloWorld 输出验证",
+            isManual: false,
+            needsRefinement: false
+        )
+        let rawRenamedChild = await engine.thread(id: childID)
+        let renamedChild = try XCTUnwrap(rawRenamedChild)
+        XCTAssertEqual(renamedChild.title, "HelloWorld 输出验证")
+        let rawParentAfterRename = await engine.thread(id: parentID)
+        let parentAfterRename = try XCTUnwrap(rawParentAfterRename)
+        XCTAssertEqual(parentAfterRename.subagentEntries.first?.title, "HelloWorld 输出验证")
+
+        // Verify ViewModel visibility filtering & Cmd+W navigation from child `.subagent` back to `parent`.
+        await MainActor.run {
+            let vm = AgentWorkspaceViewModel()
+            vm.threads = [parentAfterRename, renamedChild]
+            vm.selectedThreadID = parentID
+            XCTAssertEqual(vm.visibleThreads.map(\.id), [parentID])
+            XCTAssertEqual(vm.unsettledThreads.map(\.id), [parentID])
+
+            var selectedCallbackID: UUID?
+            vm.onSelectThread = { selectedCallbackID = $0 }
+            vm.selectedThreadID = childID
+            XCTAssertTrue(vm.visibleThreads.contains(where: { $0.id == childID }))
+            let outcome = vm.closeActiveSession()
+            XCTAssertEqual(outcome, .closedSideChat)
+            XCTAssertEqual(selectedCallbackID, parentID)
+        }
+    }
+
+    func testAnyConversationSurfaceInteractionClearsUnreadDotAndMonitorBoundsFilter() async throws {
+        let storeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-unread-click-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeDir) }
+
+        let threadStore = ThreadStore(directoryURL: storeDir)
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let engine = OrchestrationEngine(threadStore: threadStore, driverLookup: { _ in driver })
+
+        let created = try await engine.execute(.createThread(
+            id: nil,
+            title: "Unread Clear Session",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: "/tmp",
+            worktreePath: "/tmp",
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen-high"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))
+        let threadID = try XCTUnwrap(created?.id)
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: threadID,
+            text: "Run quick task",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            guard let t = await engine.thread(id: threadID) else { return false }
+            return !t.isRunning
+        }
+
+        let rawFinished = await engine.thread(id: threadID)
+        let finished = try XCTUnwrap(rawFinished)
+        XCTAssertTrue(finished.hasUnread)
+
+        await MainActor.run {
+            var markedIDs: [UUID] = []
+            let vm = AgentWorkspaceViewModel()
+            vm.threads = [finished]
+            vm.selectedThreadID = threadID
+            vm.onMarkThreadRead = { id in
+                markedIDs.append(id)
+                if let idx = vm.threads.firstIndex(where: { $0.id == id }) {
+                    vm.threads[idx].hasUnread = false
+                }
+            }
+            vm.acknowledgeActiveThreadInteraction()
+            XCTAssertEqual(markedIDs, [threadID])
+            XCTAssertFalse(vm.threads[0].hasUnread)
+
+            // Verify AppKit local click monitor geometry guards.
+            let bounds = CGRect(x: 0, y: 0, width: 400, height: 600)
+            XCTAssertTrue(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: false))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: false, isHidden: false))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: -5, y: 240), bounds: bounds, sameWindow: true, isHidden: false))
+            XCTAssertFalse(AgentSurfaceClickMonitorNSView.shouldTrigger(locationInView: CGPoint(x: 120, y: 240), bounds: bounds, sameWindow: true, isHidden: true))
+        }
+
+        let cleared = try await engine.markThreadRead(id: threadID)
+        XCTAssertEqual(cleared?.hasUnread, false)
+    }
+
+    func testRecoverInterruptedRunsClearsOrphanedRunningStateAndAllowsImmediateDispatchAfterRestart() async throws {
+        let storeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-orphan-recover-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeDir) }
+
+        let persistedStore = ThreadStore(directoryURL: storeDir)
+        let activeTurn = AgentTurnRecord(
+            userMessage: "Analyze repo",
+            interactionMode: .default,
+            runtimeMode: .fullAccess,
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            items: [
+                AgentTurnItem(kind: .thinking(text: "Halfway thought", isStreaming: true, durationSeconds: nil)),
+                AgentTurnItem(kind: .toolCall(
+                    id: "t-orphan",
+                    title: "Read Foo.swift",
+                    kind: "read",
+                    input: nil,
+                    output: nil,
+                    status: .inputStreaming,
+                    segmentKey: nil,
+                    durationMs: nil
+                )),
+                AgentTurnItem(kind: .subagent(
+                    id: "sub-orphan",
+                    title: "Helper",
+                    role: "Helper",
+                    agentType: "self",
+                    modelID: nil,
+                    status: .running,
+                    prompt: "Check",
+                    resultText: nil,
+                    errorMessage: nil,
+                    childThreadID: nil,
+                    childSessionID: nil,
+                    usage: nil,
+                    durationMs: nil
+                )),
+                AgentTurnItem(kind: .runtimeRequest(
+                    requestID: "req-orphan",
+                    title: "Question",
+                    detail: nil,
+                    questions: [UserInputQuestion(id: "q1", question: "Pick one")],
+                    resolution: nil
+                )),
+            ],
+            status: .running,
+            startedAt: Date().addingTimeInterval(-30)
+        )
+        let crashedThread1 = AgentThreadRecord(
+            title: "Crashed Thread 1",
+            repoRootPath: "/tmp",
+            worktreePath: "/tmp",
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            turns: [activeTurn],
+            isRunning: true,
+            latestTurnStatus: .running
+        )
+        let crashedThread2 = AgentThreadRecord(
+            title: "Crashed Thread 2",
+            repoRootPath: "/tmp",
+            worktreePath: "/tmp",
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Old crashed turn",
+                    interactionMode: .default,
+                    runtimeMode: .fullAccess,
+                    modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+                    status: .running
+                ),
+            ],
+            isRunning: true,
+            latestTurnStatus: .running
+        )
+        try await persistedStore.save(crashedThread1)
+        try await persistedStore.save(crashedThread2)
+
+        // Fresh Store + Engine simulates app relaunch.
+        let restartedStore = ThreadStore(directoryURL: storeDir)
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let engine = OrchestrationEngine(threadStore: restartedStore, driverLookup: { _ in driver })
+
+        // Verify direct dispatch recovers an orphaned `isRunning` thread automatically even before bootstrap sweep.
+        let dispatched = try await engine.execute(.dispatchMessage(
+            threadID: crashedThread2.id,
+            text: "Continue now",
+            attachments: [],
+            mode: .steerActive
+        ))
+        XCTAssertEqual(dispatched?.turns.count, 2)
+        XCTAssertEqual(dispatched?.turns[0].status, .cancelled)
+        try await waitUntil {
+            guard let t = await engine.thread(id: crashedThread2.id) else { return false }
+            return !t.isRunning && t.turns.last?.status == .completed
+        }
+
+        // Verify startup sweep clears remaining orphaned running thread and finalizes open items.
+        let recovered = await engine.recoverInterruptedRuns()
+        XCTAssertEqual(recovered.map(\.id), [crashedThread1.id])
+
+        let rawT1 = await engine.thread(id: crashedThread1.id)
+        let t1 = try XCTUnwrap(rawT1)
+        XCTAssertFalse(t1.isRunning)
+        XCTAssertEqual(t1.latestTurnStatus, .cancelled)
+        XCTAssertEqual(t1.turns[0].status, .cancelled)
+        XCTAssertTrue(t1.turns[0].items.contains {
+            if case .thinking(_, let streaming, _) = $0.kind { return !streaming }
+            return false
+        })
+        XCTAssertTrue(t1.turns[0].items.contains {
+            if case .toolCall(let id, _, _, _, _, let st, _, _) = $0.kind, id == "t-orphan" { return st == .cancelled }
+            return false
+        })
+        XCTAssertTrue(t1.turns[0].items.contains {
+            if case .subagent(let id, _, _, _, _, let st, _, _, _, _, _, _, _) = $0.kind, id == "sub-orphan" { return st == .cancelled }
+            return false
+        })
+        XCTAssertTrue(t1.turns[0].items.contains {
+            if case .runtimeRequest(let id, _, _, _, let res) = $0.kind, id == "req-orphan" { return res?.decision == .cancel }
+            return false
+        })
+    }
+
+    func testQuestionPromptAndDraftSurviveEngineRestartAndContinueOnSubmit() async throws {
+        let store1 = ThreadStore(directoryURL: threadsDir)
+        let questions = [
+            UserInputQuestion(
+                id: "q1",
+                header: "Mode",
+                question: "Which mode?",
+                isMultiSelect: false,
+                options: [
+                    UserInputQuestion.Option(id: "opt_a", label: "Alpha"),
+                    UserInputQuestion.Option(id: "opt_b", label: "Beta"),
+                ]
+            ),
+            UserInputQuestion(
+                id: "q2",
+                header: "Notes",
+                question: "Extra notes?",
+                isMultiSelect: false,
+                options: [],
+                allowCustomAnswer: true
+            ),
+        ]
+        let reqItem = AgentTurnItem(kind: .runtimeRequest(
+            requestID: "req-q-1",
+            title: "Project choices",
+            detail: nil,
+            questions: questions,
+            resolution: nil
+        ))
+        let toolItem = AgentTurnItem(kind: .toolCall(
+            id: "tc-q-1",
+            title: "Run ask_question",
+            kind: "other",
+            input: "{}",
+            output: nil,
+            status: .permissionRequested,
+            segmentKey: "other",
+            durationMs: nil
+        ))
+        let draft = RuntimeRequestDraft(
+            selectedOptions: ["q1": ["opt_b"]],
+            freeTextAnswers: ["q2": "ship with tests"],
+            activeCustomOtherIDs: ["q2"],
+            currentQuestionIndex: 1
+        )
+        let waitingThread = AgentThreadRecord(
+            title: "Question Thread",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            providerSessionID: "sess-q-1",
+            modelSelection: ModelSelection(provider: .claude, modelID: "mock-model"),
+            turns: [AgentTurnRecord(
+                userMessage: "Help configure project",
+                items: [toolItem, reqItem],
+                status: .waitingApproval
+            )],
+            isRunning: true,
+            latestTurnStatus: .waitingApproval,
+            questionDraftsByRequestID: ["req-q-1": draft]
+        )
+
+        let cancelThread = AgentThreadRecord(
+            title: "Question Cancel Thread",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            providerSessionID: "sess-q-2",
+            modelSelection: ModelSelection(provider: .claude, modelID: "mock-model"),
+            turns: [AgentTurnRecord(
+                userMessage: "Cancelable question",
+                items: [AgentTurnItem(kind: .runtimeRequest(
+                    requestID: "req-q-2",
+                    title: "Confirm",
+                    detail: nil,
+                    questions: questions,
+                    resolution: nil
+                ))],
+                status: .waitingApproval
+            )],
+            isRunning: false,
+            latestTurnStatus: .waitingApproval,
+            questionDraftsByRequestID: ["req-q-2": draft]
+        )
+
+        try await store1.save(waitingThread)
+        try await store1.save(cancelThread)
+
+        let session = MockProviderSession(provider: .claude)
+        let driver = MockProviderDriver(kind: .claude, session: session)
+        let (_, _, engine2) = makeEngine(driver: driver)
+
+        let recovery = await engine2.recoverAndResumeInterruptedRuns()
+        XCTAssertTrue(recovery.autoResumeCandidates.isEmpty, "Waiting-question threads should stay in question stage instead of auto-resuming")
+
+        let restoredWaiting = await engine2.thread(id: waitingThread.id)
+        let waiting = try XCTUnwrap(restoredWaiting)
+        XCTAssertFalse(waiting.isRunning)
+        XCTAssertEqual(waiting.latestTurnStatus, .waitingApproval)
+        XCTAssertEqual(waiting.pendingInputKind, .question)
+        XCTAssertEqual(waiting.activePendingInteractiveQuestion?.requestID, "req-q-1")
+        XCTAssertEqual(waiting.questionDraftsByRequestID["req-q-1"], draft)
+
+        // Updating draft via engine works & clearing works upon interrupt.
+        let updatedDraft = RuntimeRequestDraft(
+            selectedOptions: ["q1": ["opt_a"]],
+            freeTextAnswers: ["q2": "revised draft"],
+            activeCustomOtherIDs: ["q2"],
+            currentQuestionIndex: 0
+        )
+        await engine2.updateQuestionDraft(threadID: cancelThread.id, requestID: "req-q-2", draft: updatedDraft)
+        let updatedDraftRecord = await engine2.thread(id: cancelThread.id)
+        let loadedUpdatedDraft = updatedDraftRecord?.questionDraftsByRequestID["req-q-2"]
+        XCTAssertEqual(loadedUpdatedDraft, updatedDraft)
+
+        // Interrupting a preserved question cancels the waiting turn and clears its draft.
+        let interrupted = try await engine2.execute(.interruptRun(threadID: cancelThread.id, clearQueue: false))
+        let interruptedRecord = try XCTUnwrap(interrupted)
+        XCTAssertEqual(interruptedRecord.latestTurnStatus, .cancelled)
+        XCTAssertTrue(interruptedRecord.questionDraftsByRequestID.isEmpty)
+        XCTAssertNil(interruptedRecord.activePendingInteractiveQuestion)
+
+        // Submitting answers after restart settles the paused turn, clears drafts, and resumes session.
+        _ = try await engine2.execute(.resolveRuntimeRequest(
+            threadID: waitingThread.id,
+            requestID: "req-q-1",
+            resolution: RuntimeRequestResolution(
+                decision: .submitAnswers,
+                answers: ["q1": ["opt_b"], "q2": ["ship with tests"]]
+            )
+        ))
+
+        try await waitUntil {
+            guard let t = await engine2.thread(id: waitingThread.id) else { return false }
+            return !t.isRunning && t.turns.count == 2 && t.turns[1].status == .completed
+        }
+
+        let finalWaitingFetched = await engine2.thread(id: waitingThread.id)
+        let finalWaiting = try XCTUnwrap(finalWaitingFetched)
+        XCTAssertTrue(finalWaiting.questionDraftsByRequestID.isEmpty)
+        XCTAssertEqual(finalWaiting.turns[0].status, .completed)
+        XCTAssertEqual(finalWaiting.turns[1].status, .completed)
+        XCTAssertTrue(finalWaiting.turns[1].fullPrompt?.contains("Beta") == true)
+        XCTAssertTrue(finalWaiting.turns[1].fullPrompt?.contains("ship with tests") == true)
+        XCTAssertEqual(driver.startedResumeSessionIDs, ["sess-q-1"])
+    }
+
+    func testRecoverAndResumeInterruptedRunningThreadAndCrashLoopGuard() async throws {
+        let store1 = ThreadStore(directoryURL: threadsDir)
+
+        let runningThread = AgentThreadRecord(
+            title: "Active Task",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            providerSessionID: "sess-run-1",
+            modelSelection: ModelSelection(provider: .claude, modelID: "mock-model"),
+            turns: [AgentTurnRecord(
+                userMessage: "Implement feature X",
+                assistantMarkdown: "Started reading files...",
+                status: .running
+            )],
+            isRunning: true,
+            latestTurnStatus: .running
+        )
+
+        let subagentThread = AgentThreadRecord(
+            title: "Child Subagent",
+            origin: .subagent,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            providerSessionID: "sess-sub-1",
+            modelSelection: ModelSelection(provider: .claude, modelID: "mock-model"),
+            turns: [AgentTurnRecord(
+                userMessage: "Search files",
+                status: .running
+            )],
+            isRunning: true,
+            latestTurnStatus: .running,
+            parentThreadID: runningThread.id
+        )
+
+        let repeatedCrashThread = AgentThreadRecord(
+            title: "Crash Loop Guard",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            providerSessionID: "sess-loop-1",
+            modelSelection: ModelSelection(provider: .claude, modelID: "mock-model"),
+            turns: [
+                AgentTurnRecord(userMessage: "Trigger crash", status: .cancelled),
+                AgentTurnRecord(
+                    userMessage: "Automatically continuing interrupted task",
+                    fullPrompt: "Original request",
+                    status: .running,
+                    isAutoResumeContinuation: true
+                ),
+            ],
+            isRunning: true,
+            latestTurnStatus: .running
+        )
+
+        try await store1.save(runningThread)
+        try await store1.save(subagentThread)
+        try await store1.save(repeatedCrashThread)
+
+        let session = MockProviderSession(provider: .claude)
+        let driver = MockProviderDriver(kind: .claude, session: session)
+        let (_, _, engine2) = makeEngine(driver: driver)
+
+        let result = await engine2.recoverAndResumeInterruptedRuns()
+        XCTAssertEqual(result.autoResumeCandidates.map(\.threadID), [runningThread.id])
+
+        try await waitUntil {
+            guard let t = await engine2.thread(id: runningThread.id) else { return false }
+            return !t.isRunning && t.turns.count == 2 && t.turns[1].status == .completed
+        }
+
+        let finishedRunningFetched = await engine2.thread(id: runningThread.id)
+        let finishedRunning = try XCTUnwrap(finishedRunningFetched)
+        XCTAssertEqual(finishedRunning.turns[0].status, .cancelled)
+        XCTAssertEqual(finishedRunning.turns[1].status, .completed)
+        XCTAssertTrue(finishedRunning.turns[1].isAutoResumeContinuation)
+        XCTAssertTrue(finishedRunning.turns[1].fullPrompt?.contains("Implement feature X") == true)
+        XCTAssertEqual(driver.startedResumeSessionIDs, ["sess-run-1"])
+
+        let settledSubFetched = await engine2.thread(id: subagentThread.id)
+        let settledSub = try XCTUnwrap(settledSubFetched)
+        XCTAssertFalse(settledSub.isRunning)
+        XCTAssertEqual(settledSub.turns.count, 1)
+        XCTAssertEqual(settledSub.turns[0].status, .cancelled)
+
+        let settledLoopFetched = await engine2.thread(id: repeatedCrashThread.id)
+        let settledLoop = try XCTUnwrap(settledLoopFetched)
+        XCTAssertFalse(settledLoop.isRunning)
+        XCTAssertEqual(settledLoop.turns.count, 2, "Crash-loop guard must avoid auto-resuming zero-progress continuation")
+        XCTAssertEqual(settledLoop.turns[1].status, .cancelled)
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(
@@ -832,6 +1588,12 @@ private final class MockProviderDriver: T3ProviderDriver, @unchecked Sendable {
     let kind: T3ProviderKind
     let transportKind: ProviderTransportKind = .acp
     let session: MockProviderSession
+    private let lock = NSLock()
+    private var _startedResumeSessionIDs: [String?] = []
+
+    var startedResumeSessionIDs: [String?] {
+        lock.withLock { _startedResumeSessionIDs }
+    }
 
     init(kind: T3ProviderKind, session: MockProviderSession) {
         self.kind = kind
@@ -853,7 +1615,8 @@ private final class MockProviderDriver: T3ProviderDriver, @unchecked Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> any T3ProviderSession {
-        session
+        lock.withLock { _startedResumeSessionIDs.append(resumeSessionID) }
+        return session
     }
 }
 
@@ -869,9 +1632,12 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
 
     var holdPromptGate = false
     var emitPermissionRequest = false
+    var emitQuestionRequest = false
     weak var engineBridge: OrchestrationEngine?
     var onSendMutation: (@Sendable (String) throws -> Void)?
     var customUsageSequence: [MessageTraceUsage]?
+    var customDeltaEmitter: (@Sendable (@Sendable (ProviderStreamDelta) -> Void) -> Void)?
+    var steerHandler: (@Sendable (String) async throws -> Void)?
 
     init(provider: T3ProviderKind) {
         self.provider = provider
@@ -911,6 +1677,22 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
         onDelta(.thinkingFinished(durationSeconds: 0.25))
         onDelta(.toolCallStarted(id: "tool-1", title: "Inspect", kind: "read", input: prompt, segmentKey: "seg-1"))
 
+        if emitQuestionRequest, let engine = engineBridge {
+            let threads = await engine.listThreads(includeArchived: true)
+            if let threadID = threads.first?.id {
+                onDelta(.toolCallStarted(id: "tc-ask-1", title: "Run ask_question", kind: "other", input: "{}", segmentKey: "other"))
+                onDelta(.userInputRequested(
+                    id: "q-ask-1",
+                    title: "Question",
+                    questions: [
+                        UserInputQuestion(id: "q-single", header: "Mode", question: "Single?", isMultiSelect: false, options: [UserInputQuestion.Option(label: "A")]),
+                        UserInputQuestion(id: "q-multi", header: "Targets", question: "Multi?", isMultiSelect: true, options: [UserInputQuestion.Option(label: "X"), UserInputQuestion.Option(label: "Y")]),
+                    ]
+                ))
+                _ = await engine.awaitRuntimeRequestResolution(threadID: threadID, requestID: "q-ask-1")
+            }
+        }
+
         if emitPermissionRequest, let engine = engineBridge {
             let threads = await engine.listThreads(includeArchived: true)
             if let threadID = threads.first?.id {
@@ -946,6 +1728,10 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
             }
         }
 
+        if let customDeltaEmitter {
+            customDeltaEmitter(onDelta)
+        }
+
         if let onSendMutation {
             try onSendMutation(prompt)
         }
@@ -963,6 +1749,9 @@ private final class MockProviderSession: T3ProviderSession, @unchecked Sendable 
     }
 
     func steer(_ prompt: String) async throws {
+        if let steerHandler {
+            try await steerHandler(prompt)
+        }
         lock.withLock { _steeredPrompts.append(prompt) }
     }
 

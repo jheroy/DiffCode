@@ -39,6 +39,25 @@ struct PopupLayer: View {
                     ResizablePopup(spec: .selectionHistory) { SelectionHistoryPopupView() }
                 case .agentConversation:
                     ResizablePopup(spec: .agentConversation) { AgentConversationPopupView() }
+                case .newThreadProjectPicker:
+                    ResizablePopup(spec: .quickOpen) {
+                        AgentNewThreadProjectPickerView(
+                            projects: store.agentWorkspace.projectsSnapshot,
+                            activeProjectID: store.currentProject?.id,
+                            focusToken: store.agentWorkspace.newThreadProjectPickerFocusToken,
+                            onSelectProject: { projectID in
+                                store.dismissPopup(restoreFocus: false)
+                                store.agentWorkspace.onCreateThreadInProject?(projectID, false)
+                            },
+                            onAddProject: {
+                                store.dismissPopup(restoreFocus: false)
+                                store.presentAddProject()
+                            },
+                            onDismiss: {
+                                store.dismissPopup()
+                            }
+                        )
+                    }
                 case .goToLine, .keymap, .settings:
                     Group {
                         switch popup {
@@ -744,6 +763,7 @@ struct ReferencesPopupView: View {
                                 .foregroundStyle(Color.difText3)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Clear filter", "清空筛选"))
                     }
                 }
                 .padding(.horizontal, 8)
@@ -849,6 +869,7 @@ struct ReferencesPopupView: View {
                                 .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difAccent.opacity(0.14)))
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Jump to selected reference (⏎)", "跳转到选中引用位置 (⏎)"))
                         }
                     }
                     .padding(.horizontal, 12)
@@ -1153,6 +1174,7 @@ struct FileSymbolsPopupView: View {
                                 .foregroundStyle(Color.difText3)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Clear filter", "清空筛选"))
                     }
                 }
                 .padding(.horizontal, 8)
@@ -1272,6 +1294,7 @@ struct FileSymbolsPopupView: View {
                                 .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difAccent.opacity(0.14)))
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Jump to selected symbol (⏎)", "跳转到选中符号位置 (⏎)"))
                         }
                     }
                     .padding(.horizontal, 12)
@@ -1452,6 +1475,7 @@ struct SelectionHistoryPopupView: View {
                             .foregroundStyle(Color.difText3)
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Clear commit filter", "清空提交搜索"))
                 }
             }
             .padding(.horizontal, 8)
@@ -1602,6 +1626,7 @@ struct SelectionHistoryPopupView: View {
                                     .buttonStyle(.plain)
                                     .font(.ui(size: 11.5, weight: .medium))
                                     .foregroundStyle(Color.difAccent)
+                                    .difHelp(L("Fetch earlier Git commits", "加载更多历史提交记录"))
                                 }
                                 Spacer()
                             }
@@ -1723,6 +1748,7 @@ struct SelectionHistoryPopupView: View {
                     .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difAccent.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Open this commit in Git log panel (⏎)", "在 Git 日志面板中打开此提交 (⏎)"))
             }
         }
         .padding(.horizontal, 12)
@@ -2198,10 +2224,14 @@ struct SettingsView: View {
                 store.startAgentServicesIfNeeded()
                 await store.refreshAgentAvailability(forceRefresh: false)
                 var loadedProviders: Set<AgentProvider> = []
+                var refreshedKinds: Set<T3ProviderKind> = []
                 for task in Settings.AITask.allCases {
-                    let provider = settings.aiProvider(for: task)
-                    if loadedProviders.insert(provider).inserted {
-                        store.loadAgentModels(for: provider, forceRefresh: false)
+                    let selection = settings.aiTaskModelSelection(for: task)
+                    if let legacy = selection.provider.legacyAgentProvider, loadedProviders.insert(legacy).inserted {
+                        store.loadAgentModels(for: legacy, forceRefresh: false)
+                    }
+                    if refreshedKinds.insert(selection.provider).inserted {
+                        await store.refreshProviderModels(for: selection.provider, forceRefresh: false)
                     }
                 }
                 if store.agentWorkspace.providerInstances.isEmpty {
@@ -2372,6 +2402,7 @@ struct SettingsView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .difHelp(typographyExpanded ? L("Collapse typography settings", "收起字体排版设置") : L("Expand typography settings", "展开配置代码字体粗细与排版预览"))
 
             if typographyExpanded {
                 VStack(alignment: .leading, spacing: 10) {
@@ -2426,6 +2457,7 @@ struct SettingsView: View {
                             .buttonStyle(.plain)
                             .font(.ui(size: 11.5))
                             .foregroundStyle(Color.difAccent)
+                            .difHelp(L("Restore theme default Vim cursor color", "恢复主题默认 Vim 光标颜色"))
                         } else {
                             Text(L("Theme default", "跟随主题"))
                                 .font(.ui(size: 11.5))
@@ -2634,6 +2666,7 @@ struct SettingsView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isDefaultFormat)
+                    .difHelp(L("Restore built-in commit message prompt template", "恢复默认的 AI 提交信息格式模板"))
                 }
                 TextEditor(text: $settings.commitMessageFormat)
                     .font(.ui(size: 11.5, design: .monospaced))
@@ -2650,83 +2683,54 @@ struct SettingsView: View {
     }
 
     private func aiTaskConfigRow(title: String, task: Settings.AITask, settings: Settings) -> some View {
-        let provider = settings.aiProvider(for: task)
-        let availability = store.availability(for: provider)
-        let models = store.agentModelsByProvider[provider] ?? []
-        let isLoadingModels = store.loadingModelsProviders.contains(provider)
-        let modelError = store.agentModelErrors[provider]
-        let selectedModel = settings.aiModel(for: provider, task: task)
-        let defaultModel = models.first(where: \.isDefault)
-        let missingModel: String? = selectedModel.flatMap { chosen in
-            models.contains(where: { $0.id == chosen }) ? nil : chosen
+        let selection = settings.aiTaskModelSelection(for: task)
+        let legacyProvider = selection.provider.legacyAgentProvider
+        let legacyAvailability = legacyProvider.flatMap { store.availability(for: $0) }
+        let t3Health = store.agentWorkspace.availableProviders.first {
+            ($0.instanceID != nil && $0.instanceID == selection.instanceID) || $0.provider == selection.provider
         }
+        let isMissingCLI: Bool = {
+            guard !selection.provider.isHTTPAPI else { return false }
+            if let t3Health { return !t3Health.isInstalled }
+            if store.agentAvailabilityChecked, let legacyAvailability { return !legacyAvailability.isInstalled }
+            return false
+        }()
+        let isLoadingModels = legacyProvider.map { store.loadingModelsProviders.contains($0) } ?? false
+        let modelError = legacyProvider.flatMap { store.agentModelErrors[$0] }
 
         return VStack(alignment: .leading, spacing: 4) {
             row(title) {
-                HStack(spacing: 6) {
-                    Picker("", selection: Binding<AgentProvider>(
-                        get: { settings.aiProvider(for: task) },
-                        set: { store.selectAgentProvider($0, for: task) }
-                    )) {
-                        ForEach(AgentProvider.allCases) { item in
-                            let avail = store.availability(for: item)
-                            let suffix = (store.agentAvailabilityChecked && avail?.isInstalled == false)
-                                ? L(" (not installed)", "（未安装）") : ""
-                            Text(item.displayName + suffix).tag(item)
-                        }
-                    }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(width: UI.s(132))
-                    .help(availability?.executablePath ?? provider.displayName)
-
-                    Picker("", selection: Binding<String?>(
-                        get: { selectedModel },
-                        set: { store.selectAgentModel($0, for: provider, task: task) }
-                    )) {
-                        Text(defaultModel.map { L("Auto (\($0.name))", "默认（\($0.name)）") }
-                             ?? L("Auto (Default)", "自动（默认模型）"))
-                            .tag(String?.none)
-                        if !models.isEmpty || missingModel != nil {
-                            Divider()
-                        }
-                        ForEach(models) { model in
-                            Text(model.isDefault ? "\(model.name) (\(L("default", "默认")))" : model.name)
-                                .tag(String?.some(model.id))
-                        }
-                        if let missingModel {
-                            Text(models.isEmpty ? missingModel : "\(missingModel) (\(L("saved", "已保存")))")
-                                .tag(String?.some(missingModel))
-                        }
-                    }
-                    .id(provider)
-                    .pickerStyle(.menu)
-                    .labelsHidden()
-                    .frame(width: UI.s(164))
-
-                    ZStack {
-                        IconButton(symbol: "arrow.clockwise",
-                                   help: L("Refresh model list", "刷新模型列表"),
-                                   size: 11.5) {
-                            Task {
-                                await store.refreshAgentAvailability(forceRefresh: true)
-                                store.loadAgentModels(for: provider, forceRefresh: true)
+                UnifiedProviderModelPicker(
+                    selection: selection,
+                    instances: store.agentWorkspace.providerInstances,
+                    availableModels: store.agentWorkspace.availableModels,
+                    availableProviders: store.agentWorkspace.availableProviders,
+                    style: .settingsRow,
+                    isRefreshing: isLoadingModels,
+                    showRefreshButton: true,
+                    onSelect: { updated in
+                        store.selectAITaskModelSelection(updated, for: task)
+                    },
+                    onRefresh: {
+                        Task {
+                            await store.refreshAgentAvailability(forceRefresh: true)
+                            if let legacy = selection.provider.legacyAgentProvider {
+                                store.loadAgentModels(for: legacy, forceRefresh: true)
                             }
+                            await store.refreshProviderModels(for: selection.provider, forceRefresh: true)
                         }
-                        .opacity(isLoadingModels ? 0 : 1)
-                        .disabled(isLoadingModels)
-                        if isLoadingModels {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.55)
-                                .frame(width: UI.s(22), height: UI.s(22))
+                    },
+                    onManageProviders: store.agentWorkspace.onOpenSettingsTab.map { fn in
+                        {
+                            store.dismissPopup(restoreFocus: false)
+                            fn("providers")
                         }
                     }
-                }
+                )
             }
-            if store.agentAvailabilityChecked, availability?.isInstalled == false {
-                Text(L("\(provider.executableName) not found in PATH",
-                       "未在 PATH 中找到 \(provider.executableName)"))
+            if isMissingCLI {
+                Text(L("\(selection.provider.displayName) CLI not found in PATH",
+                       "未在 PATH 中找到 \(selection.provider.displayName)"))
                     .font(.ui(size: 10.5))
                     .foregroundStyle(Color.difRemoved)
                     .lineLimit(1)

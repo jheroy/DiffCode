@@ -5,9 +5,7 @@ import Foundation
 extension AppStore {
     /// Human-readable description of the agent & model currently configured for `.review`.
     func aiReviewAgentDescription() -> String {
-        let provider = settings.aiProvider(for: .review)
-        let model = settings.aiModel(for: provider, task: .review)
-        return model.map { "\(provider.displayName) · \($0)" } ?? provider.displayName
+        aiTaskAgentDescription(for: .review)
     }
 
     /// Reviews whatever context the user is currently looking at (selected AI group when in Groups, else active Changes / Comparison).
@@ -175,8 +173,10 @@ extension AppStore {
         scope: AIReviewScope,
         service: LocalAgentService = .shared
     ) {
-        let provider = settings.aiProvider(for: .review)
-        let model = settings.aiModel(for: provider, task: .review)
+        let selection = settings.aiTaskModelSelection(for: .review)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
+        let providerLabel = agentWorkspace.providerDisplayLabel(for: selection)
         let repoRoot = project.url
         let repoContext = AIReviewRepoContext(
             branch: project.status.branch,
@@ -196,6 +196,8 @@ extension AppStore {
             title: scope.displayTitle,
             provider: provider,
             model: model,
+            modelSelection: selection,
+            providerDisplayName: providerLabel,
             toolAccess: .readOnly,
             initialUserPromptDisplay: "\(scope.displayTitle)\n\(summaryLines)"
         )
@@ -218,6 +220,8 @@ extension AppStore {
                         repoContext: repoContext,
                         provider: provider,
                         model: model,
+                        modelSelection: selection,
+                        providerDisplayName: providerLabel,
                         isChinese: isChinese,
                         persistSession: true,
                         service: service,

@@ -47,6 +47,13 @@ struct CommitTicks: Equatable {
     }
 }
 
+struct ViewerSelectionOverlay: Equatable, Sendable {
+    var text: String
+    var lineRange: ClosedRange<Int>
+    var pane: Side
+    var anchorRect: CGRect
+}
+
 @MainActor
 protocol CodeCanvasDelegate: AnyObject {
     func canvasDidRequestExit(_ canvas: CodeCanvasView)
@@ -83,6 +90,8 @@ protocol CodeCanvasDelegate: AnyObject {
     func canvas(_ canvas: CodeCanvasView, didSelectHunk index: Int)
     /// A pinned sticky header line was clicked (`line` is 0-based buffer line on `side`, `slotIndex` is 0-based slot).
     func canvas(_ canvas: CodeCanvasView, didClickStickyLine line: Int, side: Side, slotIndex: Int)
+    /// The user finished creating, changing, clearing, or scrolling a non-empty text selection inside the canvas.
+    func canvas(_ canvas: CodeCanvasView, didUpdateSelection selection: ViewerSelectionOverlay?)
 }
 
 // MARK: - Layers
@@ -421,6 +430,7 @@ final class CodeCanvasView: NSView {
             // A line's details describe the line that was under the pointer, which has just moved away.
             if hoveredAnnotationLine != nil { setHoveredAnnotation(nil) }
             if lspHover != nil { clearLSPHover() }
+            if selection != nil, !dragSelecting { notifySelectionOverlayIfNeeded() }
         }
     }
 
@@ -440,6 +450,9 @@ final class CodeCanvasView: NSView {
                 reportVimStateIfNeeded()
                 if let sel = selection, let src = source(pane: sel.pane, row: sel.head.row) {
                     notifyActiveLine(side: src.side, line: src.line)
+                }
+                if selection == nil || selection?.isEmpty == true || !dragSelecting {
+                    notifySelectionOverlayIfNeeded()
                 }
             }
         }
@@ -2996,8 +3009,69 @@ final class CodeCanvasView: NSView {
     }
 
     func activeSelectionRects() -> [CGRect] {
-        let pane = panes.first { $0.side == (selection?.pane ?? .right) } ?? panes[1]
+        let displaySide: Side = mode == .sideBySide ? (selection?.pane ?? .right) : .right
+        let pane = panes.first { $0.side == displaySide } ?? panes[1]
         return selectionRects(for: pane, rows: 0..<paneRowCount(pane.side))
+    }
+
+    /// Computes a viewport-relative anchor rect + metadata for the current non-empty selection and reports it to `delegate`.
+    private func notifySelectionOverlayIfNeeded() {
+        guard let delegate else { return }
+        guard let sel = selection,
+              !sel.isEmpty,
+              let text = selectedText(),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            delegate.canvas(self, didUpdateSelection: nil)
+            return
+        }
+
+        let displaySide: Side = mode == .sideBySide ? sel.pane : .right
+        let paneFrame = textRect(displaySide)
+        let visiblePane = paneFrame.intersection(bounds)
+        guard !visiblePane.isEmpty else {
+            delegate.canvas(self, didUpdateSelection: nil)
+            return
+        }
+
+        let scroll = resolveScroll()
+        let top = displaySide == .left ? scroll.left : scroll.right
+        let rects = activeSelectionRects()
+        var unionRect: CGRect?
+        for r in rects {
+            let canvasRect = CGRect(
+                x: r.origin.x - scroll.x + paneFrame.minX,
+                y: r.origin.y - top + paneFrame.minY,
+                width: max(1, r.width),
+                height: r.height
+            )
+            let clipped = canvasRect.intersection(visiblePane)
+            guard !clipped.isNull, !clipped.isEmpty else { continue }
+            unionRect = unionRect?.union(clipped) ?? clipped
+        }
+
+        guard let anchorRect = unionRect else {
+            delegate.canvas(self, didUpdateSelection: nil)
+            return
+        }
+
+        let lineRange: ClosedRange<Int> = {
+            if let r = selectedLineRange() {
+                return (r.lowerBound + 1)...(r.upperBound + 1)
+            }
+            let l0 = (source(pane: displaySide, row: sel.lower.row)?.line ?? sel.lower.row) + 1
+            let l1 = (source(pane: displaySide, row: sel.upper.row)?.line ?? sel.upper.row) + 1
+            return min(l0, l1)...max(l0, l1)
+        }()
+
+        delegate.canvas(
+            self,
+            didUpdateSelection: ViewerSelectionOverlay(
+                text: text,
+                lineRange: lineRange,
+                pane: sel.pane,
+                anchorRect: anchorRect
+            )
+        )
     }
 
     private func rebuildSelection(_ pane: Pane, rows: Range<Int>) {
@@ -5113,9 +5187,14 @@ final class CodeCanvasView: NSView {
                     suppressActiveLineNotify = false
                 }
             }
+            notifySelectionOverlayIfNeeded()
             return
         }
-        if current.isEmpty { selection = nil }
+        if current.isEmpty {
+            selection = nil
+        } else {
+            notifySelectionOverlayIfNeeded()
+        }
     }
 
     private func scrollRuler(to point: CGPoint) {
@@ -5504,15 +5583,17 @@ final class CodeScrollContainer: NSView {
     /// Runs `action` once the view has a real size (immediately if it already does).
     /// Scroll positions computed before the first layout pass would be meaningless.
     func whenLaidOut(_ action: @escaping () -> Void) {
-        if bounds.height > 1 { action() } else { laidOutActions.append(action) }
+        if bounds.height > 20 && bounds.width > 20 { action() } else { laidOutActions.append(action) }
     }
 
     override func layout() {
         super.layout()
         canvas.frame = bounds
         scrollView.frame = bounds
+        // Ensure clipView bounds reflect the new scrollView size before computing maxScrollY or running deferred jumps.
+        scrollView.layoutSubtreeIfNeeded()
         updateDocumentSize()
-        if bounds.height > 1, !laidOutActions.isEmpty {
+        if bounds.height > 20 && bounds.width > 20, !laidOutActions.isEmpty {
             let actions = laidOutActions
             laidOutActions = []
             actions.forEach { $0() }

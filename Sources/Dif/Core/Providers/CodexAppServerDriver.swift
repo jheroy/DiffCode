@@ -144,6 +144,82 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
+    func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
+        guard !AppEnvironment.isAppStore else { return [] }
+        let workDir = cwd ?? FileManager.default.temporaryDirectory
+        let codexHome = resolvedCodexHome(config: config)
+        let realHome = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
+
+        var rpcSkills: [ProviderSlashCommandDescriptor] = []
+        if let resolved = resolveExecutable(config: config),
+           case .appServer(let exePath) = resolved {
+            rpcSkills = await probeAppServerSkills(executable: exePath, config: config, cwd: workDir)
+        }
+
+        let promptDirs = [codexHome.appendingPathComponent("prompts", isDirectory: true)]
+        var skillDirs: [URL] = [
+            codexHome.appendingPathComponent("skills", isDirectory: true),
+            realHome.appendingPathComponent(".agents/skills", isDirectory: true),
+        ]
+        if let cwd {
+            skillDirs.append(cwd.appendingPathComponent(".codex/skills", isDirectory: true))
+            skillDirs.append(cwd.appendingPathComponent(".agents/skills", isDirectory: true))
+        }
+
+        let prompts = ProviderRegistry.ProviderCommandDiscovery.scanMarkdownCommands(in: promptDirs)
+        let dirSkills = ProviderRegistry.ProviderCommandDiscovery.scanSkillDirectories(skillDirs)
+        let builtins: [ProviderSlashCommandDescriptor] = [
+            ProviderSlashCommandDescriptor(name: "review", description: "Run code review on current changes"),
+            ProviderSlashCommandDescriptor(name: "compact", description: "Summarize conversation to compact context"),
+            ProviderSlashCommandDescriptor(name: "plan", description: "Switch to planning / collaboration mode"),
+            ProviderSlashCommandDescriptor(name: "clear", description: "Clear the conversation history"),
+            ProviderSlashCommandDescriptor(name: "status", description: "Show Codex session and rate-limit status"),
+            ProviderSlashCommandDescriptor(name: "diff", description: "Inspect current working tree diff"),
+            ProviderSlashCommandDescriptor(name: "mcp", description: "List configured MCP tools and servers"),
+        ]
+        return ProviderRegistry.ProviderCommandDiscovery.merge([builtins, rpcSkills, prompts, dirSkills])
+    }
+
+    private func probeAppServerSkills(
+        executable: String,
+        config: ProviderInstanceConfig,
+        cwd: URL
+    ) async -> [ProviderSlashCommandDescriptor] {
+        let env = buildEnvironment(config: config)
+        var args = Self.appServerArguments()
+        args.append(contentsOf: config.customArguments)
+        guard let proc = try? InteractiveLineProcess(
+            executable: executable,
+            arguments: args,
+            environment: env,
+            workingDirectory: cwd
+        ) else {
+            return []
+        }
+        let rpc = JSONRPCConnection(provider: .codex, process: proc)
+        defer { Task { await rpc.close() } }
+        do {
+            _ = try await rpc.request(method: "initialize", params: Self.makeInitializeParams())
+            try await rpc.notify(method: "initialized", params: .object([:]))
+            let response = try await rpc.request(
+                method: "skills/list",
+                params: .object(["cwds": .array([.string(cwd.path)])])
+            )
+            var found: [ProviderSlashCommandDescriptor] = []
+            for entry in response["data"]?.arrayValue ?? [] {
+                for skill in entry["skills"]?.arrayValue ?? [] {
+                    if skill["enabled"]?.boolValue == false { continue }
+                    guard let name = skill["name"]?.stringValue, !name.isEmpty else { continue }
+                    let desc = skill["description"]?.stringValue ?? ""
+                    found.append(ProviderSlashCommandDescriptor(name: name, description: desc, source: .providerCommand))
+                }
+            }
+            return found
+        } catch {
+            return []
+        }
+    }
+
     func startSession(
         config: ProviderInstanceConfig,
         cwd: URL,
@@ -241,6 +317,9 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
 
     static func makeInitializeParams() -> JSONValue {
         .object([
+            "capabilities": .object([
+                "experimentalApi": .bool(true),
+            ]),
             "clientInfo": .object([
                 "name": .string(ACPTransport.clientName),
                 "version": .string(ACPTransport.clientVersion),
@@ -436,6 +515,17 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                     return [.toolCallUpdated(id: itemID, title: title, status: status, input: input, output: output)]
                 }
                 return [.toolCallStarted(id: itemID, title: title, kind: "mcp", input: input, segmentKey: "mcp")]
+            case "reasoning":
+                guard isCompleted else { return [] }
+                let text = item["summary"]?.compactText()
+                    ?? item["content"]?.compactText()
+                    ?? item["text"]?.stringValue
+                if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return [.thinkingDelta(text), .thinkingFinished(durationSeconds: 0)]
+                }
+                return [.thinkingFinished(durationSeconds: 0)]
+            case "collabAgentToolCall":
+                return parseCollabAgentToolCall(item: item, itemID: itemID, isCompleted: isCompleted)
             default:
                 return []
             }
@@ -449,7 +539,8 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 reasoningTokens: usageObj?["reasoningOutputTokens"]?.intValue,
                 totalTokens: usageObj?["totalTokens"]?.intValue,
                 contextWindowTokens: tokenUsage?["modelContextWindow"]?.intValue ?? tokenUsage?["size"]?.intValue,
-                usedContextTokens: tokenUsage?["used"]?.intValue ?? usageObj?["used"]?.intValue
+                usedContextTokens: tokenUsage?["used"]?.intValue ?? usageObj?["used"]?.intValue,
+                inputIncludesCachedTokens: true
             )
             return [.usageUpdated(usage)]
         case "turn/completed":
@@ -462,6 +553,62 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         default:
             return []
         }
+    }
+
+    private static func parseCollabAgentToolCall(
+        item: JSONValue,
+        itemID: String,
+        isCompleted: Bool
+    ) -> [ProviderStreamDelta] {
+        let toolName = item["tool"]?.stringValue ?? "spawnAgent"
+        let prompt = item["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = item["model"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let receivers = (item["receiverThreadIds"]?.arrayValue ?? []).compactMap(\.stringValue)
+        let agentsStates = item["agentsStates"]?.objectValue ?? [:]
+        let rawCallStatus = item["status"]?.stringValue?.lowercased() ?? ""
+
+        func mapStatus(_ stateStr: String?) -> AgentSubagentStatus {
+            switch stateStr?.lowercased() ?? "" {
+            case "pendinginit", "pending_init", "pending": return .pending
+            case "running", "inprogress", "in_progress": return .running
+            case "completed", "done": return .completed
+            case "errored", "failed", "error": return .failed
+            case "shutdown", "notfound", "not_found", "cancelled", "canceled": return .cancelled
+            default:
+                if isCompleted || rawCallStatus == "completed" { return .completed }
+                if rawCallStatus == "failed" { return .failed }
+                return .running
+            }
+        }
+
+        let targetIDs: [String] = !receivers.isEmpty ? receivers : (agentsStates.isEmpty ? [itemID] : Array(agentsStates.keys.sorted()))
+        var deltas: [ProviderStreamDelta] = []
+        for (index, receiverID) in targetIDs.enumerated() {
+            let stateObj = agentsStates[receiverID]
+            let status = mapStatus(stateObj?["status"]?.stringValue)
+            let resultMsg = stateObj?["message"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedTitle = AgentThreadRecord.resolvedSubagentFallbackTitle(
+                title: nil,
+                role: toolName == "spawnAgent" ? nil : toolName,
+                prompt: prompt,
+                agentType: "codex-collab",
+                ordinal: index + 1
+            ).title
+            deltas.append(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: receiverID,
+                parentToolCallID: itemID,
+                childSessionID: receiverID == itemID ? nil : receiverID,
+                title: resolvedTitle,
+                role: toolName,
+                agentType: "codex-collab",
+                modelID: model,
+                status: status,
+                prompt: prompt,
+                resultText: status == .failed ? nil : resultMsg,
+                errorMessage: status == .failed ? resultMsg : nil
+            )))
+        }
+        return deltas
     }
 
     static func approvalDecisionString(_ decision: RuntimeRequestDecision) -> String {
@@ -568,6 +715,7 @@ private actor CodexSessionActor {
     private var pendingReplies: [String: PendingReply] = [:]
     private var isThinking = false
     private var thinkingStart: Date?
+    private var streamedReasoningItemIDs: Set<String> = []
 
     init(
         executable: String,
@@ -767,8 +915,23 @@ private actor CodexSessionActor {
     }
 
     private func handleNotification(method: String, params: JSONValue?) {
-        if method == "turn/started", let tid = params?["turn"]?["id"]?.stringValue {
-            activeTurnID = tid
+        if method == "turn/started" {
+            if let tid = params?["turn"]?["id"]?.stringValue {
+                activeTurnID = tid
+            }
+            streamedReasoningItemIDs.removeAll()
+            return
+        }
+        if method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/textDelta",
+           let itemID = params?["itemId"]?.stringValue, !itemID.isEmpty {
+            streamedReasoningItemIDs.insert(itemID)
+        }
+        if method == "item/completed",
+           let item = params?["item"],
+           item["type"]?.stringValue == "reasoning",
+           let itemID = item["id"]?.stringValue,
+           streamedReasoningItemIDs.contains(itemID) {
+            finishThinkingIfNeeded(onDelta: activeDeltaHandler)
             return
         }
         let deltas = CodexDriver.parseNotification(method: method, params: params)
@@ -780,6 +943,10 @@ private actor CodexSessionActor {
                     thinkingStart = Date()
                 }
                 activeDeltaHandler?(delta)
+            case .thinkingFinished:
+                if isThinking {
+                    finishThinkingIfNeeded(onDelta: activeDeltaHandler)
+                }
             case .messageDelta, .toolCallStarted:
                 finishThinkingIfNeeded(onDelta: activeDeltaHandler)
                 activeDeltaHandler?(delta)

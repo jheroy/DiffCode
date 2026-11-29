@@ -720,14 +720,11 @@ private struct ExcelToolbar: View {
                 // Search mode picker
                 Menu {
                     ForEach(XLSXSearchMode.allCases) { mode in
-                        Button {
+                        AlignedMenuPlainChoiceRow(
+                            title: mode.displayName,
+                            isSelected: state.searchMode == mode
+                        ) {
                             state.updateSearch(mode: mode)
-                        } label: {
-                            if state.searchMode == mode {
-                                Label(mode.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(mode.displayName)
-                            }
                         }
                     }
                 } label: {
@@ -745,7 +742,7 @@ private struct ExcelToolbar: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help(L("Search Mode", "搜索模式"))
+                .difHelp(L("Search Mode", "搜索模式"))
 
                 // Results counter
                 Text(state.resultsLabelText)
@@ -1090,12 +1087,14 @@ private struct ExcelColumnsFilterPopover: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .difHelp(L("Show all columns", "全选显示所有列"))
 
                 Button(L("None", "清空")) {
                     state.clearAllColumns()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .difHelp(L("Hide all columns", "取消勾选所有列"))
 
                 Spacer()
 

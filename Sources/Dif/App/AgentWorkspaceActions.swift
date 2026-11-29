@@ -18,6 +18,13 @@ final class AgentServicesCoordinator {
     var callbacksWired = false
     var titleGenerationEpochByThread: [UUID: Int] = [:]
     var titleGenerationTaskByThread: [UUID: Task<Void, Never>] = [:]
+    var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
+    var pendingWorktreeRenameThreadIDs: Set<UUID> = []
+    var quotaIdleRefreshTask: Task<Void, Never>?
+    var lastQuotaRefreshAt: Date = .distantPast
+    var lastAgentTurnActivityAt: Date = Date()
+    var workspaceSlashSyncTask: Task<Void, Never>?
+    var activeSlashWorkspaceKey: String?
 
     init(settings: Settings) {
         let relayConfig = settings.relayConfiguration
@@ -63,8 +70,12 @@ extension AppStore {
 
         agentWorkspace.relayConfig = settings.relayConfiguration
         agentWorkspace.directNotifyConfigs = settings.directNotifyConfigs
-        agentWorkspace.selectedModelSelection = settings.defaultAgentModelSelection
+        let initialSelection = settings.defaultAgentModelSelection
+        agentWorkspace.selectedModelSelection = initialSelection
+        agentWorkspace.selectedRuntimeMode = settings.runtimeMode(for: initialSelection.provider)
         agentWorkspace.layoutMode = settings.agentLayoutMode
+        agentWorkspace.chatWidthMode = settings.agentChatWidthMode
+        agentWorkspace.activeTurnSendPreference = settings.agentActiveTurnSendPreference
         agentWorkspace.selectedPersonaID = settings.defaultAgentPersonaID ?? "soul-engineer"
 
         if agentPaneVisible && settings.agentLayoutMode == .detachedWindow {
@@ -83,6 +94,7 @@ extension AppStore {
 
             await self.startOrchestrationEventSubscription(coordinator: coordinator)
             await self.configureScheduler(coordinator: coordinator)
+            self.startQuotaIdleMonitor(coordinator: coordinator)
             await self.reloadAgentBootstrapState(coordinator: coordinator)
 
             if self.settings.connectAutoStart {
@@ -96,6 +108,10 @@ extension AppStore {
         guard !AppEnvironment.isAppStore, let coordinator = agentServices else { return }
         coordinator.eventStreamTask?.cancel()
         coordinator.eventStreamTask = nil
+        coordinator.quotaIdleRefreshTask?.cancel()
+        coordinator.quotaIdleRefreshTask = nil
+        coordinator.workspaceSlashSyncTask?.cancel()
+        coordinator.workspaceSlashSyncTask = nil
         if let token = coordinator.keepAwakeToken {
             MacDeviceService.shared.endKeepAwake(token: token)
             coordinator.keepAwakeToken = nil
@@ -109,21 +125,26 @@ extension AppStore {
         coordinator.httpServer = nil
         coordinator.activeConnectPort = 0
         let relay = coordinator.relayService
+        let orchestration = coordinator.orchestration
+        let draftsSnapshot = Dictionary(uniqueKeysWithValues: agentWorkspace.threads.compactMap { thread in
+            thread.questionDraftsByRequestID.isEmpty ? nil : (thread.id, thread.questionDraftsByRequestID)
+        })
         let done = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
+            await orchestration.syncAndFlushBeforeTermination(draftsByThreadID: draftsSnapshot)
             await SchedulerService.shared.stop()
             await server?.stop()
             await relay.stopCloudflaredTunnel()
             done.signal()
         }
-        _ = done.wait(timeout: .now() + 0.5)
+        _ = done.wait(timeout: .now() + 0.8)
         coordinator.hasStarted = false
     }
 
     /// Active running agent threads shown if the user tries to quit mid-turn.
     var activeAgentThreadsForTermination: [AgentThreadRecord] {
         guard !AppEnvironment.isAppStore else { return [] }
-        return agentWorkspace.threads.filter(\.isRunning)
+        return agentWorkspace.threads.filter { $0.isRunning && $0.pendingInputKind != .question }
     }
 
     // MARK: - Pane, Layout & Command Helpers
@@ -140,6 +161,13 @@ extension AppStore {
                 listVisible = false
             }
         }
+        if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
+            let key = Self.canonicalWorktreeKey(for: project.url.path)
+            integratedAgentVisibleByWorktree[key] = agentPaneVisible
+            if agentPaneVisible {
+                markWorktreeAgentOpened(for: project)
+            }
+        }
         settings.agentPaneVisible = agentPaneVisible
         settings.save()
         if settings.agentLayoutMode == .detachedWindow {
@@ -150,9 +178,12 @@ extension AppStore {
             }
         }
         if agentPaneVisible {
+            lastFocusedContentSurface = .agent
             syncAgentWorkspaceContext()
             refreshAgentWorkspaceFiles()
             markSelectedAgentThreadRead()
+        } else {
+            lastFocusedContentSurface = .viewer
         }
     }
 
@@ -160,6 +191,7 @@ extension AppStore {
     func openAgentWorkspace(autoCollapseListIfNeeded: Bool = false) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
+        lastFocusedContentSurface = .agent
         if !agentPaneVisible {
             withAnimation(.snappy(duration: 0.2)) {
                 agentPaneVisible = true
@@ -171,6 +203,11 @@ extension AppStore {
             }
             settings.agentPaneVisible = true
             settings.save()
+        }
+        if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
+            let key = Self.canonicalWorktreeKey(for: project.url.path)
+            integratedAgentVisibleByWorktree[key] = true
+            markWorktreeAgentOpened(for: project)
         }
         if settings.agentLayoutMode == .detachedWindow {
             openDetachedAgentWindow()
@@ -184,11 +221,17 @@ extension AppStore {
     func setAgentLayoutMode(_ mode: AgentWorkspaceLayoutMode) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
+        lastFocusedContentSurface = .agent
         settings.agentLayoutMode = mode
         agentWorkspace.layoutMode = mode
         if !agentPaneVisible {
             agentPaneVisible = true
             settings.agentPaneVisible = true
+        }
+        if mode != .detachedWindow, let project = currentProject {
+            let key = Self.canonicalWorktreeKey(for: project.url.path)
+            integratedAgentVisibleByWorktree[key] = true
+            markWorktreeAgentOpened(for: project)
         }
         settings.save()
         if mode == .detachedWindow {
@@ -200,6 +243,105 @@ extension AppStore {
         syncAgentWorkspaceContext()
         refreshAgentWorkspaceFiles()
         markSelectedAgentThreadRead()
+    }
+
+    /// Closes only the integrated Agent pane inside the main window (after closing active session via ⌘W) without closing the window.
+    func hideIntegratedAgentPaneFromCommandW() {
+        guard !AppEnvironment.isAppStore else { return }
+        if agentPaneVisible {
+            withAnimation(.snappy(duration: 0.18)) {
+                agentPaneVisible = false
+            }
+        }
+        if settings.agentLayoutMode != .detachedWindow, let project = currentProject {
+            integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
+        }
+        settings.agentPaneVisible = false
+        settings.save()
+        agentWorkspace.isMainComposerFocused = false
+        agentWorkspace.isSideChatComposerFocused = false
+        lastFocusedContentSurface = .viewer
+    }
+
+    /// Switches out of `.replaceViewer` back to Diff/File `ViewerPanel` when a user explicitly opens a file, change, diff, or commit.
+    func showViewerFromReplaceAgentIfNeeded() {
+        lastFocusedContentSurface = .viewer
+        guard !AppEnvironment.isAppStore,
+              agentPaneVisible,
+              settings.agentLayoutMode == .replaceViewer else {
+            return
+        }
+        withAnimation(.snappy(duration: 0.18)) {
+            agentPaneVisible = false
+        }
+        if let project = currentProject {
+            integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: project.url.path)] = false
+        }
+        settings.agentPaneVisible = false
+        settings.save()
+    }
+
+    static func canonicalWorktreeKey(for path: String) -> String {
+        CanonicalPathCache.resolve(path)
+    }
+
+    /// Pure visibility resolver for integrated Agent pane switching between projects/worktrees.
+    nonisolated static func resolveIntegratedVisibilityOnSwitch(
+        layoutMode: AgentWorkspaceLayoutMode,
+        targetWorktreeHasSession: Bool,
+        rememberedVisible: Bool?
+    ) -> Bool? {
+        guard layoutMode != .detachedWindow else { return nil }
+        guard targetWorktreeHasSession else { return false }
+        return rememberedVisible ?? true
+    }
+
+    func hasOpenedAgentSession(for project: Project) -> Bool {
+        let key = Self.canonicalWorktreeKey(for: project.url.path)
+        if settings.openedAgentWorktreePaths.contains(where: { Self.canonicalWorktreeKey(for: $0) == key }) {
+            return true
+        }
+        return agentWorkspace.threads.contains { thread in
+            !thread.isArchived
+                && !thread.origin.isChildThread
+                && (thread.projectID == project.id
+                    || thread.worktreePath.map({ Self.canonicalWorktreeKey(for: $0) == key }) == true)
+        }
+    }
+
+    func markWorktreeAgentOpened(for project: Project?) {
+        guard let project else { return }
+        let key = Self.canonicalWorktreeKey(for: project.url.path)
+        if !settings.openedAgentWorktreePaths.contains(where: { Self.canonicalWorktreeKey(for: $0) == key }) {
+            settings.openedAgentWorktreePaths.append(key)
+            settings.save()
+        }
+    }
+
+    func reconcileAgentVisibilityOnProjectSwitch(from oldProjectID: UUID?, to newProjectID: UUID?) {
+        guard !AppEnvironment.isAppStore else { return }
+        if let oldProjectID, let oldProject = projects.first(where: { $0.id == oldProjectID }) {
+            let oldKey = Self.canonicalWorktreeKey(for: oldProject.url.path)
+            integratedAgentVisibleByWorktree[oldKey] = agentPaneVisible
+        }
+        guard settings.agentLayoutMode != .detachedWindow else { return }
+        let targetVisible: Bool
+        if let newProjectID, let newProject = projects.first(where: { $0.id == newProjectID }) {
+            let newKey = Self.canonicalWorktreeKey(for: newProject.url.path)
+            let hasSession = hasOpenedAgentSession(for: newProject)
+            targetVisible = Self.resolveIntegratedVisibilityOnSwitch(
+                layoutMode: settings.agentLayoutMode,
+                targetWorktreeHasSession: hasSession,
+                rememberedVisible: integratedAgentVisibleByWorktree[newKey]
+            ) ?? agentPaneVisible
+        } else {
+            targetVisible = false
+        }
+        if agentPaneVisible != targetVisible {
+            agentPaneVisible = targetVisible
+            settings.agentPaneVisible = targetVisible
+            settings.save()
+        }
     }
 
     func openDetachedAgentWindow(coordinator existingCoordinator: AgentServicesCoordinator? = nil) {
@@ -223,112 +365,247 @@ extension AppStore {
         settings.save()
     }
 
+    /// Resolves the target project/worktree for `⌘N` new-thread creation based on active window context.
+    func resolveCurrentProjectForNewThread(preferDetachedThreadContext: Bool = false) -> Project? {
+        let selectedThreadOwner: Project? = {
+            guard let thread = agentWorkspace.selectedThread else { return nil }
+            if let pid = thread.projectID, let direct = project(pid) {
+                return direct
+            }
+            if let wtPath = thread.worktreePath, let match = matchingOpenProject(forPath: wtPath) {
+                return match
+            }
+            if let repoPath = thread.repoRootPath, let match = matchingOpenProject(forPath: repoPath) {
+                return match
+            }
+            return nil
+        }()
+        if preferDetachedThreadContext {
+            return selectedThreadOwner ?? currentProject ?? projects.first
+        }
+        return currentProject ?? selectedThreadOwner ?? projects.first
+    }
+
+    /// Shortcut (`⌘N`): immediately starts a new Agent thread in the active project/worktree and focuses the composer.
+    func createAgentThreadShortcut() {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        if popup != nil {
+            dismissPopup(restoreFocus: false)
+        }
+        agentWorkspace.newThreadProjectPickerPresented = false
+
+        let isDetachedKey = agentServices?.detachedWindowController?.window.map { NSApp.keyWindow === $0 } ?? false
+        let target = resolveCurrentProjectForNewThread(preferDetachedThreadContext: isDetachedKey)
+        openNewAgentDraft(
+            in: target,
+            createNewWorktree: false,
+            selectProjectInMainWindow: settings.agentLayoutMode != .detachedWindow
+        )
+    }
+
+    /// Shortcut (`⌘⇧N`): presents a searchable Project / Worktree picker and opens a draft thread in the chosen workspace.
+    func presentNewAgentThreadProjectPicker() {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        syncAgentWorkspaceContext()
+        let isDetachedKey = agentServices?.detachedWindowController?.window.map { NSApp.keyWindow === $0 } ?? false
+        if isDetachedKey {
+            agentWorkspace.newThreadProjectPickerPresented.toggle()
+            if agentWorkspace.newThreadProjectPickerPresented {
+                agentWorkspace.newThreadProjectPickerFocusToken += 1
+            }
+            return
+        }
+        if popup == .newThreadProjectPicker {
+            dismissPopup()
+            return
+        }
+        agentWorkspace.newThreadProjectPickerFocusToken += 1
+        present(.newThreadProjectPicker)
+    }
+
     func createAgentThreadAndOpenPane(origin: AgentThreadOrigin = .chat) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
-        openAgentWorkspace(autoCollapseListIfNeeded: true)
-        Task { [weak self] in
-            await self?.createAgentThread(origin: origin)
-        }
+        openNewAgentDraft(
+            in: resolveCurrentProjectForNewThread(),
+            createNewWorktree: false,
+            selectProjectInMainWindow: settings.agentLayoutMode != .detachedWindow
+        )
     }
 
-    /// Creates a new Agent thread bound to `project`, optionally provisioning a fresh sibling Git worktree first.
-    func createAgentThread(
-        in project: Project,
+    /// Opens an empty composer draft bound to `project` (optionally marked to provision a random worktree upon Send),
+    /// matching t3code so nothing appears in the sidebar or touches disk until the user types or sends.
+    func openNewAgentDraft(
+        in project: Project?,
         createNewWorktree: Bool,
         selectProjectInMainWindow: Bool = true
     ) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
-        if !createNewWorktree {
-            if selectProjectInMainWindow {
+        if let project {
+            guard !project.needsAccess, !gitMissing || !createNewWorktree else { return }
+            if !createNewWorktree, selectProjectInMainWindow {
                 if selectedProjectID != project.id {
                     select(project)
                 }
-                openAgentWorkspace(autoCollapseListIfNeeded: true)
             }
-            Task { [weak self] in
-                await self?.createAgentThread(origin: .chat, project: project)
-                self?.agentWorkspace.composerFocusToken += 1
-            }
+        }
+        if selectProjectInMainWindow {
+            openAgentWorkspace(autoCollapseListIfNeeded: true)
+        }
+        syncAgentWorkspaceContext()
+
+        let ownerProject = project.flatMap { p in p.worktreeOf.flatMap { self.project($0) } ?? p }
+        let repoRootPath = ownerProject?.url.path ?? agentWorkspace.activeRepoRootPath
+        let worktreePath = createNewWorktree ? nil : (project?.url.path ?? repoRootPath)
+        let modelSelection = settings.defaultAgentModelSelection
+        let runtimeMode = settings.runtimeMode(for: modelSelection.provider)
+        let personaID = settings.defaultAgentPersonaID
+            ?? agentWorkspace.selectedPersonaID
+            ?? agentWorkspace.availablePersonas.first(where: \.isDefault)?.id
+            ?? "soul-engineer"
+
+        agentWorkspace.beginNewDraft(
+            projectID: project?.id ?? ownerProject?.id,
+            repoRootPath: repoRootPath,
+            worktreePath: worktreePath,
+            createNewWorktree: createNewWorktree,
+            modelSelection: modelSelection,
+            runtimeMode: runtimeMode,
+            interactionMode: agentWorkspace.selectedInteractionMode,
+            personaID: personaID
+        )
+    }
+
+    /// Opens a new Agent composer draft (or rebinds an existing empty thread to a random worktree).
+    func createAgentThread(
+        in project: Project,
+        createNewWorktree: Bool,
+        selectProjectInMainWindow: Bool = true,
+        rebindingThreadID: UUID? = nil
+    ) {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        if rebindingThreadID == nil {
+            openNewAgentDraft(
+                in: project,
+                createNewWorktree: createNewWorktree,
+                selectProjectInMainWindow: selectProjectInMainWindow
+            )
             return
         }
 
-        guard !project.needsAccess, !gitMissing else { return }
+        guard let rebindingThreadID, createNewWorktree, !project.needsAccess, !gitMissing else { return }
         let ownerProject = project.worktreeOf.flatMap { self.project($0) } ?? (project.worktreeOf == nil ? project : nil)
-
         let perform: @MainActor () async -> Void = { [weak self] in
-            guard let self else { return }
-            let mainURL: URL
-            if let ownerProject {
-                mainURL = ownerProject.url
-            } else {
-                mainURL = (await Git.mainWorktreeRoot(for: project.url)) ?? project.url
-            }
-            let mainProject = ownerProject ?? self.projects.first {
-                LSPURI.canonicalFileURL($0.url).path == LSPURI.canonicalFileURL(mainURL).path
-            }
-
-            let rawSlug = Git.worktreeSlug(for: mainURL.lastPathComponent).lowercased()
-            let slug = rawSlug.isEmpty ? "repo" : String(rawSlug.prefix(24))
-            let stamp = Self.worktreeTimestampString()
-            var branchName = "agent-\(slug)-\(stamp)"
-            var destination = Git.defaultWorktreeURL(for: mainURL, branch: branchName)
-            var suffix = 1
-            while FileManager.default.fileExists(atPath: destination.path) {
-                suffix += 1
-                branchName = "agent-\(slug)-\(stamp)-\(suffix)"
-                destination = Git.defaultWorktreeURL(for: mainURL, branch: branchName)
-            }
-
-            let parentDir = destination.deletingLastPathComponent()
-            if FolderAccess.shared.isNeeded, !FolderAccess.shared.covers(parentDir.path) {
-                let granted = await self.requestWorktreeFolderAccess(parentDir)
-                guard granted else {
-                    self.showToast(L(
-                        "Folder access is needed to create the work tree there",
-                        "需要授权访问该文件夹才能在那里创建工作树"
-                    ))
-                    return
-                }
-            }
-
-            do {
-                try await Git.addWorktree(
-                    in: mainURL,
-                    at: destination,
-                    branch: branchName,
-                    createBranch: true,
-                    baseRef: nil
-                )
-                let createdProject = await self.registerCreatedWorktree(
-                    at: destination,
-                    under: mainProject,
+            guard let self,
+                  let provisioned = await self.provisionRandomWorktree(
+                    from: project,
+                    fallbackRepoPath: ownerProject?.url.path,
                     selectInMainWindow: selectProjectInMainWindow
-                )
-                if selectProjectInMainWindow {
-                    self.openAgentWorkspace(autoCollapseListIfNeeded: true)
-                }
-                _ = await self.createAgentThread(
-                    origin: .chat,
-                    project: createdProject,
-                    repoRootPathOverride: mainURL.path,
-                    worktreePathOverride: destination.path
-                )
-                self.agentWorkspace.composerFocusToken += 1
-                self.showToast(L(
-                    "Created worktree & thread (\(destination.lastPathComponent))",
-                    "已创建 Worktree 与会话（\(destination.lastPathComponent)）"
-                ))
-            } catch {
-                self.showFailure(L("Could not create worktree thread", "无法创建 Worktree 会话"), error)
+                  ) else { return }
+            if let coordinator = self.agentServices,
+               let existing = self.agentWorkspace.threads.first(where: { $0.id == rebindingThreadID }),
+               existing.turns.isEmpty,
+               let rebound = try? await coordinator.orchestration.execute(
+                   .setThreadWorktree(
+                       threadID: rebindingThreadID,
+                       projectID: provisioned.project?.id,
+                       repoRootPath: provisioned.repoRootPath,
+                       worktreePath: provisioned.worktreePath
+                   )
+               ) {
+                self.upsertThreadInViewModel(rebound)
+                self.refreshAgentWorkspaceFiles()
             }
+            self.agentWorkspace.composerFocusToken += 1
         }
 
         if let activityTarget = ownerProject ?? (projects.contains(where: { $0.id == project.id }) ? project : nil) {
-            runActivity(L("Creating worktree thread…", "正在创建 Worktree 会话…"), in: activityTarget, perform)
+            runActivity(L("Creating worktree…", "正在创建 Worktree…"), in: activityTarget, perform)
         } else {
             Task { @MainActor in await perform() }
+        }
+    }
+
+    /// Creates a new sibling Git worktree on disk using a pure random branch placeholder (`agent-wt-<random>`),
+    /// deferring semantic slug/title generation until the user actually sends a message.
+    private func provisionRandomWorktree(
+        from project: Project?,
+        fallbackRepoPath: String?,
+        selectInMainWindow: Bool
+    ) async -> (project: Project?, repoRootPath: String, worktreePath: String)? {
+        guard !AppEnvironment.isAppStore, !gitMissing else { return nil }
+        let ownerProject = project.flatMap { p in p.worktreeOf.flatMap { self.project($0) } ?? (p.worktreeOf == nil ? p : nil) }
+        let mainURL: URL
+        if let ownerProject {
+            mainURL = ownerProject.url
+        } else if let project {
+            mainURL = (await Git.mainWorktreeRoot(for: project.url)) ?? project.url
+        } else if let fallbackRepoPath, !fallbackRepoPath.isEmpty {
+            let url = URL(fileURLWithPath: fallbackRepoPath, isDirectory: true)
+            mainURL = (await Git.mainWorktreeRoot(for: url)) ?? url
+        } else {
+            return nil
+        }
+
+        let mainProject = ownerProject ?? projects.first {
+            LSPURI.canonicalFileURL($0.url).path == LSPURI.canonicalFileURL(mainURL).path
+        }
+
+        let existingLocalBranches: Set<String> = Set(
+            ((try? await Git.branches(in: mainURL)) ?? [])
+                .filter { $0.kind == .local }
+                .map(\.shortName)
+        )
+        let randomBranch = ThreadTitleService.makeRandomWorktreeBranch()
+        let resolvedTarget = Git.uniqueWorktreeTarget(
+            for: mainURL,
+            slug: randomBranch,
+            existingLocalBranches: existingLocalBranches
+        )
+        let branchName = resolvedTarget.branch
+        let destination = resolvedTarget.destination
+
+        let parentDir = destination.deletingLastPathComponent()
+        if FolderAccess.shared.isNeeded, !FolderAccess.shared.covers(parentDir.path) {
+            let granted = await requestWorktreeFolderAccess(parentDir)
+            guard granted else {
+                showToast(L(
+                    "Folder access is needed to create the work tree there",
+                    "需要授权访问该文件夹才能在那里创建工作树"
+                ))
+                return nil
+            }
+        }
+
+        do {
+            try await Git.addWorktree(
+                in: mainURL,
+                at: destination,
+                branch: branchName,
+                createBranch: true,
+                baseRef: nil
+            )
+            let createdProject = await registerCreatedWorktree(
+                at: destination,
+                under: mainProject,
+                selectInMainWindow: selectInMainWindow
+            )
+            if let createdProject {
+                markWorktreeAgentOpened(for: createdProject)
+            }
+            if selectInMainWindow {
+                openAgentWorkspace(autoCollapseListIfNeeded: true)
+            }
+            let newKey = Self.canonicalWorktreeKey(for: destination.path)
+            agentWorkspace.branchCacheByWorktreePath[newKey] = branchName
+            return (createdProject, mainURL.path, destination.path)
+        } catch {
+            showFailure(L("Could not create worktree", "无法创建 Worktree"), error)
+            return nil
         }
     }
 
@@ -361,17 +638,35 @@ extension AppStore {
     func syncAgentWorkspaceContext() {
         guard !AppEnvironment.isAppStore else { return }
         agentWorkspace.activeProjectID = currentProject?.id
+        var branchCache = agentWorkspace.branchCacheByWorktreePath
         agentWorkspace.projectsSnapshot = projects.map { proj in
-            WorkspaceProjectItem(
+            let canonical = Self.canonicalWorktreeKey(for: proj.url.path)
+            if !proj.branchLabel.isEmpty {
+                branchCache[canonical] = proj.branchLabel
+            }
+            let iconOwnerPath: String = {
+                var cursor = proj
+                var steps = 0
+                while let pid = cursor.worktreeOf,
+                      let parent = projects.first(where: { $0.id == pid }),
+                      steps < 8 {
+                    cursor = parent
+                    steps += 1
+                }
+                return cursor.url.path
+            }()
+            return WorkspaceProjectItem(
                 id: proj.id,
                 name: proj.name,
                 branch: proj.branchLabel,
                 path: proj.url.path,
                 isWorktree: proj.worktreeOf != nil,
                 parentID: proj.worktreeOf,
-                changesCount: proj.changes.count
+                changesCount: proj.changes.count,
+                customIconData: settings.projectCustomIconData(forRepoPath: iconOwnerPath)
             )
         }
+        agentWorkspace.branchCacheByWorktreePath = branchCache
         if let project = currentProject {
             agentWorkspace.activeWorktreePath = project.url.path
             if let parentID = project.worktreeOf,
@@ -386,18 +681,45 @@ extension AppStore {
             agentWorkspace.activeWorktreePath = nil
             agentWorkspace.activeBranchName = nil
         }
+        syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
     }
 
     // MARK: - Event Stream & Bootstrap
 
     private func reloadAgentBootstrapState(coordinator: AgentServicesCoordinator) async {
         syncAgentWorkspaceContext()
+        let recovery = await coordinator.orchestration.recoverInterruptedRuns(prepareAutoResume: true)
         let threads = await coordinator.orchestration.listThreads(includeArchived: true)
         agentWorkspace.threads = threads
         if agentWorkspace.selectedThreadID == nil {
             agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
         }
+        if settings.agentLayoutMode != .detachedWindow, let currentProject {
+            let hasSession = hasOpenedAgentSession(for: currentProject)
+            if agentPaneVisible && !hasSession {
+                agentPaneVisible = false
+                settings.agentPaneVisible = false
+                settings.save()
+            } else if agentPaneVisible && hasSession {
+                integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: currentProject.url.path)] = true
+            }
+        }
         syncActiveRunDeviceState(coordinator: coordinator)
+        let bootConfigs = await ProviderRegistry.shared.loadConfigs()
+        agentWorkspace.providerInstances = bootConfigs
+        let cachedBootModels = await ProviderRegistry.shared.cachedModels(for: bootConfigs)
+        if !cachedBootModels.isEmpty {
+            agentWorkspace.availableModels = cachedBootModels
+        }
+        if !recovery.autoResumeCandidates.isEmpty {
+            _ = await coordinator.orchestration.resumeInterruptedThreads(recovery.autoResumeCandidates)
+        }
+        let activeCwd = agentWorkspace.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        coordinator.activeSlashWorkspaceKey = agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+        agentWorkspace.providerSlashCommandsByProvider = await ProviderRegistry.shared.cachedSlashCommands(
+            for: bootConfigs,
+            cwd: activeCwd
+        )
         await refreshProvidersAndModels()
         await refreshSchedulesSkillsAndTCC()
         agentWorkspace.pairedDevices = await coordinator.authService.listConnectedDevices()
@@ -419,9 +741,30 @@ extension AppStore {
     private func applyOrchestrationEvent(_ event: OrchestrationEvent, coordinator: AgentServicesCoordinator) {
         switch event {
         case .threadSnapshot(let record), .threadCreated(let record), .threadUpdated(let record):
+            let previous = agentWorkspace.threads.first(where: { $0.id == record.id })
             upsertThreadInViewModel(record)
-            if case .threadCreated = event, record.origin != .sideChat {
-                agentWorkspace.selectedThreadID = record.id
+            if case .threadCreated = event {
+                coordinator.lastAgentTurnActivityAt = Date()
+                if !record.origin.isChildThread,
+                   !agentWorkspace.hasActiveDraftInput {
+                    agentWorkspace.selectRealThread(record.id)
+                }
+            }
+            if record.origin == .subagent {
+                let transitionedToIdle = previous?.isRunning == true && !record.isRunning
+                let isNewlyCreatedCompleted = previous == nil && !record.isRunning
+                if transitionedToIdle {
+                    schedulePostTaskQuotaRefresh(
+                        coordinator: coordinator,
+                        preferredSelection: record.modelSelection
+                    )
+                }
+                let needsInitialOrRefinedTitle = settings.autoGenerateThreadTitles
+                    && !record.hasCustomTitle
+                    && (record.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(record.title))
+                if needsInitialOrRefinedTitle && (previous == nil || transitionedToIdle || isNewlyCreatedCompleted) {
+                    scheduleSubagentTitleGenerationIfNeeded(for: record, coordinator: coordinator)
+                }
             }
         case .threadDeleted(let threadID):
             agentWorkspace.threads.removeAll { $0.id == threadID }
@@ -429,6 +772,7 @@ extension AppStore {
                 agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
             }
         case .turnStarted(let threadID, let turn):
+            coordinator.lastAgentTurnActivityAt = Date()
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 if !agentWorkspace.threads[idx].turns.contains(where: { $0.id == turn.id }) {
                     agentWorkspace.threads[idx].turns.append(turn)
@@ -450,27 +794,49 @@ extension AppStore {
             }
         case .turnDelta(let threadID, let turnID, let delta):
             applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
-        case .turnFinished(let threadID, let turn):
+            case .turnFinished(let threadID, let turn):
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
                let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turn.id }) {
                 agentWorkspace.threads[idx].turns[tIdx] = turn
                 agentWorkspace.threads[idx].isRunning = false
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
+                agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
             }
+            let finishedSelection = agentWorkspace.threads.first(where: { $0.id == threadID })?.modelSelection ?? turn.modelSelection
+            schedulePostTaskQuotaRefresh(coordinator: coordinator, preferredSelection: finishedSelection)
             handleTurnFinishedBanner(threadID: threadID, turn: turn)
+            let pendingWorktreeRename = coordinator.pendingWorktreeRenameThreadIDs.contains(threadID)
             if settings.autoGenerateThreadTitles,
                let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
-               !thread.hasCustomTitle,
-               (thread.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(thread.title)) {
+               pendingWorktreeRename
+                || (!thread.hasCustomTitle && (thread.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(thread.title))) {
                 scheduleThreadTitleGeneration(
                     threadID: threadID,
                     userMessage: thread.turns.first?.userMessage ?? turn.userMessage,
                     assistantPreview: turn.assistantMarkdown,
-                    previousTitle: thread.title,
+                    previousTitle: (thread.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(thread.title)) ? nil : thread.title,
                     attachmentNames: thread.turns.first?.attachments.map(\.name) ?? turn.attachments.map(\.name),
-                    forceEvenIfCustom: false,
+                    forceEvenIfCustom: pendingWorktreeRename && thread.hasCustomTitle,
                     coordinator: coordinator
                 )
+            } else if pendingWorktreeRename {
+                // Even if title generation is disabled, refine random placeholder worktree once idle.
+                coordinator.titleGenerationTaskByThread[threadID]?.cancel()
+                let nextEpoch = (coordinator.titleGenerationEpochByThread[threadID] ?? 0) + 1
+                coordinator.titleGenerationEpochByThread[threadID] = nextEpoch
+                coordinator.titleGenerationTaskByThread[threadID] = Task { [weak self, weak coordinator] in
+                    await self?.generateAndApplyThreadTitle(
+                        threadID: threadID,
+                        userMessage: turn.userMessage,
+                        assistantPreview: turn.assistantMarkdown,
+                        previousTitle: nil,
+                        attachmentNames: turn.attachments.map(\.name),
+                        forceEvenIfCustom: false,
+                        renameWorktreeOnlyIfCustomTitle: true,
+                        expectedEpoch: nextEpoch,
+                        coordinator: coordinator
+                    )
+                }
             }
         case .runtimeRequestOpened(let threadID, let turnID, let requestID, let title, let detail, let questions):
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
@@ -502,6 +868,8 @@ extension AppStore {
             }
         case .runtimeRequestResolved(let threadID, let requestID, let resolution):
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                agentWorkspace.threads[idx].questionDraftsByRequestID.removeValue(forKey: requestID)
+                let isCancelled = resolution.decision == .cancel || resolution.decision == .denyOnce || resolution.decision == .denyAlways
                 for tIdx in agentWorkspace.threads[idx].turns.indices {
                     for iIdx in agentWorkspace.threads[idx].turns[tIdx].items.indices {
                         if case .runtimeRequest(let id, let title, let detail, let questions, _) = agentWorkspace.threads[idx].turns[tIdx].items[iIdx].kind,
@@ -516,8 +884,9 @@ extension AppStore {
                         }
                     }
                     if agentWorkspace.threads[idx].turns[tIdx].status == .waitingApproval {
-                        agentWorkspace.threads[idx].turns[tIdx].status = .running
-                        agentWorkspace.threads[idx].latestTurnStatus = .running
+                        let nextStatus: AgentTurnStatus = isCancelled ? .cancelled : .running
+                        agentWorkspace.threads[idx].turns[tIdx].status = nextStatus
+                        agentWorkspace.threads[idx].latestTurnStatus = nextStatus
                     }
                 }
             }
@@ -533,10 +902,20 @@ extension AppStore {
     }
 
     private func upsertThreadInViewModel(_ record: AgentThreadRecord) {
-        if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == record.id }) {
-            agentWorkspace.threads[idx] = record
+        var normalized = record
+        if let pending = agentServices?.pendingOptimisticTurnsByThreadID[record.id] {
+            if normalized.turns.contains(where: { $0.id == pending.id }) {
+                agentServices?.pendingOptimisticTurnsByThreadID.removeValue(forKey: record.id)
+            } else {
+                normalized.turns.append(pending)
+                normalized.isRunning = true
+                normalized.latestTurnStatus = pending.status
+            }
+        }
+        if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == normalized.id }) {
+            agentWorkspace.threads[idx] = normalized
         } else {
-            agentWorkspace.threads.append(record)
+            agentWorkspace.threads.append(normalized)
         }
     }
 
@@ -544,6 +923,29 @@ extension AppStore {
         guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
               let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) else {
             return
+        }
+        if case .slashCommandsUpdated(let commands) = delta, !commands.isEmpty {
+            let thread = agentWorkspace.threads[idx]
+            let selection = thread.turns[tIdx].modelSelection ?? thread.modelSelection
+            let providerKind = selection.provider
+            let threadRoot = thread.worktreePath ?? thread.repoRootPath ?? agentWorkspace.activeRepoOrWorktreeRoot
+            let threadCwdURL = threadRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let threadKey = threadRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+            let activeKey = agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+
+            if threadKey == activeKey {
+                let existing = agentWorkspace.providerSlashCommandsByProvider[providerKind] ?? []
+                agentWorkspace.providerSlashCommandsByProvider[providerKind] =
+                    ProviderRegistry.ProviderCommandDiscovery.merge([commands, existing])
+            }
+            Task {
+                await ProviderRegistry.shared.recordRuntimeSlashCommands(
+                    commands,
+                    for: providerKind,
+                    instanceID: selection.instanceID,
+                    cwd: threadCwdURL
+                )
+            }
         }
         Self.applyDelta(delta, to: &agentWorkspace.threads[idx].turns[tIdx])
     }
@@ -571,6 +973,12 @@ extension AppStore {
                 }
             }
         case .messageDelta(let chunk):
+            for i in turn.items.indices.reversed() {
+                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
+                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
+                    break
+                }
+            }
             var trace = turn.trace ?? MessageTraceUsage()
             if trace.firstTokenLatencyMs == nil {
                 trace.firstTokenLatencyMs = max(0, Int(Date().timeIntervalSince(turn.startedAt) * 1000))
@@ -584,6 +992,12 @@ extension AppStore {
                 turn.items.append(AgentTurnItem(kind: .markdown(text: chunk)))
             }
         case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
+            for i in turn.items.indices.reversed() {
+                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
+                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
+                    break
+                }
+            }
             let resolved = title.isEmpty ? (kind ?? "Tool") : title
             turn.items.append(AgentTurnItem(kind: .toolCall(
                 id: id,
@@ -620,9 +1034,66 @@ extension AppStore {
                 usage,
                 fallbackToolCallsCount: toolCallsCount
             )
+        case .slashCommandsUpdated:
+            break
         case .statusNote(let note):
             if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 turn.items.append(AgentTurnItem(kind: .statusNote(text: note, isError: false)))
+            }
+        case .subagentUpdated(let payload):
+            if let toolCallID = payload.parentToolCallID, !toolCallID.isEmpty {
+                turn.items.removeAll { item in
+                    if case .toolCall(let existingID, _, _, _, _, _, _, _) = item.kind {
+                        return existingID == toolCallID
+                    }
+                    return false
+                }
+            }
+            if let idx = turn.items.firstIndex(where: {
+                if case .subagent(let existingID, _, _, _, _, _, _, _, _, _, _, _, _) = $0.kind {
+                    return existingID == payload.subagentID
+                }
+                return false
+            }),
+               case .subagent(_, let prevTitle, let prevRole, let prevType, let prevModel, _, let prevPrompt, let prevResult, let prevError, let prevChildTID, let prevChildSID, let prevUsage, let prevDur) = turn.items[idx].kind {
+                let resolvedTitle = (payload.title?.isEmpty == false) ? payload.title! : prevTitle
+                turn.items[idx].kind = .subagent(
+                    id: payload.subagentID,
+                    title: resolvedTitle,
+                    role: payload.role ?? prevRole,
+                    agentType: payload.agentType ?? prevType,
+                    modelID: payload.modelID ?? prevModel,
+                    status: payload.status,
+                    prompt: payload.prompt ?? prevPrompt,
+                    resultText: payload.resultText ?? prevResult,
+                    errorMessage: payload.errorMessage ?? prevError,
+                    childThreadID: prevChildTID,
+                    childSessionID: payload.childSessionID ?? prevChildSID,
+                    usage: payload.usage ?? prevUsage,
+                    durationMs: payload.durationMs ?? prevDur
+                )
+            } else {
+                let fallbackTitle = AgentThreadRecord.resolvedSubagentFallbackTitle(
+                    title: payload.title,
+                    role: payload.role,
+                    prompt: payload.prompt,
+                    agentType: payload.agentType
+                ).title
+                turn.items.append(AgentTurnItem(kind: .subagent(
+                    id: payload.subagentID,
+                    title: fallbackTitle,
+                    role: payload.role,
+                    agentType: payload.agentType,
+                    modelID: payload.modelID,
+                    status: payload.status,
+                    prompt: payload.prompt,
+                    resultText: payload.resultText,
+                    errorMessage: payload.errorMessage,
+                    childThreadID: nil,
+                    childSessionID: payload.childSessionID,
+                    usage: payload.usage,
+                    durationMs: payload.durationMs
+                )))
             }
         case .turnFailed(let msg):
             turn.items.append(AgentTurnItem(kind: .error(msg)))
@@ -734,9 +1205,32 @@ extension AppStore {
             guard let self, self.agentPaneVisible else { return }
             self.toggleAgentPane(autoCollapseListIfNeeded: false)
         }
+        agentWorkspace.onUserInteraction = { [weak self] in
+            guard let self else { return }
+            self.lastFocusedContentSurface = .agent
+            self.markSelectedAgentThreadRead()
+        }
 
         agentWorkspace.onChangeLayoutMode = { [weak self] mode in
             self?.setAgentLayoutMode(mode)
+        }
+
+        agentWorkspace.onChangeChatWidthMode = { [weak self] mode in
+            guard let self else { return }
+            self.settings.agentChatWidthMode = mode
+            self.settings.save()
+            self.agentWorkspace.chatWidthMode = mode
+        }
+
+        agentWorkspace.onChangeActiveTurnSendPreference = { [weak self] pref in
+            guard let self else { return }
+            self.settings.agentActiveTurnSendPreference = pref
+            self.settings.save()
+            self.agentWorkspace.activeTurnSendPreference = pref
+        }
+
+        agentWorkspace.onMarkThreadRead = { [weak self] threadID in
+            self?.markAgentThreadRead(threadID)
         }
 
         agentWorkspace.onSelectProject = { [weak self] projectID in
@@ -746,12 +1240,8 @@ extension AppStore {
 
         agentWorkspace.onCreateWorktreeAndThread = { [weak self] projectID in
             guard let self else { return }
-            let target = projectID.flatMap { self.project($0) } ?? self.currentProject
-            guard let target else {
-                self.showToast(L("Select a repository first", "请先选择一个仓库"))
-                return
-            }
-            self.createAgentThread(
+            let target = projectID.flatMap { self.project($0) } ?? self.resolveCurrentProjectForNewThread()
+            self.openNewAgentDraft(
                 in: target,
                 createNewWorktree: true,
                 selectProjectInMainWindow: self.settings.agentLayoutMode != .detachedWindow
@@ -760,11 +1250,148 @@ extension AppStore {
 
         agentWorkspace.onCreateThreadInProject = { [weak self] projectID, createNewWorktree in
             guard let self, let target = self.project(projectID) else { return }
-            self.createAgentThread(
+            self.openNewAgentDraft(
                 in: target,
                 createNewWorktree: createNewWorktree,
                 selectProjectInMainWindow: self.settings.agentLayoutMode != .detachedWindow
             )
+        }
+
+        agentWorkspace.onSwitchThreadWorktree = { [weak self, weak coordinator] threadID, targetProjectID in
+            guard let self else { return }
+            let selectMain = self.settings.agentLayoutMode != .detachedWindow
+            let currentThread = threadID.flatMap { tid in self.agentWorkspace.threads.first(where: { $0.id == tid }) }
+
+            if let targetProjectID, let targetProj = self.project(targetProjectID) {
+                let mainRoot: String = {
+                    if let parentID = targetProj.worktreeOf,
+                       let main = self.project(parentID) {
+                        return main.url.path
+                    }
+                    return targetProj.url.path
+                }()
+                if currentThread == nil {
+                    self.agentWorkspace.updateActiveDraftWorktree(
+                        projectID: targetProj.id,
+                        repoRootPath: mainRoot,
+                        worktreePath: targetProj.url.path,
+                        createNewWorktree: false
+                    )
+                    if selectMain {
+                        if self.selectedProjectID != targetProj.id {
+                            self.select(targetProj)
+                        }
+                        self.openAgentWorkspace(autoCollapseListIfNeeded: true)
+                    }
+                    self.refreshAgentWorkspaceFiles()
+                    return
+                }
+                if selectMain {
+                    self.markWorktreeAgentOpened(for: targetProj)
+                    if self.selectedProjectID != targetProj.id {
+                        self.select(targetProj)
+                    }
+                    self.openAgentWorkspace(autoCollapseListIfNeeded: true)
+                }
+                if let currentThread, currentThread.turns.isEmpty, let coordinator {
+                    Task { [weak self, weak coordinator] in
+                        if let updated = try? await coordinator?.orchestration.execute(
+                            .setThreadWorktree(
+                                threadID: currentThread.id,
+                                projectID: targetProj.id,
+                                repoRootPath: mainRoot,
+                                worktreePath: targetProj.url.path
+                            )
+                        ) {
+                            self?.upsertThreadInViewModel(updated)
+                            self?.refreshAgentWorkspaceFiles()
+                        }
+                    }
+                } else {
+                    self.openNewAgentDraft(in: targetProj, createNewWorktree: false, selectProjectInMainWindow: selectMain)
+                }
+                return
+            }
+
+            let baseProject: Project? = {
+                if let pid = currentThread?.projectID ?? self.agentWorkspace.activeDraft?.projectID,
+                   let p = self.project(pid) {
+                    return p
+                }
+                if let path = currentThread?.worktreePath ?? currentThread?.repoRootPath
+                    ?? self.agentWorkspace.activeDraft?.worktreePath ?? self.agentWorkspace.activeDraft?.repoRootPath,
+                   let p = self.matchingOpenProject(forPath: path) {
+                    return p
+                }
+                return self.currentProject ?? self.projects.first
+            }()
+            if currentThread == nil {
+                let mainRoot = baseProject.flatMap { p in p.worktreeOf.flatMap { self.project($0)?.url.path } ?? p.url.path }
+                    ?? self.agentWorkspace.activeRepoRootPath
+                self.agentWorkspace.updateActiveDraftWorktree(
+                    projectID: baseProject?.id,
+                    repoRootPath: mainRoot,
+                    worktreePath: nil,
+                    createNewWorktree: true
+                )
+                return
+            }
+            guard let baseProject else { return }
+            self.createAgentThread(
+                in: baseProject,
+                createNewWorktree: true,
+                selectProjectInMainWindow: selectMain,
+                rebindingThreadID: (currentThread?.turns.isEmpty == true) ? currentThread?.id : nil
+            )
+        }
+
+        agentWorkspace.onRefreshBranches = { [weak self] worktreePath in
+            self?.refreshBranchesForAgent(at: worktreePath)
+        }
+
+        agentWorkspace.onSwitchGitBranch = { [weak self] threadID, branchChoice in
+            guard let self else { return }
+            let targetThread = threadID.flatMap { id in
+                self.agentWorkspace.threads.first(where: { $0.id == id })
+            }
+            guard targetThread?.isRunning != true else {
+                self.showToast(L("Wait for the agent turn to finish before switching branches", "请等待 Agent 停止工作后再切换分支"))
+                return
+            }
+
+            let targetPath: String? = ProviderInstanceConfig.nonEmpty(targetThread?.worktreePath)
+                ?? ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeDraft?.worktreePath)
+                ?? ProviderInstanceConfig.nonEmpty(targetThread?.repoRootPath)
+                ?? ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeDraft?.repoRootPath)
+                ?? ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeWorktreePath)
+                ?? ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeRepoRootPath)
+
+            let targetProject: Project? = {
+                if let targetPath, let matched = self.matchingOpenProject(forPath: targetPath) {
+                    return matched
+                }
+                if let pid = targetThread?.projectID ?? self.agentWorkspace.activeDraft?.projectID,
+                   let direct = self.project(pid) {
+                    return direct
+                }
+                return self.currentProject
+            }()
+
+            guard let targetProject else {
+                self.showToast(L("No repository found for this thread", "未找到当前会话对应的仓库或 Worktree"))
+                return
+            }
+
+            let refKind: GitRef.Kind = branchChoice.isRemote ? .remote : .local
+            let ref = GitRef(
+                name: branchChoice.fullRef,
+                shortName: branchChoice.shortName,
+                kind: refKind,
+                target: "",
+                isHead: branchChoice.isHead,
+                date: .now
+            )
+            self.checkout(ref, in: targetProject)
         }
 
         agentWorkspace.onRenameThread = { [weak self, weak coordinator] threadID, newTitle in
@@ -804,6 +1431,7 @@ extension AppStore {
                     try await ProviderRegistry.shared.upsertConfig(config)
                     await ProviderRegistry.shared.clearModelCache(for: config.id)
                     await self?.refreshProvidersAndModels()
+                    await self?.refreshProviderQuota(for: config, forceRefresh: true)
                     self?.showToast(L("Saved provider \(config.label)", "已保存 Provider \(config.label)"))
                 } catch {
                     self?.showToast(error.localizedDescription)
@@ -839,27 +1467,57 @@ extension AppStore {
                 }
                 if let models = try? await ProviderRegistry.shared.listModels(for: config.kind, config: config, forceRefresh: true),
                    !models.isEmpty {
-                    let others = self.agentWorkspace.availableModels.filter { $0.provider != config.kind }
-                    self.agentWorkspace.availableModels = others + models
+                    let configs = await ProviderRegistry.shared.loadConfigs()
+                    let merged = await ProviderRegistry.shared.cachedModels(for: configs)
+                    self.agentWorkspace.availableModels = merged.isEmpty ? models : merged
                 }
             }
         }
 
         agentWorkspace.onSelectThread = { [weak self] threadID in
             guard let self else { return }
-            self.agentWorkspace.selectedThreadID = threadID
+            self.agentWorkspace.selectRealThread(threadID)
+            if let selected = self.agentWorkspace.threads.first(where: { $0.id == threadID }) {
+                self.agentWorkspace.selectedRuntimeMode = selected.runtimeMode
+            }
             if let side = self.agentWorkspace.activeSideChatThread,
                side.parentThreadID != threadID {
                 self.agentWorkspace.activeSideChatThreadID = nil
             }
             self.markAgentThreadRead(threadID)
             self.refreshAgentWorkspaceFiles()
+            self.syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
+        }
+
+        agentWorkspace.onOpenSubagentThread = { [weak self] childThreadID in
+            guard let self else { return }
+            self.agentWorkspace.selectRealThread(childThreadID)
+            self.markAgentThreadRead(childThreadID)
+            self.refreshAgentWorkspaceFiles()
+            self.syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
+        }
+
+        agentWorkspace.onSelectDraft = { [weak self] draftID in
+            guard let self else { return }
+            self.agentWorkspace.selectDraft(draftID)
+            if self.settings.agentLayoutMode != .detachedWindow {
+                self.openAgentWorkspace(autoCollapseListIfNeeded: true)
+            }
+            self.refreshAgentWorkspaceFiles()
+        }
+
+        agentWorkspace.onDiscardDraft = { [weak self] draftID in
+            self?.agentWorkspace.discardDraft(draftID)
         }
 
         agentWorkspace.onCreateThread = { [weak self] origin in
-            Task { [weak self] in
-                await self?.createAgentThread(origin: origin)
-            }
+            guard let self else { return }
+            self.openNewAgentDraft(
+                in: self.resolveCurrentProjectForNewThread(),
+                createNewWorktree: false,
+                selectProjectInMainWindow: self.settings.agentLayoutMode != .detachedWindow
+            )
+            _ = origin
         }
 
         agentWorkspace.onForkThread = { [weak self, weak coordinator] sourceID in
@@ -911,6 +1569,9 @@ extension AppStore {
             self.agentWorkspace.selectedPersonaID = resolved
                 ?? self.agentWorkspace.availablePersonas.first(where: \.isDefault)?.id
                 ?? "soul-engineer"
+            if threadID == nil {
+                self.agentWorkspace.syncActiveDraftContent()
+            }
             guard let threadID, let coordinator else { return }
             Task {
                 _ = try? await coordinator.orchestration.execute(.setThreadPersona(threadID: threadID, personaID: resolved))
@@ -918,43 +1579,102 @@ extension AppStore {
         }
 
         agentWorkspace.onSendMessage = { [weak self] threadID, text, attachments, mode in
+            guard let self else { return }
+            let consumedDraft = self.agentWorkspace.consumeDraftForSend(id: threadID)
+            let turnID = UUID()
+            self.applyOptimisticOutgoingMessage(
+                threadID: threadID,
+                turnID: turnID,
+                text: text,
+                attachments: attachments,
+                mode: mode,
+                draftContext: consumedDraft
+            )
             Task { [weak self] in
-                await self?.sendAgentMessage(threadID: threadID, text: text, attachments: attachments, mode: mode)
+                await self?.sendAgentMessage(
+                    threadID: threadID,
+                    turnID: turnID,
+                    text: text,
+                    attachments: attachments,
+                    mode: mode,
+                    draftContext: consumedDraft
+                )
             }
         }
 
-        agentWorkspace.onInterruptRun = { [weak coordinator] threadID in
+        agentWorkspace.onInterruptRun = { [weak self, weak coordinator] threadID in
+            if let self, let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                self.agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
+            }
             Task { [weak coordinator] in
                 _ = try? await coordinator?.orchestration.execute(.interruptRun(threadID: threadID, clearQueue: false))
             }
         }
 
         agentWorkspace.onUpdateModelSelection = { [weak self, weak coordinator] threadID, selection in
-            self?.settings.defaultAgentModelSelection = selection
-            self?.settings.save()
+            guard let self else { return }
+            let targetThread = threadID.flatMap { id in
+                self.agentWorkspace.threads.first(where: { $0.id == id })
+            }
+            let previousProvider = targetThread?.modelSelection.provider ?? self.agentWorkspace.selectedModelSelection.provider
+            let providerChanged = selection.provider != previousProvider
+            let rememberedMode = self.settings.runtimeMode(for: selection.provider)
+
+            self.settings.defaultAgentModelSelection = selection
+            self.settings.save()
+            self.agentWorkspace.selectedModelSelection = selection
+            if providerChanged {
+                self.agentWorkspace.selectedRuntimeMode = rememberedMode
+            }
+            if threadID == nil {
+                self.agentWorkspace.syncActiveDraftContent()
+            }
             Task { [weak self, weak coordinator] in
                 if let threadID, let coordinator {
                     _ = try? await coordinator.orchestration.execute(.setModelSelection(threadID: threadID, modelSelection: selection))
+                    if providerChanged, targetThread?.turns.isEmpty == true {
+                        _ = try? await coordinator.orchestration.execute(.setRuntimeMode(threadID: threadID, runtimeMode: rememberedMode))
+                    }
                 }
                 await self?.refreshModels(for: selection.provider)
+                if let activeInst = self?.agentWorkspace.activeInstance(for: selection) {
+                    await self?.refreshProviderQuota(for: activeInst, forceRefresh: false)
+                }
             }
         }
 
-        agentWorkspace.onUpdateRuntimeMode = { [weak coordinator] threadID, mode in
+        agentWorkspace.onUpdateRuntimeMode = { [weak self, weak coordinator] threadID, mode in
+            guard let self else { return }
+            let activeThread = threadID.flatMap { id in
+                self.agentWorkspace.threads.first(where: { $0.id == id })
+            }
+            let provider = activeThread?.modelSelection.provider ?? self.agentWorkspace.selectedModelSelection.provider
+            self.settings.setRuntimeMode(mode, for: provider)
+            self.agentWorkspace.selectedRuntimeMode = mode
+            if threadID == nil {
+                self.agentWorkspace.syncActiveDraftContent()
+            }
             guard let threadID, let coordinator else { return }
             Task {
                 _ = try? await coordinator.orchestration.execute(.setRuntimeMode(threadID: threadID, runtimeMode: mode))
             }
         }
 
-        agentWorkspace.onUpdateInteractionMode = { [weak coordinator] threadID, mode in
+        agentWorkspace.onUpdateInteractionMode = { [weak self, weak coordinator] threadID, mode in
+            if let self, threadID == nil {
+                self.agentWorkspace.selectedInteractionMode = mode
+                self.agentWorkspace.syncActiveDraftContent()
+            }
             guard let threadID, let coordinator else { return }
             Task {
                 _ = try? await coordinator.orchestration.execute(.setInteractionMode(threadID: threadID, interactionMode: mode))
             }
         }
 
-        agentWorkspace.onResolveRuntimeRequest = { [weak coordinator] threadID, requestID, resolution in
+        agentWorkspace.onResolveRuntimeRequest = { [weak self, weak coordinator] threadID, requestID, resolution in
+            if let self, let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                self.agentWorkspace.threads[idx].questionDraftsByRequestID.removeValue(forKey: requestID)
+            }
             guard let coordinator else { return }
             Task {
                 _ = try? await coordinator.orchestration.execute(
@@ -963,8 +1683,35 @@ extension AppStore {
             }
         }
 
+        agentWorkspace.onUpdateQuestionDraft = { [weak self, weak coordinator] threadID, requestID, draft in
+            if let self, let idx = self.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                let hasOpenRequest = self.agentWorkspace.threads[idx].turns.contains { turn in
+                    turn.status.isActive && turn.items.contains {
+                        if case .runtimeRequest(let id, _, _, _, nil) = $0.kind, id == requestID { return true }
+                        return false
+                    }
+                }
+                if hasOpenRequest {
+                    if draft.isEmpty {
+                        self.agentWorkspace.threads[idx].questionDraftsByRequestID.removeValue(forKey: requestID)
+                    } else {
+                        self.agentWorkspace.threads[idx].questionDraftsByRequestID[requestID] = draft
+                    }
+                }
+            }
+            guard let coordinator else { return }
+            Task {
+                await coordinator.orchestration.updateQuestionDraft(
+                    threadID: threadID,
+                    requestID: requestID,
+                    draft: draft
+                )
+            }
+        }
+
         agentWorkspace.onRollbackCheckpoint = { [weak self, weak coordinator] threadID, turnID, filesOnly in
             guard let self, let coordinator else { return }
+            let capturedDraft = filesOnly ? nil : self.capturedTurnComposerDraft(threadID: threadID, turnID: turnID)
             Task { [weak self] in
                 do {
                     _ = try await coordinator.orchestration.execute(
@@ -972,6 +1719,9 @@ extension AppStore {
                     )
                     guard let self else { return }
                     await self.refreshProjectAfterCheckpointRestore(threadID: threadID, coordinator: coordinator)
+                    if !filesOnly {
+                        self.restoreComposerDraftAfterRollback(capturedDraft, threadID: threadID)
+                    }
                     self.showToast(L("Checkpoint restored", "已回滚检查点"))
                 } catch {
                     self?.showToast(error.localizedDescription)
@@ -981,11 +1731,13 @@ extension AppStore {
 
         agentWorkspace.onRewindThread = { [weak self, weak coordinator] threadID, turnID in
             guard let self, let coordinator else { return }
+            let capturedDraft = self.capturedTurnComposerDraft(threadID: threadID, turnID: turnID)
             Task { [weak self] in
                 do {
                     _ = try await coordinator.orchestration.execute(
                         .rewindThread(threadID: threadID, upToTurnID: turnID)
                     )
+                    self?.restoreComposerDraftAfterRollback(capturedDraft, threadID: threadID)
                     self?.showToast(L("Conversation rewound", "已回滚对话（文件未改动）"))
                 } catch {
                     self?.showToast(error.localizedDescription)
@@ -995,6 +1747,7 @@ extension AppStore {
 
         agentWorkspace.onRollbackTurnFiles = { [weak self, weak coordinator] threadID, turnID, filesOnly in
             guard let self, let coordinator else { return }
+            let capturedDraft = filesOnly ? nil : self.capturedTurnComposerDraft(threadID: threadID, turnID: turnID)
             Task { [weak self] in
                 do {
                     _ = try await coordinator.orchestration.execute(
@@ -1002,6 +1755,9 @@ extension AppStore {
                     )
                     guard let self else { return }
                     await self.refreshProjectAfterCheckpointRestore(threadID: threadID, coordinator: coordinator)
+                    if !filesOnly {
+                        self.restoreComposerDraftAfterRollback(capturedDraft, threadID: threadID)
+                    }
                     self.showToast(
                         filesOnly
                             ? L("Restored files to pre-turn checkpoint", "已恢复文件到此轮开始前状态")
@@ -1049,7 +1805,7 @@ extension AppStore {
             }
         }
 
-        agentWorkspace.onPromoteQueuedMessageToSteer = { [weak coordinator] threadID, messageID in
+        agentWorkspace.onPromoteQueuedMessageToSteer = { [weak self, weak coordinator] threadID, messageID in
             guard let coordinator else { return }
             Task {
                 guard let thread = await coordinator.orchestration.thread(id: threadID),
@@ -1060,8 +1816,17 @@ extension AppStore {
                     .removeQueuedMessage(threadID: threadID, messageID: messageID)
                 )
                 let mode: MessageDispatchMode = thread.isRunning ? .steerActive : .startImmediately
-                _ = try? await coordinator.orchestration.execute(
-                    .dispatchMessage(threadID: threadID, text: item.text, attachments: item.attachments, mode: mode)
+                let dispatchID = UUID()
+                if mode == .steerActive {
+                    self?.agentWorkspace.markRecentSentTurn(dispatchID)
+                    self?.agentWorkspace.scrollToBottomOnSendToken += 1
+                }
+                _ = try? await coordinator.orchestration.dispatchMessage(
+                    threadID: threadID,
+                    text: item.text,
+                    attachments: item.attachments,
+                    mode: mode,
+                    turnID: dispatchID
                 )
             }
         }
@@ -1086,8 +1851,26 @@ extension AppStore {
 
         agentWorkspace.onRefreshProviders = { [weak self] in
             Task { [weak self] in
-                await self?.refreshProvidersAndModels()
+                await self?.refreshProvidersAndModels(forceRefresh: true)
             }
+        }
+
+        agentWorkspace.onRefreshProviderQuota = { [weak self] instanceID, forceRefresh in
+            guard let self else { return }
+            guard let inst = self.agentWorkspace.providerInstances.first(where: { $0.id == instanceID }) else { return }
+            Task { [weak self] in
+                await self?.refreshProviderQuota(for: inst, forceRefresh: forceRefresh)
+            }
+        }
+
+        agentWorkspace.onTestProviderUsageScript = { config, script in
+            var draftConfig = config
+            draftConfig.usageScript = ProviderInstanceConfig.nonEmpty(script)
+            let snap = await ProviderQuotaService.shared.fetchQuota(for: draftConfig, forceRefresh: true)
+            await MainActor.run { [weak self] in
+                self?.agentWorkspace.quotaByInstanceID[draftConfig.id] = snap
+            }
+            return snap
         }
 
         agentWorkspace.onCaptureScreenshot = { [weak self] in
@@ -1107,6 +1890,10 @@ extension AppStore {
 
         agentWorkspace.onRefreshWorkspaceFiles = { [weak self] in
             self?.refreshAgentWorkspaceFiles()
+        }
+
+        agentWorkspace.onAddProject = { [weak self] in
+            self?.presentAddProject()
         }
 
         agentWorkspace.onToggleConnectServer = { [weak self, weak coordinator] enable in
@@ -1151,11 +1938,19 @@ extension AppStore {
             Task { [weak self] in
                 await coordinator.relayService.updateRelayConfiguration(config)
                 if config.isEnabled && config.useCloudflared && coordinator.activeConnectPort > 0 {
-                    _ = try? await coordinator.relayService.startCloudflaredTunnel(localPort: coordinator.activeConnectPort)
-                } else if !config.isEnabled || !config.useCloudflared {
+                    do {
+                        _ = try await coordinator.relayService.startCloudflaredTunnel(localPort: coordinator.activeConnectPort)
+                        self?.refreshConnectState()
+                        self?.showToast(L("Relay configuration saved", "Relay 配置已保存"))
+                    } catch {
+                        self?.refreshConnectState()
+                        self?.showToast(L("cloudflared failed: \(error)", "cloudflared 启动失败：\(error)"))
+                    }
+                } else {
                     await coordinator.relayService.stopCloudflaredTunnel()
+                    self?.refreshConnectState()
+                    self?.showToast(L("Relay configuration saved", "Relay 配置已保存"))
                 }
-                self?.showToast(L("Relay configuration saved", "Relay 配置已保存"))
             }
         }
 
@@ -1256,7 +2051,7 @@ extension AppStore {
             }
         }
 
-        agentWorkspace.onOpenTCCSettings = { id in
+        agentWorkspace.onOpenTCCSettings = { [weak self] id in
             let pane: MacDeviceService.PrivacyPane = switch id {
             case "screenRecording": .screenRecording
             case "accessibility": .accessibility
@@ -1264,7 +2059,12 @@ extension AppStore {
             case "localNetwork": .localNetwork
             default: .notifications
             }
-            MacDeviceService.shared.openSystemSettings(for: pane)
+            Task { [weak self] in
+                let updated = await MacDeviceService.shared.requestAccessAndOpenSettingsIfNeeded(for: pane)
+                self?.agentWorkspace.tccPermissions = updated
+                try? await Task.sleep(for: .seconds(1.5))
+                self?.agentWorkspace.tccPermissions = await MacDeviceService.shared.probeTCCPermissions()
+            }
         }
     }
 
@@ -1277,7 +2077,11 @@ extension AppStore {
         title: String? = nil,
         project: Project? = nil,
         repoRootPathOverride: String? = nil,
-        worktreePathOverride: String? = nil
+        worktreePathOverride: String? = nil,
+        modelSelectionOverride: ModelSelection? = nil,
+        runtimeModeOverride: RuntimeMode? = nil,
+        interactionModeOverride: InteractionMode? = nil,
+        personaIDOverride: String? = nil
     ) async -> AgentThreadRecord? {
         guard let coordinator = agentServices else { return nil }
         syncAgentWorkspaceContext()
@@ -1293,7 +2097,10 @@ extension AppStore {
             }
             return agentWorkspace.activeRepoRootPath
         }()
-        let selection = agentWorkspace.selectedModelSelection
+        let selection = modelSelectionOverride ?? agentWorkspace.selectedModelSelection
+        let resolvedRuntimeMode = runtimeModeOverride ?? settings.runtimeMode(for: selection.provider)
+        let resolvedInteractionMode = interactionModeOverride ?? agentWorkspace.selectedInteractionMode
+        agentWorkspace.selectedRuntimeMode = resolvedRuntimeMode
         guard var record = try? await coordinator.orchestration.execute(.createThread(
             id: id,
             title: title,
@@ -1302,12 +2109,12 @@ extension AppStore {
             repoRootPath: resolvedRepoRoot,
             worktreePath: resolvedWorktree,
             modelSelection: selection,
-            runtimeMode: agentWorkspace.selectedRuntimeMode,
-            interactionMode: agentWorkspace.selectedInteractionMode
+            runtimeMode: resolvedRuntimeMode,
+            interactionMode: resolvedInteractionMode
         )) else {
             return nil
         }
-        let defaultPersona = agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID
+        let defaultPersona = personaIDOverride ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID
         if let defaultPersona, !defaultPersona.isEmpty, record.personaID != defaultPersona {
             if let updated = try? await coordinator.orchestration.execute(
                 .setThreadPersona(threadID: record.id, personaID: defaultPersona)
@@ -1316,34 +2123,233 @@ extension AppStore {
             }
         }
         upsertThreadInViewModel(record)
-        if record.origin != .sideChat {
+        if !record.origin.isChildThread {
+            agentWorkspace.activeDraftID = nil
+            agentWorkspace.pendingDraft = nil
             agentWorkspace.selectedThreadID = record.id
         }
         refreshAgentWorkspaceFiles()
         return record
     }
 
-    private func sendAgentMessage(
+    /// Inserts an immediate optimistic turn/thread on MainActor so user bubbles animate out in 0ms without awaiting I/O or git checkpoints.
+    private func applyOptimisticOutgoingMessage(
         threadID: UUID,
+        turnID: UUID,
         text: String,
         attachments: [ChatAttachment],
-        mode: MessageDispatchMode
+        mode: MessageDispatchMode,
+        draftContext: AgentDraftThread? = nil
+    ) {
+        let extracted = AgentPromptContextEnvelope.extract(from: text)
+        let displayText = extracted.userMessage
+        let now = Date()
+        let attachmentNames = attachments.map(\.name)
+        let inputPrefix = ThreadTitleService.inputPrefixFallbackTitle(
+            from: displayText,
+            attachmentNames: attachmentNames
+        )
+
+        if let existingIdx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+            let existing = agentWorkspace.threads[existingIdx]
+            if existing.isRunning {
+                if mode == .queueAfterActive {
+                    let queued = QueuedThreadMessage(
+                        text: text,
+                        attachments: attachments,
+                        interactionMode: existing.interactionMode,
+                        modelSelection: existing.modelSelection
+                    )
+                    agentWorkspace.threads[existingIdx].queuedMessages.append(queued)
+                    agentWorkspace.threads[existingIdx].updatedAt = now
+                } else if mode == .steerActive {
+                    agentWorkspace.markRecentSentTurn(turnID)
+                    agentWorkspace.scrollToBottomOnSendToken += 1
+                }
+                if mode != .restartActive {
+                    return
+                }
+            }
+
+            if AgentThreadRecord.isPlaceholderTitle(existing.title), let inputPrefix {
+                agentWorkspace.threads[existingIdx].title = inputPrefix
+                agentWorkspace.threads[existingIdx].titleNeedsRefinement = settings.autoGenerateThreadTitles
+            }
+
+            let optimisticTurn = AgentTurnRecord(
+                id: turnID,
+                userMessage: displayText,
+                fullPrompt: extracted.fullPrompt,
+                attachments: attachments,
+                interactionMode: existing.interactionMode,
+                runtimeMode: existing.runtimeMode,
+                modelSelection: existing.modelSelection,
+                status: .running,
+                startedAt: now
+            )
+            agentServices?.pendingOptimisticTurnsByThreadID[threadID] = optimisticTurn
+            agentWorkspace.threads[existingIdx].turns.append(optimisticTurn)
+            agentWorkspace.threads[existingIdx].isRunning = true
+            agentWorkspace.threads[existingIdx].latestTurnStatus = .running
+            agentWorkspace.threads[existingIdx].settledOverride = .active
+            agentWorkspace.threads[existingIdx].unsettledAt = now
+            agentWorkspace.threads[existingIdx].updatedAt = now
+        } else {
+            let boundProject = draftContext?.projectID.flatMap { self.project($0) } ?? currentProject
+            let fallbackTitle = inputPrefix ?? "New Thread"
+            let resolvedRepoRoot = draftContext?.repoRootPath ?? boundProject.map { proj in
+                proj.worktreeOf.flatMap { self.project($0)?.url.path } ?? proj.url.path
+            } ?? agentWorkspace.activeRepoRootPath
+            let resolvedWorktreePath = draftContext?.worktreePath ?? boundProject?.url.path ?? agentWorkspace.activeWorktreePath
+            let selection = draftContext?.modelSelection ?? agentWorkspace.selectedModelSelection
+            let rememberedRuntimeMode = draftContext?.runtimeMode ?? settings.runtimeMode(for: selection.provider)
+            let interactionMode = draftContext?.interactionMode ?? agentWorkspace.selectedInteractionMode
+            let personaID = draftContext?.personaID ?? agentWorkspace.selectedPersonaID ?? settings.defaultAgentPersonaID
+            agentWorkspace.selectedRuntimeMode = rememberedRuntimeMode
+            let optimisticTurn = AgentTurnRecord(
+                id: turnID,
+                userMessage: displayText,
+                fullPrompt: extracted.fullPrompt,
+                attachments: attachments,
+                interactionMode: interactionMode,
+                runtimeMode: rememberedRuntimeMode,
+                modelSelection: selection,
+                status: .running,
+                startedAt: now
+            )
+            let placeholderThread = AgentThreadRecord(
+                id: threadID,
+                title: fallbackTitle,
+                origin: .chat,
+                projectID: boundProject?.id ?? draftContext?.projectID,
+                repoRootPath: resolvedRepoRoot,
+                worktreePath: resolvedWorktreePath,
+                modelSelection: selection,
+                runtimeMode: rememberedRuntimeMode,
+                interactionMode: interactionMode,
+                turns: [optimisticTurn],
+                isRunning: true,
+                latestTurnStatus: .running,
+                unsettledAt: now,
+                personaID: personaID,
+                titleNeedsRefinement: settings.autoGenerateThreadTitles
+            )
+            agentServices?.pendingOptimisticTurnsByThreadID[threadID] = optimisticTurn
+            agentWorkspace.threads.append(placeholderThread)
+            agentWorkspace.activeDraftID = nil
+            agentWorkspace.pendingDraft = nil
+            agentWorkspace.selectedThreadID = threadID
+        }
+
+        agentWorkspace.markRecentSentTurn(turnID)
+        agentWorkspace.scrollToBottomOnSendToken += 1
+    }
+
+    private func removeOptimisticTurnIfFailed(threadID: UUID, turnID: UUID, coordinator: AgentServicesCoordinator) {
+        coordinator.pendingOptimisticTurnsByThreadID.removeValue(forKey: threadID)
+        guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) else { return }
+        if agentWorkspace.threads[idx].turns.contains(where: { $0.id == turnID }) {
+            agentWorkspace.threads[idx].turns.removeAll { $0.id == turnID }
+            let lastTurn = agentWorkspace.threads[idx].turns.last
+            agentWorkspace.threads[idx].isRunning = lastTurn?.status.isActive ?? false
+            agentWorkspace.threads[idx].latestTurnStatus = lastTurn?.status
+        }
+    }
+
+    private func sendAgentMessage(
+        threadID: UUID,
+        turnID: UUID = UUID(),
+        text: String,
+        attachments: [ChatAttachment],
+        mode: MessageDispatchMode,
+        draftContext: AgentDraftThread? = nil
     ) async {
         guard let coordinator = agentServices else { return }
+        let attachmentNames = attachments.map(\.name)
+        let inputPrefix = ThreadTitleService.inputPrefixFallbackTitle(
+            from: text,
+            attachmentNames: attachmentNames
+        )
+
         var thread = await coordinator.orchestration.thread(id: threadID)
         if thread == nil {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallbackTitle = ThreadTitleService.heuristicFallbackTitle(
-                from: trimmed,
-                projectTitle: currentProject?.name
-            ) ?? (trimmed.isEmpty ? "New Thread" : String(trimmed.prefix(48)))
-            thread = await createAgentThread(origin: .chat, id: threadID, title: fallbackTitle)
+            let initialTitle = inputPrefix ?? "New Thread"
+            let draftProject = draftContext?.projectID.flatMap { self.project($0) }
+            if draftContext?.createNewWorktree == true {
+                if let provisioned = await provisionRandomWorktree(
+                    from: draftProject ?? currentProject,
+                    fallbackRepoPath: draftContext?.repoRootPath,
+                    selectInMainWindow: settings.agentLayoutMode != .detachedWindow
+                ) {
+                    thread = await createAgentThread(
+                        origin: .chat,
+                        id: threadID,
+                        title: initialTitle,
+                        project: provisioned.project ?? draftProject,
+                        repoRootPathOverride: provisioned.repoRootPath,
+                        worktreePathOverride: provisioned.worktreePath,
+                        modelSelectionOverride: draftContext?.modelSelection,
+                        runtimeModeOverride: draftContext?.runtimeMode,
+                        interactionModeOverride: draftContext?.interactionMode,
+                        personaIDOverride: draftContext?.personaID
+                    )
+                }
+            } else {
+                thread = await createAgentThread(
+                    origin: .chat,
+                    id: threadID,
+                    title: initialTitle,
+                    project: draftProject,
+                    repoRootPathOverride: draftContext?.repoRootPath,
+                    worktreePathOverride: draftContext?.worktreePath,
+                    modelSelectionOverride: draftContext?.modelSelection,
+                    runtimeModeOverride: draftContext?.runtimeMode,
+                    interactionModeOverride: draftContext?.interactionMode,
+                    personaIDOverride: draftContext?.personaID
+                )
+            }
+            if let created = thread, settings.autoGenerateThreadTitles {
+                if let persistedRefinement = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                    id: created.id,
+                    title: created.title,
+                    isManual: false,
+                    needsRefinement: true
+                ) {
+                    upsertThreadInViewModel(persistedRefinement)
+                    thread = persistedRefinement
+                }
+            }
         }
-        guard let activeThread = thread else { return }
+        guard var activeThread = thread else {
+            removeOptimisticTurnIfFailed(threadID: threadID, turnID: turnID, coordinator: coordinator)
+            return
+        }
 
-        let shouldAutoTitle = settings.autoGenerateThreadTitles
+        let isFirstTurn = activeThread.turns.isEmpty
+        if isFirstTurn && AgentThreadRecord.isPlaceholderTitle(activeThread.title), let inputPrefix {
+            if let prefixed = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                id: activeThread.id,
+                title: inputPrefix,
+                isManual: false,
+                needsRefinement: settings.autoGenerateThreadTitles
+            ) {
+                activeThread = prefixed
+                upsertThreadInViewModel(prefixed)
+            }
+        }
+
+        let worktreePrep = await prepareTitleAndWorktreeForFirstTurnIfNeeded(
+            thread: activeThread,
+            userMessage: text,
+            attachmentNames: attachmentNames,
+            coordinator: coordinator
+        )
+        activeThread = worktreePrep.thread
+
+        let needsAsyncTitle = settings.autoGenerateThreadTitles
             && !activeThread.hasCustomTitle
-            && (activeThread.turns.isEmpty || AgentThreadRecord.isPlaceholderTitle(activeThread.title))
+            && !worktreePrep.titleGeneratedByAI
+            && (isFirstTurn || activeThread.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(activeThread.title))
 
         let enrichedPrompt = await injectSkillContextIfNeeded(
             prompt: text,
@@ -1352,11 +2358,15 @@ extension AppStore {
         )
 
         do {
-            _ = try await coordinator.orchestration.execute(
-                .dispatchMessage(threadID: activeThread.id, text: enrichedPrompt, attachments: attachments, mode: mode)
+            _ = try await coordinator.orchestration.dispatchMessage(
+                threadID: activeThread.id,
+                text: enrichedPrompt,
+                attachments: attachments,
+                mode: mode,
+                turnID: turnID
             )
-            if shouldAutoTitle {
-                let attachmentNames = attachments.map(\.name)
+            coordinator.pendingOptimisticTurnsByThreadID.removeValue(forKey: activeThread.id)
+            if needsAsyncTitle {
                 scheduleThreadTitleGeneration(
                     threadID: activeThread.id,
                     userMessage: text,
@@ -1368,6 +2378,7 @@ extension AppStore {
                 )
             }
         } catch {
+            removeOptimisticTurnIfFailed(threadID: activeThread.id, turnID: turnID, coordinator: coordinator)
             showToast(error.localizedDescription)
         }
     }
@@ -1405,6 +2416,29 @@ extension AppStore {
         coordinator.titleGenerationTaskByThread[threadID] = task
     }
 
+    private func scheduleSubagentTitleGenerationIfNeeded(
+        for subagentThread: AgentThreadRecord,
+        coordinator: AgentServicesCoordinator
+    ) {
+        let meta = subagentThread.subagentMetadata
+        let promptSource = [meta?.role, meta?.prompt ?? subagentThread.turns.first?.userMessage]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+        guard !promptSource.isEmpty else { return }
+        let outputPreview = meta?.resultText
+            ?? subagentThread.turns.first?.assistantMarkdown
+        scheduleThreadTitleGeneration(
+            threadID: subagentThread.id,
+            userMessage: promptSource,
+            assistantPreview: outputPreview,
+            previousTitle: AgentThreadRecord.isPlaceholderTitle(subagentThread.title) ? nil : subagentThread.title,
+            attachmentNames: [],
+            forceEvenIfCustom: false,
+            coordinator: coordinator
+        )
+    }
+
     private func generateAndApplyThreadTitle(
         threadID: UUID,
         userMessage: String,
@@ -1412,6 +2446,7 @@ extension AppStore {
         previousTitle: String?,
         attachmentNames: [String] = [],
         forceEvenIfCustom: Bool,
+        renameWorktreeOnlyIfCustomTitle: Bool = false,
         expectedEpoch: Int,
         coordinator: AgentServicesCoordinator?
     ) async {
@@ -1425,7 +2460,7 @@ extension AppStore {
         guard let snapshot = await coordinator.orchestration.thread(id: threadID),
               !Task.isCancelled,
               coordinator.titleGenerationEpochByThread[threadID] == expectedEpoch else { return }
-        if !forceEvenIfCustom && snapshot.hasCustomTitle {
+        if !forceEvenIfCustom && !renameWorktreeOnlyIfCustomTitle && snapshot.hasCustomTitle {
             return
         }
 
@@ -1435,6 +2470,67 @@ extension AppStore {
         }
         let customInstructions = settings.threadTitleInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
         let workingDir = (snapshot.worktreePath ?? snapshot.repoRootPath).map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let placeholderWorktree = snapshot.origin.isChildThread ? nil : await activeAutoWorktreeInfo(for: snapshot)
+        if let wt = placeholderWorktree {
+            let combined = await ThreadTitleService.generateTitleAndWorktreeSlug(
+                userMessage: userMessage,
+                assistantPreview: assistantPreview,
+                previousTitle: previousTitle,
+                projectTitle: projTitle,
+                forkSourceTitle: forkTitle,
+                attachmentNames: attachmentNames,
+                customInstructions: customInstructions.isEmpty ? nil : customInstructions,
+                preferredModelSelection: settings.threadTitleModelSelection,
+                threadModelSelection: snapshot.modelSelection,
+                installedProviders: agentWorkspace.availableProviders.isEmpty ? nil : agentWorkspace.availableProviders,
+                cwd: workingDir,
+                timeoutSeconds: 15
+            )
+            guard !Task.isCancelled,
+                  coordinator.titleGenerationEpochByThread[threadID] == expectedEpoch,
+                  var latest = await coordinator.orchestration.thread(id: threadID) else { return }
+
+            if settings.autoGenerateThreadTitles && (!latest.hasCustomTitle || forceEvenIfCustom) {
+                if let newTitle = combined?.title {
+                    if let updated = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                        id: threadID,
+                        title: newTitle,
+                        isManual: false,
+                        needsRefinement: combined?.needsRefinement ?? false
+                    ) {
+                        upsertThreadInViewModel(updated)
+                        latest = updated
+                    }
+                } else if AgentThreadRecord.isPlaceholderTitle(latest.title),
+                          let inputPrefix = ThreadTitleService.inputPrefixFallbackTitle(from: userMessage, attachmentNames: attachmentNames) {
+                    if let updated = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                        id: threadID,
+                        title: inputPrefix,
+                        isManual: false,
+                        needsRefinement: true
+                    ) {
+                        upsertThreadInViewModel(updated)
+                        latest = updated
+                    }
+                }
+            }
+
+            if let slug = combined?.worktreeSlug ?? ThreadTitleService.heuristicWorktreeSlugFallback(from: userMessage) {
+                _ = await renamePlaceholderWorktreeAndBranch(
+                    thread: latest,
+                    oldBranch: wt.branch,
+                    oldURL: wt.oldURL,
+                    mainURL: wt.mainURL,
+                    slug: slug,
+                    moveDirectory: !latest.isRunning,
+                    coordinator: coordinator
+                )
+            }
+            return
+        }
+
+        guard settings.autoGenerateThreadTitles && (!snapshot.hasCustomTitle || forceEvenIfCustom) else { return }
 
         let generated = await ThreadTitleService.generateTitle(
             userMessage: userMessage,
@@ -1467,7 +2563,8 @@ extension AppStore {
                 upsertThreadInViewModel(updated)
             }
         } else if AgentThreadRecord.isPlaceholderTitle(latest.title),
-                  let heuristic = ThreadTitleService.heuristicFallbackTitle(from: userMessage, projectTitle: projTitle) {
+                  let heuristic = ThreadTitleService.heuristicFallbackTitle(from: userMessage, projectTitle: projTitle)
+                    ?? ThreadTitleService.inputPrefixFallbackTitle(from: userMessage, attachmentNames: attachmentNames) {
             if let updated = try? await coordinator.orchestration.applyGeneratedThreadTitle(
                 id: threadID,
                 title: heuristic,
@@ -1477,6 +2574,48 @@ extension AppStore {
                 upsertThreadInViewModel(updated)
             }
         }
+    }
+
+    private func activeAutoWorktreeInfo(
+        for thread: AgentThreadRecord
+    ) async -> (branch: String, oldURL: URL, mainURL: URL)? {
+        guard !AppEnvironment.isAppStore,
+              !gitMissing,
+              let worktreePath = thread.worktreePath,
+              let repoRootPath = thread.repoRootPath else {
+            return nil
+        }
+        let oldKey = Self.canonicalWorktreeKey(for: worktreePath)
+        let repoKey = Self.canonicalWorktreeKey(for: repoRootPath)
+        guard oldKey != repoKey else { return nil }
+
+        let hasSiblingUsingWorktree = agentWorkspace.threads.contains { other in
+            guard other.id != thread.id,
+                  let otherPath = other.worktreePath,
+                  Self.canonicalWorktreeKey(for: otherPath) == oldKey else {
+                return false
+            }
+            return other.isRunning || !other.turns.isEmpty
+        }
+        guard !hasSiblingUsingWorktree else { return nil }
+
+        let oldURL = URL(fileURLWithPath: worktreePath, isDirectory: true)
+        let mainURL = URL(fileURLWithPath: repoRootPath, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: oldURL.path),
+              let currentBranch = await Worktree.currentBranch(in: oldURL) else {
+            return nil
+        }
+        let hasPendingRename = agentServices?.pendingWorktreeRenameThreadIDs.contains(thread.id) == true
+        let hasPlaceholderFolder = oldURL.lastPathComponent.range(
+            of: #"-agent-wt-[a-z0-9]{4,12}(?:-\d+)?$"#,
+            options: .regularExpression
+        ) != nil
+        guard ThreadTitleService.isAutoGeneratedWorktreeBranch(currentBranch)
+            || hasPendingRename
+            || hasPlaceholderFolder else {
+            return nil
+        }
+        return (currentBranch, oldURL, mainURL)
     }
 
     private func regenerateThreadTitleManually(
@@ -1506,6 +2645,387 @@ extension AppStore {
         )
     }
 
+    /// Generates BOTH thread title and worktree/branch slug together in a single combined AI call before the
+    /// first turn starts inside an auto-generated random worktree, so title, branch, and folder stay aligned.
+    private func prepareTitleAndWorktreeForFirstTurnIfNeeded(
+        thread: AgentThreadRecord,
+        userMessage: String,
+        attachmentNames: [String],
+        coordinator: AgentServicesCoordinator
+    ) async -> (thread: AgentThreadRecord, titleGeneratedByAI: Bool) {
+        guard !AppEnvironment.isAppStore,
+              !gitMissing,
+              thread.turns.isEmpty,
+              thread.providerSessionID == nil,
+              let wt = await activeAutoWorktreeInfo(for: thread) else {
+            return (thread, false)
+        }
+
+        let trimmedMessage = userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMessage.isEmpty || !attachmentNames.isEmpty else { return (thread, false) }
+
+        var toggledOptimisticRunning = false
+        if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == thread.id }),
+           !agentWorkspace.threads[idx].isRunning {
+            agentWorkspace.threads[idx].isRunning = true
+            toggledOptimisticRunning = true
+        }
+        defer {
+            if toggledOptimisticRunning,
+               let idx = agentWorkspace.threads.firstIndex(where: { $0.id == thread.id }),
+               agentWorkspace.threads[idx].turns.isEmpty {
+                agentWorkspace.threads[idx].isRunning = false
+            }
+        }
+
+        let projTitle = projectTitle(forThreadID: thread.id)
+        let customInstructions = settings.threadTitleInstructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cachedProviders = agentWorkspace.availableProviders.isEmpty ? nil : agentWorkspace.availableProviders
+
+        let combined = await ThreadTitleService.generateTitleAndWorktreeSlug(
+            userMessage: userMessage,
+            projectTitle: projTitle,
+            attachmentNames: attachmentNames,
+            customInstructions: customInstructions.isEmpty ? nil : customInstructions,
+            preferredModelSelection: settings.threadTitleModelSelection,
+            threadModelSelection: thread.modelSelection,
+            installedProviders: cachedProviders,
+            cwd: wt.oldURL,
+            timeoutSeconds: 8
+        )
+
+        var workingThread = thread
+        var updatedTitleByAI = false
+        if settings.autoGenerateThreadTitles && !workingThread.hasCustomTitle,
+           let generatedTitle = combined?.title {
+            if let titled = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                id: workingThread.id,
+                title: generatedTitle,
+                isManual: false,
+                needsRefinement: combined?.needsRefinement ?? false
+            ) {
+                workingThread = titled
+                upsertThreadInViewModel(titled)
+                updatedTitleByAI = !(combined?.needsRefinement ?? false)
+            }
+        }
+
+        guard let resolvedSlug = combined?.worktreeSlug ?? ThreadTitleService.heuristicWorktreeSlugFallback(from: userMessage) else {
+            // Short vague prompt (e.g. "test") or timeout: defer combined title+worktree rename to background / turn completion.
+            coordinator.pendingWorktreeRenameThreadIDs.insert(workingThread.id)
+            return (workingThread, updatedTitleByAI)
+        }
+
+        let renamed = await renamePlaceholderWorktreeAndBranch(
+            thread: workingThread,
+            oldBranch: wt.branch,
+            oldURL: wt.oldURL,
+            mainURL: wt.mainURL,
+            slug: resolvedSlug,
+            moveDirectory: true,
+            coordinator: coordinator
+        ) ?? workingThread
+        return (renamed, updatedTitleByAI)
+    }
+
+    private func renamePlaceholderWorktreeAndBranch(
+        thread: AgentThreadRecord,
+        oldBranch: String,
+        oldURL: URL,
+        mainURL: URL,
+        slug: String,
+        moveDirectory: Bool,
+        coordinator: AgentServicesCoordinator
+    ) async -> AgentThreadRecord? {
+        let localBranchNames = Set(
+            ((try? await Git.branches(in: mainURL)) ?? [])
+                .filter { $0.kind == .local && $0.shortName != oldBranch }
+                .map(\.shortName)
+        )
+        let needsBranchRename = ThreadTitleService.isAutoGeneratedWorktreeBranch(oldBranch)
+        let effectiveSlug = needsBranchRename ? slug : oldBranch
+        let target = Git.uniqueWorktreeTarget(
+            for: mainURL,
+            slug: effectiveSlug,
+            parentDir: oldURL.deletingLastPathComponent(),
+            existingLocalBranches: localBranchNames
+        )
+
+        let targetBranchName: String
+        if needsBranchRename {
+            do {
+                try await Git.renameBranch(oldBranch, to: target.branch, in: oldURL)
+                targetBranchName = target.branch
+            } catch {
+                return nil
+            }
+        } else {
+            targetBranchName = oldBranch
+        }
+
+        let oldKey = Self.canonicalWorktreeKey(for: oldURL.path)
+        let oldProjectID = projects.first(where: {
+            Self.canonicalWorktreeKey(for: $0.url.path) == oldKey
+        })?.id
+        var finalURL = oldURL
+        if moveDirectory,
+           (!FolderAccess.shared.isNeeded || FolderAccess.shared.covers(target.destination.deletingLastPathComponent().path)) {
+            if (try? await Git.moveWorktree(in: mainURL, from: oldURL, to: target.destination)) != nil {
+                finalURL = target.destination
+            }
+        }
+
+        let movedDirectory = Self.canonicalWorktreeKey(for: finalURL.path) != oldKey
+        if movedDirectory {
+            coordinator.pendingWorktreeRenameThreadIDs.remove(thread.id)
+        }
+
+        let mainKey = Self.canonicalWorktreeKey(for: mainURL.path)
+        let mainProject = projects.first { Self.canonicalWorktreeKey(for: $0.url.path) == mainKey }
+        let wasOldProjectSelected = selectedProjectID.flatMap { self.project($0) }.map {
+            Self.canonicalWorktreeKey(for: $0.url.path) == oldKey
+        } ?? false
+        let shouldSelectRenamedProject = wasOldProjectSelected
+            || (settings.agentLayoutMode != .detachedWindow && agentWorkspace.selectedThreadID == thread.id)
+
+        if movedDirectory {
+            let newKey = Self.canonicalWorktreeKey(for: finalURL.path)
+            if let openedIdx = settings.openedAgentWorktreePaths.firstIndex(where: {
+                Self.canonicalWorktreeKey(for: $0) == oldKey
+            }) {
+                settings.openedAgentWorktreePaths[openedIdx] = newKey
+                settings.save()
+            }
+            let updatedProject = await registerCreatedWorktree(
+                at: finalURL,
+                under: mainProject,
+                selectInMainWindow: shouldSelectRenamedProject
+            )
+            if let oldProject = projects.first(where: {
+                Self.canonicalWorktreeKey(for: $0.url.path) == oldKey && $0.isDerived
+            }) {
+                remove(oldProject)
+            }
+            if let updatedProject {
+                updatedProject.refresh()
+                markWorktreeAgentOpened(for: updatedProject)
+                if shouldSelectRenamedProject && selectedProjectID != updatedProject.id {
+                    select(updatedProject)
+                }
+            }
+            agentWorkspace.branchCacheByWorktreePath[newKey] = targetBranchName
+            agentWorkspace.branchCacheByWorktreePath.removeValue(forKey: oldKey)
+            agentWorkspace.branchesByWorktreePath.removeValue(forKey: oldKey)
+
+            var updatedTargetThread: AgentThreadRecord?
+            // Note: do NOT exclude optimistically marked `isRunning` threads here — `oldURL` no longer exists on disk,
+            // so every bound thread (especially the first-turn thread whose worktree just moved) must rebind to `finalURL`.
+            let boundThreads = agentWorkspace.threads.filter { candidate in
+                candidate.id == thread.id
+                    || candidate.worktreePath.map(Self.canonicalWorktreeKey(for:)) == oldKey
+                    || (oldProjectID != nil && candidate.projectID == oldProjectID)
+            }
+            for candidate in boundThreads {
+                if let rebound = try? await coordinator.orchestration.execute(
+                    .setThreadWorktree(
+                        threadID: candidate.id,
+                        projectID: updatedProject?.id,
+                        repoRootPath: mainURL.path,
+                        worktreePath: finalURL.path
+                    )
+                ) {
+                    upsertThreadInViewModel(rebound)
+                    if candidate.id == thread.id {
+                        updatedTargetThread = rebound
+                    }
+                }
+            }
+            syncAgentWorkspaceContext()
+            refreshBranchesForAgent(at: finalURL.path)
+            refreshAgentWorkspaceFiles(force: true)
+            return updatedTargetThread ?? thread
+        } else {
+            agentWorkspace.branchCacheByWorktreePath[oldKey] = targetBranchName
+            if needsBranchRename {
+                coordinator.pendingWorktreeRenameThreadIDs.insert(thread.id)
+            }
+            if let worktreeProject = projects.first(where: { Self.canonicalWorktreeKey(for: $0.url.path) == oldKey }) {
+                worktreeProject.refresh()
+            }
+            if let mainProject {
+                afterBranchesChanged(mainProject)
+            }
+            syncAgentWorkspaceContext()
+            refreshBranchesForAgent(at: oldURL.path)
+            return thread
+        }
+    }
+
+    /// Loads local and remote branch references for the worktree/repo at `path` into `agentWorkspace`.
+    func refreshBranchesForAgent(at path: String) {
+        guard !AppEnvironment.isAppStore, !gitMissing else { return }
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, FileManager.default.fileExists(atPath: trimmed) else { return }
+        let key = Self.canonicalWorktreeKey(for: trimmed)
+        let url = URL(fileURLWithPath: trimmed, isDirectory: true)
+        Task.detached(priority: .utility) {
+            let refs = (try? await Git.refs(in: url)) ?? []
+            let headBranch = await Worktree.currentBranch(in: url)
+            let choices: [WorkspaceBranchChoice] = refs.compactMap { ref in
+                switch ref.kind {
+                case .local:
+                    return WorkspaceBranchChoice(
+                        id: ref.name,
+                        shortName: ref.shortName,
+                        fullRef: ref.name,
+                        isRemote: false,
+                        isHead: ref.isHead || ref.shortName == headBranch
+                    )
+                case .remote:
+                    return WorkspaceBranchChoice(
+                        id: ref.name,
+                        shortName: ref.shortName,
+                        fullRef: ref.name,
+                        isRemote: true,
+                        isHead: false
+                    )
+                case .tag:
+                    return nil
+                }
+            }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.agentWorkspace.branchesByWorktreePath[key] = choices
+                if let head = choices.first(where: \.isHead)?.shortName ?? headBranch, !head.isEmpty {
+                    self.agentWorkspace.branchCacheByWorktreePath[key] = head
+                }
+            }
+        }
+    }
+
+    /// Builds clean display + agent-enriched prompts from an editor/diff code selection.
+    nonisolated static func composeViewerSelectionPrompt(
+        filePath: String,
+        lineRange: ClosedRange<Int>,
+        paneSide: Side,
+        isDiff: Bool,
+        selectedText: String,
+        question: String
+    ) -> (displayText: String, fullPrompt: String) {
+        let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCode = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lineLabel = lineRange.lowerBound == lineRange.upperBound
+            ? "L\(lineRange.lowerBound)"
+            : "L\(lineRange.lowerBound)-L\(lineRange.upperBound)"
+        let sideSuffix = isDiff ? (paneSide == .left ? ", HEAD" : ", Working Tree") : ""
+        let langExt = URL(fileURLWithPath: filePath).pathExtension.lowercased()
+
+        let displayText = trimmedQuestion.isEmpty
+            ? "@\(filePath) (\(lineLabel))"
+            : "@\(filePath) (\(lineLabel))\n\(trimmedQuestion)"
+
+        let contextBlock = """
+        Selected code from `\(filePath)` (\(lineLabel)\(sideSuffix)):
+        ```\(langExt)
+        \(trimmedCode)
+        ```
+        """
+        let fullPrompt = AgentPromptContextEnvelope.wrap(
+            context: contextBlock,
+            userMessage: displayText
+        )
+        return (displayText, fullPrompt)
+    }
+
+    /// Inserts a main editor/diff code selection reference into the currently active thread composer.
+    func quoteViewerSelectionIntoCurrentThread(overlay: ViewerSelectionOverlay) {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        openAgentWorkspace(autoCollapseListIfNeeded: true)
+        let filePath = viewer.request?.path ?? "selection"
+        let lineLabel = overlay.lineRange.lowerBound == overlay.lineRange.upperBound
+            ? "L\(overlay.lineRange.lowerBound)"
+            : "L\(overlay.lineRange.lowerBound)-L\(overlay.lineRange.upperBound)"
+        let lang = URL(fileURLWithPath: filePath).pathExtension.lowercased()
+        let trimmedCode = overlay.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let block = "@\(filePath) (\(lineLabel))\n```\(lang)\n\(trimmedCode)\n```\n\n"
+        if agentWorkspace.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            agentWorkspace.draftText = block
+        } else {
+            agentWorkspace.draftText += "\n\n" + block
+        }
+        viewer.selectionOverlay = nil
+        agentWorkspace.composerFocusToken += 1
+    }
+
+    /// Cursor-style Quick Ask: creates a brand-new Agent thread anchored to the selected editor/diff snippet and dispatches immediately.
+    @discardableResult
+    func createAgentThreadFromViewerSelection(
+        overlay: ViewerSelectionOverlay,
+        question: String,
+        targetProject: Project? = nil
+    ) -> UUID? {
+        guard !AppEnvironment.isAppStore else { return nil }
+        let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuestion.isEmpty else { return nil }
+
+        startAgentServicesIfNeeded()
+        openAgentWorkspace(autoCollapseListIfNeeded: true)
+
+        let project = targetProject ?? currentProject
+        let filePath = viewer.request?.path ?? "selection"
+        let isDiff = (viewer.document?.isPlainFile == false)
+        let composed = Self.composeViewerSelectionPrompt(
+            filePath: filePath,
+            lineRange: overlay.lineRange,
+            paneSide: overlay.pane,
+            isDiff: isDiff,
+            selectedText: overlay.text,
+            question: trimmedQuestion
+        )
+
+        let newThreadID = UUID()
+        let newTurnID = UUID()
+        let activeProvider = agentWorkspace.selectedModelSelection.provider
+        agentWorkspace.selectedRuntimeMode = settings.runtimeMode(for: activeProvider)
+
+        viewer.selectionOverlay = nil
+        applyOptimisticOutgoingMessage(
+            threadID: newThreadID,
+            turnID: newTurnID,
+            text: composed.fullPrompt,
+            attachments: [],
+            mode: .startImmediately
+        )
+        agentWorkspace.markRecentSentTurn(newTurnID)
+        agentWorkspace.scrollToBottomOnSendToken += 1
+
+        let repoRootPathOverride: String? = project.map { proj in
+            proj.worktreeOf.flatMap { self.project($0)?.url.path } ?? proj.url.path
+        }
+        let worktreePathOverride = project?.url.path
+
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await self.createAgentThread(
+                origin: .chat,
+                id: newThreadID,
+                title: nil,
+                project: project,
+                repoRootPathOverride: repoRootPathOverride,
+                worktreePathOverride: worktreePathOverride
+            )
+            await self.sendAgentMessage(
+                threadID: newThreadID,
+                turnID: newTurnID,
+                text: composed.fullPrompt,
+                attachments: [],
+                mode: .startImmediately
+            )
+        }
+        return newThreadID
+    }
+
     private func injectSkillContextIfNeeded(
         prompt: String,
         thread: AgentThreadRecord,
@@ -1515,10 +3035,6 @@ extension AppStore {
         let repoRootPath = thread.worktreePath ?? thread.repoRootPath
         let isFirstTurn = thread.turns.isEmpty
 
-        let disabled = Set(settings.disabledSkillIDs)
-        let allSkills = await SkillRegistry.shared.listSkills(repoRootPath: repoRootPath)
-        let enabledSkills = allSkills.filter { !disabled.contains($0.id) }
-
         let slashTokens: [String] = prompt
             .split(whereSeparator: \.isWhitespace)
             .compactMap { token -> String? in
@@ -1527,13 +3043,18 @@ extension AppStore {
             }
 
         var selectedNames: [String] = []
-        if thread.interactionMode == .plan,
-           enabledSkills.contains(where: { $0.name.caseInsensitiveCompare("plan-mode") == .orderedSame }) {
-            selectedNames.append("plan-mode")
-        }
-        for skill in enabledSkills where slashTokens.contains(skill.name.lowercased()) {
-            if !selectedNames.contains(skill.name) {
-                selectedNames.append(skill.name)
+        if !slashTokens.isEmpty || thread.interactionMode == .plan {
+            let disabled = Set(settings.disabledSkillIDs)
+            let allSkills = await SkillRegistry.shared.listSkills(repoRootPath: repoRootPath)
+            let enabledSkills = allSkills.filter { !disabled.contains($0.id) }
+            if thread.interactionMode == .plan,
+               enabledSkills.contains(where: { $0.name.caseInsensitiveCompare("plan-mode") == .orderedSame }) {
+                selectedNames.append("plan-mode")
+            }
+            for skill in enabledSkills where slashTokens.contains(skill.name.lowercased()) {
+                if !selectedNames.contains(skill.name) {
+                    selectedNames.append(skill.name)
+                }
             }
         }
 
@@ -1656,35 +3177,277 @@ extension AppStore {
         }
     }
 
-    private func markAgentThreadRead(_ threadID: UUID) {
+    func markAgentThreadRead(_ threadID: UUID) {
+        guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
+              agentWorkspace.threads[idx].hasUnread else {
+            return
+        }
+        agentWorkspace.threads[idx].hasUnread = false
         guard let coordinator = agentServices else { return }
         Task {
-            if let updated = try? await coordinator.orchestration.markThreadRead(id: threadID) {
-                self.upsertThreadInViewModel(updated)
-            }
+            _ = try? await coordinator.orchestration.markThreadRead(id: threadID)
         }
     }
 
     // MARK: - Providers, Files, Attachments, Skills & Scheduler
 
-    func refreshProvidersAndModels() async {
+    func refreshProvidersAndModels(forceRefresh: Bool = false) async {
         guard !AppEnvironment.isAppStore else { return }
         let configs = await ProviderRegistry.shared.loadConfigs()
-        let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs)
         agentWorkspace.providerInstances = configs
+
+        // Hydrate persisted cached models & workspace-scoped slash commands before probing/fetching.
+        let initialCached = await ProviderRegistry.shared.cachedModels(for: configs)
+        if !initialCached.isEmpty {
+            agentWorkspace.availableModels = initialCached
+        }
+        let targetWorkspaceKey = agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+        agentServices?.activeSlashWorkspaceKey = targetWorkspaceKey
+        let cwd = agentWorkspace.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        agentWorkspace.providerSlashCommandsByProvider = await ProviderRegistry.shared.cachedSlashCommands(
+            for: configs,
+            cwd: cwd
+        )
+
+        let statuses = await ProviderRegistry.shared.probeAllHealth(configs: configs)
         agentWorkspace.availableProviders = statuses
-        let selectedProvider = agentWorkspace.selectedModelSelection.provider
-        let defaultProvider = T3ProviderKind(rawValue: settings.defaultAgentProviderRaw) ?? .agy
-        await refreshModels(for: selectedProvider)
-        if defaultProvider != selectedProvider {
-            await refreshModels(for: defaultProvider)
+
+        let enabledConfigs = configs.filter(\.isEnabled)
+        let statusByInstance = Dictionary(
+            statuses.compactMap { s in s.instanceID.map { ($0, s) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        var slashCommandsByProvider: [T3ProviderKind: [ProviderSlashCommandDescriptor]] = [:]
+        await withTaskGroup(of: (T3ProviderKind, [ProviderSlashCommandDescriptor]).self) { group in
+            for cfg in enabledConfigs {
+                let status = statusByInstance[cfg.id]
+                let canDiscoverModels = (status?.isInstalled ?? false)
+                    || cfg.kind == .openAIAPI
+                    || cfg.kind == .anthropicAPI
+                group.addTask {
+                    if canDiscoverModels {
+                        _ = try? await ProviderRegistry.shared.listModels(
+                            for: cfg.kind,
+                            config: cfg,
+                            cwd: cwd,
+                            forceRefresh: forceRefresh
+                        )
+                    }
+                    let cmds = await ProviderRegistry.shared.listSlashCommands(
+                        for: cfg.kind,
+                        config: cfg,
+                        cwd: cwd,
+                        forceRefresh: forceRefresh
+                    )
+                    return (cfg.kind, cmds)
+                }
+            }
+            for await (kind, cmds) in group where !cmds.isEmpty {
+                let existing = slashCommandsByProvider[kind] ?? []
+                slashCommandsByProvider[kind] = ProviderRegistry.ProviderCommandDiscovery.merge([existing, cmds])
+            }
+        }
+
+        let latestCached = await ProviderRegistry.shared.cachedModels(for: configs)
+        if !latestCached.isEmpty {
+            agentWorkspace.availableModels = latestCached
+        }
+        let currentWorkspaceKey = agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+        if currentWorkspaceKey == targetWorkspaceKey {
+            agentWorkspace.providerSlashCommandsByProvider = slashCommandsByProvider
+        }
+
+        await refreshVisibleProviderQuotas(forceRefresh: forceRefresh)
+    }
+
+    nonisolated static func shouldTriggerIdleQuotaRefresh(
+        hasRunningThreads: Bool,
+        lastActivityAt: Date,
+        lastQuotaRefreshAt: Date,
+        now: Date = Date(),
+        idleInterval: TimeInterval = 300
+    ) -> Bool {
+        guard !hasRunningThreads else { return false }
+        return now.timeIntervalSince(lastActivityAt) >= idleInterval
+            && now.timeIntervalSince(lastQuotaRefreshAt) >= idleInterval
+    }
+
+    private func startQuotaIdleMonitor(coordinator: AgentServicesCoordinator) {
+        coordinator.quotaIdleRefreshTask?.cancel()
+        coordinator.quotaIdleRefreshTask = Task { [weak self, weak coordinator] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30))
+                guard !Task.isCancelled, let self, let coordinator else { break }
+                let hasRunning = self.agentWorkspace.threads.contains(where: \.isRunning)
+                if Self.shouldTriggerIdleQuotaRefresh(
+                    hasRunningThreads: hasRunning,
+                    lastActivityAt: coordinator.lastAgentTurnActivityAt,
+                    lastQuotaRefreshAt: coordinator.lastQuotaRefreshAt,
+                    now: Date()
+                ) {
+                    coordinator.lastQuotaRefreshAt = Date()
+                    await self.refreshVisibleProviderQuotas(forceRefresh: true)
+                }
+            }
         }
     }
 
-    private func refreshModels(for provider: T3ProviderKind) async {
-        if let models = try? await ProviderRegistry.shared.listModels(for: provider), !models.isEmpty {
-            let others = agentWorkspace.availableModels.filter { $0.provider != provider }
-            agentWorkspace.availableModels = others + models
+    private func schedulePostTaskQuotaRefresh(
+        coordinator: AgentServicesCoordinator,
+        preferredSelection: ModelSelection?
+    ) {
+        coordinator.lastAgentTurnActivityAt = Date()
+        coordinator.lastQuotaRefreshAt = Date()
+        var targetInstances: [ProviderInstanceConfig] = []
+        var seenIDs = Set<String>()
+        if let preferredSelection,
+           let preferredInst = agentWorkspace.activeInstance(for: preferredSelection),
+           seenIDs.insert(preferredInst.id).inserted {
+            targetInstances.append(preferredInst)
+        }
+        let activeSel = agentWorkspace.selectedThread?.modelSelection ?? agentWorkspace.selectedModelSelection
+        if let activeInst = agentWorkspace.activeInstance(for: activeSel),
+           seenIDs.insert(activeInst.id).inserted {
+            targetInstances.append(activeInst)
+        }
+        guard !targetInstances.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            for inst in targetInstances {
+                await self.refreshProviderQuota(for: inst, forceRefresh: true)
+            }
+        }
+    }
+
+    private func refreshVisibleProviderQuotas(forceRefresh: Bool) async {
+        let activeSelection = agentWorkspace.selectedThread?.modelSelection ?? agentWorkspace.selectedModelSelection
+        var targetInstances: [ProviderInstanceConfig] = []
+        var seenIDs = Set<String>()
+        if let activeInst = agentWorkspace.activeInstance(for: activeSelection),
+           seenIDs.insert(activeInst.id).inserted {
+            targetInstances.append(activeInst)
+        }
+        for kind in [T3ProviderKind.codex, .claude, .agy] {
+            let sel = ModelSelection(provider: kind, modelID: "")
+            if let inst = agentWorkspace.activeInstance(for: sel),
+               seenIDs.insert(inst.id).inserted {
+                targetInstances.append(inst)
+            }
+        }
+        for inst in targetInstances {
+            await refreshProviderQuota(for: inst, forceRefresh: forceRefresh)
+        }
+    }
+
+    /// Synchronizes workspace-local skills and provider slash commands (including Antigravity ACP commands)
+    /// immediately whenever the active repo/worktree or selected thread changes.
+    func syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: Bool = false) {
+        guard !AppEnvironment.isAppStore, let coordinator = agentServices else { return }
+        let workspaceRoot = agentWorkspace.activeRepoOrWorktreeRoot
+        let workspaceKey = workspaceRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+        let changed = (workspaceKey != coordinator.activeSlashWorkspaceKey) || forceRefreshProviders
+        guard changed else { return }
+        if workspaceKey != coordinator.activeSlashWorkspaceKey {
+            agentWorkspace.providerSlashCommandsByProvider = [:]
+        }
+        coordinator.activeSlashWorkspaceKey = workspaceKey
+        coordinator.workspaceSlashSyncTask?.cancel()
+
+        let cwdURL = workspaceRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        coordinator.workspaceSlashSyncTask = Task { [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            await self.reloadSkillsIntoViewModel()
+            guard !Task.isCancelled else { return }
+
+            let configs = await ProviderRegistry.shared.loadConfigs()
+            let cachedCommands = await ProviderRegistry.shared.cachedSlashCommands(for: configs, cwd: cwdURL)
+            guard !Task.isCancelled else { return }
+            let stillSameAfterCache = (self.agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? "") == workspaceKey
+            guard stillSameAfterCache else { return }
+            self.agentWorkspace.providerSlashCommandsByProvider = cachedCommands
+
+            let enabledConfigs = configs.filter(\.isEnabled)
+            var fetchedByProvider: [T3ProviderKind: [ProviderSlashCommandDescriptor]] = [:]
+            await withTaskGroup(of: (T3ProviderKind, [ProviderSlashCommandDescriptor]).self) { group in
+                for cfg in enabledConfigs {
+                    group.addTask {
+                        let cmds = await ProviderRegistry.shared.listSlashCommands(
+                            for: cfg.kind,
+                            config: cfg,
+                            cwd: cwdURL,
+                            forceRefresh: forceRefreshProviders
+                        )
+                        return (cfg.kind, cmds)
+                    }
+                }
+                for await (kind, cmds) in group where !cmds.isEmpty {
+                    let existing = fetchedByProvider[kind] ?? []
+                    fetchedByProvider[kind] = ProviderRegistry.ProviderCommandDiscovery.merge([existing, cmds])
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let stillSameAfterFetch = (self.agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? "") == workspaceKey
+            guard stillSameAfterFetch else { return }
+            _ = coordinator
+            self.agentWorkspace.providerSlashCommandsByProvider = fetchedByProvider
+        }
+    }
+
+    /// Fetches rate limits or custom usage JSON for `instance` and updates `agentWorkspace.quotaByInstanceID`.
+    func refreshProviderQuota(for instance: ProviderInstanceConfig, forceRefresh: Bool = false) async {
+        guard !AppEnvironment.isAppStore else { return }
+        if !forceRefresh, let cached = await ProviderQuotaService.shared.cachedSnapshot(for: instance.id) {
+            agentWorkspace.quotaByInstanceID[instance.id] = cached
+        }
+        guard !agentWorkspace.refreshingQuotaInstanceIDs.contains(instance.id) else { return }
+        agentWorkspace.refreshingQuotaInstanceIDs.insert(instance.id)
+        defer { agentWorkspace.refreshingQuotaInstanceIDs.remove(instance.id) }
+        let snap = await ProviderQuotaService.shared.fetchQuota(for: instance, forceRefresh: forceRefresh)
+        agentWorkspace.quotaByInstanceID[instance.id] = snap
+        agentServices?.lastQuotaRefreshAt = Date()
+    }
+
+    /// Refreshes discovered models and slash commands for `provider` (used by unified model menus).
+    func refreshProviderModels(for provider: T3ProviderKind, forceRefresh: Bool = true) async {
+        guard !AppEnvironment.isAppStore else { return }
+        if agentWorkspace.providerInstances.isEmpty {
+            let configs = await ProviderRegistry.shared.loadConfigs()
+            agentWorkspace.providerInstances = configs
+        }
+        await refreshModels(for: provider, forceRefresh: forceRefresh)
+    }
+
+    private func refreshModels(for provider: T3ProviderKind, forceRefresh: Bool = false) async {
+        let targetWorkspaceKey = agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+        let cwd = agentWorkspace.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let configs = await ProviderRegistry.shared.loadConfigs()
+        var discoveredCommandGroups: [[ProviderSlashCommandDescriptor]] = []
+        for cfg in configs where cfg.isEnabled && cfg.kind == provider {
+            _ = try? await ProviderRegistry.shared.listModels(
+                for: provider,
+                config: cfg,
+                cwd: cwd,
+                forceRefresh: forceRefresh
+            )
+            let cmds = await ProviderRegistry.shared.listSlashCommands(
+                for: provider,
+                config: cfg,
+                cwd: cwd,
+                forceRefresh: forceRefresh
+            )
+            if !cmds.isEmpty {
+                discoveredCommandGroups.append(cmds)
+            }
+        }
+        let latest = await ProviderRegistry.shared.cachedModels(for: configs)
+        if !latest.isEmpty {
+            agentWorkspace.availableModels = latest
+        }
+        let mergedCommands = ProviderRegistry.ProviderCommandDiscovery.merge(discoveredCommandGroups)
+        let currentWorkspaceKey = agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
+        if currentWorkspaceKey == targetWorkspaceKey, !mergedCommands.isEmpty {
+            agentWorkspace.providerSlashCommandsByProvider[provider] = mergedCommands
         }
     }
 
@@ -1713,22 +3476,92 @@ extension AppStore {
         }
     }
 
-    private func refreshAgentWorkspaceFiles() {
+    func refreshAgentWorkspaceFiles(force: Bool = false) {
         guard let rootPath = agentWorkspace.activeRepoOrWorktreeRoot else {
             agentWorkspace.workspaceFiles = []
+            lastWorkspaceFilesRootKey = nil
             return
         }
+        let targetKey = Self.canonicalWorktreeKey(for: rootPath)
+        let now = Date()
+        if !force,
+           lastWorkspaceFilesRootKey == targetKey,
+           !agentWorkspace.workspaceFiles.isEmpty,
+           now.timeIntervalSince(lastWorkspaceFilesRefreshAt) < 10 {
+            return
+        }
+        lastWorkspaceFilesRootKey = targetKey
+        lastWorkspaceFilesRefreshAt = now
         let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true)
         Task.detached(priority: .utility) {
-            let output = try? await Git.runString(["ls-files"], in: rootURL)
-            let files = (output ?? "")
-                .split(separator: "\n")
-                .prefix(2000)
-                .map(String.init)
+            let files = await Self.resolveWorkspaceFiles(in: rootURL)
             await MainActor.run { [weak self] in
-                self?.agentWorkspace.workspaceFiles = files
+                guard let self,
+                      let currentRoot = self.agentWorkspace.activeRepoOrWorktreeRoot,
+                      Self.canonicalWorktreeKey(for: currentRoot) == targetKey else {
+                    return
+                }
+                if self.agentWorkspace.workspaceFiles != files {
+                    self.agentWorkspace.workspaceFiles = files
+                }
             }
         }
+    }
+
+    /// Indexes all repository workspace files (`tracked` + `untracked non-ignored`, no 2,000-entry truncation) with a non-git directory fallback.
+    nonisolated static func resolveWorkspaceFiles(in rootURL: URL, maxFiles: Int = 100_000) async -> [String] {
+        if let outputData = try? await Git.run(["ls-files", "--cached", "--others", "--exclude-standard", "-z"], in: rootURL) {
+            var seen = Set<String>()
+            var resolved: [String] = []
+            for slice in outputData.split(separator: 0, omittingEmptySubsequences: true) {
+                guard let path = String(data: slice, encoding: .utf8), !path.isEmpty else { continue }
+                if seen.insert(path).inserted {
+                    resolved.append(path)
+                    if resolved.count >= maxFiles { break }
+                }
+            }
+            if !resolved.isEmpty {
+                return resolved.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+            }
+        }
+
+        // Non-git fallback (or brand-new empty git index before initial commit with no tracked files yet).
+        let ignoredDirs: Set<String> = [".git", ".hg", ".svn", "node_modules", ".build", "DerivedData", "Pods", ".next", "dist"]
+        let standardizedRoot = rootURL.standardizedFileURL.resolvingSymlinksInPath()
+        let rootPrefix = standardizedRoot.path.hasSuffix("/") ? standardizedRoot.path : standardizedRoot.path + "/"
+        var fallback: [String] = []
+        guard let enumerator = FileManager.default.enumerator(
+            at: standardizedRoot,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: [.skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        while let url = enumerator.nextObject() as? URL {
+            let name = url.lastPathComponent
+            if ignoredDirs.contains(name) {
+                enumerator.skipDescendants()
+                continue
+            }
+            if name == ".DS_Store" { continue }
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if vals?.isSymbolicLink == true {
+                if vals?.isDirectory == true {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            if vals?.isDirectory == true { continue }
+            let path = url.standardizedFileURL.resolvingSymlinksInPath().path
+            guard path.hasPrefix(rootPrefix) else { continue }
+            let relative = String(path.dropFirst(rootPrefix.count))
+            if !relative.isEmpty {
+                fallback.append(relative)
+                if fallback.count >= maxFiles { break }
+            }
+        }
+        return fallback.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
     private func presentAgentAttachmentPicker() {
@@ -2072,10 +3905,24 @@ extension AppStore {
         }
         Task { [weak self, weak coordinator] in
             guard let self, let coordinator else { return }
-            let endpoints = await DirectEndpointDiscovery.discoverEndpoints(
+            var endpoints = await DirectEndpointDiscovery.discoverEndpoints(
                 environmentID: coordinator.authService.environmentID,
                 port: port
             )
+            if let tunnelHost = await coordinator.relayService.tunnelHostname,
+               !tunnelHost.isEmpty,
+               let tunnelURL = URL(string: "https://\(tunnelHost)") {
+                let relayEndpoint = ConnectEndpointInfo(
+                    id: "relay-\(tunnelHost)",
+                    environmentID: coordinator.authService.environmentID,
+                    label: "Cloudflare Tunnel (\(tunnelHost))",
+                    kind: "relay",
+                    baseURL: tunnelURL,
+                    wsURL: URL(string: "wss://\(tunnelHost)/ws") ?? tunnelURL,
+                    isReachable: true
+                )
+                endpoints.append(relayEndpoint)
+            }
             self.agentWorkspace.connectEndpoints = endpoints
             let baseURL = endpoints.first?.baseURL ?? URL(string: "http://127.0.0.1:\(port)")!
             let qr = await coordinator.authService.createPairingQRInfo(
@@ -2128,18 +3975,8 @@ extension AppStore {
     // MARK: - Link & Layout Helpers
 
     private func parseAgentChatURL(_ url: URL) -> [ExternalOpenTarget]? {
-        if let parsed = ExternalOpenParser.parseURL(url) {
-            return [parsed]
-        }
-        let raw = url.absoluteString
-        if url.scheme == nil, !raw.isEmpty {
-            let rootURL = agentWorkspace.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            let baseDir = rootURL ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-            var target = ExternalOpenParser.parsePathAndPosition(raw, currentDirectory: baseDir, forcePositionSplit: true)
-            target.rootURL = rootURL
-            return [target]
-        }
-        return nil
+        let rootURL = agentWorkspace.activeRepoOrWorktreeRoot.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        return ExternalOpenParser.parseChatLink(url, rootURL: rootURL).map { [$0] }
     }
 
     private func shouldAutoCollapseListForAgentPane() -> Bool {
@@ -2159,6 +3996,30 @@ extension AppStore {
     func matchingOpenProject(forPath path: String) -> Project? {
         let canonical = LSPURI.canonicalFileURL(URL(fileURLWithPath: path, isDirectory: true)).path
         return projects.first { LSPURI.canonicalFileURL($0.url).path == canonical }
+    }
+
+    private func capturedTurnComposerDraft(
+        threadID: UUID,
+        turnID: UUID
+    ) -> (text: String, attachments: [ChatAttachment])? {
+        guard let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
+              let turn = thread.turns.first(where: { $0.id == turnID }) else {
+            return nil
+        }
+        return (turn.userMessage, turn.attachments)
+    }
+
+    private func restoreComposerDraftAfterRollback(
+        _ captured: (text: String, attachments: [ChatAttachment])?,
+        threadID: UUID
+    ) {
+        guard let captured else { return }
+        let cleanText = captured.text
+        guard !cleanText.isEmpty || !captured.attachments.isEmpty else { return }
+        agentWorkspace.draftText = cleanText
+        agentWorkspace.pendingAttachments = captured.attachments
+        agentWorkspace.syncActiveRealThreadUnsentState(for: threadID)
+        agentWorkspace.composerFocusToken += 1
     }
 
     private func refreshProjectAfterCheckpointRestore(threadID: UUID, coordinator: AgentServicesCoordinator) async {
@@ -2225,7 +4086,7 @@ extension AppStore {
         syncViewer()
 
         if settings.agentLayoutMode == .replaceViewer {
-            setAgentLayoutMode(.rightPane)
+            showViewerFromReplaceAgentIfNeeded()
         } else if settings.agentLayoutMode == .detachedWindow {
             window?.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -2259,7 +4120,7 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
         window.tabbingMode = .disallowed
         window.keepActiveGlassAppearance = keepActive
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 920, height: 620)
+        window.minSize = NSSize(width: 720, height: 520)
         window.setFrameAutosaveName("DifAgentWorkspaceWindow")
         window.center()
 

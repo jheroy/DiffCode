@@ -199,10 +199,11 @@ final class ProviderDriversTests: XCTestCase {
     // MARK: - Antigravity ACP Capabilities, Sentinel, Interaction & Browser Helper
 
     func testAntigravityCapabilitiesSentinelInteractionAndBrowserWrapper() throws {
-        // writeTextFile MUST be false in initialize
+        // writeTextFile MUST be false in initialize, and elicitation.form MUST be advertised for ask_question UI
         let initParams = AntigravityDriver.makeInitializeParams()
         XCTAssertEqual(initParams["clientCapabilities"]?["fs"]?["readTextFile"]?.boolValue, true)
         XCTAssertEqual(initParams["clientCapabilities"]?["fs"]?["writeTextFile"]?.boolValue, false)
+        XCTAssertNotNil(initParams["clientCapabilities"]?["elicitation"]?["form"])
 
         // antigravity-default sentinel excluded
         XCTAssertNil(AntigravityDriver.normalizedACPModelID("antigravity-default"))
@@ -629,6 +630,812 @@ final class ProviderDriversTests: XCTestCase {
         XCTAssertEqual(sameProvider.provider, .agy)
         XCTAssertEqual(sameProvider.instanceID, "agy-inst")
         XCTAssertEqual(sameProvider.options, [ProviderOptionSelection(optionID: "custom_agy_flag", value: "true")])
+    }
+
+    // MARK: - Antigravity ACP Mid-Turn Steer Continuation
+
+    func testAntigravityACPSteerContinuationKeepsSingleTurnOpenAndStreamsFollowUp() async throws {
+        let dir = try makeTempDir("agy-acp-steer")
+        let pythonScript = #"""
+#!/usr/bin/env python3
+import json
+import sys
+import threading
+import time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+turn_counter = 0
+turn1_id = None
+
+def handle_prompt_1(req_id, prompt_text):
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-steer-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"Initial({prompt_text}) "}
+            }
+        }
+    })
+
+def handle_prompt_2(req_id, prompt_text, cancelled_id):
+    time.sleep(0.08)
+    send({"jsonrpc": "2.0", "id": cancelled_id, "result": {"stopReason": "cancelled"}})
+    time.sleep(0.05)
+    send({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "sess-steer-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"Continued({prompt_text})"}
+            }
+        }
+    })
+    time.sleep(0.04)
+    send({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "stopReason": "end_turn",
+            "usage": {"inputTokens": 42, "outputTokens": 19, "totalTokens": 61}
+        }
+    })
+
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentInfo": {"name": "antigravity-acp-mock", "version": "1.5.18"}
+            }
+        })
+    elif method == "session/new":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"sessionId": "sess-steer-1"}
+        })
+    elif method == "session/prompt":
+        turn_counter += 1
+        blocks = params.get("prompt") or []
+        text = " ".join(b.get("text", "") for b in blocks if isinstance(b, dict))
+        if turn_counter == 1:
+            turn1_id = req_id
+            threading.Thread(target=handle_prompt_1, args=(req_id, text), daemon=True).start()
+        else:
+            threading.Thread(target=handle_prompt_2, args=(req_id, text, turn1_id), daemon=True).start()
+"""#
+        let scriptURL = try makeExecutable(pythonScript, name: "mock_agy_steer_acp.py", in: dir)
+
+        let session = AntigravitySession(
+            executable: "/usr/bin/python3",
+            arguments: [scriptURL.path],
+            environment: ["PYTHONUNBUFFERED": "1"],
+            cwd: dir,
+            initialRuntimeMode: .autoAcceptEdits,
+            initialModelSelection: nil
+        )
+        let sid = try await AntigravitySessionConnectHelper.connect(session)
+        XCTAssertEqual(sid, "sess-steer-1")
+
+        let collector = ACPTestDeltaCollector()
+        let sendTask = Task {
+            try await session.sendPrompt(
+                "First request",
+                attachments: [],
+                interactionMode: .default,
+                runtimeMode: .autoAcceptEdits,
+                modelSelection: nil
+            ) { delta in
+                Task { await collector.append(delta) }
+            }
+        }
+
+        // Wait until Turn 1 has started streaming, before Turn 1 completes.
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            let chunks = await collector.messageText()
+            if chunks.contains("Initial(First request)") { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let initialChunks = await collector.messageText()
+        XCTAssertTrue(initialChunks.contains("Initial(First request)"))
+        let completedBeforeSteer = await collector.turnCompletedReasons()
+        XCTAssertTrue(completedBeforeSteer.isEmpty, "Turn 1 must still be open before steer is sent")
+
+        // Steer mid-turn: must return on wire dispatch without terminating Turn 1 early,
+        // and sendPrompt must stay open across Turn 1 `cancelled` until Turn 2 `end_turn`.
+        try await session.steer("Be brief")
+        try await sendTask.value
+
+        // Allow async delta collector tasks to drain.
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let combined = await collector.messageText()
+        XCTAssertTrue(combined.contains("Initial(First request)"))
+        XCTAssertTrue(combined.contains("Continued(Be brief)"))
+        let stopReasons = await collector.turnCompletedReasons()
+        XCTAssertEqual(stopReasons, ["end_turn"])
+
+        await session.close()
+    }
+
+    // MARK: - Antigravity / Generic ACP Elicitation + Companion Other + Multi/Single Choice
+
+    func testAntigravityAndGenericACPElicitationAskQuestionOtherSingleAndMultiSelect() throws {
+        // 1. Companion _other fields fold cleanly, natural key ordering (q0, q1, q10), and oneOf/anyOf titled options parse.
+        let params: JSONValue = .object([
+            "mode": .string("form"),
+            "message": .string("Clarify implementation choices"),
+            "requestedSchema": .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "q10": .object([
+                        "type": .string("string"),
+                        "title": .string("Notes"),
+                        "description": .string("Extra context?"),
+                    ]),
+                    "q0": .object([
+                        "type": .string("string"),
+                        "title": .string("Architecture"),
+                        "description": .string("Which database architecture?"),
+                        "oneOf": .array([
+                            .object(["const": .string("pg"), "title": .string("PostgreSQL"), "description": .string("Relational")]),
+                            .object(["const": .string("mongo"), "title": .string("MongoDB")]),
+                        ]),
+                    ]),
+                    "q0_other": .object([
+                        "type": .string("string"),
+                        "title": .string("Other architecture"),
+                    ]),
+                    "q1": .object([
+                        "type": .string("array"),
+                        "title": .string("Targets"),
+                        "description": .string("Which platforms to ship?"),
+                        "items": .object([
+                            "anyOf": .array([
+                                .object(["const": .string("ios"), "title": .string("iOS")]),
+                                .object(["const": .string("mac"), "title": .string("macOS")]),
+                            ]),
+                        ]),
+                    ]),
+                    "q1_other": .object([
+                        "type": .string("string"),
+                        "title": .string("Other target"),
+                    ]),
+                ]),
+            ]),
+        ])
+
+        let form = try XCTUnwrap(AntigravityDriver.parseAskQuestionElicitationForm(from: params))
+        XCTAssertEqual(form.questions.map(\.id), ["q0", "q1", "q10"])
+        XCTAssertEqual(form.questions[0].header, "Architecture")
+        XCTAssertEqual(form.questions[0].question, "Which database architecture?")
+        XCTAssertFalse(form.questions[0].isMultiSelect)
+        XCTAssertEqual(form.questions[0].companionOtherFieldID, "q0_other")
+        XCTAssertEqual(form.questions[0].options.map(\.id), ["pg", "mongo"])
+        XCTAssertEqual(form.questions[0].options.map(\.label), ["PostgreSQL", "MongoDB"])
+
+        XCTAssertTrue(form.questions[1].isMultiSelect)
+        XCTAssertEqual(form.questions[1].companionOtherFieldID, "q1_other")
+        XCTAssertEqual(form.questions[1].options.map(\.id), ["ios", "mac"])
+        XCTAssertTrue(form.questions[2].options.isEmpty)
+
+        // Single-select none chosen + custom "Other", Multi-select none chosen + custom "Other":
+        let customOnlyResp = AntigravityDriver.buildAskQuestionElicitationResponse(
+            form: form,
+            answers: [
+                "q0": ["SQLite embedded"],
+                "q1": ["visionOS"],
+                "q10": ["Ship in v2"],
+            ]
+        )
+        XCTAssertEqual(customOnlyResp["action"]?.stringValue, "accept")
+        XCTAssertNil(customOnlyResp["content"]?["q0"])
+        XCTAssertEqual(customOnlyResp["content"]?["q0_other"]?.stringValue, "SQLite embedded")
+        XCTAssertEqual(customOnlyResp["content"]?["q1_other"]?.stringValue, "visionOS")
+        XCTAssertEqual(customOnlyResp["content"]?["q10"]?.stringValue, "Ship in v2")
+
+        // Multi-select preset + custom "Other" together:
+        let combinedResp = AntigravityDriver.buildAskQuestionElicitationResponse(
+            form: form,
+            answers: [
+                "q0": ["PostgreSQL"],
+                "q1": ["ios", "Linux"],
+            ]
+        )
+        XCTAssertEqual(combinedResp["content"]?["q0"]?.stringValue, "pg")
+        XCTAssertEqual(combinedResp["content"]?["q1"]?.arrayValue?.compactMap(\.stringValue), ["ios"])
+        XCTAssertEqual(combinedResp["content"]?["q1_other"]?.stringValue, "Linux")
+
+        // 2. Plain enum without *_other companion still accepts custom text when user chooses none of the presets.
+        let plainParams: JSONValue = .object([
+            "mode": .string("form"),
+            "requestedSchema": .object([
+                "properties": .object([
+                    "choice": .object(["type": .string("string"), "enum": .array([.string("A"), .string("B")])]),
+                    "tags": .object(["type": .string("array"), "items": .object(["type": .string("string"), "enum": .array([.string("X"), .string("Y")])])]),
+                ]),
+            ]),
+        ])
+        let plainForm = try XCTUnwrap(AntigravityDriver.parseAskQuestionElicitationForm(from: plainParams))
+        let plainResp = AntigravityDriver.buildAskQuestionElicitationResponse(
+            form: plainForm,
+            answers: ["choice": ["Custom C"], "tags": ["Custom Z"]]
+        )
+        XCTAssertEqual(plainResp["content"]?["choice"]?.stringValue, "Custom C")
+        XCTAssertEqual(plainResp["content"]?["tags"]?.arrayValue?.compactMap(\.stringValue), ["Custom Z"])
+    }
+
+    // MARK: - OpenCode question.asked & Direct HTTP API Native ask_question Tool Loop
+
+    func testOpenCodeQuestionAskedAndHTTPModelAPIAskQuestionToolLoop() async throws {
+        // 1. OpenCode v2 SSE `question.asked` parses single & multi select questions cleanly.
+        let ocPayload = JSONValue.object([
+            "type": .string("question.asked"),
+            "properties": .object([
+                "id": .string("que_123"),
+                "sessionID": .string("ses_1"),
+                "questions": .array([
+                    .object([
+                        "header": .string("Scope"),
+                        "question": .string("Which components?"),
+                        "multiple": .bool(true),
+                        "custom": .bool(true),
+                        "options": .array([
+                            .object(["label": .string("UI"), "description": .string("SwiftUI views")]),
+                            .object(["label": .string("Backend")]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let ocParsed = OpenCodeDriver.parseSSEEventPayload(ocPayload)
+        XCTAssertEqual(ocParsed.sessionID, "ses_1")
+        XCTAssertEqual(ocParsed.deltas.count, 1)
+        if case let .userInputRequested(id, _, questions) = ocParsed.deltas[0] {
+            XCTAssertEqual(id, "que_123")
+            XCTAssertEqual(questions.count, 1)
+            XCTAssertTrue(questions[0].isMultiSelect)
+            XCTAssertTrue(questions[0].allowCustomAnswer)
+            XCTAssertEqual(questions[0].options.map(\.label), ["UI", "Backend"])
+        } else {
+            XCTFail("Expected userInputRequested delta for question.asked")
+        }
+
+        // 2. Direct OpenAI-compatible HTTP driver exposes ask_question tool, suspends for user custom answer, and continues streaming.
+        let dir = try makeTempDir("http-ask-question")
+        let portFile = dir.appendingPathComponent("port.txt")
+        let serverScript = #"""
+import http.server
+import json
+import sys
+import threading
+
+port_file = sys.argv[1]
+requests_seen = []
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length).decode("utf-8"))
+        requests_seen.append(body)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if len(requests_seen) == 1:
+            args = json.dumps({
+                "title": "Pick Stack",
+                "questions": [{
+                    "id": "stack",
+                    "header": "Backend",
+                    "question": "Which runtime?",
+                    "is_multi_select": False,
+                    "options": [{"label": "Go"}, {"label": "Rust"}]
+                }]
+            })
+            frames = [
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_q1", "type": "function", "function": {"name": "ask_question", "arguments": args[:25]}}]}}]},
+                {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": args[25:]}}]}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}
+            ]
+            for f in frames:
+                self.wfile.write(("data: " + json.dumps(f) + "\n\n").encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+        else:
+            tool_msgs = [m for m in body.get("messages", []) if m.get("role") == "tool"]
+            reply = "Answered:" + (tool_msgs[-1].get("content", "") if tool_msgs else "missing")
+            frames = [
+                {"choices": [{"index": 0, "delta": {"content": reply}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            ]
+            for f in frames:
+                self.wfile.write(("data: " + json.dumps(f) + "\n\n").encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+with open(port_file, "w") as pf:
+    pf.write(str(server.server_address[1]))
+server.serve_forever()
+"""#
+        let scriptURL = try makeExecutable(serverScript, name: "mock_openai_ask.py", in: dir)
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = [scriptURL.path, portFile.path]
+        try proc.run()
+        defer { proc.terminate() }
+
+        let deadline = Date().addingTimeInterval(3.0)
+        var port: Int?
+        while Date() < deadline {
+            if let str = try? String(contentsOf: portFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+               let p = Int(str) {
+                port = p
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let resolvedPort = try XCTUnwrap(port)
+
+        let cfg = ProviderInstanceConfig(
+            id: "local-openai-ask",
+            kind: .openAIAPI,
+            label: "Local OpenAI",
+            authMethod: .none,
+            endpointURL: URL(string: "http://127.0.0.1:\(resolvedPort)/v1"),
+            apiProtocol: .openAIChat
+        )
+        let driver = OpenAICompatibleAPIDriver()
+        let session = try await driver.startSession(
+            config: cfg,
+            cwd: dir,
+            resumeSessionID: nil,
+            runtimeMode: .autoAcceptEdits,
+            modelSelection: ModelSelection(provider: .openAIAPI, modelID: "gpt-5")
+        )
+        let collector = ACPTestDeltaCollector()
+        let sendTask = Task {
+            try await session.sendPrompt(
+                "Help me configure",
+                attachments: [],
+                interactionMode: .default,
+                runtimeMode: .autoAcceptEdits,
+                modelSelection: nil
+            ) { delta in
+                Task { await collector.append(delta) }
+            }
+        }
+
+        // Wait for ask_question userInputRequested delta, then submit a pure custom "Other" answer.
+        var askedReq: (id: String, questions: [UserInputQuestion])?
+        let reqDeadline = Date().addingTimeInterval(4.0)
+        while Date() < reqDeadline {
+            if let req = await collector.firstUserInputRequest() {
+                askedReq = req
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let req = try XCTUnwrap(askedReq)
+        XCTAssertEqual(req.questions.map(\.id), ["stack"])
+        XCTAssertEqual(req.questions[0].options.map(\.label), ["Go", "Rust"])
+
+        try await session.respondToUserInput(requestID: req.id, answers: ["stack": ["Swift on Linux"]])
+        try await sendTask.value
+        try await Task.sleep(nanoseconds: 40_000_000)
+
+        let text = await collector.messageText()
+        XCTAssertTrue(text.contains("Swift on Linux"), "Expected final streamed reply to include user's custom answer, got: \(text)")
+        let reasons = await collector.turnCompletedReasons()
+        XCTAssertEqual(reasons, ["end_turn"])
+
+        await session.close()
+    }
+
+    // MARK: - Subagent Detection, Detached Transcript Sync & Cross-Provider Subagent Deltas
+
+    func testAntigravitySubagentClassificationTranscriptParsingAndDetachedScan() throws {
+        // 1. Live ACP `invoke_subagent` starts as `.running` even when initial ACK is `"completed"`.
+        let launchUpdate: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call_16890841279476851765"),
+                "title": .string("Running invoke_subagent"),
+                "kind": .string("other"),
+                "rawInput": .object([
+                    "Role": .string("HelloWorld 测试助手"),
+                    "TypeName": .string("self"),
+                    "Prompt": .string("请直接回复 helloworld"),
+                ]),
+            ]),
+        ])
+        let launchDeltas = AntigravityDriver.parseSessionUpdate(launchUpdate)
+        XCTAssertEqual(launchDeltas.count, 1)
+        guard case let .subagentUpdated(startPayload) = launchDeltas[0] else {
+            return XCTFail("Expected .subagentUpdated from Running invoke_subagent")
+        }
+        XCTAssertEqual(startPayload.subagentID, "call_16890841279476851765")
+        XCTAssertEqual(startPayload.role, "HelloWorld 测试助手")
+        XCTAssertEqual(startPayload.agentType, "self")
+        XCTAssertEqual(startPayload.status, .running)
+
+        let ackUpdate: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("call_16890841279476851765"),
+                "title": .string("Running invoke_subagent"),
+                "kind": .string("other"),
+                "status": .string("completed"),
+                "rawOutput": .string("Created the following subagent:\n{\"conversationId\":\"b0e5d3d9-9137-4f86-ab6d-3b058b051812\"}\nThe subagent will send you a message."),
+            ]),
+        ])
+        let ackDeltas = AntigravityDriver.parseSessionUpdate(ackUpdate)
+        guard case let .subagentUpdated(ackPayload) = ackDeltas.first else {
+            return XCTFail("Expected .subagentUpdated on launch ACK")
+        }
+        XCTAssertEqual(ackPayload.childSessionID, "b0e5d3d9-9137-4f86-ab6d-3b058b051812")
+        XCTAssertEqual(ackPayload.status, .running)
+
+        // MCP lookalikes with `_meta.is_mcp_tool_call: true` must stay ordinary tools.
+        let mcpLookalike: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("mcp-call-1"),
+                "title": .string("Running invoke_subagent"),
+                "kind": .string("other"),
+                "_meta": .object(["is_mcp_tool_call": .bool(true)]),
+            ]),
+        ])
+        let mcpDeltas = AntigravityDriver.parseSessionUpdate(mcpLookalike)
+        guard case .toolCallStarted = mcpDeltas.first else {
+            return XCTFail("Expected MCP lookalike to remain ordinary toolCallStarted")
+        }
+
+        // Swarm `action: "add"` with multiple tasks classifies cleanly into `@worker-1`, `@worker-2`.
+        let swarmUpdate: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call_swarm_1"),
+                "title": .string("Run swarm"),
+                "kind": .string("other"),
+                "rawInput": .object([
+                    "action": .string("add"),
+                    "name": .string("reviewer"),
+                    "brief": .string("Audit module"),
+                    "tasks": .array([.string("Part A"), .string("Part B")]),
+                    "model": .string("gemini-4-hydrogen-high"),
+                ]),
+            ]),
+        ])
+        let swarmDeltas = AntigravityDriver.parseSessionUpdate(swarmUpdate)
+        XCTAssertEqual(swarmDeltas.count, 2)
+        if case let .subagentUpdated(w1) = swarmDeltas[0],
+           case let .subagentUpdated(w2) = swarmDeltas[1] {
+            XCTAssertEqual(w1.role, "@reviewer-1")
+            XCTAssertEqual(w2.role, "@reviewer-2")
+            XCTAssertEqual(w1.agentType, "swarm")
+            XCTAssertEqual(w2.modelID, "gemini-4-hydrogen-high")
+        } else {
+            XCTFail("Expected two swarm .subagentUpdated deltas")
+        }
+
+        // 2. Full on-disk detached brain directory scan (`subagents/*.json` + child `transcript.jsonl` + parent inbox).
+        let profileDir = try makeTempDir("dif-agy-subagent")
+        let rootID = "b3bc38a1-fa7f-492d-8939-835debe6acfc"
+        let childID = "b0e5d3d9-9137-4f86-ab6d-3b058b051812"
+        let fm = FileManager.default
+        let brainBase = profileDir.appendingPathComponent("antigravity-acp/brain", isDirectory: true)
+        let rootSubDir = brainBase.appendingPathComponent("\(rootID)/.system_generated/subagents", isDirectory: true)
+        let rootMsgDir = brainBase.appendingPathComponent("\(rootID)/.system_generated/messages", isDirectory: true)
+        let childMsgDir = brainBase.appendingPathComponent("\(childID)/.system_generated/messages", isDirectory: true)
+        let childLogDir = brainBase.appendingPathComponent("\(childID)/.system_generated/logs", isDirectory: true)
+        for dir in [rootSubDir, rootMsgDir, childMsgDir, childLogDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        try """
+        {"conversationId":"\(childID)","subagentDescriptor":{"typeName":"self","role":"HelloWorld 测试助手"},"state":"SUBAGENT_STATE_ALIVE"}
+        """.write(to: rootSubDir.appendingPathComponent("\(childID).json"), atomically: true, encoding: .utf8)
+
+        try """
+        {"sender":"\(rootID)","content":"请直接回复 helloworld","sourceMetadata":{"tool":{"conversationId":"\(rootID)","toolCall":{"id":"call_16890841279476851765","name":"invoke_subagent","argumentsJson":"{\\"Prompt\\":\\"请直接回复 helloworld\\",\\"Role\\":\\"HelloWorld 测试助手\\",\\"TypeName\\":\\"self\\"}"}}}}
+        """.write(to: childMsgDir.appendingPathComponent("launch.json"), atomically: true, encoding: .utf8)
+
+        let childTranscript = """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-28T09:58:11Z","content":"<SYSTEM_MESSAGE>请直接回复 helloworld</SYSTEM_MESSAGE>"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T09:58:12Z","model":"gemini-4-hydrogen-high","input_tokens":1600,"cache_read_tokens":400,"output_tokens":35,"thinking":"Bypassing extra tools to answer directly.","tool_calls":[{"name":"send_message","args":{"Recipient":"\\"\(rootID)\\"","Message":"\\"helloworld\\""}}]}
+        {"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-28T09:58:15Z","content":"Created At: 2026-11-28T17:58:14+08:00\\nCompleted At: 2026-11-28T17:58:15+08:00\\nMessage sent."}
+        {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T09:58:16Z","model":"gemini-4-hydrogen-high","input_tokens":200,"cache_read_tokens":1200,"output_tokens":10,"content":"helloworld"}
+        """
+        try childTranscript.write(to: childLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        try """
+        {"sender":"\(childID)","timestamp":"2026-11-28T09:58:16Z","content":"helloworld"}
+        """.write(to: rootMsgDir.appendingPathComponent("reply.json"), atomically: true, encoding: .utf8)
+
+        let tracked = AntigravitySubagentSupport.LaunchDescriptor(
+            subagentID: "call_16890841279476851765",
+            parentToolCallID: "call_16890841279476851765",
+            role: "HelloWorld 测试助手",
+            agentType: "self",
+            modelID: nil,
+            prompt: "请直接回复 helloworld",
+            title: "HelloWorld 测试助手",
+            childSessionID: childID,
+            resultText: nil,
+            isSwarm: false
+        )
+        let scans = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: rootID,
+            knownLaunchesBySubagentID: [tracked.subagentID: tracked],
+            finalize: false
+        )
+        XCTAssertEqual(scans.count, 1)
+        let scan = scans[0]
+        XCTAssertEqual(scan.update.subagentID, "call_16890841279476851765")
+        XCTAssertEqual(scan.update.childSessionID, childID)
+        XCTAssertEqual(scan.update.status, .completed)
+        XCTAssertEqual(scan.update.modelID, "gemini-4-hydrogen-high")
+        XCTAssertEqual(scan.update.resultText, "helloworld")
+        XCTAssertEqual(scan.update.usage?.inputTokens, 1800)
+        XCTAssertEqual(scan.update.usage?.cachedInputTokens, 1600)
+        XCTAssertEqual(scan.update.usage?.outputTokens, 45)
+        XCTAssertEqual(scan.update.usage?.toolCallsCount, 1)
+        XCTAssertEqual(scan.transcript.assistantMarkdown, "helloworld")
+        XCTAssertTrue(scan.transcript.items.contains { if case .thinking = $0.kind { return true }; return false })
+        XCTAssertTrue(scan.transcript.items.contains { if case .toolCall = $0.kind { return true }; return false })
+    }
+
+    func testClaudeCodexOpenCodeSubagentDeltaParsing() {
+        // 1. Claude Agent tool_use + parent_tool_use_id child event + tool_result completion
+        var txtMap: [String: Bool] = [:]
+        var thinkMap: [String: Bool] = [:]
+        var subMap: [String: SubagentUpdatePayload] = [:]
+
+        let launchFrame: JSONValue = .object([
+            "type": .string("assistant"),
+            "session_id": .string("claude-ses-1"),
+            "message": .object([
+                "content": .array([
+                    .object([
+                        "type": .string("tool_use"),
+                        "id": .string("toolu_sub_1"),
+                        "name": .string("Agent"),
+                        "input": .object([
+                            "description": .string("Inspect Auth Module"),
+                            "subagent_type": .string("Explore"),
+                            "prompt": .string("Find auth entrypoints"),
+                            "model": .string("haiku"),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+        let c1 = ClaudeDriver.parseStreamFrame(launchFrame, sawPartialTextByStream: &txtMap, sawPartialThinkingByStream: &thinkMap, trackedSubagentsByID: &subMap)
+        guard case let .subagentUpdated(cLaunch) = c1.deltas.first else {
+            return XCTFail("Expected Claude Agent tool_use to emit .subagentUpdated")
+        }
+        XCTAssertEqual(cLaunch.title, "Inspect Auth Module")
+        XCTAssertEqual(cLaunch.role, "Explore")
+        XCTAssertEqual(cLaunch.modelID, "haiku")
+        XCTAssertEqual(cLaunch.status, .running)
+
+        let childFrame: JSONValue = .object([
+            "type": .string("assistant"),
+            "session_id": .string("claude-ses-1"),
+            "parent_tool_use_id": .string("toolu_sub_1"),
+            "message": .object([
+                "content": .array([
+                    .object(["type": .string("text"), "text": .string("Auth starts at AuthManager.swift")]),
+                ]),
+            ]),
+        ])
+        let c2 = ClaudeDriver.parseStreamFrame(childFrame, sawPartialTextByStream: &txtMap, sawPartialThinkingByStream: &thinkMap, trackedSubagentsByID: &subMap)
+        if case let .subagentChildEvent(subID, _, .messageDelta(childText)) = c2.deltas.first {
+            XCTAssertEqual(subID, "toolu_sub_1")
+            XCTAssertEqual(childText, "Auth starts at AuthManager.swift")
+        } else {
+            XCTFail("Expected .subagentChildEvent for parent_tool_use_id")
+        }
+
+        let doneFrame: JSONValue = .object([
+            "type": .string("user"),
+            "session_id": .string("claude-ses-1"),
+            "tool_use_result": .object(["agentId": .string("agent-xyz"), "totalTokens": .int(950), "totalDurationMs": .int(840)]),
+            "message": .object([
+                "content": .array([
+                    .object(["type": .string("tool_result"), "tool_use_id": .string("toolu_sub_1"), "content": .string("Done inspecting auth")]),
+                ]),
+            ]),
+        ])
+        let c3 = ClaudeDriver.parseStreamFrame(doneFrame, sawPartialTextByStream: &txtMap, sawPartialThinkingByStream: &thinkMap, trackedSubagentsByID: &subMap)
+        guard case let .subagentUpdated(cDone) = c3.deltas.first else {
+            return XCTFail("Expected completed .subagentUpdated")
+        }
+        XCTAssertEqual(cDone.status, .completed)
+        XCTAssertEqual(cDone.childSessionID, "agent-xyz")
+        XCTAssertEqual(cDone.resultText, "Done inspecting auth")
+        XCTAssertEqual(cDone.usage?.totalTokens, 950)
+
+        // 2. Codex collabAgentToolCall
+        let codexDeltas = CodexDriver.parseNotification(
+            method: "item/completed",
+            params: .object([
+                "item": .object([
+                    "id": .string("collab-1"),
+                    "type": .string("collabAgentToolCall"),
+                    "tool": .string("spawnAgent"),
+                    "prompt": .string("Run unit tests"),
+                    "model": .string("gpt-5-mini"),
+                    "status": .string("completed"),
+                    "receiverThreadIds": .array([.string("codex-child-9")]),
+                    "agentsStates": .object([
+                        "codex-child-9": .object([
+                            "status": .string("completed"),
+                            "message": .string("All 12 tests pass"),
+                        ]),
+                    ]),
+                ]),
+            ])
+        )
+        guard case let .subagentUpdated(codexSub) = codexDeltas.first else {
+            return XCTFail("Expected .subagentUpdated from Codex collabAgentToolCall")
+        }
+        XCTAssertEqual(codexSub.childSessionID, "codex-child-9")
+        XCTAssertEqual(codexSub.status, .completed)
+        XCTAssertEqual(codexSub.resultText, "All 12 tests pass")
+
+        // 3. OpenCode `task` part update
+        let ocTask = OpenCodeDriver.parseSSEEventPayload(.object([
+            "type": .string("message.part.updated"),
+            "properties": .object([
+                "part": .object([
+                    "id": .string("part_1"),
+                    "callID": .string("call_oc_1"),
+                    "sessionID": .string("oc_root"),
+                    "type": .string("tool"),
+                    "tool": .string("task"),
+                    "state": .object([
+                        "status": .string("completed"),
+                        "input": .object([
+                            "description": .string("Summarize diff"),
+                            "prompt": .string("Summarize staged changes"),
+                            "subagent_type": .string("general"),
+                        ]),
+                        "metadata": .object([
+                            "sessionId": .string("oc_child_2"),
+                        ]),
+                        "output": .string("Changed 2 files"),
+                    ]),
+                ]),
+            ]),
+        ]))
+        guard case let .subagentUpdated(ocSub) = ocTask.deltas.first else {
+            return XCTFail("Expected OpenCode `task` part to emit .subagentUpdated")
+        }
+        XCTAssertEqual(ocSub.childSessionID, "oc_child_2")
+        XCTAssertEqual(ocSub.title, "Summarize diff")
+        XCTAssertEqual(ocSub.status, .completed)
+        XCTAssertEqual(ocSub.resultText, "Changed 2 files")
+    }
+
+    func testHTTPModelAPISessionCloseBeforeAndDuringStreamDoesNotCrashInvalidSession() async throws {
+        let driver = OpenAICompatibleAPIDriver()
+        let config = ProviderInstanceConfig(
+            id: "openai-race-test",
+            kind: .openAIAPI,
+            label: "Race Test",
+            authMethod: .none,
+            endpointURL: URL(string: "http://127.0.0.1:9/v1")!
+        )
+
+        // Race immediate `close()` against `sendPrompt` scheduling `streamTask` / `URLSession.bytes(for:)`.
+        for _ in 0..<8 {
+            let session = try await driver.startSession(
+                config: config,
+                cwd: FileManager.default.temporaryDirectory,
+                resumeSessionID: nil,
+                runtimeMode: .disabled,
+                modelSelection: ModelSelection(provider: .openAIAPI, instanceID: config.id, modelID: "gpt-5")
+            )
+            let collector = ACPTestDeltaCollector()
+            let sendTask = Task {
+                try await session.sendPrompt(
+                    "Hello",
+                    attachments: [],
+                    interactionMode: .default,
+                    runtimeMode: .disabled,
+                    modelSelection: nil
+                ) { delta in
+                    Task { await collector.append(delta) }
+                }
+            }
+            await Task.yield()
+            await session.close()
+            _ = try? await sendTask.value
+        }
+
+        // Calling `sendPrompt` on an already-closed session must throw CancellationError rather than crash.
+        let closedSession = try await driver.startSession(
+            config: config,
+            cwd: FileManager.default.temporaryDirectory,
+            resumeSessionID: nil,
+            runtimeMode: .disabled,
+            modelSelection: ModelSelection(provider: .openAIAPI, instanceID: config.id, modelID: "gpt-5")
+        )
+        await closedSession.close()
+        do {
+            try await closedSession.sendPrompt(
+                "After close",
+                attachments: [],
+                interactionMode: .default,
+                runtimeMode: .disabled,
+                modelSelection: nil
+            ) { _ in }
+            XCTFail("Expected CancellationError when sending on a closed HTTPModelAPISession")
+        } catch is CancellationError {
+            // Expected
+        }
+    }
+}
+
+private enum AntigravitySessionConnectHelper {
+    static func connect(_ session: AntigravitySession) async throws -> String {
+        try await session.connect(resumeSessionID: nil)
+        return session.sessionID
+    }
+}
+
+private actor ACPTestDeltaCollector {
+    private var texts: [String] = []
+    private var completedReasons: [String?] = []
+    private var userInputRequests: [(id: String, questions: [UserInputQuestion])] = []
+
+    func append(_ delta: ProviderStreamDelta) {
+        switch delta {
+        case .messageDelta(let s):
+            texts.append(s)
+        case .userInputRequested(let id, _, let questions):
+            userInputRequests.append((id, questions))
+        case .turnCompleted(let reason):
+            completedReasons.append(reason)
+        default:
+            break
+        }
+    }
+
+    func messageText() -> String {
+        texts.joined()
+    }
+
+    func firstUserInputRequest() -> (id: String, questions: [UserInputQuestion])? {
+        userInputRequests.first
+    }
+
+    func turnCompletedReasons() -> [String?] {
+        completedReasons
     }
 }
 

@@ -125,14 +125,11 @@ enum SyntaxOverlay {
             if base.contains(where: { $0.start == span.start && $0.length == span.length && $0.kind == .parameter }) {
                 return .parameter
             }
-            // Member access (`obj.Field` / `obj.field` vs `pkg.ExportedVar`):
-            if let dotIndex = prevNonSpaceIndex(in: utf16, before: start), utf16[dotIndex] == 0x2E {
-                if isPrecededByNamespace(dotIndex: dotIndex, utf16: utf16, semantic: semantic) {
-                    return isExported ? .exportedVariable : .variable
-                }
-                return isExported ? .exportedProperty : .property
+            // Active Go method receiver referenced inside the method body (`m.lock.Lock()`, `m.state.Signups`):
+            if let recv = goReceiver, !mods.contains(.definition), token == recv {
+                return .parameter
             }
-            // Struct literal field key (`Channel: value`, `lock: 1`, excluding `:=`):
+            // Struct literal field key (`Channel: value`, `OnMsg: cb`, `lock: 1`, excluding `:=`):
             if let colonIndex = nextNonSpaceIndex(in: utf16, from: end),
                utf16[colonIndex] == 0x3A,
                (colonIndex + 1 >= utf16.count || utf16[colonIndex + 1] != 0x3D) {
@@ -140,14 +137,21 @@ enum SyntaxOverlay {
                     return isExported ? .exportedProperty : .property
                 }
             }
-            // Struct field declaration (`    RoomId int64`, `    lock sync.Mutex`):
+            // Struct field declaration (`    RoomId int64`, `    OnMsg func(int)`, `    lock sync.Mutex`):
             if mods.contains(.definition),
                isStructFieldDeclContext(in: utf16, before: start, after: end) {
                 return isExported ? .exportedProperty : .property
             }
-            // Active Go method receiver referenced inside the method body (`m.lock.Lock()`, `m.state.Signups`):
-            if let recv = goReceiver, !mods.contains(.definition), token == recv {
-                return .parameter
+            // Go function variable / function-typed value (`var fn = func...`, `map[K]func{ k: fn }`, `pkg.FuncVar`):
+            if mods.contains(.signature) {
+                return isExported ? .exportedFunction : .function
+            }
+            // Member access (`obj.Field` / `obj.field` vs `pkg.ExportedVar`):
+            if let dotIndex = prevNonSpaceIndex(in: utf16, before: start), utf16[dotIndex] == 0x2E {
+                if isPrecededByNamespace(dotIndex: dotIndex, utf16: utf16, semantic: semantic) {
+                    return isExported ? .exportedVariable : .variable
+                }
+                return isExported ? .exportedProperty : .property
             }
             return isExported ? .exportedVariable : .variable
 

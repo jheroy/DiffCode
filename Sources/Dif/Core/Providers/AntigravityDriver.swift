@@ -352,6 +352,33 @@ final class InteractiveLineProcess: @unchecked Sendable {
     }
 }
 
+/// One-shot continuation wrapper allowing ACP `steer` to resume as soon as `session/prompt` hits stdin
+/// without waiting for the full response turn to complete.
+final class ACPDispatchOnceSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    init(_ continuation: CheckedContinuation<Void, Error>) {
+        self.continuation = continuation
+    }
+
+    func succeed() {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume()
+    }
+
+    func fail(_ error: Error) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume(throwing: error)
+    }
+}
+
 /// Multiplexed JSON-RPC 2.0 actor over `InteractiveLineProcess` supporting concurrent requests,
 /// incoming notifications, and incoming server-initiated requests.
 actor JSONRPCConnection {
@@ -401,7 +428,12 @@ actor JSONRPCConnection {
         ensureReaderStarted()
     }
 
-    func request(method: String, params: JSONValue?, timeout: TimeInterval? = nil) async throws -> JSONValue {
+    func request(
+        method: String,
+        params: JSONValue?,
+        timeout: TimeInterval? = nil,
+        onDispatched: (@Sendable () -> Void)? = nil
+    ) async throws -> JSONValue {
         guard !isClosed else {
             throw ProviderDriverError.transportClosed(provider, "Connection is closed")
         }
@@ -425,6 +457,7 @@ actor JSONRPCConnection {
                 pending[key] = cont
                 do {
                     try process.sendJSON(payload)
+                    onDispatched?()
                 } catch {
                     pending.removeValue(forKey: key)
                     cont.resume(throwing: ProviderDriverError.transportClosed(provider, error.localizedDescription))
@@ -625,6 +658,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
     private let cacheLock = NSLock()
     private var memoryVersionCache: [String: CachedVersionEntry] = [:]
     private var cachedModelsByInstance: [String: [ProviderModelDescriptor]] = [:]
+    private var cachedSlashCommandsByScope: [String: [ProviderSlashCommandDescriptor]] = [:]
+    private var cachedRuntimeSlashCommandsByScope: [String: [ProviderSlashCommandDescriptor]] = [:]
 
     init(
         baseSupportDirectory: URL? = nil,
@@ -745,6 +780,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             (["GEMINI.md"], false),
             (["config", "skills.json"], false),
             (["config", "skills"], true),
+            (["antigravity", "global_workflows"], true),
+            (["antigravity", "skills"], true),
             (["antigravity-cli", "skills"], true),
             (["skills"], true),
         ]
@@ -1135,7 +1172,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
-    private func checkAuthTokenOrKeyPresent(config: ProviderInstanceConfig) -> Bool {
+    func checkAuthTokenOrKeyPresent(config: ProviderInstanceConfig) -> Bool {
         switch config.authMethod {
         case .geminiApiKey, .apiKey:
             return (ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
@@ -1163,16 +1200,51 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             if FileManager.default.fileExists(atPath: tokenFile.path) {
                 return true
             }
-            let globalCreds = URL(fileURLWithPath: userHome).appendingPathComponent(".gemini/oauth_creds.json")
-            return FileManager.default.fileExists(atPath: globalCreds.path)
-        case .oauthPersonal, .cliLogin, .none:
-            let profile = profileDirectory(for: config)
-            let tokenFile = profile.appendingPathComponent("antigravity-acp/acp_token.json")
-            if FileManager.default.fileExists(atPath: tokenFile.path) {
+            let jetskiFile = profile.appendingPathComponent("antigravity-acp/jetski_state.pbtxt")
+            if FileManager.default.fileExists(atPath: jetskiFile.path) {
                 return true
             }
-            let globalCreds = URL(fileURLWithPath: userHome).appendingPathComponent(".gemini/oauth_creds.json")
-            return FileManager.default.fileExists(atPath: globalCreds.path)
+            if ProviderInstanceConfig.nonEmpty(config.isolatedHomePath) == nil {
+                let globalCreds = URL(fileURLWithPath: userHome).appendingPathComponent(".gemini/oauth_creds.json")
+                return FileManager.default.fileExists(atPath: globalCreds.path)
+            }
+            return false
+        case .oauthPersonal, .cliLogin, .none:
+            let fm = FileManager.default
+            let profile = profileDirectory(for: config)
+            let profileMarkers = [
+                "antigravity-acp/acp_token.json",
+                "antigravity-acp/jetski_state.pbtxt",
+                "antigravity-acp/installation_id",
+                "antigravity/antigravity_state.pbtxt",
+                "google_accounts.json",
+                "oauth_creds.json",
+            ]
+            if profileMarkers.contains(where: { fm.fileExists(atPath: profile.appendingPathComponent($0).path) }) {
+                return true
+            }
+            let conversationDirs = [
+                profile.appendingPathComponent("antigravity-acp/conversations"),
+                profile.appendingPathComponent("antigravity/conversations"),
+            ]
+            for dir in conversationDirs {
+                if let entries = try? fm.contentsOfDirectory(atPath: dir.path), !entries.isEmpty {
+                    return true
+                }
+            }
+            // Fall back to user-level Antigravity / Gemini sign-in files when no isolated profile home is set.
+            if ProviderInstanceConfig.nonEmpty(config.isolatedHomePath) == nil {
+                let homeMarkers = [
+                    URL(fileURLWithPath: userHome).appendingPathComponent(".gemini/oauth_creds.json"),
+                    URL(fileURLWithPath: userHome).appendingPathComponent(".gemini/google_accounts.json"),
+                    URL(fileURLWithPath: userHome).appendingPathComponent(".gemini/antigravity/antigravity_state.pbtxt"),
+                    URL(fileURLWithPath: userHome).appendingPathComponent("Library/Application Support/Antigravity/app_storage.json"),
+                ]
+                if homeMarkers.contains(where: { fm.fileExists(atPath: $0.path) }) {
+                    return true
+                }
+            }
+            return false
         }
     }
 
@@ -1284,10 +1356,16 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             process: proc,
             onNotification: { method, params in
                 if method == "session/update",
-                   let update = params?["update"],
-                   update["sessionUpdate"]?.stringValue == "config_option_update",
-                   let opts = update["configOptions"] {
-                    await collector.record(configOptions: opts)
+                   let update = params?["update"] {
+                    let kind = update["sessionUpdate"]?.stringValue
+                    if kind == "config_option_update", let opts = update["configOptions"] {
+                        await collector.record(configOptions: opts)
+                    } else if kind == "available_commands_update" {
+                        let cmds = Self.parseAvailableCommands(from: params)
+                        if !cmds.isEmpty {
+                            await collector.record(availableCommands: cmds)
+                        }
+                    }
                 }
             },
             onServerRequest: { id, method, params in
@@ -1366,14 +1444,216 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]))
         }
 
+        // Wait briefly for ACP `available_commands_update` notification emitted right after `session/new`.
+        for _ in 0..<10 {
+            if !(await collector.latestAvailableCommands.isEmpty) {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        let runtimeCommands = await collector.latestAvailableCommands
+        let scopeKey = Self.slashCommandScopeKey(instanceID: config.id, cwd: workDir)
+        if !runtimeCommands.isEmpty {
+            setCachedRuntimeSlashCommands(runtimeCommands, forScopeKey: scopeKey)
+        }
+        let localCommands = localAntigravityCommandsAndSkills(cwd: workDir)
+        let collectedCommands = ProviderRegistry.ProviderCommandDiscovery.merge([runtimeCommands, localCommands])
+        if !collectedCommands.isEmpty {
+            setCachedSlashCommands(collectedCommands, forScopeKey: scopeKey)
+        }
         setCachedModels(models, for: config.id)
         return models
+    }
+
+    nonisolated static func slashCommandScopeKey(instanceID: String, cwd: URL?) -> String {
+        let normalized = cwd.map { $0.standardizedFileURL.resolvingSymlinksInPath().path } ?? ""
+        return "\(instanceID)|\(normalized)"
+    }
+
+    func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
+        let resolvedCwd = cwd?.standardizedFileURL.resolvingSymlinksInPath()
+        let scopeKey = Self.slashCommandScopeKey(instanceID: config.id, cwd: resolvedCwd)
+        let local = localAntigravityCommandsAndSkills(cwd: resolvedCwd)
+        var runtime = cachedRuntimeSlashCommands(forScopeKey: scopeKey) ?? []
+        if runtime.isEmpty, let probeDir = resolvedCwd ?? cwd {
+            let probed = await probeRuntimeSlashCommands(config: config, cwd: probeDir)
+            if !probed.isEmpty {
+                setCachedRuntimeSlashCommands(probed, forScopeKey: scopeKey)
+                runtime = probed
+            }
+        }
+        let merged = ProviderRegistry.ProviderCommandDiscovery.merge([runtime, local])
+        if !merged.isEmpty {
+            setCachedSlashCommands(merged, forScopeKey: scopeKey)
+        }
+        return merged
+    }
+
+    /// Lightweight ACP `session/new` probe used when switching workspaces to fetch `available_commands_update`
+    /// without cycling every model's thinking options or sending any chat prompt.
+    private func probeRuntimeSlashCommands(config: ProviderInstanceConfig, cwd: URL) async -> [ProviderSlashCommandDescriptor] {
+        guard !AppEnvironment.isAppStore,
+              let exe = resolveExecutablePath(config: config),
+              validateAuthConfig(config) == nil,
+              let profile = try? prepareProfile(for: config) else {
+            return []
+        }
+        if let cachedVersion = await resolveVersion(executablePath: exe, allowSpawnIfUncached: false),
+           (try? Self.validateVersion(cachedVersion)) == nil {
+            return []
+        }
+        let workDir = cwd.standardizedFileURL.resolvingSymlinksInPath()
+        let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
+        let captureFile = tmpDir.appendingPathComponent("browser-\(UUID().uuidString).txt")
+        let browserScript = try? makeBrowserWrapperScript(in: tmpDir, captureFile: captureFile)
+        let env = Self.sanitizedEnvironment(
+            baseEnvironment: LocalAgentEnvironment.environment(),
+            config: config,
+            profileDirectory: profile,
+            browserCommand: browserScript.map { "\($0.path) %s" }
+        )
+        let args = Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments)
+        guard let proc = try? InteractiveLineProcess(
+            executable: exe,
+            arguments: args,
+            environment: env,
+            workingDirectory: workDir
+        ) else {
+            return []
+        }
+        let collector = ConfigOptionCollector()
+        let rpc = JSONRPCConnection(
+            provider: .agy,
+            process: proc,
+            onNotification: { method, params in
+                if method == "session/update",
+                   let update = params?["update"],
+                   update["sessionUpdate"]?.stringValue == "available_commands_update" {
+                    let cmds = Self.parseAvailableCommands(from: params)
+                    if !cmds.isEmpty {
+                        await collector.record(availableCommands: cmds)
+                    }
+                }
+            },
+            onServerRequest: { id, method, params in
+                let rawReply = ACPTransport.handleServerRequest(
+                    id: id.foundationValue,
+                    method: method,
+                    params: params?.foundationObject,
+                    repoRoot: workDir,
+                    toolAccess: .readOnly
+                )
+                return JSONValue.fromAny(rawReply)
+            }
+        )
+        defer {
+            Task { await rpc.close() }
+        }
+        do {
+            let initResult = try await rpc.request(
+                method: "initialize",
+                params: Self.makeInitializeParams()
+            )
+            try Self.validateVersion(initResult["agentInfo"]?["version"]?.stringValue)
+            let sessionResult = try await rpc.request(
+                method: "session/new",
+                params: .object([
+                    "cwd": .string(workDir.path),
+                    "mcpServers": .array([]),
+                ])
+            )
+            let sessionID = sessionResult["sessionId"]?.stringValue ?? ""
+            for _ in 0..<12 {
+                if !(await collector.latestAvailableCommands.isEmpty) {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if !sessionID.isEmpty {
+                _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]))
+            }
+            return await collector.latestAvailableCommands
+        } catch {
+            return []
+        }
+    }
+
+    private func localAntigravityCommandsAndSkills(cwd: URL?) -> [ProviderSlashCommandDescriptor] {
+        let geminiRoot = URL(fileURLWithPath: userHome, isDirectory: true).appendingPathComponent(".gemini", isDirectory: true)
+        var skillRoots: [URL] = []
+        var workflowRoots: [URL] = []
+        if let cwd {
+            let resolvedCwd = cwd.standardizedFileURL.resolvingSymlinksInPath()
+            let agentDir = resolvedCwd.appendingPathComponent(".agent", isDirectory: true)
+            let agentsDir = resolvedCwd.appendingPathComponent(".agents", isDirectory: true)
+            let geminiDir = resolvedCwd.appendingPathComponent(".gemini", isDirectory: true)
+            skillRoots.append(agentDir.appendingPathComponent("skills", isDirectory: true))
+            skillRoots.append(agentsDir.appendingPathComponent("skills", isDirectory: true))
+            skillRoots.append(geminiDir.appendingPathComponent("skills", isDirectory: true))
+            workflowRoots.append(agentDir.appendingPathComponent("workflows", isDirectory: true))
+            workflowRoots.append(agentsDir.appendingPathComponent("workflows", isDirectory: true))
+        }
+        skillRoots.append(contentsOf: [
+            geminiRoot.appendingPathComponent("antigravity/builtin/skills", isDirectory: true),
+            geminiRoot.appendingPathComponent("config/skills", isDirectory: true),
+            geminiRoot.appendingPathComponent("antigravity/skills", isDirectory: true),
+            geminiRoot.appendingPathComponent("skills", isDirectory: true),
+            URL(fileURLWithPath: userHome, isDirectory: true).appendingPathComponent(".agents/skills", isDirectory: true),
+        ])
+        workflowRoots.append(geminiRoot.appendingPathComponent("antigravity/global_workflows", isDirectory: true))
+        let skills = ProviderRegistry.ProviderCommandDiscovery.scanSkillDirectories(skillRoots)
+        let workflows = ProviderRegistry.ProviderCommandDiscovery.scanMarkdownCommands(in: workflowRoots)
+        return ProviderRegistry.ProviderCommandDiscovery.merge([workflows, skills])
     }
 
     private func setCachedModels(_ models: [ProviderModelDescriptor], for instanceID: String) {
         cacheLock.lock()
         cachedModelsByInstance[instanceID] = models
         cacheLock.unlock()
+    }
+
+    private func setCachedSlashCommands(_ commands: [ProviderSlashCommandDescriptor], forScopeKey scopeKey: String) {
+        cacheLock.lock()
+        cachedSlashCommandsByScope[scopeKey] = commands
+        cacheLock.unlock()
+    }
+
+    private func setCachedRuntimeSlashCommands(_ commands: [ProviderSlashCommandDescriptor], forScopeKey scopeKey: String) {
+        cacheLock.lock()
+        cachedRuntimeSlashCommandsByScope[scopeKey] = commands
+        cacheLock.unlock()
+    }
+
+    private func cachedRuntimeSlashCommands(forScopeKey scopeKey: String) -> [ProviderSlashCommandDescriptor]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedRuntimeSlashCommandsByScope[scopeKey]
+    }
+
+    func recordRuntimeSlashCommands(
+        _ commands: [ProviderSlashCommandDescriptor],
+        for instanceID: String,
+        cwd: URL?
+    ) {
+        guard !commands.isEmpty else { return }
+        let resolvedCwd = cwd?.standardizedFileURL.resolvingSymlinksInPath()
+        let scopeKey = Self.slashCommandScopeKey(instanceID: instanceID, cwd: resolvedCwd)
+        setCachedRuntimeSlashCommands(commands, forScopeKey: scopeKey)
+        let merged = ProviderRegistry.ProviderCommandDiscovery.merge([
+            commands,
+            localAntigravityCommandsAndSkills(cwd: resolvedCwd),
+        ])
+        if !merged.isEmpty {
+            setCachedSlashCommands(merged, forScopeKey: scopeKey)
+        }
+    }
+
+    func cachedSlashCommands(for instanceID: String, cwd: URL? = nil) -> [ProviderSlashCommandDescriptor]? {
+        let resolvedCwd = cwd?.standardizedFileURL.resolvingSymlinksInPath()
+        let scopeKey = Self.slashCommandScopeKey(instanceID: instanceID, cwd: resolvedCwd)
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return cachedSlashCommandsByScope[scopeKey]
     }
 
     func cachedModels(for instanceID: String) -> [ProviderModelDescriptor]? {
@@ -1409,13 +1689,18 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             browserCommand: browserScript.map { "\($0.path) %s" }
         )
 
+        let instanceID = config.id
         let session = AntigravitySession(
             executable: exe,
             arguments: Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments),
             environment: env,
             cwd: cwd,
+            profileDirectory: profile,
             initialRuntimeMode: runtimeMode,
-            initialModelSelection: modelSelection
+            initialModelSelection: modelSelection,
+            onSlashCommandsUpdated: { [weak self] cmds in
+                self?.recordRuntimeSlashCommands(cmds, for: instanceID, cwd: cwd)
+            }
         )
         try await session.connect(resumeSessionID: resumeSessionID)
         return session
@@ -1443,6 +1728,9 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     "writeTextFile": .bool(false),
                 ]),
                 "terminal": .bool(false),
+                "elicitation": .object([
+                    "form": .object([:]),
+                ]),
             ]),
             "clientInfo": .object([
                 "name": .string(ACPTransport.clientName),
@@ -1450,6 +1738,109 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 "version": .string(ACPTransport.clientVersion),
             ]),
         ])
+    }
+
+    /// Resolved ACP invocation parameters combining clean/custom base model selection with separate reasoning effort
+    /// into the exact `model` / `modelId` + `thought_level` pair recognized by `agy acp`.
+    struct ACPModelInvocationTarget: Equatable, Sendable {
+        let configModelValue: String?
+        let fallbackModelIDs: [String]
+        let thoughtLevel: String?
+    }
+
+    static func resolveACPInvocationTarget(
+        for selection: ModelSelection,
+        configModelIDs: [String] = [],
+        catalogModelIDs: [String] = [],
+        hasThoughtLevelOption: Bool = true
+    ) -> ACPModelInvocationTarget {
+        let rawModel = normalizedACPModelID(selection.modelID)
+        let explicitEffort = ProviderInstanceConfig.nonEmpty(selection.reasoningEffort)
+        let optEffort = ProviderInstanceConfig.nonEmpty(selection.options.first {
+            let key = $0.optionID.lowercased()
+            return key == "thought_level" || key.contains("thought") || key.contains("reason")
+        }?.value)
+
+        let stripped = rawModel.map { ProviderRegistry.stripEffortSuffix(id: $0, name: $0) }
+        let baseModel = stripped.flatMap { ProviderInstanceConfig.nonEmpty($0.baseID) }
+        let effectiveEffort = explicitEffort ?? optEffort ?? stripped?.extractedEffort
+
+        func matchVariant(in pool: [String], base: String, effort: String?) -> String? {
+            if let effort, !effort.isEmpty {
+                let candidate = "\(base)-\(effort)"
+                if let exact = pool.first(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
+                    return exact
+                }
+                if let parsedMatch = pool.first(where: { id in
+                    let p = ProviderRegistry.stripEffortSuffix(id: id, name: id)
+                    return p.baseID.caseInsensitiveCompare(base) == .orderedSame
+                        && (p.extractedEffort?.caseInsensitiveCompare(effort) == .orderedSame)
+                }) {
+                    return parsedMatch
+                }
+            }
+            if let exactBase = pool.first(where: { $0.caseInsensitiveCompare(base) == .orderedSame }) {
+                return exactBase
+            }
+            return nil
+        }
+
+        guard let base = baseModel, let raw = rawModel else {
+            return ACPModelInvocationTarget(
+                configModelValue: rawModel,
+                fallbackModelIDs: rawModel.map { [$0] } ?? [],
+                thoughtLevel: effectiveEffort
+            )
+        }
+
+        // Case 1: Live `agy` ACP exposes clean base models in `configOptions` alongside `thought_level`.
+        if let exactConfigBase = configModelIDs.first(where: { $0.caseInsensitiveCompare(base) == .orderedSame }),
+           hasThoughtLevelOption || effectiveEffort == nil {
+            var fallbacks = [exactConfigBase]
+            if let effort = effectiveEffort {
+                let assembled = "\(exactConfigBase)-\(effort.lowercased())"
+                if assembled != exactConfigBase { fallbacks.append(assembled) }
+            }
+            return ACPModelInvocationTarget(
+                configModelValue: exactConfigBase,
+                fallbackModelIDs: fallbacks,
+                thoughtLevel: effectiveEffort
+            )
+        }
+
+        // Case 2: Live `agy` ACP expects an assembled `<base>-<effort>` variant ID in `configOptions` or `availableModels`.
+        if let catalogVariant = matchVariant(in: configModelIDs, base: base, effort: effectiveEffort)
+            ?? matchVariant(in: catalogModelIDs, base: base, effort: effectiveEffort) {
+            var fallbacks = [catalogVariant]
+            if base != catalogVariant { fallbacks.append(base) }
+            return ACPModelInvocationTarget(
+                configModelValue: catalogVariant,
+                fallbackModelIDs: fallbacks,
+                thoughtLevel: effectiveEffort
+            )
+        }
+
+        // Case 3: Unprobed / fallback path: try clean base + thought_level first, then `<base>-<effort>`.
+        var fallbacks: [String] = []
+        if hasThoughtLevelOption {
+            fallbacks.append(base)
+            if raw != base { fallbacks.append(raw) }
+            if let effort = effectiveEffort {
+                let assembled = "\(base)-\(effort.lowercased())"
+                if !fallbacks.contains(assembled) { fallbacks.append(assembled) }
+            }
+        } else {
+            if let effort = effectiveEffort {
+                fallbacks.append("\(base)-\(effort.lowercased())")
+            }
+            if raw != base, !fallbacks.contains(raw) { fallbacks.append(raw) }
+            if !fallbacks.contains(base) { fallbacks.append(base) }
+        }
+        return ACPModelInvocationTarget(
+            configModelValue: fallbacks.first ?? raw,
+            fallbackModelIDs: fallbacks,
+            thoughtLevel: effectiveEffort
+        )
     }
 
     /// Returns `nil` when `modelID` is nil, empty, or the `"antigravity-default"` sentinel.
@@ -1556,7 +1947,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             ?? obj["limit"]?["context"]?.intValue
     }
 
-    private static func flattenConfigChoices(_ rawOptions: JSONValue?, currentValue: String?) -> [ProviderOptionChoice] {
+    fileprivate static func flattenConfigChoices(_ rawOptions: JSONValue?, currentValue: String?) -> [ProviderOptionChoice] {
         guard let arr = rawOptions?.arrayValue else { return [] }
         var choices: [ProviderOptionChoice] = []
         for entry in arr {
@@ -1624,8 +2015,23 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         return (toolCallID, title, [question])
     }
 
-    /// Converts an ACP `ask_question` / `elicitation/create` form schema into `UserInputQuestion`s.
-    static func extractAskQuestionElicitation(from params: JSONValue?) -> (title: String?, questions: [UserInputQuestion])? {
+    enum ACPElicitationFieldKind: Sendable, Equatable {
+        case text
+        case boolean
+        case number(isInteger: Bool)
+        case singleChoice(values: [String])
+        case multiChoice(values: [String])
+    }
+
+    struct ACPElicitationFormSpec: Sendable, Equatable {
+        var title: String?
+        var questions: [UserInputQuestion]
+        var fieldKindsByID: [String: ACPElicitationFieldKind]
+    }
+
+    /// Parses an ACP `elicitation/create` (`ask_question`) form schema, supporting `enum`/`enumNames`,
+    /// titled `oneOf`/`items.anyOf`, boolean/number/text fields, and `<id>_other`/`<id>__other` companions.
+    static func parseAskQuestionElicitationForm(from params: JSONValue?) -> ACPElicitationFormSpec? {
         if let mode = params?["mode"]?.stringValue, mode != "form" {
             return nil
         }
@@ -1634,36 +2040,279 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
               !properties.isEmpty else {
             return nil
         }
-        let message = params?["message"]?.stringValue
-        var questions: [UserInputQuestion] = []
-        for (index, key) in properties.keys.sorted().enumerated() {
-            guard let field = properties[key] else { continue }
-            let fieldTitle = field["title"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fieldDesc = field["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let promptText = (fieldTitle?.isEmpty == false ? fieldTitle! : nil)
-                ?? (fieldDesc?.isEmpty == false ? fieldDesc! : nil)
-                ?? key
-            let enumValues = field["enum"]?.arrayValue?.compactMap(\.stringValue)
-                ?? field["items"]?["enum"]?.arrayValue?.compactMap(\.stringValue)
-                ?? []
-            let enumNames = field["enumNames"]?.arrayValue?.compactMap(\.stringValue) ?? []
-            let options = enumValues.enumerated().map { idx, val in
-                let label = idx < enumNames.count && !enumNames[idx].isEmpty ? enumNames[idx] : val
-                return UserInputQuestion.Option(id: val, label: label, description: nil)
+        let message = params?["message"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let requiredKeys = Set(schema["required"]?.arrayValue?.compactMap(\.stringValue) ?? [])
+
+        let orderedKeys = properties.keys.sorted { lhs, rhs in
+            naturalSchemaKeyOrder(lhs, rhs)
+        }
+
+        struct ParsedRawField {
+            let id: String
+            let field: JSONValue
+            let kind: ACPElicitationFieldKind
+            let options: [UserInputQuestion.Option]
+        }
+
+        var parsedByID: [String: ParsedRawField] = [:]
+        var orderedFields: [ParsedRawField] = []
+        for key in orderedKeys {
+            guard let field = properties[key],
+                  let parsed = parseElicitationSchemaField(field) else { continue }
+            let raw = ParsedRawField(id: key, field: field, kind: parsed.kind, options: parsed.options)
+            parsedByID[key] = raw
+            orderedFields.append(raw)
+        }
+        guard !orderedFields.isEmpty else { return nil }
+
+        // Pair `<id>__other` or `<id>_other` companion free-text fields with their choice parent so the UI
+        // presents a single cohesive question with preset choices plus a custom "Other" input box.
+        var companionByParentID: [String: String] = [:]
+        var foldedCompanionIDs: Set<String> = []
+        for raw in orderedFields {
+            switch raw.kind {
+            case .singleChoice, .multiChoice:
+                for suffix in ["__other", "_other"] {
+                    let candidate = raw.id + suffix
+                    if let comp = parsedByID[candidate], comp.kind == .text {
+                        companionByParentID[raw.id] = candidate
+                        foldedCompanionIDs.insert(candidate)
+                        break
+                    }
+                }
+            default:
+                break
             }
-            let isMulti = field["type"]?.stringValue == "array"
-            let isSecret = field["format"]?.stringValue == "password"
+        }
+
+        var questions: [UserInputQuestion] = []
+        var fieldKinds: [String: ACPElicitationFieldKind] = [:]
+        for raw in orderedFields where !foldedCompanionIDs.contains(raw.id) {
+            let fieldTitle = ProviderInstanceConfig.nonEmpty(raw.field["title"]?.stringValue)
+            let fieldDesc = ProviderInstanceConfig.nonEmpty(raw.field["description"]?.stringValue)
+            let promptText: String
+            let headerText: String
+            if let fieldDesc, let fieldTitle, fieldDesc != fieldTitle {
+                headerText = fieldTitle
+                promptText = fieldDesc
+            } else {
+                headerText = "Question \(questions.count + 1)"
+                promptText = fieldTitle ?? fieldDesc ?? (message?.isEmpty == false ? message! : raw.id)
+            }
+            let isMulti: Bool
+            if case .multiChoice = raw.kind {
+                isMulti = true
+            } else {
+                isMulti = false
+            }
+            let isSecret = raw.field["format"]?.stringValue == "password"
+            let companionID = companionByParentID[raw.id]
+            let isReq: Bool = {
+                if requiredKeys.contains(raw.id) && companionID == nil {
+                    return true
+                }
+                if case .multiChoice = raw.kind,
+                   (raw.field["minItems"]?.intValue ?? 0) > 0,
+                   requiredKeys.contains(raw.id),
+                   companionID == nil {
+                    return true
+                }
+                if requiredKeys.contains(raw.id), companionID != nil {
+                    return true
+                }
+                return requiredKeys.isEmpty ? true : requiredKeys.contains(raw.id)
+            }()
             questions.append(UserInputQuestion(
-                id: key,
-                header: "Question \(index + 1)",
+                id: raw.id,
+                header: headerText,
                 question: promptText,
                 isMultiSelect: isMulti,
                 isSecret: isSecret,
-                options: options
+                options: raw.options,
+                allowCustomAnswer: true,
+                isRequired: isReq,
+                companionOtherFieldID: companionID
             ))
+            fieldKinds[raw.id] = raw.kind
         }
         guard !questions.isEmpty else { return nil }
-        return (message, questions)
+        return ACPElicitationFormSpec(title: message, questions: questions, fieldKindsByID: fieldKinds)
+    }
+
+    static func extractAskQuestionElicitation(from params: JSONValue?) -> (title: String?, questions: [UserInputQuestion])? {
+        guard let spec = parseAskQuestionElicitationForm(from: params) else { return nil }
+        return (spec.title, spec.questions)
+    }
+
+    static func buildAskQuestionElicitationResponse(
+        form: ACPElicitationFormSpec,
+        answers: [String: [String]]
+    ) -> JSONValue {
+        if answers.isEmpty && form.questions.contains(where: \.isRequired) {
+            return .object(["action": .string("cancel")])
+        }
+        var content: [String: JSONValue] = [:]
+        for q in form.questions {
+            let rawValues = (answers[q.id] ?? [])
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let kind = form.fieldKindsByID[q.id] ?? (q.isMultiSelect ? .multiChoice(values: q.options.map(\.id)) : (q.options.isEmpty ? .text : .singleChoice(values: q.options.map(\.id))))
+
+            // Partition answers into known preset IDs vs custom free-text entries.
+            var presetIDs: [String] = []
+            var customEntries: [String] = []
+            for entry in rawValues {
+                if let matched = q.options.first(where: { $0.id == entry || $0.label == entry }) {
+                    if !presetIDs.contains(matched.id) {
+                        presetIDs.append(matched.id)
+                    }
+                } else {
+                    customEntries.append(entry)
+                }
+            }
+            let customJoined = customEntries.joined(separator: ", ")
+
+            switch kind {
+            case .multiChoice:
+                if let companion = q.companionOtherFieldID {
+                    if !presetIDs.isEmpty || (q.isRequired && customJoined.isEmpty) {
+                        content[q.id] = .array(presetIDs.map { .string($0) })
+                    }
+                    if !customJoined.isEmpty {
+                        content[companion] = .string(customJoined)
+                    }
+                } else {
+                    var merged = presetIDs
+                    if !customJoined.isEmpty {
+                        merged.append(customJoined)
+                    }
+                    content[q.id] = .array(merged.map { .string($0) })
+                }
+
+            case .singleChoice:
+                if !customJoined.isEmpty {
+                    if let companion = q.companionOtherFieldID {
+                        content[companion] = .string(customJoined)
+                    } else {
+                        content[q.id] = .string(customJoined)
+                    }
+                } else if let chosen = presetIDs.first {
+                    content[q.id] = .string(chosen)
+                }
+
+            case .boolean:
+                if let first = rawValues.first?.lowercased() {
+                    if first == "true" || first == "yes" {
+                        content[q.id] = .bool(true)
+                    } else if first == "false" || first == "no" {
+                        content[q.id] = .bool(false)
+                    } else {
+                        content[q.id] = .string(rawValues.first ?? "")
+                    }
+                }
+
+            case .number(let isInteger):
+                if let first = rawValues.first {
+                    if isInteger, let intVal = Int(first) {
+                        content[q.id] = .int(intVal)
+                    } else if let dblVal = Double(first), dblVal.isFinite {
+                        content[q.id] = .double(dblVal)
+                    } else {
+                        content[q.id] = .string(first)
+                    }
+                }
+
+            case .text:
+                if !rawValues.isEmpty {
+                    content[q.id] = .string(rawValues.joined(separator: ", "))
+                }
+            }
+        }
+        return .object(["action": .string("accept"), "content": .object(content)])
+    }
+
+    private static func parseElicitationSchemaField(_ field: JSONValue) -> (kind: ACPElicitationFieldKind, options: [UserInputQuestion.Option])? {
+        let schemaType = (field["type"]?.stringValue ?? "string").lowercased()
+        switch schemaType {
+        case "array":
+            let items = field["items"]
+            let options = parseChoiceOptions(from: items)
+            guard !options.isEmpty else { return nil }
+            return (.multiChoice(values: options.map(\.id)), options)
+
+        case "boolean":
+            let opts = [
+                UserInputQuestion.Option(id: "true", label: "Yes", description: nil),
+                UserInputQuestion.Option(id: "false", label: "No", description: nil),
+            ]
+            return (.boolean, opts)
+
+        case "integer":
+            return (.number(isInteger: true), [])
+
+        case "number":
+            return (.number(isInteger: false), [])
+
+        default:
+            let options = parseChoiceOptions(from: field)
+            if !options.isEmpty {
+                return (.singleChoice(values: options.map(\.id)), options)
+            }
+            return (.text, [])
+        }
+    }
+
+    private static func parseChoiceOptions(from schemaNode: JSONValue?) -> [UserInputQuestion.Option] {
+        guard let schemaNode else { return [] }
+        let titledEntries = schemaNode["oneOf"]?.arrayValue ?? schemaNode["anyOf"]?.arrayValue
+        if let titledEntries, !titledEntries.isEmpty {
+            var parsed: [UserInputQuestion.Option] = []
+            var seen: Set<String> = []
+            for entry in titledEntries {
+                guard let constVal = entry["const"]?.stringValue ?? entry["value"]?.stringValue else { continue }
+                let label = ProviderInstanceConfig.nonEmpty(entry["title"]?.stringValue)
+                    ?? ProviderInstanceConfig.nonEmpty(entry["label"]?.stringValue)
+                    ?? constVal
+                let desc = ProviderInstanceConfig.nonEmpty(entry["description"]?.stringValue)
+                guard seen.insert(constVal).inserted else { continue }
+                parsed.append(UserInputQuestion.Option(id: constVal, label: label, description: desc))
+            }
+            if !parsed.isEmpty { return parsed }
+        }
+
+        let enumValues = schemaNode["enum"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        let enumNames = schemaNode["enumNames"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        return enumValues.enumerated().map { idx, val in
+            let label = idx < enumNames.count && !enumNames[idx].isEmpty ? enumNames[idx] : val
+            return UserInputQuestion.Option(id: val, label: label, description: nil)
+        }
+    }
+
+    private static func naturalSchemaKeyOrder(_ lhs: String, _ rhs: String) -> Bool {
+        func splitPrefixIndex(_ key: String) -> (prefix: String, number: Int, suffix: String)? {
+            let scalars = Array(key.unicodeScalars)
+            guard let firstDigit = scalars.firstIndex(where: { CharacterSet.decimalDigits.contains($0) }) else {
+                return nil
+            }
+            var endDigit = firstDigit
+            while endDigit < scalars.count && CharacterSet.decimalDigits.contains(scalars[endDigit]) {
+                endDigit += 1
+            }
+            let prefix = String(String.UnicodeScalarView(scalars[..<firstDigit]))
+            let numStr = String(String.UnicodeScalarView(scalars[firstDigit..<endDigit]))
+            let suffix = String(String.UnicodeScalarView(scalars[endDigit...]))
+            guard let num = Int(numStr) else { return nil }
+            return (prefix, num, suffix)
+        }
+        if let a = splitPrefixIndex(lhs), let b = splitPrefixIndex(rhs), a.prefix == b.prefix {
+            if a.number != b.number {
+                return a.number < b.number
+            }
+            if a.suffix != b.suffix {
+                return a.suffix.count < b.suffix.count
+            }
+        }
+        return lhs < rhs
     }
 
     static func parseSessionUpdate(_ params: JSONValue?) -> [ProviderStreamDelta] {
@@ -1673,7 +2322,11 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }
         switch kind {
         case "agent_thought_chunk":
-            if let text = update["content"]?["text"]?.stringValue {
+            let text = update["content"]?["text"]?.stringValue
+                ?? update["content"]?.compactText()
+                ?? update["text"]?.stringValue
+                ?? update["delta"]?.stringValue
+            if let text, !text.isEmpty {
                 return [.thinkingDelta(text)]
             }
             return []
@@ -1690,22 +2343,94 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let toolKind = update["kind"]?.stringValue
             let rawStatus = update["status"]?.stringValue?.lowercased()
+            let mappedStatus: ToolCallStatus = kind == "tool_call" ? .inputAvailable : mapACPToolStatus(rawStatus)
+            if let launches = AntigravitySubagentSupport.classifyToolCall(
+                toolCallID: id,
+                title: title,
+                kind: toolKind,
+                rawInput: update["rawInput"],
+                rawOutput: update["rawOutput"] ?? update["content"],
+                meta: update["_meta"],
+                status: mappedStatus
+            ) {
+                return launches.map { launch in
+                    let resolvedStatus: AgentSubagentStatus = {
+                        switch mappedStatus {
+                        case .outputError:
+                            return .failed
+                        case .outputDenied, .permissionDenied, .cancelled:
+                            return .cancelled
+                        case .outputAvailable:
+                            // `agy 1.5` returns a creation ACK while the child continues running asynchronously.
+                            if launch.childSessionID != nil && launch.resultText == nil {
+                                return .running
+                            }
+                            return .completed
+                        case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested, .approvalResponded:
+                            return .running
+                        }
+                    }()
+                    let outputErr = (mappedStatus == .outputError)
+                        ? (update["rawOutput"] ?? update["content"])?.compactText()
+                        : nil
+                    return .subagentUpdated(SubagentUpdatePayload(
+                        subagentID: launch.subagentID,
+                        parentToolCallID: launch.parentToolCallID,
+                        childSessionID: launch.childSessionID,
+                        title: launch.title,
+                        role: launch.role,
+                        agentType: launch.agentType,
+                        modelID: launch.modelID,
+                        status: resolvedStatus,
+                        prompt: launch.prompt,
+                        resultText: launch.resultText,
+                        errorMessage: outputErr
+                    ))
+                }
+            }
             let input = update["rawInput"]?.compactText()
             let output = (update["rawOutput"] ?? update["content"])?.compactText()
             if kind == "tool_call" {
                 return [.toolCallStarted(id: id, title: title.isEmpty ? "tool" : title, kind: toolKind, input: input, segmentKey: toolKind)]
             } else {
-                let status = mapACPToolStatus(rawStatus)
-                return [.toolCallUpdated(id: id, title: title.isEmpty ? nil : title, status: status, input: input, output: output)]
+                return [.toolCallUpdated(id: id, title: title.isEmpty ? nil : title, status: mappedStatus, input: input, output: output)]
             }
         case "usage_update":
             if let usage = parseUsage(from: update) {
                 return [.usageUpdated(usage)]
             }
             return []
+        case "available_commands_update":
+            let cmds = parseAvailableCommands(from: params)
+            return cmds.isEmpty ? [] : [.slashCommandsUpdated(cmds)]
         default:
             return []
         }
+    }
+
+    /// Parses ACP `session/update` (`sessionUpdate == "available_commands_update"`) into normalized slash commands & skills.
+    static func parseAvailableCommands(from params: JSONValue?) -> [ProviderSlashCommandDescriptor] {
+        guard let update = params?["update"],
+              update["sessionUpdate"]?.stringValue == "available_commands_update",
+              let rawList = update["availableCommands"]?.arrayValue else {
+            return []
+        }
+        var results: [ProviderSlashCommandDescriptor] = []
+        var seen: Set<String> = []
+        for entry in rawList {
+            let rawName = (entry["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = rawName.hasPrefix("/") ? String(rawName.dropFirst()) : rawName
+            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+            let desc = (entry["description"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let hint = entry["input"]?["hint"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            results.append(ProviderSlashCommandDescriptor(
+                name: name,
+                description: desc,
+                inputHint: (hint?.isEmpty == false) ? hint : nil,
+                source: .providerCommand
+            ))
+        }
+        return results
     }
 
     static func parseUsage(from raw: JSONValue?) -> MessageTraceUsage? {
@@ -1748,7 +2473,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             reasoningTokens: reasoningTokens,
             totalTokens: totalTokens,
             contextWindowTokens: contextWindowTokens,
-            usedContextTokens: usedContextTokens
+            usedContextTokens: usedContextTokens,
+            inputIncludesCachedTokens: false
         )
     }
 
@@ -1766,8 +2492,14 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
 
 private actor ConfigOptionCollector {
     var latestConfigOptions: JSONValue?
+    var latestAvailableCommands: [ProviderSlashCommandDescriptor] = []
+
     func record(configOptions: JSONValue) {
         latestConfigOptions = configOptions
+    }
+
+    func record(availableCommands: [ProviderSlashCommandDescriptor]) {
+        latestAvailableCommands = availableCommands
     }
 }
 
@@ -1788,8 +2520,10 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
         arguments: [String],
         environment: [String: String],
         cwd: URL,
+        profileDirectory: URL? = nil,
         initialRuntimeMode: RuntimeMode,
-        initialModelSelection: ModelSelection?
+        initialModelSelection: ModelSelection?,
+        onSlashCommandsUpdated: (@Sendable ([ProviderSlashCommandDescriptor]) -> Void)? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
@@ -1800,8 +2534,10 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
             arguments: arguments,
             environment: environment,
             cwd: cwd,
+            profileDirectory: profileDirectory,
             runtimeMode: initialRuntimeMode,
-            modelSelection: initialModelSelection
+            modelSelection: initialModelSelection,
+            onSlashCommandsUpdated: onSlashCommandsUpdated
         )
     }
 
@@ -1863,6 +2599,7 @@ private actor AntigravitySessionActor {
     private let arguments: [String]
     private let environment: [String: String]
     private let cwd: URL
+    private let profileDirectory: URL?
     private var runtimeMode: RuntimeMode
     private var modelSelection: ModelSelection?
     private var agentVersion: SemVer?
@@ -1870,24 +2607,39 @@ private actor AntigravitySessionActor {
     private var sessionID: String?
     private var rpc: JSONRPCConnection?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
+    private var pendingSlashCommands: [ProviderSlashCommandDescriptor] = []
+    private let onSlashCommandsUpdated: (@Sendable ([ProviderSlashCommandDescriptor]) -> Void)?
     private var pendingReplies: [String: PendingReply] = [:]
     private var isThinking = false
     private var thinkingStart: Date?
+    private var sessionConfigModelIDs: [String] = []
+    private var sessionCatalogModelIDs: [String] = []
+    private var sessionHasThoughtLevelOption: Bool = true
+    private var promptGeneration: UInt64 = 0
+    private var activePromptSlot: (generation: UInt64, task: Task<Result<JSONValue, Error>, Never>)?
+    private var turnCancelled = false
+    private var trackedSubagentLaunches: [String: AntigravitySubagentSupport.LaunchDescriptor] = [:]
+    private var emittedSubagentSnapshots: [String: AntigravitySubagentSupport.ScannedSubagentSnapshot] = [:]
+    private var subagentPollTask: Task<Void, Never>?
 
     init(
         executable: String,
         arguments: [String],
         environment: [String: String],
         cwd: URL,
+        profileDirectory: URL? = nil,
         runtimeMode: RuntimeMode,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        onSlashCommandsUpdated: (@Sendable ([ProviderSlashCommandDescriptor]) -> Void)? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
         self.environment = environment
         self.cwd = cwd
+        self.profileDirectory = profileDirectory
         self.runtimeMode = runtimeMode
         self.modelSelection = modelSelection
+        self.onSlashCommandsUpdated = onSlashCommandsUpdated
     }
 
     func connect(resumeSessionID: String?) async throws -> String {
@@ -1921,6 +2673,7 @@ private actor AntigravitySessionActor {
         }
 
         let resolvedSessionID: String
+        let sessionResult: JSONValue
         if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
             if let resumed = try? await conn.request(
                 method: "session/resume",
@@ -1930,6 +2683,7 @@ private actor AntigravitySessionActor {
                     "mcpServers": .array([]),
                 ])
             ) {
+                sessionResult = resumed
                 resolvedSessionID = resumed["sessionId"]?.stringValue ?? resume
             } else {
                 let loaded = try await conn.request(
@@ -1940,6 +2694,7 @@ private actor AntigravitySessionActor {
                         "mcpServers": .array([]),
                     ])
                 )
+                sessionResult = loaded
                 resolvedSessionID = loaded["sessionId"]?.stringValue ?? resume
             }
         } else {
@@ -1953,14 +2708,49 @@ private actor AntigravitySessionActor {
             guard let sid = created["sessionId"]?.stringValue, !sid.isEmpty else {
                 throw ProviderDriverError.protocolError(.agy, detail: "session/new returned no sessionId")
             }
+            sessionResult = created
             resolvedSessionID = sid
         }
         self.sessionID = resolvedSessionID
+        recordSessionCatalogMetadata(from: sessionResult)
 
         if let modelSelection {
             try await applyModelSelection(modelSelection, on: conn, sessionID: resolvedSessionID)
         }
         return resolvedSessionID
+    }
+
+    private func recordSessionCatalogMetadata(from sessionResult: JSONValue) {
+        if let configOptions = sessionResult["configOptions"]?.arrayValue {
+            var configModels: [String] = []
+            var sawThought = false
+            for option in configOptions {
+                let optID = (option["id"]?.stringValue ?? option["category"]?.stringValue ?? "").lowercased()
+                if optID == "model" {
+                    let currentValue = option["currentValue"]?.stringValue
+                    for choice in AntigravityDriver.flattenConfigChoices(option["options"], currentValue: currentValue)
+                        where choice.value != AntigravityDriver.defaultModelSentinel {
+                        configModels.append(choice.value)
+                    }
+                } else if optID == "thought_level" {
+                    sawThought = true
+                }
+            }
+            if !configModels.isEmpty {
+                sessionConfigModelIDs = configModels
+            }
+            if !configOptions.isEmpty {
+                sessionHasThoughtLevelOption = sawThought
+            }
+        }
+        let available = sessionResult["models"]?["availableModels"]?.arrayValue ?? []
+        if !available.isEmpty {
+            sessionCatalogModelIDs = available.compactMap { item in
+                let id = item["modelId"]?.stringValue ?? item["id"]?.stringValue
+                guard let id, !id.isEmpty, id != AntigravityDriver.defaultModelSentinel else { return nil }
+                return id
+            }
+        }
     }
 
     func sendPrompt(
@@ -1979,6 +2769,11 @@ private actor AntigravitySessionActor {
         self.isThinking = false
         self.thinkingStart = nil
         onDelta(.sessionStarted(sessionID: sessionID, metadata: ["version": agentVersion?.description ?? "unknown"]))
+        if !pendingSlashCommands.isEmpty {
+            let buffered = pendingSlashCommands
+            pendingSlashCommands = []
+            onDelta(.slashCommandsUpdated(buffered))
+        }
 
         if let modelSelection, modelSelection != self.modelSelection {
             self.modelSelection = modelSelection
@@ -1993,22 +2788,55 @@ private actor AntigravitySessionActor {
         }
 
         let promptBlocks = Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
-        let response = try await withTaskCancellationHandler {
-            defer { drainPendingReplies() }
-            return try await rpc.request(
-                method: "session/prompt",
-                params: .object([
-                    "sessionId": .string(sessionID),
-                    "prompt": .array(promptBlocks),
-                ])
+        turnCancelled = false
+        promptGeneration &+= 1
+        let initialGeneration = promptGeneration
+        let initialTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+            guard let self else { return .failure(CancellationError()) }
+            return await self.executeSessionPromptTask(
+                rpc: rpc,
+                sessionID: sessionID,
+                promptBlocks: promptBlocks,
+                generation: initialGeneration,
+                signal: nil
             )
-        } onCancel: {
-            Task { [weak self] in
-                try? await self?.interrupt()
-                await self?.drainPendingReplies()
+        }
+        activePromptSlot = (initialGeneration, initialTask)
+
+        let response: JSONValue
+        do {
+            response = try await withTaskCancellationHandler {
+                defer { drainPendingReplies() }
+                while let current = activePromptSlot {
+                    let result = await current.task.value
+                    if turnCancelled || Task.isCancelled {
+                        activePromptSlot = nil
+                        throw CancellationError()
+                    }
+                    if promptGeneration != current.generation {
+                        // Superseded by an in-flight steer prompt; keep this turn alive for the replacement prompt.
+                        continue
+                    }
+                    activePromptSlot = nil
+                    switch result {
+                    case .success(let value):
+                        return value
+                    case .failure(let error):
+                        throw error
+                    }
+                }
+                throw CancellationError()
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelActiveTurn()
+                }
             }
+        } catch {
+            stopSubagentPollingAndFlush(onDelta: onDelta)
+            throw error
         }
         finishThinkingIfNeeded(onDelta: onDelta)
+        stopSubagentPollingAndFlush(onDelta: onDelta)
         if let usage = AntigravityDriver.parseUsage(from: response["usage"]) {
             onDelta(.usageUpdated(usage))
         }
@@ -2020,24 +2848,86 @@ private actor AntigravitySessionActor {
         guard let rpc, let sessionID else {
             throw ProviderDriverError.sessionNotStarted(.agy)
         }
-        if steersWithPrompt {
-            _ = try await rpc.request(
-                method: "session/prompt",
-                params: .object([
-                    "sessionId": .string(sessionID),
-                    "prompt": .array([.object(["type": .string("text"), "text": .string(prompt)])]),
-                ])
-            )
-        } else {
-            try await interrupt()
-            _ = try await rpc.request(
-                method: "session/prompt",
-                params: .object([
-                    "sessionId": .string(sessionID),
-                    "prompt": .array([.object(["type": .string("text"), "text": .string(prompt)])]),
-                ])
-            )
+        guard activePromptSlot != nil, !turnCancelled else {
+            throw ProviderDriverError.protocolError(.agy, detail: "Turn already completed before steer could be delivered.")
         }
+        promptGeneration &+= 1
+        let steerGen = promptGeneration
+        let needsInterruptFirst = !steersWithPrompt
+        let promptBlocks = Self.buildPromptBlocks(prompt: prompt, attachments: [])
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let signal = ACPDispatchOnceSignal(cont)
+            let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+                guard let self else {
+                    signal.fail(CancellationError())
+                    return .failure(CancellationError())
+                }
+                if needsInterruptFirst {
+                    try? await self.interrupt()
+                }
+                return await self.executeSessionPromptTask(
+                    rpc: rpc,
+                    sessionID: sessionID,
+                    promptBlocks: promptBlocks,
+                    generation: steerGen,
+                    signal: signal
+                )
+            }
+            self.activePromptSlot = (steerGen, steerTask)
+        }
+    }
+
+    private func cancelActiveTurn() async {
+        turnCancelled = true
+        let slotTask = activePromptSlot?.task
+        activePromptSlot = nil
+        slotTask?.cancel()
+        try? await interrupt()
+        drainPendingReplies()
+    }
+
+    private func executeSessionPromptTask(
+        rpc: JSONRPCConnection,
+        sessionID: String,
+        promptBlocks: [JSONValue],
+        generation: UInt64,
+        signal: ACPDispatchOnceSignal?
+    ) async -> Result<JSONValue, Error> {
+        defer {
+            signal?.fail(CancellationError())
+        }
+        let maxAttempts = 8
+        for attempt in 0..<maxAttempts {
+            if turnCancelled || Task.isCancelled || promptGeneration != generation {
+                return .failure(CancellationError())
+            }
+            do {
+                let response = try await rpc.request(
+                    method: "session/prompt",
+                    params: .object([
+                        "sessionId": .string(sessionID),
+                        "prompt": .array(promptBlocks),
+                    ]),
+                    onDispatched: {
+                        signal?.succeed()
+                    }
+                )
+                return .success(response)
+            } catch {
+                if attempt + 1 < maxAttempts,
+                   !turnCancelled,
+                   !Task.isCancelled,
+                   promptGeneration == generation,
+                   AntigravityDriver.isBusyPromptRPCError(error) {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    continue
+                }
+                signal?.fail(error)
+                return .failure(error)
+            }
+        }
+        return .failure(CancellationError())
     }
 
     func interrupt() async throws {
@@ -2067,6 +2957,8 @@ private actor AntigravitySessionActor {
     }
 
     func close() async {
+        subagentPollTask?.cancel()
+        subagentPollTask = nil
         drainPendingReplies()
         if let rpc, let sessionID {
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 1.0)
@@ -2087,37 +2979,42 @@ private actor AntigravitySessionActor {
     }
 
     private func applyModelSelection(_ selection: ModelSelection, on rpc: JSONRPCConnection, sessionID: String) async throws {
-        let effort = selection.reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let modelID = AntigravityDriver.normalizedACPModelID(selection.modelID) {
-            do {
-                _ = try await rpc.request(
+        let target = AntigravityDriver.resolveACPInvocationTarget(
+            for: selection,
+            configModelIDs: sessionConfigModelIDs,
+            catalogModelIDs: sessionCatalogModelIDs,
+            hasThoughtLevelOption: sessionHasThoughtLevelOption
+        )
+        if let primaryModel = target.configModelValue {
+            var applied = false
+            for candidate in (target.fallbackModelIDs.isEmpty ? [primaryModel] : target.fallbackModelIDs) {
+                if let resp = try? await rpc.request(
                     method: "session/set_config_option",
                     params: .object([
                         "sessionId": .string(sessionID),
                         "configId": .string("model"),
-                        "value": .string(modelID),
+                        "value": .string(candidate),
                     ])
-                )
-            } catch {
-                do {
-                    _ = try await rpc.request(
+                ) {
+                    recordSessionCatalogMetadata(from: resp)
+                    applied = true
+                    break
+                }
+            }
+            if !applied {
+                for candidate in (target.fallbackModelIDs.isEmpty ? [primaryModel] : target.fallbackModelIDs) {
+                    if let resp = try? await rpc.request(
                         method: "session/set_model",
-                        params: .object(["sessionId": .string(sessionID), "modelId": .string(modelID)])
-                    )
-                } catch {
-                    if let effort, !effort.isEmpty {
-                        _ = try? await rpc.request(
-                            method: "session/set_model",
-                            params: .object([
-                                "sessionId": .string(sessionID),
-                                "modelId": .string("\(modelID)-\(effort.lowercased())"),
-                            ])
-                        )
+                        params: .object(["sessionId": .string(sessionID), "modelId": .string(candidate)])
+                    ) {
+                        recordSessionCatalogMetadata(from: resp)
+                        applied = true
+                        break
                     }
                 }
             }
         }
-        if let effort, !effort.isEmpty {
+        if let effort = target.thoughtLevel, !effort.isEmpty {
             _ = try? await rpc.request(
                 method: "session/set_config_option",
                 params: .object([
@@ -2128,10 +3025,10 @@ private actor AntigravitySessionActor {
             )
         }
         for opt in selection.options {
-            if opt.optionID == "model", AntigravityDriver.normalizedACPModelID(selection.modelID) != nil {
+            if opt.optionID == "model", target.configModelValue != nil {
                 continue
             }
-            if opt.optionID == "thought_level", let effort, !effort.isEmpty {
+            if opt.optionID == "thought_level", target.thoughtLevel != nil {
                 continue
             }
             _ = try? await rpc.request(
@@ -2146,9 +3043,16 @@ private actor AntigravitySessionActor {
     }
 
     private func handleNotification(method: String, params: JSONValue?) async {
-        guard method == "session/update", let onDelta = activeDeltaHandler else { return }
+        guard method == "session/update" else { return }
         let deltas = AntigravityDriver.parseSessionUpdate(params)
         for delta in deltas {
+            if case .slashCommandsUpdated(let cmds) = delta {
+                onSlashCommandsUpdated?(cmds)
+                if activeDeltaHandler == nil {
+                    pendingSlashCommands = cmds
+                }
+            }
+            guard let onDelta = activeDeltaHandler else { continue }
             switch delta {
             case .thinkingDelta:
                 if !isThinking {
@@ -2159,9 +3063,73 @@ private actor AntigravitySessionActor {
             case .messageDelta, .toolCallStarted:
                 finishThinkingIfNeeded(onDelta: onDelta)
                 onDelta(delta)
+            case .subagentUpdated(let payload):
+                finishThinkingIfNeeded(onDelta: onDelta)
+                recordTrackedSubagentLaunch(payload)
+                onDelta(delta)
+                startSubagentPollingIfNeeded()
             default:
                 onDelta(delta)
             }
+        }
+    }
+
+    private func recordTrackedSubagentLaunch(_ payload: SubagentUpdatePayload) {
+        let existing = trackedSubagentLaunches[payload.subagentID]
+        trackedSubagentLaunches[payload.subagentID] = AntigravitySubagentSupport.LaunchDescriptor(
+            subagentID: payload.subagentID,
+            parentToolCallID: payload.parentToolCallID ?? existing?.parentToolCallID ?? payload.subagentID,
+            role: payload.role ?? existing?.role,
+            agentType: payload.agentType ?? existing?.agentType,
+            modelID: payload.modelID ?? existing?.modelID,
+            prompt: payload.prompt ?? existing?.prompt,
+            title: payload.title ?? existing?.title,
+            childSessionID: payload.childSessionID ?? existing?.childSessionID,
+            resultText: payload.resultText ?? existing?.resultText,
+            isSwarm: payload.agentType == "swarm" || (existing?.isSwarm ?? false)
+        )
+    }
+
+    private func startSubagentPollingIfNeeded() {
+        guard subagentPollTask == nil, profileDirectory != nil, sessionID != nil else { return }
+        subagentPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(350))
+                if Task.isCancelled { break }
+                await self?.pollSubagentTranscriptsOnce(finalize: false)
+            }
+        }
+    }
+
+    private func stopSubagentPollingAndFlush(onDelta: @Sendable (ProviderStreamDelta) -> Void) {
+        subagentPollTask?.cancel()
+        subagentPollTask = nil
+        emitScannedSubagentSnapshots(finalize: true, onDelta: onDelta)
+    }
+
+    private func pollSubagentTranscriptsOnce(finalize: Bool) {
+        guard let onDelta = activeDeltaHandler else { return }
+        emitScannedSubagentSnapshots(finalize: finalize, onDelta: onDelta)
+    }
+
+    private func emitScannedSubagentSnapshots(finalize: Bool, onDelta: @Sendable (ProviderStreamDelta) -> Void) {
+        guard let profileDirectory, let rootSessionID = sessionID else { return }
+        let snapshots = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDirectory,
+            rootSessionID: rootSessionID,
+            knownLaunchesBySubagentID: trackedSubagentLaunches,
+            finalize: finalize
+        )
+        for snap in snapshots {
+            let subID = snap.update.subagentID
+            if emittedSubagentSnapshots[subID] == snap { continue }
+            emittedSubagentSnapshots[subID] = snap
+            onDelta(.subagentUpdated(snap.update))
+            onDelta(.subagentChildEvent(
+                subagentID: subID,
+                childSessionID: snap.update.childSessionID,
+                event: .snapshot(snap.transcript)
+            ))
         }
     }
 
@@ -2207,7 +3175,7 @@ private actor AntigravitySessionActor {
             return await handlePermissionRequest(params: params)
 
         case "elicitation/create":
-            guard let form = AntigravityDriver.extractAskQuestionElicitation(from: params) else {
+            guard let form = AntigravityDriver.parseAskQuestionElicitationForm(from: params) else {
                 return .object(["action": .string("cancel")])
             }
             let requestID = "elicit-\(UUID().uuidString)"
@@ -2218,16 +3186,7 @@ private actor AntigravitySessionActor {
             if answers.isEmpty {
                 return .object(["action": .string("cancel")])
             }
-            var content: [String: JSONValue] = [:]
-            for q in form.questions {
-                let vals = answers[q.id] ?? []
-                if q.isMultiSelect {
-                    content[q.id] = .array(vals.map { .string($0) })
-                } else if let first = vals.first {
-                    content[q.id] = .string(first)
-                }
-            }
-            return .object(["action": .string("accept"), "content": .object(content)])
+            return AntigravityDriver.buildAskQuestionElicitationResponse(form: form, answers: answers)
 
         default:
             return nil
@@ -2337,5 +3296,17 @@ private actor AntigravitySessionActor {
             }
         }
         return blocks
+    }
+}
+
+extension AntigravityDriver {
+    static func isBusyPromptRPCError(_ error: Error) -> Bool {
+        let lower = error.localizedDescription.lowercased()
+        return lower.contains("busy")
+            || lower.contains("already active")
+            || lower.contains("already running")
+            || lower.contains("turn in progress")
+            || lower.contains("prompt in progress")
+            || lower.contains("[-32000]")
     }
 }

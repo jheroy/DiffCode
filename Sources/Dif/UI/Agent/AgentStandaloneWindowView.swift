@@ -20,14 +20,15 @@ struct AgentStandaloneWindowView: View {
     @State private var sidebarFilter: String = ""
     @State private var standaloneScopedProjectID: UUID? = nil
     @State private var collapsedProjectGroupIDs: Set<String> = []
-    @State private var showSettledSection: Bool = false
     @State private var showInspectorDrawer: Bool = false
     @State private var showConnectSheet: Bool = false
     @State private var showSchedulesSkillsSheet: Bool = false
     @State private var schedulesInitialTab: SchedulesAndSkillsSheet.Tab = .schedules
     @State private var showChangedFilesPopover: Bool = false
-    @State private var isSideChatCollapsed: Bool = false
     @State private var hoveredThreadID: UUID?
+    @State private var renamingThread: AgentThreadRecord? = nil
+    @State private var renameDraft: String = ""
+    @State private var composerDockHeight: CGFloat = 120
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -44,7 +45,7 @@ struct AgentStandaloneWindowView: View {
                 ResizeHandle(width: $sidebarWidth, range: 240...360, islandGap: true)
 
                 centerWorkspaceColumn
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
 
                 if showInspectorDrawer {
                     Spacer().frame(width: IslandStyle.gap)
@@ -55,13 +56,54 @@ struct AgentStandaloneWindowView: View {
             }
             .padding(IslandStyle.outerPadding)
         }
-        .frame(minWidth: 920, minHeight: 620)
+        .frame(minWidth: 720, minHeight: 520)
         .ignoresSafeArea()
         .sheet(isPresented: $showConnectSheet) {
             ConnectPairingSheet(viewModel: viewModel)
         }
         .sheet(isPresented: $showSchedulesSkillsSheet) {
             SchedulesAndSkillsSheet(viewModel: viewModel, initialTab: schedulesInitialTab)
+        }
+        .sheet(item: $renamingThread) { target in
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L("Rename Thread", "重命名会话"))
+                    .font(.ui(size: 13, weight: .semibold))
+                TextField(L("Thread title", "会话标题"), text: $renameDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            viewModel.onRenameThread?(target.id, trimmed)
+                        }
+                        renamingThread = nil
+                    }
+                HStack {
+                    Button {
+                        renamingThread = nil
+                        viewModel.onRegenerateThreadTitle?(target.id)
+                    } label: {
+                        Label(L("AI Generate", "AI 生成标题"), systemImage: "wand.and.stars")
+                    }
+                    .difHelp(L("Generate a new title with AI", "使用 AI 重新生成会话标题"))
+                    Spacer()
+                    Button(L("Cancel", "取消")) {
+                        renamingThread = nil
+                    }
+                    .difHelp(L("Cancel renaming", "取消重命名"))
+                    Button(L("Save", "保存")) {
+                        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            viewModel.onRenameThread?(target.id, trimmed)
+                        }
+                        renamingThread = nil
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(renameDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .difHelp(L("Save thread title", "保存会话标题"))
+                }
+            }
+            .padding(16)
+            .frame(width: 340)
         }
         .sheet(item: $viewModel.pendingRollbackTurnTarget) { target in
             AlmaRollbackFilesSheet(
@@ -88,11 +130,6 @@ struct AgentStandaloneWindowView: View {
             schedulesInitialTab = .schedules
             showSchedulesSkillsSheet = true
         }
-        .onChange(of: viewModel.activeSideChatThreadID) { _, newValue in
-            if newValue != nil {
-                isSideChatCollapsed = false
-            }
-        }
         .overlay {
             if viewModel.layoutMode == .detachedWindow,
                let previewTarget = viewModel.activeImagePreview {
@@ -101,6 +138,39 @@ struct AgentStandaloneWindowView: View {
                     onDismiss: { viewModel.activeImagePreview = nil }
                 )
                 .transition(.opacity.animation(.easeOut(duration: 0.14)))
+            }
+            if viewModel.layoutMode == .detachedWindow,
+               viewModel.newThreadProjectPickerPresented {
+                ZStack(alignment: .top) {
+                    Color.black.opacity(0.22)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            viewModel.newThreadProjectPickerPresented = false
+                        }
+                    AgentNewThreadProjectPickerView(
+                        projects: viewModel.projectsSnapshot,
+                        activeProjectID: viewModel.selectedThread?.projectID ?? viewModel.activeProjectID,
+                        focusToken: viewModel.newThreadProjectPickerFocusToken,
+                        onSelectProject: { projectID in
+                            viewModel.newThreadProjectPickerPresented = false
+                            viewModel.onCreateThreadInProject?(projectID, false)
+                        },
+                        onAddProject: viewModel.onAddProject.map { addAction in
+                            {
+                                viewModel.newThreadProjectPickerPresented = false
+                                addAction()
+                            }
+                        },
+                        onDismiss: {
+                            viewModel.newThreadProjectPickerPresented = false
+                        }
+                    )
+                    .frame(width: UI.s(640), height: UI.s(440))
+                    .popupPanel()
+                    .padding(.top, UI.s(76))
+                    .padding(.horizontal, 24)
+                }
+                .transition(.opacity.animation(.easeOut(duration: 0.12)))
             }
         }
     }
@@ -262,6 +332,7 @@ struct AgentStandaloneWindowView: View {
                             .foregroundStyle(Color.difText3)
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Clear filter", "清空筛选"))
                 }
             }
             .padding(.horizontal, 8)
@@ -272,16 +343,23 @@ struct AgentStandaloneWindowView: View {
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    activeProjectThreadsSection
-
-                    if !filteredSettledThreads.isEmpty {
-                        settledThreadsSection
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        activeProjectThreadsSection
                     }
+                    .padding(10)
                 }
-                .padding(10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if !filteredSettledThreads.isEmpty {
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+
+                    settledThreadsSection
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
@@ -290,38 +368,11 @@ struct AgentStandaloneWindowView: View {
     }
 
     private var newThreadHeaderMenu: some View {
-        Menu {
-            if viewModel.projectsSnapshot.isEmpty {
-                Button {
-                    viewModel.onCreateThread?(.chat)
-                } label: {
-                    Label(L("New Thread", "新建会话"), systemImage: "plus.bubble")
-                }
+        Button {
+            if let scoped = standaloneScopedProjectID ?? viewModel.activeProjectID ?? viewModel.projectsSnapshot.first?.id {
+                createThread(in: scoped, createNewWorktree: false)
             } else {
-                Section(L("New Thread in Project", "在项目中新建会话")) {
-                    ForEach(viewModel.projectsSnapshot) { project in
-                        Menu {
-                            Button {
-                                createThread(in: project.id, createNewWorktree: false)
-                            } label: {
-                                Label(L("New Thread", "新建会话"), systemImage: "plus.bubble")
-                            }
-
-                            Button {
-                                createThread(in: project.id, createNewWorktree: true)
-                            } label: {
-                                Label(L("New Worktree Thread", "新建 Worktree 会话"), systemImage: "arrow.triangle.branch")
-                            }
-                        } label: {
-                            Label(
-                                project.isWorktree && !project.branch.isEmpty
-                                    ? "\(project.name) (\(project.branch))"
-                                    : project.name,
-                                systemImage: project.isWorktree ? "arrow.triangle.branch" : "folder"
-                            )
-                        }
-                    }
-                }
+                viewModel.onCreateThread?(.chat)
             }
         } label: {
             Image(systemName: "square.and.pencil")
@@ -330,8 +381,7 @@ struct AgentStandaloneWindowView: View {
                 .frame(width: UI.s(24), height: UI.s(24))
                 .liquidGlassControl(.neutral, in: Capsule())
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
+        .buttonStyle(.plain)
         .help(L("New Thread", "新建会话"))
     }
 
@@ -368,13 +418,53 @@ struct AgentStandaloneWindowView: View {
                 Spacer()
             }
 
-            if groups.isEmpty {
+            if groups.isEmpty && viewModel.visibleDraftThreads.isEmpty {
                 Text(L("No active threads", "暂无待处理会话"))
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.difText3)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 4)
             } else {
+                if !viewModel.visibleDraftThreads.isEmpty {
+                    ForEach(viewModel.visibleDraftThreads) { draft in
+                        HStack(spacing: 6) {
+                            Button {
+                                viewModel.onSelectDraft?(draft.id)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "square.and.pencil")
+                                        .font(.ui(size: 11, weight: .semibold))
+                                        .foregroundStyle(Color.orange)
+                                    Text(draft.sidebarPreviewTitle)
+                                        .font(.ui(size: 12, weight: viewModel.selectedThread == nil && viewModel.activeDraftID == draft.id ? .semibold : .medium))
+                                        .foregroundStyle(Color.difText)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(viewModel.selectedThread == nil && viewModel.activeDraftID == draft.id ? Color.difSelection : Color.orange.opacity(0.06))
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Open unsent draft thread “\(draft.sidebarPreviewTitle)”", "切换到草稿会话“\(draft.sidebarPreviewTitle)”"))
+
+                            Button {
+                                viewModel.onDiscardDraft?(draft.id)
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(Color.difText3)
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("Discard Draft", "丢弃草稿"))
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                }
                 ForEach(groups) { group in
                     let isCollapsed = !isFiltering && collapsedProjectGroupIDs.contains(group.id)
                     VStack(alignment: .leading, spacing: 3) {
@@ -414,9 +504,17 @@ struct AgentStandaloneWindowView: View {
                         .foregroundStyle(Color.difText3)
                         .frame(width: 10)
 
-                    Image(systemName: group.project == nil ? "tray" : "folder.fill")
-                        .font(.ui(size: 11))
-                        .foregroundStyle(isLocallyScoped ? Color.difAccent : Color.difText2)
+                    if let project = group.project {
+                        ProjectAvatar(
+                            name: project.name,
+                            size: 14,
+                            customIconData: project.customIconData
+                        )
+                    } else {
+                        Image(systemName: "tray")
+                            .font(.ui(size: 11))
+                            .foregroundStyle(isLocallyScoped ? Color.difAccent : Color.difText2)
+                    }
 
                     Text(group.title)
                         .font(.ui(size: 11.5, weight: isLocallyScoped ? .semibold : .medium))
@@ -436,20 +534,11 @@ struct AgentStandaloneWindowView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .difHelp(isCollapsed ? L("Expand threads in \(group.title)", "展开 \(group.title) 的会话") : L("Collapse threads in \(group.title)", "折叠 \(group.title) 的会话"))
 
             if let project = group.project {
-                Menu {
-                    Button {
-                        createThread(in: project.id, createNewWorktree: false)
-                    } label: {
-                        Label(L("New Thread", "新建会话"), systemImage: "plus.bubble")
-                    }
-
-                    Button {
-                        createThread(in: project.id, createNewWorktree: true)
-                    } label: {
-                        Label(L("New Worktree Thread", "新建 Worktree 会话"), systemImage: "arrow.triangle.branch")
-                    }
+                Button {
+                    createThread(in: project.id, createNewWorktree: false)
                 } label: {
                     Image(systemName: "plus")
                         .font(.ui(size: 10, weight: .bold))
@@ -457,9 +546,8 @@ struct AgentStandaloneWindowView: View {
                         .frame(width: 18, height: 18)
                         .contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help(L("New Thread / Worktree Thread", "新建会话 / Worktree 会话"))
+                .buttonStyle(.plain)
+                .help(L("New Thread", "新建会话"))
             }
         }
         .padding(.horizontal, 6)
@@ -485,27 +573,29 @@ struct AgentStandaloneWindowView: View {
     }
 
     private var settledThreadsSection: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Button {
-                withAnimation(.snappy(duration: 0.16)) {
-                    showSettledSection.toggle()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: showSettledSection ? "chevron.down" : "chevron.right")
-                        .font(.ui(size: 9, weight: .bold))
-                        .foregroundStyle(Color.difText3)
-                    SectionLabel(text: L("Settled (\(filteredSettledThreads.count))", "已沉淀 (\(filteredSettledThreads.count))"))
-                    Spacer()
-                }
-                .contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                SectionLabel(text: L("Settled", "已沉淀"))
+                Text("\(filteredSettledThreads.count)")
+                    .font(.ui(size: 10, weight: .semibold, design: .rounded))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.difText.opacity(0.08)))
+                Spacer()
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+            .padding(.bottom, 6)
 
-            if showSettledSection {
-                ForEach(filteredSettledThreads) { item in
-                    threadSidebarRow(item, settled: true)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(filteredSettledThreads) { item in
+                        threadSidebarRow(item, settled: true)
+                    }
                 }
+                .padding(.horizontal, 10)
+                .padding(.bottom, 10)
             }
         }
     }
@@ -517,11 +607,19 @@ struct AgentStandaloneWindowView: View {
         return HStack(spacing: 6) {
             Button {
                 viewModel.selectedThreadID = item.id
+                viewModel.onMarkThreadRead?(item.id)
                 viewModel.onSelectThread?(item.id)
             } label: {
                 HStack(spacing: 6) {
-                    if item.isRunning {
+                    let hasUnsent = viewModel.hasUnsentInput(for: item.id)
+                    if let pendingInput = item.pendingInputKind {
+                        AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
+                    } else if item.isRunning {
                         AlmaWorkingDotGrid()
+                    } else if hasUnsent {
+                        Image(systemName: "square.and.pencil")
+                            .font(.ui(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.orange)
                     } else if item.hasUnread {
                         Circle()
                             .fill(Color.difAccent)
@@ -565,9 +663,14 @@ struct AgentStandaloneWindowView: View {
                     }
                     Spacer(minLength: 2)
                 }
+                .padding(.leading, 7)
+                .padding(.trailing, (isHovering || isSelected) ? 2 : 7)
+                .padding(.vertical, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .difHelp(item.title)
 
             if isHovering || isSelected {
                 Button {
@@ -578,17 +681,34 @@ struct AgentStandaloneWindowView: View {
                         .foregroundStyle(settled ? Color.difText2 : Color.difAdded)
                 }
                 .buttonStyle(.plain)
+                .padding(.trailing, 7)
                 .help(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已沉淀"))
             }
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(isSelected ? Color.difSelection.opacity(0.65) : (isHovering ? Color.difHover : Color.clear))
         )
         .onHover { hovering in
             hoveredThreadID = hovering ? item.id : (hoveredThreadID == item.id ? nil : hoveredThreadID)
+        }
+        .contextMenu {
+            Button {
+                viewModel.selectedThreadID = item.id
+                viewModel.onMarkThreadRead?(item.id)
+                viewModel.onSelectThread?(item.id)
+            } label: {
+                Label(L("Select Thread", "切换到此会话"), systemImage: "bubble.left.and.sparkles")
+            }
+
+            Button {
+                renameDraft = item.title
+                renamingThread = item
+            } label: {
+                Label(L("Rename Thread…", "重命名会话…"), systemImage: "pencil")
+            }
+
+            AgentThreadContextMenuItems(viewModel: viewModel, thread: item)
         }
     }
 
@@ -605,6 +725,7 @@ struct AgentStandaloneWindowView: View {
                 .foregroundStyle(viewModel.includeArchivedThreads ? Color.difAccent : Color.difText2)
             }
             .buttonStyle(.plain)
+            .difHelp(viewModel.includeArchivedThreads ? L("Hide archived threads", "隐藏已归档会话") : L("Show archived threads", "显示已归档会话"))
 
             Spacer()
 
@@ -657,110 +778,133 @@ struct AgentStandaloneWindowView: View {
 
     private var centerWorkspaceColumn: some View {
         GeometryReader { geo in
-            let isWide = geo.size.width >= 680
-            let hasSideChat = viewModel.activeSideChatThread != nil
-
-            if hasSideChat && isWide {
-                HStack(spacing: 0) {
-                    VStack(spacing: 0) {
-                        centerHeaderBar
-                        Rectangle().fill(Color.difHairline).frame(height: 1)
-                        centerMainThreadStack
-                    }
-                    .islandCard(background: .difWindow)
-
-                    Spacer().frame(width: IslandStyle.gap)
-
-                    if let sideThread = viewModel.activeSideChatThread {
-                        AgentSideChatDrawer(
-                            viewModel: viewModel,
-                            sideThread: sideThread,
-                            isCompact: false,
-                            isCollapsed: $isSideChatCollapsed,
-                            isStandaloneIsland: true
-                        )
-                        .frame(width: min(380, max(280, geo.size.width * 0.38)))
-                        .islandCard(background: .difPanel)
-                    }
+            VStack(spacing: 0) {
+                centerHeaderBar
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+                centerMainThreadStack(availableWidth: geo.size.width)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .clipped()
+            .islandCard(background: .difWindow)
+            .overlay(alignment: .bottom) {
+                AgentFloatingQuestionOverlay(
+                    viewModel: viewModel,
+                    thread: thread,
+                    containerSize: geo.size,
+                    composerDockHeight: composerDockHeight
+                )
+            }
+            .overlay {
+                if let sideThread = viewModel.activeSideChatThread {
+                    AgentFloatingSideChatOverlay(
+                        viewModel: viewModel,
+                        sideThread: sideThread,
+                        containerSize: geo.size
+                    )
                 }
-            } else {
-                VStack(spacing: 0) {
-                    centerHeaderBar
-                    Rectangle().fill(Color.difHairline).frame(height: 1)
-                    centerMainThreadStack
-
-                    if let sideThread = viewModel.activeSideChatThread {
-                        Rectangle().fill(Color.difHairline).frame(height: 1)
-                        AgentSideChatDrawer(
-                            viewModel: viewModel,
-                            sideThread: sideThread,
-                            isCompact: true,
-                            isCollapsed: $isSideChatCollapsed
-                        )
-                        .frame(height: isSideChatCollapsed ? 38 : min(320, max(210, geo.size.height * 0.44)))
-                    }
-                }
-                .islandCard(background: .difWindow)
             }
         }
+        .background(
+            AgentSurfaceClickMonitorBridge {
+                viewModel.acknowledgeActiveThreadInteraction()
+            }
+        )
     }
 
-    private var centerMainThreadStack: some View {
+    private func centerMainThreadStack(availableWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
-            AgentTimelineScrollView(viewModel: viewModel, thread: thread)
-
-            if let thread, !thread.queuedMessages.isEmpty {
+            if let thread, thread.origin == .subagent {
+                AgentSubagentHeaderBanner(
+                    viewModel: viewModel,
+                    subagentThread: thread
+                )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-                AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread)
+            } else if let thread, !thread.subagentEntries.isEmpty {
+                AgentParentSubagentsStrip(
+                    viewModel: viewModel,
+                    entries: thread.subagentEntries
+                )
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+            }
+
+            AgentTimelineScrollView(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
+
+            if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+                AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
             }
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
-            AgentComposerPanel(
-                viewModel: viewModel,
-                thread: thread,
-                onOpenPersonasManager: {
-                    if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                        onOpenSettingsTab("agent")
-                    } else {
-                        schedulesInitialTab = .personas
-                        showSchedulesSkillsSheet = true
+            if let thread, thread.origin == .subagent {
+                AgentSubagentFooterBar(
+                    viewModel: viewModel,
+                    subagentThread: thread
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    if abs(newHeight - composerDockHeight) > 0.5 {
+                        composerDockHeight = newHeight
                     }
                 }
-            )
+            } else {
+                AgentComposerPanel(
+                    viewModel: viewModel,
+                    thread: thread,
+                    containerWidth: availableWidth,
+                    onOpenPersonasManager: {
+                        if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                            onOpenSettingsTab("agent")
+                        } else {
+                            schedulesInitialTab = .personas
+                            showSchedulesSkillsSheet = true
+                        }
+                    }
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    if abs(newHeight - composerDockHeight) > 0.5 {
+                        composerDockHeight = newHeight
+                    }
+                }
+            }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }
 
     private var centerHeaderBar: some View {
         let changedFiles = viewModel.activeThreadAggregatedChangedFiles
         return HStack(spacing: 6) {
-            if thread?.isRunning == true {
+            if let pendingInput = thread?.pendingInputKind {
+                AlmaPendingInputStatusIcon(kind: pendingInput, size: 12)
+            } else if thread?.isRunning == true {
                 AlmaWorkingDotGrid()
+            } else if thread == nil && viewModel.activeDraft?.hasUserContent == true {
+                Image(systemName: "square.and.pencil")
+                    .font(.ui(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.orange)
+            } else if thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession {
+                Image(systemName: "bubble.left")
+                    .font(.ui(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
             } else {
                 Image(systemName: thread?.isSettled == true ? "checkmark.circle.fill" : "sparkles")
                     .font(.ui(size: 12, weight: .semibold))
                     .foregroundStyle(thread?.isSettled == true ? Color.difAdded : Color.difAccent)
             }
 
-            Text(thread?.title ?? L("New Agent Thread", "新建 Agent 会话"))
+            Text(
+                thread?.title
+                    ?? (viewModel.activeDraft?.hasUserContent == true ? viewModel.activeDraft?.sidebarPreviewTitle : nil)
+                    ?? (viewModel.activeDraft == nil && viewModel.hasClosedActiveSession
+                        ? L("No Active Thread", "无打开会话")
+                        : L("New Agent Thread", "新建 Agent 会话"))
+            )
                 .font(.ui(size: 13, weight: .semibold))
                 .foregroundStyle(Color.difText)
                 .lineLimit(1)
                 .truncationMode(.middle)
-
-            if let branch = activeContextLabel {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.ui(size: 9.5, weight: .semibold))
-                    Text(branch)
-                        .font(.code(10))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(Color.difText2)
-                .padding(.horizontal, 7)
-                .frame(height: UI.s(22))
-                .background(Capsule().fill(Color.difChip))
-            }
 
             if !changedFiles.isEmpty {
                 AgentChangedFilesPopoverButton(
@@ -790,6 +934,7 @@ struct AgentStandaloneWindowView: View {
                     .liquidGlassControl(thread.isSettled ? .accent : .neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(thread.isSettled ? L("Reopen thread as active", "重新标记为待处理会话") : L("Mark thread as settled", "将当前会话标记为已沉淀"))
 
                 AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
             }
@@ -815,6 +960,14 @@ struct AgentStandaloneWindowView: View {
             .buttonStyle(.plain)
             .help(L("Toggle Session Changed Files Drawer", "切换会话改动文件抽屉"))
 
+            AgentChatWidthSwitcher(
+                currentMode: viewModel.chatWidthMode,
+                onSelect: { mode in
+                    viewModel.chatWidthMode = mode
+                    viewModel.onChangeChatWidthMode?(mode)
+                }
+            )
+
             AgentLayoutModeSwitcher(
                 currentMode: viewModel.layoutMode,
                 onSelect: { mode in
@@ -826,16 +979,6 @@ struct AgentStandaloneWindowView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(WindowDragArea())
-    }
-
-    private var activeContextLabel: String? {
-        if let branch = viewModel.activeBranchName, !branch.isEmpty {
-            return branch
-        }
-        if let path = thread?.worktreePath ?? viewModel.activeWorktreePath, !path.isEmpty {
-            return (path as NSString).lastPathComponent
-        }
-        return nil
     }
 
     // MARK: - Right Collapsible Inspector Drawer

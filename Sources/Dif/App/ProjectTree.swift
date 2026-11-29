@@ -27,8 +27,13 @@ enum ProjectTree {
     }
 
     /// The rows to show, top to bottom: each project followed by its work trees and then the repositories inside it.
-    /// What is inside a collapsed project is left out.
-    static func rows(paths: [String], owners: [Int?] = [], collapsed: Set<String> = []) -> [Row] {
+    /// What is inside a collapsed project is left out (unless `collapseHidesWorktrees` is false, which keeps linked worktrees visible).
+    static func rows(
+        paths: [String],
+        owners: [Int?] = [],
+        collapsed: Set<String> = [],
+        collapseHidesWorktrees: Bool = true
+    ) -> [Row] {
         let parents = parents(paths, owners: owners)
         var children: [Int?: [Int]] = [:]
         for (index, parent) in parents.enumerated() { children[parent, default: []].append(index) }
@@ -41,7 +46,15 @@ enum ProjectTree {
         func add(_ index: Int, depth: Int) {
             let inside = children[index] ?? []
             rows.append(Row(index: index, depth: depth, hasChildren: !inside.isEmpty, parent: parents[index]))
-            guard !collapsed.contains(paths[index]) else { return }
+            let isCollapsed = collapsed.contains(paths[index])
+            if isCollapsed {
+                if !collapseHidesWorktrees {
+                    for child in inside where isWorktree(child) {
+                        add(child, depth: depth + 1)
+                    }
+                }
+                return
+            }
             for child in inside { add(child, depth: depth + 1) }
         }
         for root in children[nil] ?? [] { add(root, depth: 0) }

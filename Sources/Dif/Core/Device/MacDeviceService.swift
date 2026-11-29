@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 import IOKit.pwr_mgt
+import Network
 import UserNotifications
 
 /// Summary of an accessibility window hierarchy captured without stealing user focus.
@@ -285,7 +286,7 @@ final class MacDeviceService {
         } else {
             screenState = CGPreflightScreenCaptureAccess() ? .granted : .notDetermined
             axState = AXIsProcessTrusted() ? .granted : .notDetermined
-            localNetworkState = .notDetermined
+            localNetworkState = await probeLocalNetworkAccess()
         }
 
         let notificationState: MacTCCPermissionStatus.State
@@ -316,6 +317,87 @@ final class MacDeviceService {
             notifications: notificationState,
             localNetwork: localNetworkState
         )
+    }
+
+    /// Probes macOS Sequoia+ Local Network authorization using a bounded `NWBrowser` Bonjour check.
+    /// Safely returns `.notDetermined` under `XCTest` or outside an `.app` bundle.
+    func probeLocalNetworkAccess() async -> MacTCCPermissionStatus.State {
+        guard !AppEnvironment.isAppStore else { return .unavailable }
+        guard Self.canUseUserNotificationCenter else { return .notDetermined }
+        return await withCheckedContinuation { continuation in
+            final class ResumeBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                func claim() -> Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard !resumed else { return false }
+                    resumed = true
+                    return true
+                }
+            }
+            let box = ResumeBox()
+            let browser = NWBrowser(for: .bonjour(type: "_t3connect._tcp", domain: "local."), using: NWParameters())
+            browser.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if box.claim() {
+                        browser.cancel()
+                        continuation.resume(returning: .granted)
+                    }
+                case .waiting(let error), .failed(let error):
+                    let desc = "\(error)"
+                    let isDenied = desc.contains("-65570")
+                        || desc.localizedCaseInsensitiveContains("PolicyDenied")
+                        || desc.localizedCaseInsensitiveContains("EPERM")
+                    if isDenied, box.claim() {
+                        browser.cancel()
+                        continuation.resume(returning: .denied)
+                    } else if case .failed = state, box.claim() {
+                        browser.cancel()
+                        continuation.resume(returning: .notDetermined)
+                    }
+                default:
+                    break
+                }
+            }
+            browser.start(queue: DispatchQueue.global(qos: .userInitiated))
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.0) {
+                if box.claim() {
+                    browser.cancel()
+                    continuation.resume(returning: .notDetermined)
+                }
+            }
+        }
+    }
+
+    /// Triggers native macOS permission prompts when undecided, then opens System Settings if still needed.
+    func requestAccessAndOpenSettingsIfNeeded(for pane: PrivacyPane) async -> MacTCCPermissionStatus {
+        guard !AppEnvironment.isAppStore else { return await probeTCCPermissions() }
+        switch pane {
+        case .screenRecording:
+            if !CGPreflightScreenCaptureAccess() {
+                _ = CGRequestScreenCaptureAccess()
+            }
+            openSystemSettings(for: .screenRecording)
+        case .accessibility:
+            if !AXIsProcessTrusted() {
+                let options = ["AXTrustedCheckOptionPrompt": kCFBooleanTrue as Any] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(options)
+            }
+            openSystemSettings(for: .accessibility)
+        case .notifications:
+            let granted = await requestNotificationAuthorization()
+            if !granted {
+                openSystemSettings(for: .notifications)
+            }
+        case .localNetwork:
+            let state = await probeLocalNetworkAccess()
+            if state != .granted {
+                openSystemSettings(for: .localNetwork)
+            }
+        }
+        return await probeTCCPermissions()
     }
 
     enum PrivacyPane: String, CaseIterable, Sendable {

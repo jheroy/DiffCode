@@ -539,8 +539,8 @@ enum AICommitGenerator {
 
     // MARK: - Generation & Process Execution
 
-    /// Collects checked working-tree diffs and generates a commit message via `LocalAgentService`
-    /// (defaults to `agy` ACP; supports selecting any `AgentProvider` and optional `model`).
+    /// Collects checked working-tree diffs and generates a commit message via `ProviderRegistry` (when `modelSelection`
+    /// is provided on `.shared` service) or legacy `LocalAgentService`.
     static func generate(
         repoRoot: URL,
         files: [FileChange],
@@ -549,6 +549,7 @@ enum AICommitGenerator {
         format: String,
         provider: AgentProvider = .agy,
         model: String? = nil,
+        modelSelection: ModelSelection? = nil,
         timeout: TimeInterval = TimeInterval(defaultTimeoutSeconds),
         service: LocalAgentService = .shared
     ) async throws -> String {
@@ -567,18 +568,21 @@ enum AICommitGenerator {
             format: format,
             provider: provider,
             model: model,
+            modelSelection: modelSelection,
             workingDirectory: repoRoot,
             timeoutSeconds: max(5, Int(timeout.rounded())),
             service: service
         )
     }
 
-    /// Generates a commit message for `payload` using `LocalAgentService` (defaults to `agy` ACP).
+    /// Generates a commit message for `payload` using `ProviderRegistry` (when `modelSelection` is provided on `.shared`
+    /// service) or legacy `LocalAgentService`.
     static func generate(
         from payload: CheckedDiffPayload,
         format: String,
         provider: AgentProvider = .agy,
         model: String? = nil,
+        modelSelection: ModelSelection? = nil,
         workingDirectory: URL? = nil,
         timeoutSeconds: Int = defaultTimeoutSeconds,
         service: LocalAgentService = .shared
@@ -593,14 +597,23 @@ enum AICommitGenerator {
 
         let raw: String
         do {
-            raw = try await service.generate(
-                provider: provider,
-                model: model,
-                cwd: workDir,
-                prompt: prompt,
-                jsonSchema: nil,
-                timeout: TimeInterval(max(5, timeoutSeconds))
-            )
+            if let modelSelection, service === LocalAgentService.shared {
+                raw = try await ProviderRegistry.shared.generateOneShotText(
+                    prompt: prompt,
+                    modelSelection: modelSelection,
+                    cwd: workDir,
+                    timeoutSeconds: TimeInterval(max(5, timeoutSeconds))
+                )
+            } else {
+                raw = try await service.generate(
+                    provider: provider,
+                    model: model,
+                    cwd: workDir,
+                    prompt: prompt,
+                    jsonSchema: nil,
+                    timeout: TimeInterval(max(5, timeoutSeconds))
+                )
+            }
         } catch let error as LocalAgentError {
             throw mapAgentError(error)
         }

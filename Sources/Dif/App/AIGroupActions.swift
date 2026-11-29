@@ -30,19 +30,27 @@ extension AppStore {
     /// back to a grouped project never blocks or re-probes the environment.
     func ensureAgentEnvironmentReady(for task: Settings.AITask = .grouping) {
         guard !AppEnvironment.isAppStore else { return }
-        let provider = settings.aiProvider(for: task)
+        let selection = settings.aiTaskModelSelection(for: task)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: task)
         let needAvailability = !agentAvailabilityChecked && agentAvailabilityTask == nil
         let needModels = (agentModelsByProvider[provider]?.isEmpty ?? true)
             && !loadingModelsProviders.contains(provider)
             && !agentModelAttemptedProviders.contains(provider)
-        guard needAvailability || needModels else { return }
+        let needWorkspaceProviders = agentWorkspace.providerInstances.isEmpty
+            || !agentWorkspace.availableModels.contains(where: { $0.provider == selection.provider })
+        guard needAvailability || needModels || needWorkspaceProviders else { return }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             if !self.agentAvailabilityChecked {
                 await self.refreshAgentAvailability(forceRefresh: false)
             }
-            self.loadAgentModels(for: self.settings.aiProvider(for: task), forceRefresh: false)
+            if needWorkspaceProviders {
+                await self.refreshProviderModels(for: selection.provider, forceRefresh: false)
+            }
+            if let legacy = selection.provider.legacyAgentProvider {
+                self.loadAgentModels(for: legacy, forceRefresh: false)
+            }
         }
     }
 
@@ -138,7 +146,8 @@ extension AppStore {
     }
 
     func selectAgentProvider(_ provider: AgentProvider, for task: Settings.AITask = .grouping) {
-        guard settings.aiProvider(for: task) != provider else { return }
+        guard settings.aiProvider(for: task) != provider
+                || settings.aiTaskModelSelection(for: task).provider.legacyAgentProvider != provider else { return }
         settings.setAIProvider(provider, for: task)
         if !AppEnvironment.isAppStore {
             loadAgentModels(for: provider, forceRefresh: false)
@@ -147,6 +156,25 @@ extension AppStore {
 
     func selectAgentModel(_ model: String?, for provider: AgentProvider, task: Settings.AITask = .grouping) {
         settings.setAIModel(model, for: provider, task: task)
+    }
+
+    /// Selects a unified Agent-style `ModelSelection` for `task` (Commit / Grouping / Review).
+    func selectAITaskModelSelection(_ selection: ModelSelection, for task: Settings.AITask) {
+        settings.setAITaskModelSelection(selection, for: task)
+        if let legacy = selection.provider.legacyAgentProvider, !AppEnvironment.isAppStore {
+            loadAgentModels(for: legacy, forceRefresh: false)
+        }
+        if !AppEnvironment.isAppStore {
+            Task { @MainActor [weak self] in
+                await self?.refreshProviderModels(for: selection.provider, forceRefresh: false)
+            }
+        }
+    }
+
+    /// Human-readable label for the configured provider/instance and model alias of `task`.
+    func aiTaskAgentDescription(for task: Settings.AITask) -> String {
+        let selection = settings.aiTaskModelSelection(for: task)
+        return agentWorkspace.displayTitle(for: selection)
     }
 
     // MARK: AI Grouping File Filter & Blacklist
@@ -278,8 +306,9 @@ extension AppStore {
         guard viewer.saveEdits() else { return }
 
         let targetSessionID = replacingSessionID ?? project.aiGroupSessions.first(where: \.isCommittable)?.id
-        let provider = settings.aiProvider(for: .grouping)
-        let model = settings.aiModel(for: provider, task: .grouping)
+        let selection = settings.aiTaskModelSelection(for: .grouping)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .grouping)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .grouping)
         let repoRoot = project.url
         let headOID = project.status.headOID
 
@@ -289,7 +318,8 @@ extension AppStore {
             project: project,
             source: .workingTree,
             provider: provider,
-            model: model
+            model: model,
+            modelSelection: selection
         )
         let turnID = conversation.turns[0].id
 
@@ -307,6 +337,7 @@ extension AppStore {
                         filter: filter,
                         provider: provider,
                         model: model,
+                        modelSelection: selection,
                         persistSession: true,
                         onPromptReady: { [weak conversation] fullPrompt in
                             Task { @MainActor [weak conversation] in
@@ -411,8 +442,9 @@ extension AppStore {
         prepareGroupsTabForGeneration(replacingSessionID: replacingSessionID, in: project)
 
         let filter = settings.aiGroupingFilter(for: project.url)
-        let provider = settings.aiProvider(for: .grouping)
-        let model = settings.aiModel(for: provider, task: .grouping)
+        let selection = settings.aiTaskModelSelection(for: .grouping)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .grouping)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .grouping)
         let repoRoot = project.url
 
         project.lastFailedGroupTarget = .commits(hashes)
@@ -421,7 +453,8 @@ extension AppStore {
             project: project,
             source: placeholderSource,
             provider: provider,
-            model: model
+            model: model,
+            modelSelection: selection
         )
         let turnID = conversation.turns[0].id
 
@@ -464,6 +497,7 @@ extension AppStore {
                         filter: filter,
                         provider: provider,
                         model: model,
+                        modelSelection: selection,
                         persistSession: true,
                         onPromptReady: { [weak conversation] fullPrompt in
                             Task { @MainActor [weak conversation] in
@@ -598,8 +632,9 @@ extension AppStore {
         prepareGroupsTabForGeneration(replacingSessionID: replacingSessionID, in: project)
 
         let filter = settings.aiGroupingFilter(for: project.url)
-        let provider = settings.aiProvider(for: .grouping)
-        let model = settings.aiModel(for: provider, task: .grouping)
+        let selection = settings.aiTaskModelSelection(for: .grouping)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .grouping)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .grouping)
         let repoRoot = project.url
         let initialSource = AIHunkGroupingSource.comparison(comparisonSource)
 
@@ -609,7 +644,8 @@ extension AppStore {
             project: project,
             source: initialSource,
             provider: provider,
-            model: model
+            model: model,
+            modelSelection: selection
         )
         let turnID = conversation.turns[0].id
 
@@ -672,6 +708,7 @@ extension AppStore {
                         filter: filter,
                         provider: provider,
                         model: model,
+                        modelSelection: selection,
                         persistSession: true,
                         onPromptReady: { [weak conversation] fullPrompt in
                             Task { @MainActor [weak conversation] in
@@ -715,7 +752,8 @@ extension AppStore {
         project: Project,
         source: AIHunkGroupingSource,
         provider: AgentProvider,
-        model: String?
+        model: String?,
+        modelSelection: ModelSelection? = nil
     ) -> AgentConversation {
         let conv = AgentConversation(
             projectID: project.id,
@@ -725,6 +763,8 @@ extension AppStore {
             title: source.detailTitle,
             provider: provider,
             model: model,
+            modelSelection: modelSelection,
+            providerDisplayName: modelSelection.map { agentWorkspace.providerDisplayLabel(for: $0) },
             toolAccess: .disabled,
             initialUserPromptDisplay: "\(source.detailTitle)"
         )
@@ -789,10 +829,6 @@ extension AppStore {
     ) {
         let sessionID = replacingSessionID ?? UUID()
         let firstGroup = result.groups.first
-        let firstFile = firstGroup.flatMap { group in
-            let tempSession = AIGroupSession(id: sessionID, source: source, result: result, files: files)
-            return project.orderedGroupFiles(for: group, in: tempSession, flat: settings.flatList).first ?? group.files.first
-        }
 
         let newSession = AIGroupSession(
             id: sessionID,
@@ -800,8 +836,8 @@ extension AppStore {
             result: result,
             files: files,
             selectedGroupID: firstGroup?.id,
-            selectedGroupFilePath: firstFile?.path,
-            selectedGroupHunkIndex: firstFile?.hunkIndices.first ?? 0,
+            selectedGroupFilePath: nil,
+            selectedGroupHunkIndex: nil,
             groupCommitMessages: [:],
             headOID: headOID,
             filter: filter
@@ -816,11 +852,10 @@ extension AppStore {
         project.aiGroupError = nil
         project.lastFailedGroupTarget = nil
         project.groupCollapsed.removeAll()
-        project.selectedGroupRowID = firstFile.map { ChangeRow.fileID($0.path) }
+        project.selectedGroupRowID = nil
 
-        if project.id == selectedProjectID, project.tab == .groups,
-           let group = firstGroup, let file = firstFile {
-            openGroupItem(project: project, group: group, filePath: file.path, hunkIndex: file.hunkIndices.first ?? 0)
+        if project.id == selectedProjectID, project.tab == .groups {
+            syncViewer()
         }
         persistAIGroups(for: project, headOIDOverride: headOID)
 
@@ -847,21 +882,12 @@ extension AppStore {
             schedulePersistAIGroups(for: project)
         }
         guard project.id == selectedProjectID else { return }
-        if let group = session.activeGroup {
-            let targetFile: AIHunkGroupFile? = {
-                if let path = session.selectedGroupFilePath,
-                   let existing = group.files.first(where: { $0.path == path }) {
-                    return existing
-                }
-                return project.orderedGroupFiles(for: group, in: session, flat: settings.flatList).first ?? group.files.first
-            }()
-            if let file = targetFile {
-                let targetHunk = session.selectedGroupFilePath == file.path
-                    ? (session.selectedGroupHunkIndex ?? file.hunkIndices.first ?? 0)
-                    : (file.hunkIndices.first ?? 0)
-                openGroupItem(project: project, group: group, filePath: file.path, hunkIndex: targetHunk)
-                return
-            }
+        if let group = session.activeGroup,
+           let path = session.selectedGroupFilePath,
+           let file = group.files.first(where: { $0.path == path }) {
+            let targetHunk = session.selectedGroupHunkIndex ?? file.hunkIndices.first ?? 0
+            openGroupItem(project: project, group: group, filePath: file.path, hunkIndex: targetHunk)
+            return
         }
         syncViewer()
     }
@@ -1139,9 +1165,8 @@ extension AppStore {
                 let nextIdx = min(max(0, previousIndex ?? 0), updatedResult.groups.count - 1)
                 let nextGroup = updatedResult.groups[nextIdx]
                 s.selectedGroupID = nextGroup.id
-                let firstFile = project.orderedGroupFiles(for: nextGroup, in: s, flat: settings.flatList).first ?? nextGroup.files.first
-                s.selectedGroupFilePath = firstFile?.path
-                s.selectedGroupHunkIndex = firstFile?.hunkIndices.first ?? 0
+                s.selectedGroupFilePath = nil
+                s.selectedGroupHunkIndex = nil
             } else if let activeID = s.selectedGroupID,
                       let activeGroup = updatedResult.groups.first(where: { $0.id == activeID }) {
                 if let currentPath = s.selectedGroupFilePath,
@@ -1149,9 +1174,6 @@ extension AppStore {
                     if let hunk = s.selectedGroupHunkIndex, !activeFile.hunkIndices.contains(hunk) {
                         s.selectedGroupHunkIndex = activeFile.hunkIndices.first ?? 0
                     }
-                } else if let firstFile = project.orderedGroupFiles(for: activeGroup, in: s, flat: settings.flatList).first ?? activeGroup.files.first {
-                    s.selectedGroupFilePath = firstFile.path
-                    s.selectedGroupHunkIndex = firstFile.hunkIndices.first ?? 0
                 } else {
                     s.selectedGroupFilePath = nil
                     s.selectedGroupHunkIndex = nil
@@ -1205,6 +1227,8 @@ extension AppStore {
     /// with the group's hunk filter applied synchronously and focusing raw `hunkIndex` once loaded.
     func openGroupItem(project: Project, group: AIHunkGroup, filePath: String, hunkIndex: Int) {
         guard project.id == selectedProjectID, let session = project.activeAIGroupSession else { return }
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()
         project.browsedPath = nil
         let selectionChanged = session.selectedGroupID != group.id
@@ -1404,8 +1428,9 @@ extension AppStore {
         guard viewer.saveEdits() else { return }
 
         let format = settings.effectiveCommitMessageFormat
-        let provider = settings.aiProvider(for: .commit)
-        let model = settings.aiModel(for: provider, task: .commit)
+        let selection = settings.aiTaskModelSelection(for: .commit)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .commit)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .commit)
         let allChanges = project.changes
         let allGroups = session.result.groups
         let repoRoot = project.url
@@ -1418,7 +1443,7 @@ extension AppStore {
                 project.finishGroupCommitMessageGeneration(token: token)
             }
             do {
-                let selection = try await AIHunkGrouper.buildCommitSelection(
+                let selectionFiles = try await AIHunkGrouper.buildCommitSelection(
                     for: group,
                     allGroups: allGroups,
                     allChanges: allChanges,
@@ -1426,17 +1451,18 @@ extension AppStore {
                     isInitial: isInitial
                 )
                 try Task.checkCancellation()
-                guard !selection.files.isEmpty else {
+                guard !selectionFiles.files.isEmpty else {
                     throw AICommitError.noCheckedChanges
                 }
                 let generated = try await AICommitGenerator.generate(
                     repoRoot: repoRoot,
-                    files: selection.files,
-                    excludedLines: selection.excludedLines,
+                    files: selectionFiles.files,
+                    excludedLines: selectionFiles.excludedLines,
                     isInitial: isInitial,
                     format: format,
                     provider: provider,
-                    model: model
+                    model: model,
+                    modelSelection: selection
                 )
                 try Task.checkCancellation()
                 guard project.groupCommitMessageToken == token else { return }

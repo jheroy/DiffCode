@@ -223,6 +223,11 @@ extension Git {
         _ = try await run(args, in: repoDir)
     }
 
+    /// Moves an existing linked work tree directory on disk and updates Git's administrative gitdir link.
+    static func moveWorktree(in repoDir: URL, from sourceWorktree: URL, to destinationWorktree: URL) async throws {
+        _ = try await run(["worktree", "move", sourceWorktree.path, destinationWorktree.path], in: repoDir)
+    }
+
     /// Removes a linked work tree at `worktreeDir` from `repoDir`.
     /// Pass `force: true` to remove a work tree that has modified or untracked files.
     static func removeWorktree(in repoDir: URL, at worktreeDir: URL, force: Bool = false) async throws {
@@ -293,6 +298,28 @@ extension Git {
         let slug = worktreeSlug(for: branch)
         let folderName = slug.isEmpty ? "\(repoName)-worktree" : "\(repoName)-\(slug)"
         return parent.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    /// Resolves a collision-free `(branch, destination)` pair derived from `slug`,
+    /// avoiding both existing local branches and existing folders on disk.
+    static func uniqueWorktreeTarget(
+        for repoDir: URL,
+        slug: String,
+        parentDir: URL? = nil,
+        existingLocalBranches: Set<String> = []
+    ) -> (branch: String, destination: URL) {
+        let cleanedBase = worktreeSlug(for: slug)
+        let base = cleanedBase.isEmpty ? "task" : cleanedBase
+        var candidateBranch = base
+        var candidateURL = defaultWorktreeURL(for: repoDir, branch: candidateBranch, parentDir: parentDir)
+        var suffix = 1
+        while existingLocalBranches.contains(candidateBranch)
+            || FileManager.default.fileExists(atPath: candidateURL.path) {
+            suffix += 1
+            candidateBranch = "\(base)-\(suffix)"
+            candidateURL = defaultWorktreeURL(for: repoDir, branch: candidateBranch, parentDir: parentDir)
+        }
+        return (candidateBranch, candidateURL)
     }
 
     /// Whether a `git worktree remove` failure indicates uncommitted/untracked changes requiring `--force`.

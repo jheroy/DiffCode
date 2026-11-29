@@ -114,10 +114,18 @@ actor ThreadStore {
             .appendingPathComponent("threads", isDirectory: true)
     }
 
+    enum PersistencePolicy: Sendable {
+        case immediate
+        case debounced
+    }
+
     let directoryURL: URL
     private var loaded = false
     private var recordsByID: [UUID: AgentThreadRecord] = [:]
     private var indexByID: [UUID: ThreadIndexEntry] = [:]
+    private var dirtyRecordIDs: Set<UUID> = []
+    private var dirtyIndex = false
+    private var debouncedFlushTask: Task<Void, Never>?
 
     init(directoryURL: URL = ThreadStore.defaultRootURL) {
         self.directoryURL = directoryURL
@@ -240,43 +248,95 @@ actor ThreadStore {
     /// Atomically persists `record` to `<threadId>.json` and updates `index.json`.
     func save(_ record: AgentThreadRecord) throws {
         ensureLoaded()
+        dirtyRecordIDs.remove(record.id)
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
         let data = try Self.makeEncoder().encode(record)
         try data.write(to: threadFileURL(for: record.id), options: .atomic)
         recordsByID[record.id] = record
         indexByID[record.id] = ThreadIndexEntry(record: record)
+        dirtyIndex = false
         try persistIndex()
     }
 
     /// Atomically reads, mutates, and persists the thread for `id` in a single actor turn with no `await` gap.
     @discardableResult
-    func mutate(id: UUID, _ body: @Sendable (inout AgentThreadRecord) throws -> Void) throws -> AgentThreadRecord? {
-        try mutateReturning(id: id) { record in
+    func mutate(
+        id: UUID,
+        persistPolicy: PersistencePolicy = .immediate,
+        _ body: @Sendable (inout AgentThreadRecord) throws -> Void
+    ) throws -> AgentThreadRecord? {
+        try mutateReturning(id: id, persistPolicy: persistPolicy) { record in
             try body(&record)
         }?.record
     }
 
-    /// Atomically reads, mutates, persists, and returns both the updated record and a custom `Sendable` value.
+    /// Atomically reads, mutates, persists (immediately or coalesced), and returns both the updated record and a custom `Sendable` value.
     func mutateReturning<Result: Sendable>(
         id: UUID,
+        persistPolicy: PersistencePolicy = .immediate,
         _ body: @Sendable (inout AgentThreadRecord) throws -> Result
     ) throws -> (record: AgentThreadRecord, result: Result)? {
         ensureLoaded()
         guard var record = recordsByID[id] else { return nil }
         let result = try body(&record)
-        try save(record)
+        switch persistPolicy {
+        case .immediate:
+            try save(record)
+        case .debounced:
+            recordsByID[record.id] = record
+            indexByID[record.id] = ThreadIndexEntry(record: record)
+            dirtyRecordIDs.insert(record.id)
+            dirtyIndex = true
+            scheduleDebouncedFlush()
+        }
         return (record, result)
+    }
+
+    /// Flushes any debounced delta writes to disk immediately.
+    func flush(id: UUID? = nil) throws {
+        debouncedFlushTask?.cancel()
+        debouncedFlushTask = nil
+        let targetIDs: [UUID]
+        if let id {
+            targetIDs = dirtyRecordIDs.remove(id) != nil ? [id] : []
+        } else {
+            targetIDs = Array(dirtyRecordIDs)
+            dirtyRecordIDs.removeAll()
+        }
+        guard !targetIDs.isEmpty || (id == nil && dirtyIndex) else { return }
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let encoder = Self.makeEncoder()
+        for recordID in targetIDs {
+            guard let record = recordsByID[recordID] else { continue }
+            let data = try encoder.encode(record)
+            try data.write(to: threadFileURL(for: recordID), options: .atomic)
+        }
+        if dirtyIndex {
+            dirtyIndex = false
+            try persistIndex()
+        }
+    }
+
+    private func scheduleDebouncedFlush() {
+        guard debouncedFlushTask == nil else { return }
+        debouncedFlushTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            try? self.flush()
+        }
     }
 
     /// Removes `<threadId>.json` and updates `index.json`.
     func delete(id: UUID) throws {
         ensureLoaded()
+        dirtyRecordIDs.remove(id)
         let fileURL = threadFileURL(for: id)
         if FileManager.default.fileExists(atPath: fileURL.path) {
             try FileManager.default.removeItem(at: fileURL)
         }
         recordsByID.removeValue(forKey: id)
         indexByID.removeValue(forKey: id)
+        dirtyIndex = false
         try persistIndex()
     }
 

@@ -266,8 +266,9 @@ extension AppStore {
         guard viewer.saveEdits() else { return }
 
         let format = settings.effectiveCommitMessageFormat
-        let provider = settings.aiProvider(for: .commit)
-        let model = settings.aiModel(for: provider, task: .commit)
+        let selection = settings.aiTaskModelSelection(for: .commit)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .commit)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .commit)
         let repoRoot = project.url
         let token = project.beginCommitMessageGeneration()
         project.commitMessageGenerationTask = Task { @MainActor [weak self, weak project] in
@@ -283,6 +284,7 @@ extension AppStore {
                     format: format,
                     provider: provider,
                     model: model,
+                    modelSelection: selection,
                     workingDirectory: repoRoot
                 )
                 try Task.checkCancellation()

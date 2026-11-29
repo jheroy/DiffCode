@@ -467,6 +467,7 @@ struct BannerButton: View {
                 .liquidGlassControl(.neutral, in: Capsule())
         }
         .buttonStyle(.plain)
+        .difHelp(title)
     }
 }
 
@@ -888,6 +889,7 @@ struct FilterField: View {
                     Image(systemName: "xmark.circle.fill").font(.ui(size: 11)).foregroundStyle(Color.difText3)
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Clear filter", "清空筛选"))
             }
         }
         .padding(.horizontal, 10)
@@ -1021,14 +1023,11 @@ private struct GroupHunkBadges: View {
                 let overflowActive = activeHunk.map { !inline.contains($0) } ?? false
                 Menu {
                     ForEach(hunks, id: \.self) { hunkIdx in
-                        Button {
+                        AlignedMenuPlainChoiceRow(
+                            title: "#\(hunkIdx + 1)",
+                            isSelected: activeHunk == hunkIdx
+                        ) {
                             onSelect(hunkIdx)
-                        } label: {
-                            if activeHunk == hunkIdx {
-                                Label("#\(hunkIdx + 1)", systemImage: "checkmark")
-                            } else {
-                                Text("#\(hunkIdx + 1)")
-                            }
                         }
                     }
                 } label: {
@@ -1045,8 +1044,8 @@ private struct GroupHunkBadges: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help(L("All \(hunks.count) hunks in \(fileName)",
-                        "\(fileName) 的全部 \(hunks.count) 处变更"))
+                .difHelp(L("All \(hunks.count) hunks in \(fileName)",
+                           "\(fileName) 的全部 \(hunks.count) 处变更"))
             }
         }
         .fixedSize()
@@ -1308,15 +1307,15 @@ struct LogPanel: View {
             withAnimation(.snappy(duration: 0.2)) {
                 manualFilesHeight = nil
             }
-            store.commitSelectionChanged(project)
+            store.commitSelectionChanged(project, revealViewer: false)
         }
-        .onChange(of: project.selectedCommitFileID) { _, _ in store.commitFileSelectionChanged(project) }
+        .onChange(of: project.selectedCommitFileID) { _, _ in store.commitFileSelectionChanged(project, revealViewer: false) }
         .onAppear {
             // A load already running (one asked for by the Git graph) is not replaced by a plain one.
             if project.commits.isEmpty {
                 if !project.isLoadingLog { store.loadActiveLogTab(for: project) }
             } else if project.commitFiles.isEmpty && !project.selectedCommits.isEmpty {
-                store.commitSelectionChanged(project)
+                store.commitSelectionChanged(project, revealViewer: false)
             }
         }
     }
@@ -1462,6 +1461,7 @@ private struct LogTabPill: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Switch to tab “\(tab.displayTitle)”", "切换到标签页“\(tab.displayTitle)”"))
 
             if canClose {
                 Button(action: onClose) {
@@ -2034,6 +2034,7 @@ private struct LogAuthorFilterPopover: View {
                             .foregroundStyle(Color.difText3)
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Clear author search", "清空作者搜索"))
                 }
             }
             .padding(.horizontal, 10)
@@ -2124,6 +2125,7 @@ private struct LogAuthorFilterPopover: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(unselectedMatches.isEmpty)
+                    .difHelp(L("Select all matching authors", "全选当前筛选出的所有作者"))
                 }
 
                 Button(L("Clear", "清空")) {
@@ -2132,6 +2134,7 @@ private struct LogAuthorFilterPopover: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(project.logAuthors.isEmpty)
+                .difHelp(L("Clear selected author filters", "清空已选中的作者筛选"))
 
                 Spacer()
 

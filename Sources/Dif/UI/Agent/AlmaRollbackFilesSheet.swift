@@ -120,6 +120,7 @@ struct AlmaRollbackFilesSheet: View {
                 }
                 .buttonStyle(.plain)
                 .keyboardShortcut(.cancelAction)
+                .difHelp(L("Cancel without rolling back files", "取消并保留当前文件不变"))
 
                 Button {
                     onConfirm(rollbackConversationToo)
@@ -133,6 +134,7 @@ struct AlmaRollbackFilesSheet: View {
                         .liquidGlassControl(.destructive, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Restore selected files to their snapshot before this turn", "将勾选文件还原至本轮开始前的状态"))
             }
         }
         .padding(16)
@@ -180,6 +182,7 @@ struct AlmaRollbackFilesSheet: View {
                         .background(Capsule().fill(Color.difAccent.opacity(0.14)))
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Inspect full file diff in DiffCode", "在 DiffCode 主视图打开完整 Diff"))
                 }
             }
             .padding(.horizontal, 10)
@@ -442,6 +445,6 @@ private struct RollbackFileRowView: View {
         .onHover { hovering in
             isHovering = hovering
         }
-        .help(file.path)
+        .difHelp(canInspect ? L("Inspect diff for \(file.path)", "查看 \(file.path) 的 Diff 变更") : file.path)
     }
 }

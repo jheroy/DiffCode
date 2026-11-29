@@ -6,6 +6,13 @@ struct ThreadTitleGenerationResult: Equatable, Sendable {
     let needsRefinement: Bool
 }
 
+/// Combined structured result generating both the human-readable thread title and Git worktree/branch slug.
+struct ThreadTitleAndWorktreeResult: Equatable, Sendable {
+    let title: String?
+    let worktreeSlug: String?
+    let needsRefinement: Bool
+}
+
 /// Pure-Swift thread title generation, prompt construction, response sanitization, and local heuristic fallback,
 /// modeled after t3code's `textGenerationPrompts.ts` and `ThreadTitleRegenerationService.ts`.
 enum ThreadTitleService: Sendable {
@@ -14,6 +21,7 @@ enum ThreadTitleService: Sendable {
     static let maxInstructionsChars = 4_000
     static let maxParsedTitleChars = 60
     static let maxHeuristicTitleChars = 40
+    static let maxWorktreeSlugChars = 32
 
     private static let truncationMarker = "\n[Content truncated]\n"
 
@@ -172,6 +180,115 @@ enum ThreadTitleService: Sendable {
         return sections.joined(separator: "\n\n")
     }
 
+    /// Builds a combined single-pass prompt returning both a readable thread title and a concise English branch/worktree slug.
+    static func buildTitleAndWorktreePrompt(
+        userMessage: String,
+        assistantPreview: String? = nil,
+        previousTitle: String? = nil,
+        projectTitle: String? = nil,
+        forkSourceTitle: String? = nil,
+        attachmentNames: [String] = [],
+        customInstructions: String? = nil
+    ) -> String {
+        let extractedUser = AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let cleanMessage = extractedUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveMessage = cleanMessage.isEmpty ? userMessage.trimmingCharacters(in: .whitespacesAndNewlines) : cleanMessage
+        let trimmedProject = nonEmpty(projectTitle)
+        let trimmedPrevious = nonEmpty(previousTitle)
+        let trimmedAssistant = nonEmpty(assistantPreview)
+        let trimmedForkSource = nonEmpty(forkSourceTitle)
+        let trimmedInstructions = nonEmpty(customInstructions)
+        let hasInstructions = trimmedInstructions != nil
+
+        let lengthRule = hasInstructions
+            ? "- Title rule override: Follow the user's title instructions at the end of this prompt (even if they specify language or length)."
+            : "- Title rule: 3-8 words, fewer than 40 characters."
+
+        let avoidRule = trimmedProject.map {
+            "- Never include the project name (\(jsonLiteral($0))) in either the title or branch."
+        } ?? "- Avoid project names already visible in the UI, quotes, labels, and filler."
+
+        var sections: [String] = [
+            """
+            Generate BOTH:
+            1. `title`: a concise thread title that helps the user recognize this conversation weeks later.
+            2. `branch`: an English lowercase hyphenated Git branch / worktree folder slug describing the same task (2-4 words joined by `-`, `[a-z0-9-]`, max \(maxWorktreeSlugChars) chars, e.g. `fix-oauth-redirect`).
+
+            Return strictly a JSON object:
+            {"title":"...","branch":"...","needsRefinement":false}
+            Set needsRefinement to true only if the request is completely vague (e.g. a bare "test" or unexplained file); still return your best branch slug if possible.
+
+            Rules:
+            \(lengthRule)
+            - Branch must always be lowercase ASCII `[a-z0-9-]+` (translate non-English requests into idiomatic English), starting with an action verb when natural (fix, add, update, refactor, impl, test).
+            - Return ONLY the descriptive branch fragment without prefixes (`feat/`, `agent/`), slashes, or timestamps.
+            \(avoidRule)
+            - Do not execute any tools, read files, or answer the prompt; only summarize the subject and branch slug.
+            """
+        ]
+
+        if let trimmedPrevious {
+            sections.append("Previous title: \(jsonLiteral(trimmedPrevious))")
+        }
+        if let trimmedForkSource {
+            sections.append("Forked from thread: \(jsonLiteral(trimmedForkSource))")
+        }
+        sections.append("User message:\n\(limitMessage(effectiveMessage, maxChars: maxPromptMessageChars))")
+        if let trimmedAssistant {
+            sections.append("Assistant preview:\n\(limitMessage(trimmedAssistant, maxChars: maxAssistantPreviewChars))")
+        }
+        let cleanAttachments = attachmentNames.compactMap(nonEmpty)
+        if !cleanAttachments.isEmpty {
+            let lines = cleanAttachments.prefix(8).map { "- \($0)" }.joined(separator: "\n")
+            sections.append("Attachment metadata:\n\(lines)")
+        }
+        if let trimmedInstructions {
+            sections.append("Title instructions from the user:\n\(limitMessage(trimmedInstructions, maxChars: maxInstructionsChars))")
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    /// Builds an English-only Git branch & worktree slug prompt using the same context model as title generation.
+    static func buildWorktreeSlugPrompt(
+        userMessage: String,
+        projectTitle: String? = nil,
+        attachmentNames: [String] = [],
+        customInstructions: String? = nil
+    ) -> String {
+        let extractedUser = AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let effectiveMessage = nonEmpty(extractedUser) ?? nonEmpty(userMessage) ?? ""
+        let trimmedProject = nonEmpty(projectTitle)
+        let trimmedInstructions = nonEmpty(customInstructions)
+
+        var sections: [String] = [
+            """
+            You generate concise English Git branch and worktree names.
+            Return JSON with a single key branch: {"branch":"fix-login-error"}.
+
+            Rules:
+            - Describe the requested work as a short English slug: 2 to 4 lowercase ASCII words joined by hyphens (a-z, 0-9, -), 6 to \(maxWorktreeSlugChars) characters max (e.g. fix-oauth-redirect, add-table-copy-btn, refactor-auth-store).
+            - If the user message is in Chinese or any non-English language, translate its technical meaning into idiomatic lowercase English.
+            - Start with a concise action verb when natural (fix, add, update, refactor, impl, docs, test).
+            - Return ONLY the descriptive branch fragment without prefixes (no feat/, fix/, agent/), slashes, timestamps, random IDs, quotes, or spaces.\(trimmedProject.map { "\n- Do not include the repository name \($0) in the branch name." } ?? "")
+            - The user message describes work for another agent. Do not answer it, start the work, read files, or run commands; only name the branch and worktree from the request.
+            """
+        ]
+
+        sections.append("User message:\n\(limitMessage(effectiveMessage, maxChars: maxPromptMessageChars))")
+
+        let cleanAttachments = attachmentNames.compactMap(nonEmpty)
+        if !cleanAttachments.isEmpty {
+            let lines = cleanAttachments.prefix(8).map { "- \($0)" }.joined(separator: "\n")
+            sections.append("Attachment metadata:\n\(lines)")
+        }
+
+        if let instructions = trimmedInstructions {
+            sections.append("Additional user instructions (still output a valid ASCII lowercase hyphenated English branch name):\n\(limitMessage(instructions, maxChars: maxInstructionsChars))")
+        }
+
+        return sections.joined(separator: "\n\n")
+    }
+
     // MARK: - Response Parsing & Sanitization
 
     /// Parses raw LLM output (JSON object, Markdown-fenced JSON, or plain-text line fallback) into a clean title result.
@@ -209,6 +326,225 @@ enum ThreadTitleService: Sendable {
             }
         }
         return nil
+    }
+
+    /// Parses raw LLM output into a strictly lowercase ASCII hyphenated worktree/branch slug.
+    static func parseWorktreeSlugResponse(_ raw: String, projectTitle: String?) -> String? {
+        let stripped = stripMarkdownCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return nil }
+
+        if let rawSlug = extractBranchSlugFromJSON(in: stripped) {
+            return sanitizeWorktreeSlug(rawSlug, projectTitle: projectTitle)
+        }
+
+        for line in stripped.components(separatedBy: .newlines) {
+            let trimmedLine = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedLine.isEmpty,
+                  trimmedLine != "{",
+                  trimmedLine != "}",
+                  !trimmedLine.hasPrefix("{"),
+                  !trimmedLine.hasPrefix("```") else {
+                continue
+            }
+            var candidate = trimmedLine
+            if let colonRange = candidate.range(of: #"^(?:branch|slug|name|worktree|title)\s*[:：]\s*"#, options: [.regularExpression, .caseInsensitive]) {
+                candidate = String(candidate[colonRange.upperBound...])
+            }
+            if let cleaned = sanitizeWorktreeSlug(candidate, projectTitle: projectTitle) {
+                return cleaned
+            }
+        }
+        return nil
+    }
+
+    /// Parses combined JSON output into a sanitized thread title and optional lowercase ASCII worktree/branch slug.
+    static func parseTitleAndWorktreeResponse(_ raw: String, projectTitle: String?) -> ThreadTitleAndWorktreeResult? {
+        let stripped = stripMarkdownCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stripped.isEmpty else { return nil }
+
+        func decodeObject(_ candidate: String) -> ThreadTitleAndWorktreeResult? {
+            guard let data = candidate.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(DecodedTitleJSON.self, from: data) else {
+                return nil
+            }
+            let title = decoded.title.flatMap { cleanTitle($0, projectTitle: projectTitle, maxChars: maxParsedTitleChars) }
+            let slug = (decoded.branch ?? decoded.slug).flatMap { sanitizeWorktreeSlug($0, projectTitle: projectTitle) }
+            guard title != nil || slug != nil else { return nil }
+            return ThreadTitleAndWorktreeResult(
+                title: title,
+                worktreeSlug: slug,
+                needsRefinement: decoded.needsRefinement ?? false
+            )
+        }
+
+        if let direct = decodeObject(stripped) {
+            return direct
+        }
+        if let slice = firstBalancedJSONObject(in: stripped),
+           let extracted = decodeObject(slice) {
+            return extracted
+        }
+        if let fallbackTitle = parseResponse(raw, projectTitle: projectTitle) {
+            return ThreadTitleAndWorktreeResult(
+                title: fallbackTitle.title,
+                worktreeSlug: nil,
+                needsRefinement: fallbackTitle.needsRefinement
+            )
+        }
+        return nil
+    }
+
+    /// Generates an instant non-semantic random worktree branch placeholder (`agent-wt-<6-char>`).
+    static func makeRandomWorktreeBranch() -> String {
+        let alphabet = Array("abcdefghjkmnpqrstuvwxyz23456789")
+        var token = ""
+        token.reserveCapacity(6)
+        for _ in 0..<6 {
+            token.append(alphabet.randomElement() ?? "x")
+        }
+        return "agent-wt-\(token)"
+    }
+
+    /// Derives a default initial title directly from the leading characters of the user's input (or attachment name).
+    static func inputPrefixFallbackTitle(
+        from message: String,
+        attachmentNames: [String] = [],
+        maxChars: Int = 24
+    ) -> String? {
+        let extractedUser = AgentPromptContextEnvelope.extract(from: message).userMessage
+        let source = nonEmpty(extractedUser) ?? nonEmpty(message)
+        if let source {
+            let collapsed = source
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !collapsed.isEmpty, !AgentThreadRecord.isPlaceholderTitle(collapsed) {
+                if collapsed.count <= maxChars {
+                    return collapsed
+                }
+                return String(collapsed.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+            }
+        }
+        if let firstFile = attachmentNames.compactMap(nonEmpty).first {
+            if firstFile.count <= maxChars {
+                return firstFile
+            }
+            return String(firstFile.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+        return nil
+    }
+
+    /// Sanitizes an arbitrary model string into a safe Git branch / folder ASCII slug (`[a-z0-9-]`).
+    static func sanitizeWorktreeSlug(
+        _ raw: String,
+        projectTitle: String?,
+        maxChars: Int = maxWorktreeSlugChars
+    ) -> String? {
+        var s = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+
+        s = stripSurroundingQuotes(s)
+        s = stripLeadingProjectName(s, projectTitle: projectTitle)
+        s = stripSurroundingQuotes(s)
+
+        let folded = s.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            .lowercased()
+
+        var normalized = ""
+        var prevDash = false
+        for scalar in folded.unicodeScalars {
+            if (scalar.value >= 97 && scalar.value <= 122) || (scalar.value >= 48 && scalar.value <= 57) {
+                normalized.unicodeScalars.append(scalar)
+                prevDash = false
+            } else if !normalized.isEmpty && !prevDash {
+                normalized.append("-")
+                prevDash = true
+            }
+        }
+        normalized = normalized.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        if normalized.hasPrefix("agent-") {
+            let strippedAgent = String(normalized.dropFirst("agent-".count)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            if strippedAgent.contains("-") || strippedAgent.count >= 4 {
+                normalized = strippedAgent
+            }
+        }
+
+        guard normalized.count >= 3,
+              normalized.unicodeScalars.contains(where: { $0.value >= 97 && $0.value <= 122 }) else {
+            return nil
+        }
+
+        let rejectedSlugs: Set<String> = [
+            "title", "branch", "slug", "worktree", "task", "default", "untitled",
+            "new-thread", "thread", "new-worktree", "fix-this", "fix-it", "fix-bug", "look-at-this"
+        ]
+        if rejectedSlugs.contains(normalized) {
+            return nil
+        }
+
+        if normalized.count > maxChars {
+            let prefixStr = String(normalized.prefix(maxChars))
+            if let lastDash = prefixStr.lastIndex(of: "-"),
+               prefixStr.distance(from: prefixStr.startIndex, to: lastDash) >= max(4, maxChars / 2) {
+                normalized = String(prefixStr[..<lastDash])
+            } else {
+                normalized = prefixStr.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            }
+        }
+
+        normalized = normalized.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        guard normalized.count >= 3,
+              normalized.unicodeScalars.contains(where: { $0.value >= 97 && $0.value <= 122 }),
+              !rejectedSlugs.contains(normalized) else {
+            return nil
+        }
+        return normalized
+    }
+
+    /// Returns `true` when `branch` matches Dif's temporary worktree placeholder (`agent-wt-<token>` or `agent-<repo>-MMdd-HHmmss[-n]`).
+    static func isAutoGeneratedWorktreeBranch(_ branch: String) -> Bool {
+        let trimmed = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.range(of: #"^agent-(?:wt-[a-z0-9]{4,12}|.+-\d{4}-\d{6})(?:-\d+)?$"#, options: .regularExpression) != nil
+    }
+
+    /// Best-effort local ASCII slug fallback extracted from English technical tokens when offline or timed out.
+    static func heuristicWorktreeSlugFallback(from message: String) -> String? {
+        let extracted = AgentPromptContextEnvelope.extract(from: message).userMessage
+        var text = extracted
+            .replacingOccurrences(of: #"```[\s\S]*?```"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("/") {
+            if let space = text.firstIndex(where: \.isWhitespace) {
+                text = String(text[space...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                return nil
+            }
+        }
+
+        let stopWords: Set<String> = [
+            "the", "and", "for", "with", "this", "that", "from", "into", "when", "what", "why", "how",
+            "please", "help", "me", "hi", "hello", "hey", "test", "testing", "check", "look", "see",
+            "can", "you", "need", "want", "make", "just", "now", "are", "was", "were", "not", "all"
+        ]
+        var tokens: [String] = []
+        let matches = text.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+        for token in matches where !token.isEmpty {
+            let asciiOnly = String(token.unicodeScalars.filter {
+                ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57)
+            })
+            guard !asciiOnly.isEmpty, asciiOnly.count >= 2, !stopWords.contains(asciiOnly) else { continue }
+            if !tokens.contains(asciiOnly) {
+                tokens.append(asciiOnly)
+            }
+            if tokens.count >= 4 { break }
+        }
+        guard tokens.count >= 2 || (tokens.count == 1 && tokens[0].count >= 5 && !tokens[0].allSatisfy(\.isNumber)) else {
+            return nil
+        }
+        return sanitizeWorktreeSlug(tokens.joined(separator: "-"), projectTitle: nil)
     }
 
     /// Generates a clean local fallback title only when AI generation fails/is offline and the user message is descriptive enough.
@@ -311,26 +647,9 @@ enum ThreadTitleService: Sendable {
         threadModelSelection: ModelSelection = ModelSelection(),
         installedProviders: [ProviderHealthStatus]? = nil,
         cwd: URL? = nil,
-        timeoutSeconds: TimeInterval = 25,
+        timeoutSeconds: TimeInterval = 35,
         textGenerator: (@Sendable (String, ModelSelection, URL?, TimeInterval) async throws -> String)? = nil
     ) async -> ThreadTitleGenerationResult? {
-        guard !AppEnvironment.isAppStore else { return nil }
-
-        let statuses: [ProviderHealthStatus]
-        if let installedProviders {
-            statuses = installedProviders
-        } else {
-            statuses = await ProviderRegistry.shared.probeAllHealth()
-        }
-
-        guard let resolvedSelection = resolveModelSelection(
-            preferred: preferredModelSelection,
-            threadSelection: threadModelSelection,
-            installedProviders: statuses
-        ) else {
-            return nil
-        }
-
         let prompt = buildPrompt(
             userMessage: userMessage,
             assistantPreview: assistantPreview,
@@ -340,6 +659,107 @@ enum ThreadTitleService: Sendable {
             attachmentNames: attachmentNames,
             customInstructions: customInstructions
         )
+        return await runOneShotGeneration(
+            prompt: prompt,
+            preferredModelSelection: preferredModelSelection,
+            threadModelSelection: threadModelSelection,
+            installedProviders: installedProviders,
+            cwd: cwd,
+            timeoutSeconds: timeoutSeconds,
+            textGenerator: textGenerator
+        ) { raw in
+            parseResponse(raw, projectTitle: projectTitle)
+        }
+    }
+
+    /// Generates a concise English worktree & Git branch slug via a one-shot call using the same Title Generation model selection.
+    static func generateWorktreeSlug(
+        userMessage: String,
+        projectTitle: String? = nil,
+        attachmentNames: [String] = [],
+        customInstructions: String? = nil,
+        preferredModelSelection: ModelSelection? = nil,
+        threadModelSelection: ModelSelection = ModelSelection(),
+        installedProviders: [ProviderHealthStatus]? = nil,
+        cwd: URL? = nil,
+        timeoutSeconds: TimeInterval = 12,
+        textGenerator: (@Sendable (String, ModelSelection, URL?, TimeInterval) async throws -> String)? = nil
+    ) async -> String? {
+        let prompt = buildWorktreeSlugPrompt(
+            userMessage: userMessage,
+            projectTitle: projectTitle,
+            attachmentNames: attachmentNames,
+            customInstructions: customInstructions
+        )
+        return await runOneShotGeneration(
+            prompt: prompt,
+            preferredModelSelection: preferredModelSelection,
+            threadModelSelection: threadModelSelection,
+            installedProviders: installedProviders,
+            cwd: cwd,
+            timeoutSeconds: timeoutSeconds,
+            textGenerator: textGenerator
+        ) { raw in
+            parseWorktreeSlugResponse(raw, projectTitle: projectTitle)
+        }
+    }
+
+    /// Generates both thread title and worktree branch slug together in one AI call when available.
+    static func generateTitleAndWorktreeSlug(
+        userMessage: String,
+        assistantPreview: String? = nil,
+        previousTitle: String? = nil,
+        projectTitle: String? = nil,
+        forkSourceTitle: String? = nil,
+        attachmentNames: [String] = [],
+        customInstructions: String? = nil,
+        preferredModelSelection: ModelSelection?,
+        threadModelSelection: ModelSelection,
+        installedProviders: [ProviderHealthStatus]? = nil,
+        cwd: URL? = nil,
+        timeoutSeconds: TimeInterval = 8.0,
+        textGenerator: (@Sendable (String, ModelSelection, URL?, TimeInterval) async throws -> String)? = nil
+    ) async -> ThreadTitleAndWorktreeResult? {
+        let prompt = buildTitleAndWorktreePrompt(
+            userMessage: userMessage,
+            assistantPreview: assistantPreview,
+            previousTitle: previousTitle,
+            projectTitle: projectTitle,
+            forkSourceTitle: forkSourceTitle,
+            attachmentNames: attachmentNames,
+            customInstructions: customInstructions
+        )
+        return await runOneShotGeneration(
+            prompt: prompt,
+            preferredModelSelection: preferredModelSelection,
+            threadModelSelection: threadModelSelection,
+            installedProviders: installedProviders,
+            cwd: cwd,
+            timeoutSeconds: timeoutSeconds,
+            textGenerator: textGenerator
+        ) { raw in
+            parseTitleAndWorktreeResponse(raw, projectTitle: projectTitle)
+        }
+    }
+
+    private static func runOneShotGeneration<Result: Sendable>(
+        prompt: String,
+        preferredModelSelection: ModelSelection?,
+        threadModelSelection: ModelSelection,
+        installedProviders: [ProviderHealthStatus]?,
+        cwd: URL?,
+        timeoutSeconds: TimeInterval,
+        textGenerator: (@Sendable (String, ModelSelection, URL?, TimeInterval) async throws -> String)?,
+        parse: (String) -> Result?
+    ) async -> Result? {
+        guard !AppEnvironment.isAppStore else { return nil }
+
+        let statuses: [ProviderHealthStatus]
+        if let installedProviders {
+            statuses = installedProviders
+        } else {
+            statuses = await ProviderRegistry.shared.probeAllHealth()
+        }
 
         let effectiveCwd: URL? = {
             guard let cwd else { return nil }
@@ -347,29 +767,112 @@ enum ThreadTitleService: Sendable {
             return FileManager.default.fileExists(atPath: cwd.path, isDirectory: &isDir) && isDir.boolValue ? cwd : nil
         }()
 
-        do {
-            let raw: String
-            if let textGenerator {
-                raw = try await textGenerator(prompt, resolvedSelection, effectiveCwd, timeoutSeconds)
-            } else {
-                raw = try await ProviderRegistry.shared.generateOneShotText(
-                    prompt: prompt,
-                    modelSelection: resolvedSelection,
-                    cwd: effectiveCwd,
-                    timeoutSeconds: timeoutSeconds
-                )
+        // Keep unit-test injected generator deterministic using exact resolveModelSelection semantics.
+        if let textGenerator {
+            guard let resolvedSelection = resolveModelSelection(
+                preferred: preferredModelSelection,
+                threadSelection: threadModelSelection,
+                installedProviders: statuses
+            ) else {
+                return nil
             }
-            return parseResponse(raw, projectTitle: projectTitle)
-        } catch {
-            return nil
+            guard let raw = try? await textGenerator(prompt, resolvedSelection, effectiveCwd, timeoutSeconds) else {
+                return nil
+            }
+            return parse(raw)
         }
+
+        // For live runs, re-probe if supplied health statuses had no healthy candidate or rejected preferred selection,
+        // and cascade across candidates so stale/cached health statuses never silently block generation.
+        var effectiveStatuses = statuses
+        let initialResolved = resolveModelSelection(
+            preferred: preferredModelSelection,
+            threadSelection: threadModelSelection,
+            installedProviders: effectiveStatuses
+        )
+        if installedProviders != nil && (initialResolved == nil || (preferredModelSelection != nil && initialResolved?.provider != preferredModelSelection?.provider)) {
+            effectiveStatuses = await ProviderRegistry.shared.probeAllHealth()
+        }
+
+        let configs = await ProviderRegistry.shared.loadConfigs()
+        let enabledInstanceIDs = Set(configs.filter(\.isEnabled).map(\.id))
+        let enabledKinds = Set(configs.filter(\.isEnabled).map(\.kind))
+
+        func isEnabled(_ sel: ModelSelection) -> Bool {
+            if let iid = nonEmpty(sel.instanceID) {
+                return enabledInstanceIDs.contains(iid)
+            }
+            return enabledKinds.contains(sel.provider)
+        }
+
+        var candidates: [ModelSelection] = []
+        if let resolved = resolveModelSelection(
+            preferred: preferredModelSelection,
+            threadSelection: threadModelSelection,
+            installedProviders: effectiveStatuses
+        ), isEnabled(resolved) {
+            candidates.append(resolved)
+        }
+        if let preferredModelSelection, isEnabled(preferredModelSelection), !candidates.contains(preferredModelSelection) {
+            // Prioritize explicit user pick first if enabled and installed, even if static auth check was inconclusive.
+            let isInstalled = effectiveStatuses.first(where: { $0.provider == preferredModelSelection.provider })?.isInstalled ?? true
+            if isInstalled {
+                candidates.insert(preferredModelSelection, at: 0)
+            }
+        }
+        if isEnabled(threadModelSelection), !candidates.contains(threadModelSelection) {
+            let isInstalled = effectiveStatuses.first(where: { $0.provider == threadModelSelection.provider })?.isInstalled ?? false
+            if isInstalled {
+                candidates.append(threadModelSelection)
+            }
+        }
+        for healthy in effectiveStatuses where healthy.isInstalled && healthy.isAuthenticated {
+            let fallback = ModelSelection(provider: healthy.provider, instanceID: healthy.instanceID)
+            if isEnabled(fallback), !candidates.contains(where: { $0.provider == fallback.provider && $0.instanceID == fallback.instanceID }) {
+                candidates.append(fallback)
+            }
+        }
+
+        let oneShotCwd = effectiveCwd ?? FileManager.default.temporaryDirectory
+        for candidate in candidates {
+            if Task.isCancelled { return nil }
+            if let raw = try? await ProviderRegistry.shared.generateOneShotText(
+                prompt: prompt,
+                modelSelection: candidate,
+                cwd: oneShotCwd,
+                timeoutSeconds: timeoutSeconds
+            ), let parsed = parse(raw) {
+                return parsed
+            }
+        }
+        return nil
     }
 
     // MARK: - Private Helpers
 
     private struct DecodedTitleJSON: Decodable {
         var title: String?
+        var branch: String?
+        var slug: String?
+        var name: String?
         var needsRefinement: Bool?
+    }
+
+    private static func extractBranchSlugFromJSON(in text: String) -> String? {
+        func decode(_ candidate: String) -> String? {
+            guard let data = candidate.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(DecodedTitleJSON.self, from: data) else {
+                return nil
+            }
+            return decoded.branch ?? decoded.slug ?? decoded.name ?? decoded.title
+        }
+        if let direct = decode(text) {
+            return direct
+        }
+        guard let slice = firstBalancedJSONObject(in: text) else {
+            return nil
+        }
+        return decode(slice)
     }
 
     private static func extractJSONPayload(from text: String) -> (title: String, needsRefinement: Bool)? {

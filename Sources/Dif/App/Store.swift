@@ -18,6 +18,8 @@ enum Popup: Equatable {
     case selectionHistory
     /// Live AI agent conversation stream and follow-up dialogue popup.
     case agentConversation
+    /// Searchable Project / Worktree picker for creating a new Agent thread (`⌘⇧N`).
+    case newThreadProjectPicker
     /// A question or notice (`AppStore.dialog`).
     case dialog
 }
@@ -55,6 +57,9 @@ final class AppStore {
             if selectedProjectID != oldValue {
                 terminals.updatePolling()
                 syncAgentWorkspaceContext()
+                if !suppressAgentSwitchReconcile {
+                    reconcileAgentVisibilityOnProjectSwitch(from: oldValue, to: selectedProjectID)
+                }
             }
         }
     }
@@ -65,7 +70,11 @@ final class AppStore {
     /// Persistent right-side Alma-style Agent Workspace state (Direct edition only).
     let agentWorkspace = AgentWorkspaceViewModel()
     var agentPaneVisible = false
+    @ObservationIgnored var integratedAgentVisibleByWorktree: [String: Bool] = [:]
     @ObservationIgnored var agentServices: AgentServicesCoordinator?
+    @ObservationIgnored var suppressAgentSwitchReconcile = false
+    @ObservationIgnored var lastWorkspaceFilesRootKey: String?
+    @ObservationIgnored var lastWorkspaceFilesRefreshAt: Date = .distantPast
 
     var activeAgentConversation: AgentConversation? {
         guard let activeAgentConversationID else { return nil }
@@ -80,7 +89,20 @@ final class AppStore {
         return nil
     }
     var sidebarVisible = true
-    var listVisible = true
+    var listVisible = false {
+        didSet {
+            guard listVisible != oldValue else { return }
+            if !suppressListVisiblePersistence {
+                settings.listVisible = listVisible
+                settings.save()
+            }
+            if listVisible, !suppressListOpenDefaultTab {
+                applyEmptyChangesLogDefaultIfNeeded(syncLogOnSwitch: true)
+            }
+        }
+    }
+    @ObservationIgnored private var suppressListVisiblePersistence = false
+    @ObservationIgnored private var suppressListOpenDefaultTab = false
     var toast: String?
     /// A button shown with the toast ("Undo"); the toast stays up longer while it has one.
     var toastAction: ToastAction?
@@ -141,6 +163,26 @@ final class AppStore {
     /// One edit at a time: a second click while git is still working is ignored.
     @ObservationIgnored var isApplyingEdit = false
     @ObservationIgnored weak var window: NSWindow?
+
+    enum WorkspaceContentSurface: Equatable {
+        case viewer
+        case agent
+    }
+
+    enum CommandWTargetKind: Equatable {
+        case terminal
+        case secondaryWindowOrSheet
+        case popup
+        case imagePreview
+        case projectPicker
+        case mergeSession
+        case agentSession
+        case agentPane
+        case viewerDocument
+        case none
+    }
+
+    @ObservationIgnored var lastFocusedContentSurface: WorkspaceContentSurface = .viewer
 
     /// Updates the main window's glass backdrop & active appearance so it either stays fully glassy when unfocused or dims with focus.
     func applyWindowGlassState() {
@@ -212,6 +254,11 @@ final class AppStore {
         selectionHistory.store = self
         restoreCachedAgentModels()
         applyLSPIdleTimeout()
+        suppressListVisiblePersistence = true
+        suppressListOpenDefaultTab = true
+        listVisible = settings.listVisible
+        suppressListOpenDefaultTab = false
+        suppressListVisiblePersistence = false
         agentPaneVisible = AppEnvironment.isAppStore ? false : settings.agentPaneVisible
         agentWorkspace.selectedModelSelection = settings.defaultAgentModelSelection
         agentWorkspace.layoutMode = AppEnvironment.isAppStore ? .rightPane : settings.agentLayoutMode
@@ -614,6 +661,8 @@ final class AppStore {
             switch file.mode {
             case .file:
                 if fileExistsOnDisk {
+                    // `openFile` switches `selectedProjectID` before calling `showViewerFromReplaceAgentIfNeeded()`,
+                    // preventing project-switch reconciliation from re-opening `.replaceViewer` over the target file.
                     openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
                     viewer.focusCanvas()
                 } else {
@@ -628,6 +677,7 @@ final class AppStore {
                         selectedProjectID = file.project.id
                         persistProjects()
                     }
+                    showViewerFromReplaceAgentIfNeeded()
                     exitExternalFileMode()
                     pendingGroupHunkFocus = nil
                     file.project.browsedPath = nil
@@ -642,6 +692,7 @@ final class AppStore {
                 } else if let change = file.project.change(forPath: file.relativePath) {
                     showChangeDiff(change, in: file.project, line: file.line, column: file.column)
                 } else if fileExistsOnDisk {
+                    showViewerFromReplaceAgentIfNeeded()
                     openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
                     viewer.focusCanvas()
                     showToast(L("No uncommitted diff; opened plain file", "暂无未提交差异，已打开原文件"))
@@ -667,6 +718,7 @@ final class AppStore {
                         selectedProjectID = file.project.id
                         persistProjects()
                     }
+                    showViewerFromReplaceAgentIfNeeded()
                     exitExternalFileMode()
                     pendingGroupHunkFocus = nil
                     file.project.browsedPath = nil
@@ -703,6 +755,7 @@ final class AppStore {
                         selectedProjectID = file.project.id
                         persistProjects()
                     }
+                    showViewerFromReplaceAgentIfNeeded()
                     exitExternalFileMode()
                     pendingGroupHunkFocus = nil
                     file.project.browsedPath = nil
@@ -725,6 +778,7 @@ final class AppStore {
             }
             updateDormancy()
         } else if let ext = landedExternalFile {
+            showViewerFromReplaceAgentIfNeeded()
             openExternalFile(
                 fileURL: ext.fileURL,
                 repoRoot: ext.repoRoot,
@@ -842,7 +896,12 @@ final class AppStore {
     /// The sidebar's rows: a repository inside another one listed sits under it, a work tree under its repository.
     var projectRows: [ProjectTree.Row] {
         let owners = projects.map { project in project.worktreeOf.flatMap { id in projects.firstIndex { $0.id == id } } }
-        return ProjectTree.rows(paths: projects.map(\.url.path), owners: owners, collapsed: collapsedProjects)
+        return ProjectTree.rows(
+            paths: projects.map(\.url.path),
+            owners: owners,
+            collapsed: collapsedProjects,
+            collapseHidesWorktrees: false
+        )
     }
 
     /// The projects next to this one under the same parent, in order (itself included).
@@ -875,15 +934,21 @@ final class AppStore {
     /// (a work tree's as they were when it was folded: it is not watched meanwhile).
     func hiddenChanges(under project: Project) -> Int {
         guard collapsedProjects.contains(project.url.path), let index = projects.firstIndex(where: { $0.id == project.id }) else { return 0 }
-        return ProjectTree.descendants(of: index, parents: projectParents).reduce(0) { $0 + projects[$1].changes.count }
+        let visibleIDs = Set(projectRows.map { projects[$0.index].id })
+        return ProjectTree.descendants(of: index, parents: projectParents).reduce(0) { sum, childIndex in
+            let child = projects[childIndex]
+            return visibleIDs.contains(child.id) ? sum : (sum + child.changes.count)
+        }
     }
 
     func toggleCollapsed(_ project: Project) {
         let path = project.url.path
         if collapsedProjects.remove(path) == nil {
             collapsedProjects.insert(path)
-            // The selection would vanish with the rows: it moves to the project folded.
+            let visibleIDs = Set(projectRows.map { projects[$0.index].id })
+            // Only move selection back if the selected child row was actually hidden by folding.
             if let index = projects.firstIndex(where: { $0.id == project.id }), let current = currentProject,
+               !visibleIDs.contains(current.id),
                ProjectTree.descendants(of: index, parents: projectParents).contains(where: { projects[$0].id == current.id }) {
                 select(project)
             }
@@ -932,7 +997,7 @@ final class AppStore {
         main.worktreesStamp = .some(stamp)
         Task { @MainActor in
             let list = await Git.worktrees(in: main.url)
-            func real(_ path: String) -> String { URL(fileURLWithPath: path).resolvingSymlinksInPath().path }
+            func real(_ path: String) -> String { CanonicalPathCache.resolve(path) }
             // Only the main work tree lists the others: opened alone, a linked one stays alone.
             guard self.projects.contains(where: { $0.id == main.id }), let first = list.first,
                   real(first.path) == real(main.url.path) else { return }
@@ -964,7 +1029,7 @@ final class AppStore {
         }
     }
 
-    func select(_ project: Project) {
+    func select(_ project: Project, reconcileAgentPane: Bool = true, syncViewerImmediately: Bool = true) {
         exitExternalFileMode()
         // Chosen from elsewhere (Quick Open, a new repository found): it must be in sight.
         if let index = projects.firstIndex(where: { $0.id == project.id }) {
@@ -974,13 +1039,18 @@ final class AppStore {
         if selectedProjectID != project.id {
             currentProject?.cancelAIGroupGeneration()
             pendingGroupHunkFocus = nil
+            suppressAgentSwitchReconcile = !reconcileAgentPane
             selectedProjectID = project.id
+            suppressAgentSwitchReconcile = false
             persistProjects()
         }
         updateDormancy()
         project.refresh()
+        applyEmptyChangesLogDefaultIfNeeded(in: project)
         if listVisible && project.tab == .files { project.loadTree() }
-        syncViewer()
+        if syncViewerImmediately {
+            syncViewer()
+        }
     }
 
     func selectProject(offset: Int) {
@@ -1039,6 +1109,7 @@ final class AppStore {
         project.lastConflictSignature = currentSig
         syncAgentWorkspaceContext()
         guard project.id == selectedProjectID else { return }
+        applyEmptyChangesLogDefaultIfNeeded(in: project)
         if listVisible && project.tab == .files { project.loadTree() }
         syncViewer()
         // A merge starting or ending, or a file's tick changing with its status, changes what can be picked.
@@ -1064,6 +1135,22 @@ final class AppStore {
             viewer.setHighlightedGroupHunks(hunks)
         } else {
             viewer.highlightedGroupHunks = hunks
+        }
+    }
+
+    /// Defaults the middle Changes/Groups/History pane to History (`.log`) when opened on a clean working tree.
+    private func applyEmptyChangesLogDefaultIfNeeded(in targetProject: Project? = nil, syncLogOnSwitch: Bool = false) {
+        guard let project = targetProject ?? currentProject,
+              project.id == selectedProjectID,
+              listVisible,
+              !project.hasUserChosenTab,
+              project.tab == .changes,
+              project.hasLoaded,
+              project.changes.isEmpty,
+              project.comparison == nil else { return }
+        project.tab = .log
+        if syncLogOnSwitch, project.commits.isEmpty, !project.isLoadingLog {
+            loadActiveLogTab(for: project)
         }
     }
 
@@ -1127,76 +1214,49 @@ final class AppStore {
                     return
                 }
             }
-            let ordered = ChangeTree.orderedFiles(changes: project.changes, flat: settings.flatList,
-                                                  filter: project.filter, splitUnversioned: true)
-            if let first = ordered.first {
-                project.selectedChangeID = ChangeRow.fileID(first.path)
-                show(first, in: project, groupHunks: nil)
-            } else {
-                project.selectedChangeID = nil
-                if project.hasLoaded || viewer.request?.root != project.url {
-                    viewer.highlightedGroupHunks = nil
-                    viewer.clear()
-                }
+            project.selectedChangeID = nil
+            if viewer.request?.root != project.url
+                || (viewer.request?.source != .file && project.changes.isEmpty && project.hasLoaded) {
+                viewer.highlightedGroupHunks = nil
+                viewer.clear()
             }
         case .groups:
-            if let session = project.activeAIGroupSession, let group = session.activeGroup {
+            if let session = project.activeAIGroupSession,
+               let group = session.activeGroup,
+               let selectedPath = session.selectedGroupFilePath,
+               let file = group.files.first(where: { $0.path == selectedPath }) {
                 if session.selectedGroupID != group.id {
                     project.mutateAIGroupSession(id: session.id) { $0.selectedGroupID = group.id }
                 }
-                let targetFile: AIHunkGroupFile? = {
-                    if let selectedPath = session.selectedGroupFilePath,
-                       let match = group.files.first(where: { $0.path == selectedPath }) {
-                        return match
-                    }
-                    return project.orderedGroupFiles(for: group, in: session, flat: settings.flatList).first ?? group.files.first
-                }()
-                if let file = targetFile {
-                    let targetHunk = session.selectedGroupFilePath == file.path
-                        ? (session.selectedGroupHunkIndex ?? file.hunkIndices.first ?? 0)
-                        : (file.hunkIndices.first ?? 0)
-                    if session.selectedGroupFilePath != file.path || session.selectedGroupHunkIndex != targetHunk {
-                        project.mutateAIGroupSession(id: session.id) {
-                            $0.selectedGroupFilePath = file.path
-                            $0.selectedGroupHunkIndex = targetHunk
-                        }
-                    }
-                    if project.selectedGroupRowID != ChangeRow.fileID(file.path) {
-                        project.selectedGroupRowID = ChangeRow.fileID(file.path)
-                    }
-                    let targetHunks = project.highlightedGroupHunks(for: file.path)
-                    if let rawRequest = project.diffRequest(for: file.path, in: session, ignoreWhitespace: settings.ignoreWhitespace) {
-                        let request = resolvedRequest(rawRequest)
-                        let baseStamp = session.baseStamp(projectHeadOID: project.status.headOID)
-                        viewer.setBaseStamp(baseStamp)
-                        if request == viewer.request {
-                            viewer.setHighlightedGroupHunks(targetHunks)
-                            viewer.reloadIfStale(base: baseStamp)
-                        } else {
-                            // Prime group filter before viewer.open so ViewerModel loads filtered in a single pass
-                            // without re-filtering the outgoing file.
-                            pendingGroupHunkFocus = (root: project.url, path: file.path, hunkIndex: targetHunk)
-                            syncGroupHunkFilter(targetHunks, for: request)
-                            let sameFile = viewer.request?.path == request.path && viewer.request?.root == request.root && viewer.request?.source != .file
-                            viewer.open(request, preserveScroll: sameFile)
-                        }
-                        return
+                let targetHunk = session.selectedGroupHunkIndex ?? file.hunkIndices.first ?? 0
+                if session.selectedGroupHunkIndex != targetHunk {
+                    project.mutateAIGroupSession(id: session.id) {
+                        $0.selectedGroupHunkIndex = targetHunk
                     }
                 }
+                if project.selectedGroupRowID != ChangeRow.fileID(file.path) {
+                    project.selectedGroupRowID = ChangeRow.fileID(file.path)
+                }
+                let targetHunks = project.highlightedGroupHunks(for: file.path)
+                if let rawRequest = project.diffRequest(for: file.path, in: session, ignoreWhitespace: settings.ignoreWhitespace) {
+                    let request = resolvedRequest(rawRequest)
+                    let baseStamp = session.baseStamp(projectHeadOID: project.status.headOID)
+                    viewer.setBaseStamp(baseStamp)
+                    if request == viewer.request {
+                        viewer.setHighlightedGroupHunks(targetHunks)
+                        viewer.reloadIfStale(base: baseStamp)
+                    } else {
+                        // Prime group filter before viewer.open so ViewerModel loads filtered in a single pass
+                        // without re-filtering the outgoing file.
+                        pendingGroupHunkFocus = (root: project.url, path: file.path, hunkIndex: targetHunk)
+                        syncGroupHunkFilter(targetHunks, for: request)
+                        let sameFile = viewer.request?.path == request.path && viewer.request?.root == request.root && viewer.request?.source != .file
+                        viewer.open(request, preserveScroll: sameFile)
+                    }
+                    return
+                }
             }
-            if let current = viewer.request, current.root == project.url, current.source != .file {
-                let stamp = project.comparison?.base ?? project.status.headOID
-                viewer.setBaseStamp(stamp)
-                viewer.setHighlightedGroupHunks(nil)
-                viewer.reloadIfStale(base: stamp)
-                return
-            }
-            if let comparison = project.comparison, let first = project.compareChanges.first {
-                viewer.highlightedGroupHunks = nil
-                showCompared(first, with: comparison, in: project)
-            } else if let first = project.changes.first {
-                show(first, in: project, groupHunks: nil)
-            } else if project.hasLoaded || viewer.request?.root != project.url {
+            if viewer.request?.root != project.url {
                 viewer.highlightedGroupHunks = nil
                 viewer.clear()
             }
@@ -1253,10 +1313,14 @@ final class AppStore {
         }
     }
 
-    func changeSelectionChanged(_ project: Project) {
+    func changeSelectionChanged(_ project: Project, revealViewer: Bool = true) {
         guard project.id == selectedProjectID, project.tab == .changes,
               let id = project.selectedChangeID,
               let change = project.changes.first(where: { ChangeRow.fileID($0.path) == id }) else { return }
+        lastFocusedContentSurface = .viewer
+        if revealViewer {
+            showViewerFromReplaceAgentIfNeeded()
+        }
         exitExternalFileMode()
         project.browsedPath = nil
         show(change, in: project)
@@ -1264,7 +1328,11 @@ final class AppStore {
         follow(change.path, in: project)
     }
 
-    func commitSelectionChanged(_ project: Project, force: Bool = false) {
+    func commitSelectionChanged(_ project: Project, force: Bool = false, revealViewer: Bool = true) {
+        lastFocusedContentSurface = .viewer
+        if revealViewer {
+            showViewerFromReplaceAgentIfNeeded()
+        }
         exitExternalFileMode()
         project.loadSelectedCommit(force: force) { [weak self, weak project] in
             guard let self, let project, project.id == self.selectedProjectID, project.tab == .log else { return }
@@ -1273,8 +1341,12 @@ final class AppStore {
         }
     }
 
-    func commitFileSelectionChanged(_ project: Project) {
+    func commitFileSelectionChanged(_ project: Project, revealViewer: Bool = true) {
         guard project.id == selectedProjectID, project.tab == .log else { return }
+        lastFocusedContentSurface = .viewer
+        if revealViewer {
+            showViewerFromReplaceAgentIfNeeded()
+        }
         exitExternalFileMode()
         syncViewer()
         project.syncActiveLogTabFromLive()
@@ -1285,6 +1357,8 @@ final class AppStore {
     /// The user picked a commit or one of its files: the viewer goes back to following the Log.
     func pickedInLog(_ project: Project, commitChanged: Bool) {
         let wasExternal = externalRequest != nil
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()
         guard project.browsedPath != nil || wasExternal else { return }
         project.browsedPath = nil
@@ -1345,6 +1419,7 @@ final class AppStore {
     /// The user picked a row in the tree. Selecting a row from code (locating a file) does not come through here.
     func treeSelectionChanged(_ project: Project) {
         guard project.id == selectedProjectID, let id = project.treeSelectedID, id.hasPrefix("f:") else { return }
+        showViewerFromReplaceAgentIfNeeded()
         browse(String(id.dropFirst(2)), in: project, line: nil)
     }
 
@@ -1377,7 +1452,11 @@ final class AppStore {
         project.hasUserChosenTab = true
         let wasExternal = externalRequest != nil
         exitExternalFileMode()
-        if !listVisible { listVisible = true }
+        if !listVisible {
+            suppressListOpenDefaultTab = true
+            listVisible = true
+            suppressListOpenDefaultTab = false
+        }
         if project.tab != targetTab || wasExternal {
             if targetTab != .groups { pendingGroupHunkFocus = nil }
             project.tab = targetTab
@@ -1478,6 +1557,8 @@ final class AppStore {
             selectedProjectID = project.id
             persistProjects()
         }
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
         browse(path, in: project, line: line, column: column)
         follow(path, in: project)
     }
@@ -1528,6 +1609,7 @@ final class AppStore {
     }
 
     private func openDiffForLSP(rawRequest: DiffRequest, path: String, in project: Project, line: Int?, column: Int?) {
+        showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         project.browsedPath = nil
@@ -1576,6 +1658,8 @@ final class AppStore {
 
     /// Opens the file currently shown in Diff / Commit view directly as editable plain file content, keeping the caret line.
     func openCurrentFile() {
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
         guard let project = currentProject,
               let request = viewer.request,
               request.root == project.url else { return }
@@ -1611,6 +1695,8 @@ final class AppStore {
 
     /// Switches from the current plain-file view back to its diff view, keeping the caret line.
     func showDiffForCurrentFile() {
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
         guard let project = currentProject,
               let request = viewer.request,
               request.root == project.url else { return }
@@ -1654,6 +1740,8 @@ final class AppStore {
             selectedProjectID = project.id
             persistProjects()
         }
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         project.browsedPath = nil
@@ -1777,7 +1865,9 @@ final class AppStore {
                 focusList()
             }
         } else {
+            suppressListOpenDefaultTab = true
             withAnimation(.snappy(duration: 0.2)) { listVisible = true }
+            suppressListOpenDefaultTab = false
             setTab(tab)
         }
     }
@@ -1798,6 +1888,7 @@ final class AppStore {
 
     func focusTree() {
         guard let project = currentProject else { return }
+        lastFocusedContentSurface = .viewer
         project.hasUserChosenTab = true
         let wasExternal = externalRequest != nil
         exitExternalFileMode()
@@ -1815,6 +1906,12 @@ final class AppStore {
     }
 
     func toggleMaximizeViewer() {
+        suppressListVisiblePersistence = true
+        suppressListOpenDefaultTab = true
+        defer {
+            suppressListOpenDefaultTab = false
+            suppressListVisiblePersistence = false
+        }
         withAnimation(.snappy(duration: 0.2)) {
             if let saved = panelsBeforeMaximize, !sidebarVisible, !listVisible {
                 sidebarVisible = saved.sidebar
@@ -1832,13 +1929,191 @@ final class AppStore {
     }
 
     func focusList() {
+        lastFocusedContentSurface = .viewer
         if !listVisible { withAnimation(.snappy(duration: 0.2)) { listVisible = true } }
         listFocusToken += 1
         KeyCatcher.pending = (listFocusToken, CACurrentMediaTime())
     }
 
     func focusViewer() {
+        lastFocusedContentSurface = .viewer
         viewer.focusCanvas()
+    }
+
+    /// Closes only the currently open file/diff/external-file in `viewer` and clears list/tree selection so it does not reopen.
+    @discardableResult
+    func closeCurrentViewerDocument() -> Bool {
+        let hasViewerTarget = viewer.request != nil
+            || externalRequest != nil
+            || currentProject?.browsedPath != nil
+        guard hasViewerTarget else { return false }
+        if viewer.findVisible {
+            viewer.hideFind()
+        }
+        viewer.selectionOverlay = nil
+        viewer.highlightedGroupHunks = nil
+        pendingGroupHunkFocus = nil
+        exitExternalFileMode()
+        if let project = currentProject {
+            project.browsedPath = nil
+            if project.comparison != nil {
+                project.compareSelectedID = nil
+            }
+            project.selectedChangeID = nil
+            project.selectedChangeIDs.removeAll()
+            project.selectedCommitFileID = nil
+            project.selectedGroupRowID = nil
+            if let session = project.activeAIGroupSession {
+                project.mutateAIGroupSession(id: session.id) { s in
+                    s.selectedGroupFilePath = nil
+                    s.selectedGroupHunkIndex = nil
+                }
+            }
+            if project.treeSelectedID?.hasPrefix("f:") == true {
+                project.treeSelectedID = nil
+            }
+            project.syncActiveLogTabFromLive()
+            schedulePersistLogState(for: project)
+        }
+        viewer.clear()
+        return true
+    }
+
+    private func viewerResponderOwnsDirectFocus(in targetWindow: NSWindow?) -> Bool {
+        guard let responderView = targetWindow?.firstResponder as? NSView else { return false }
+        if let container = viewer.container, responderView.isDescendant(of: container) {
+            return true
+        }
+        return responderView is NSTableView || responderView is NSOutlineView || responderView is KeyCatcher.CatcherView
+    }
+
+    private func agentResponderOwnsDirectFocus(in targetWindow: NSWindow?) -> Bool {
+        if agentWorkspace.isMainComposerFocused || agentWorkspace.isSideChatComposerFocused {
+            return true
+        }
+        return targetWindow?.firstResponder is AlmaComposerEditor.TextView
+    }
+
+    /// Handles `⌘W` by closing only the active modal/terminal/merge/file/diff/agent-session target,
+    /// never closing the main or detached application window itself.
+    @discardableResult
+    func closeActiveTargetWithCommandW(keyWindow explicitKeyWindow: NSWindow? = nil) -> CommandWTargetKind {
+        if terminals.closeFocused() {
+            return .terminal
+        }
+
+        let effectiveKeyWindow = explicitKeyWindow ?? NSApp.keyWindow
+        let detachedWindow = agentServices?.detachedWindowController?.window
+
+        if let effectiveKeyWindow,
+           effectiveKeyWindow !== window,
+           effectiveKeyWindow !== detachedWindow {
+            if let sheetParent = effectiveKeyWindow.sheetParent {
+                sheetParent.endSheet(effectiveKeyWindow)
+            } else {
+                effectiveKeyWindow.performClose(nil)
+            }
+            return .secondaryWindowOrSheet
+        }
+
+        if let effectiveKeyWindow,
+           let detachedWindow,
+           effectiveKeyWindow === detachedWindow {
+            switch agentWorkspace.closeActiveSession() {
+            case .closedImagePreview: return .imagePreview
+            case .closedProjectPicker: return .projectPicker
+            case .closedSideChat, .closedDraft, .closedThread: return .agentSession
+            case .none: return .none
+            }
+        }
+
+        if popup != nil {
+            dismissPopup()
+            return .popup
+        }
+
+        if !AppEnvironment.isAppStore,
+           agentWorkspace.layoutMode != .detachedWindow,
+           agentWorkspace.activeImagePreview != nil {
+            agentWorkspace.activeImagePreview = nil
+            return .imagePreview
+        }
+
+        if mergeSession != nil {
+            requestCloseMergeSession()
+            return .mergeSession
+        }
+
+        if !AppEnvironment.isAppStore,
+           agentPaneVisible,
+           settings.agentLayoutMode == .replaceViewer {
+            let outcome = agentWorkspace.closeActiveSession()
+            switch outcome {
+            case .closedImagePreview:
+                return .imagePreview
+            case .closedProjectPicker:
+                return .projectPicker
+            case .closedSideChat:
+                return .agentSession
+            case .closedDraft, .closedThread:
+                hideIntegratedAgentPaneFromCommandW()
+                return .agentSession
+            case .none:
+                hideIntegratedAgentPaneFromCommandW()
+                return .agentPane
+            }
+        }
+
+        let hasViewerTarget = viewer.request != nil
+            || externalRequest != nil
+            || currentProject?.browsedPath != nil
+        let isRightPaneAgentVisible = !AppEnvironment.isAppStore
+            && agentPaneVisible
+            && settings.agentLayoutMode == .rightPane
+        let hasOpenAgentSession = isRightPaneAgentVisible && (
+            agentWorkspace.activeSideChatThreadID != nil
+                || agentWorkspace.activeDraft != nil
+                || agentWorkspace.selectedThread != nil
+        )
+
+        if isRightPaneAgentVisible {
+            let agentFocused = agentResponderOwnsDirectFocus(in: effectiveKeyWindow)
+            let viewerFocused = viewerResponderOwnsDirectFocus(in: effectiveKeyWindow)
+            let preferAgent = agentFocused || (!viewerFocused && lastFocusedContentSurface == .agent && (hasOpenAgentSession || !hasViewerTarget))
+            if preferAgent {
+                switch agentWorkspace.closeActiveSession() {
+                case .closedImagePreview:
+                    return .imagePreview
+                case .closedProjectPicker:
+                    return .projectPicker
+                case .closedSideChat, .closedDraft, .closedThread:
+                    return .agentSession
+                case .none:
+                    hideIntegratedAgentPaneFromCommandW()
+                    return .agentPane
+                }
+            }
+        }
+
+        if closeCurrentViewerDocument() {
+            return .viewerDocument
+        }
+
+        if isRightPaneAgentVisible {
+            switch agentWorkspace.closeActiveSession() {
+            case .closedImagePreview:
+                return .imagePreview
+            case .closedProjectPicker:
+                return .projectPicker
+            case .closedSideChat, .closedDraft, .closedThread:
+                return .agentSession
+            case .none:
+                hideIntegratedAgentPaneFromCommandW()
+                return .agentPane
+            }
+        }
+
+        return .none
     }
 
     // MARK: Vim

@@ -11,6 +11,14 @@ struct RootView: View {
         ZStack(alignment: .top) {
             GeometryReader { proxy in
                 VStack(spacing: 0) {
+                    let hasRightAgentPane = !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .rightPane
+                    let totalInnerWidth = max(0.0, Double(proxy.size.width) - IslandStyle.outerPadding * 2)
+                    let leftColumnsWidth = (store.sidebarVisible ? settings.sidebarWidth + IslandStyle.gap : 0)
+                        + (store.currentProject != nil && store.listVisible ? settings.listWidth + IslandStyle.gap : 0)
+                    let centerRemaining = max(0.0, totalInnerWidth - leftColumnsWidth)
+                    let minPrimaryWidth = hasRightAgentPane
+                        ? min(320.0, max(180.0, centerRemaining * 0.45))
+                        : min(320.0, centerRemaining)
                     HStack(alignment: .top, spacing: 0) {
                         if store.sidebarVisible {
                             SidebarView()
@@ -33,30 +41,41 @@ struct RootView: View {
                                 }
                                 if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
                                     AgentWorkspaceView(viewModel: store.agentWorkspace)
-                                        .frame(minWidth: 320)
+                                        .frame(minWidth: minPrimaryWidth, maxWidth: .infinity)
                                         .islandCard(background: .difWindow)
                                 } else {
                                     ViewerPanel(project: project)
-                                        .frame(minWidth: 320)
+                                        .frame(minWidth: minPrimaryWidth, maxWidth: .infinity)
                                         .islandCard(background: .difWindow)
                                 }
                             }
                         } else {
                             if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .replaceViewer {
                                 AgentWorkspaceView(viewModel: store.agentWorkspace)
-                                    .frame(minWidth: 320)
+                                    .frame(minWidth: minPrimaryWidth, maxWidth: .infinity)
                                     .islandCard(background: .difWindow)
                             } else {
                                 WelcomeView()
                                     .islandCard(background: .difWindow)
                             }
                         }
-                        if !AppEnvironment.isAppStore && store.agentPaneVisible && settings.agentLayoutMode == .rightPane {
-                            ResizeHandle(width: $settings.agentPaneWidth, range: Settings.agentPaneRange, islandGap: true, invertDirection: true) {
+                        if hasRightAgentPane {
+                            let availableForAgent = centerRemaining - minPrimaryWidth - IslandStyle.gap
+                            let effectiveLowerBound = min(Settings.agentPaneRange.lowerBound, max(180.0, availableForAgent))
+                            let maxAgentPaneWidth = max(
+                                effectiveLowerBound,
+                                min(Settings.agentPaneRange.upperBound, availableForAgent)
+                            )
+                            ResizeHandle(
+                                width: $settings.agentPaneWidth,
+                                range: Settings.agentPaneRange.lowerBound...max(Settings.agentPaneRange.lowerBound, maxAgentPaneWidth),
+                                islandGap: true,
+                                invertDirection: true
+                            ) {
                                 settings.save()
                             }
                             AgentWorkspaceView(viewModel: store.agentWorkspace)
-                                .frame(width: settings.agentPaneWidth)
+                                .frame(width: min(settings.agentPaneWidth, maxAgentPaneWidth))
                                 .islandCard(background: .difWindow)
                                 .transition(.move(edge: .trailing))
                         }
@@ -120,6 +139,7 @@ struct RootView: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .difHelp(action.title)
                         }
                     }
                     .padding(.horizontal, 14)

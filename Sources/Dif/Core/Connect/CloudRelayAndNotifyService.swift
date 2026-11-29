@@ -324,19 +324,45 @@ actor CloudRelayAndNotifyService {
         return String(text[hostRange])
     }
 
-    private static func resolveCloudflaredExecutable() -> String? {
+    static func resolveCloudflaredExecutable(
+        userHome: String = Sandbox.realHome,
+        pathEnvironment: String? = ProcessInfo.processInfo.environment["PATH"]
+    ) -> String? {
+        let fm = FileManager.default
         let candidates = [
             "/opt/homebrew/bin/cloudflared",
             "/usr/local/bin/cloudflared",
         ]
-        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+        for path in candidates where fm.isExecutableFile(atPath: path) {
             return path
         }
-        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
-            for dir in pathEnv.split(separator: ":") {
+        if let pathEnvironment {
+            for dir in pathEnvironment.split(separator: ":") {
                 let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("cloudflared").path
-                if FileManager.default.isExecutableFile(atPath: candidate) {
+                if fm.isExecutableFile(atPath: candidate) {
                     return candidate
+                }
+            }
+        }
+        // Also discover managed cloudflared installed by T3 Code (`~/.t3/tools/cloudflared/<ver>/<arch>/cloudflared`)
+        // or DiffCode (`~/Library/Application Support/DiffCode/tools/cloudflared/...`).
+        let toolRoots = [
+            URL(fileURLWithPath: userHome).appendingPathComponent(".t3/tools/cloudflared", isDirectory: true),
+            URL(fileURLWithPath: userHome).appendingPathComponent("Library/Application Support/DiffCode/tools/cloudflared", isDirectory: true),
+        ]
+        for root in toolRoots {
+            guard let versions = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
+            for ver in versions.sorted().reversed() {
+                let verDir = root.appendingPathComponent(ver, isDirectory: true)
+                let direct = verDir.appendingPathComponent("cloudflared").path
+                if fm.isExecutableFile(atPath: direct) {
+                    return direct
+                }
+                for arch in ["darwin-arm64", "darwin-x64"] {
+                    let archBin = verDir.appendingPathComponent(arch, isDirectory: true).appendingPathComponent("cloudflared").path
+                    if fm.isExecutableFile(atPath: archBin) {
+                        return archBin
+                    }
                 }
             }
         }

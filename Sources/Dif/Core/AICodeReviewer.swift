@@ -1455,10 +1455,10 @@ enum AICodeReviewer {
         let canonicalRoot = repoRoot.standardizedFileURL.path
         let exampleRelPath = payload.firstFilePath ?? "Sources/App.swift"
         let exampleLine = payload.firstTargetLine ?? 42
-        let exampleURLString = ExternalOpenParser.makeOpenURL(
+        let exampleURLString = ExternalOpenParser.makeFileURL(
             fileURL: repoRoot.appendingPathComponent(exampleRelPath),
             line: exampleLine
-        )?.absoluteString ?? "diffcode://open?path=%2Fpath%2Fto%2Ffile&line=\(exampleLine)"
+        )?.absoluteString ?? "file:///path/to/file#L\(exampleLine)"
 
         let instructions: String
         if isChinese {
@@ -1471,12 +1471,12 @@ enum AICodeReviewer {
             3. **纯粹输出正文**：直接输出完整的 Markdown 文档正文（以 `# 代码审查报告：...` 开头）；禁止在正文前输出“我先查看一下……”等过程旁白，也禁止把整份报告包在 ```markdown ... ``` 外层代码围栏中。
             4. **事实准确性**：如实总结变更，不得编造不存在的文件名、符号名或行号；行号请直接采用差异中标注的 `[L行号]`（删除行标注为 `[old L行号]`）或只读查询实际确认的真实行号。
 
-            ## DiffCode 魔术链接规范（必须使用）
+            ## 文件定位链接规范（必须使用）
             本仓库根目录绝对路径为：`\(canonicalRoot)`
-            报告中每次提及具体文件、函数位置、问题点或待审查位置时，**必须**生成可点击的 DiffCode 魔术链接，点击后可在 DiffCode 中直接跳转定位：
-            - 格式：`[显示文本](diffcode://open?path=<URL编码后的文件绝对路径>&line=<1起始行号>)`
-            - 绝对路径拼接方式：`\(canonicalRoot)/<相对路径>`，其中 `path` 参数必须进行 URL 百分号编码（空格、中文、`+`、`&`、`#` 等特殊字符必须编码）。
-            - 对于纯删除文件或无需定位到具体行号的整文件引用，可省略 `&line=` 参数：`[相对路径](diffcode://open?path=<URL编码后的文件绝对路径>)`。
+            报告中每次提及具体文件、函数位置、问题点或待审查位置时，**必须**生成标准可点击的文件链接，点击后可在 DiffCode 中直接跳转定位：
+            - 格式：`[显示文本](file://<URL编码后的文件绝对路径>#L<1起始行号>)`（也兼容相对路径 `[显示文本](<相对路径>#L<1起始行号>)`）
+            - 绝对路径拼接方式：`\(canonicalRoot)/<相对路径>`，空格或特殊字符需进行 URL 百分号编码。
+            - 对于纯删除文件或无需定位到具体行号的整文件引用，可省略 `#L<行号>`：`[相对路径](file://<URL编码后的文件绝对路径>)`。
             - 正确示例：`[\(exampleRelPath):\(exampleLine)](\(exampleURLString))`
 
             ## 报告输出结构（按此结构输出）
@@ -1484,11 +1484,11 @@ enum AICodeReviewer {
 
             ## 1. 变更总览
             - 用简洁明确的语言说明本次变更的核心目的、整体改动内容以及影响范围。
-            - 使用 Markdown 表格列出所有涉及的文件：`文件（带 diffcode:// 链接） | 变更类型 | 核心改动说明`。
+            - 使用 Markdown 表格列出所有涉及的文件：`文件（带位置链接） | 变更类型 | 核心改动说明`。
 
             ## 2. 详细改动解析
             - 按模块或逻辑单元深入拆解每个改动做了什么、控制流/数据流/状态如何变化、关键实现细节与边界条件处理。
-            - 关键函数、数据结构和核心变更行均附带 `diffcode://` 魔术链接。
+            - 关键函数、数据结构和核心变更行均附带文件定位链接。
 
             ## 3. 流程与交互图（按复杂度条件输出）
             - **触发条件**：如果本次变更属于复杂功能——即涉及 **3 个以上功能节点/分支步骤的状态流转**，或涉及 **跨服务器/跨服务/跨进程/客户端与服务端之间的数据流转**，则**必须**在本节给出清晰的 `mermaid` 流程图（`flowchart TD` / `flowchart LR`）或时序图（`sequenceDiagram`），准确体现节点、分支或跨端交互顺序。
@@ -1497,10 +1497,10 @@ enum AICodeReviewer {
 
             ## 4. 潜在问题与风险
             - 认真排查逻辑 Bug、并发与竞态、空值/边界条件、错误处理遗漏、性能退化、内存/资源泄漏、安全隐患或破坏性兼容问题。
-            - 按严重程度分组（例如 `🔴 严重 / Bug`、`🟡 警告 / 风险`、`🔵 建议 / 优化`），每条必须包含：`diffcode://` 定位链接、问题描述与触发条件、修复或改进建议。如果未发现明显缺陷，请明确说明并解释原因。
+            - 按严重程度分组（例如 `🔴 严重 / Bug`、`🟡 警告 / 风险`、`🔵 建议 / 优化`），每条必须包含：文件与行号定位链接、问题描述与触发条件、修复或改进建议。如果未发现明显缺陷，请明确说明并解释原因。
 
             ## 5. 人工审查重点关注
-            - 以可勾选的清单（`- [ ] ...`）列出开发者人工 Review 时最需要重点核对的事项（核心不变量、异常分支、跨模块契约、持久化/兼容迁移、需要重点验证的测试场景），每条附带对应的 `diffcode://` 链接。
+            - 以可勾选的清单（`- [ ] ...`）列出开发者人工 Review 时最需要重点核对的事项（核心不变量、异常分支、跨模块契约、持久化/兼容迁移、需要重点验证的测试场景），每条附带对应的文件行号链接。
             """
         } else {
             instructions = """
@@ -1512,12 +1512,12 @@ enum AICodeReviewer {
             3. **Clean Markdown Output**: Output the Markdown report directly (starting with `# Code Review: ...`). Do NOT prepend tool-use narration (e.g., "Let me check...") and do NOT wrap the entire response in an outer ```markdown ... ``` fence.
             4. **Be Strictly Factual**: Never invent file paths, symbol names, or line numbers. Use the explicit 1-based `[L<num>]` line numbers shown in the diff (`[old L<num>]` for deleted lines) or verified line numbers from read-only inspection.
 
-            ## DiffCode Magic Link Specification (Required)
+            ## Standard File Link Specification (Required)
             The repository root path is: `\(canonicalRoot)`
-            Whenever you reference a file, symbol, bug, or review checkpoint, you **MUST** emit a clickable DiffCode magic link so clicking it in a Markdown viewer jumps directly to that file and line in DiffCode:
-            - Format: `[display text](diffcode://open?path=<percent-encoded-absolute-path>&line=<1-based-line>)`
-            - Construct the absolute path as `\(canonicalRoot)/<relative-path>`, percent-encoding spaces and special characters in `path`.
-            - Omit `&line=` for deleted files or whole-file links: `[relative/path](diffcode://open?path=<percent-encoded-absolute-path>)`.
+            Whenever you reference a file, symbol, bug, or review checkpoint, you **MUST** emit a standard clickable file link so clicking it in DiffCode jumps directly to that file and line:
+            - Format: `[display text](file://<percent-encoded-absolute-path>#L<1-based-line>)` (or `[display text](<relative-path>#L<1-based-line>)`)
+            - Construct the absolute path as `\(canonicalRoot)/<relative-path>`, percent-encoding spaces and special characters in the path.
+            - Omit `#L<line>` for deleted files or whole-file links: `[relative/path](file://<percent-encoded-absolute-path>)`.
             - Example: `[\(exampleRelPath):\(exampleLine)](\(exampleURLString))`
 
             ## Required Report Structure
@@ -1525,10 +1525,10 @@ enum AICodeReviewer {
 
             ## 1. Summary of Changes
             - Explain clearly what changed, why, and the blast radius.
-            - Include a Markdown table: `File (diffcode:// link) | Kind | Summary`.
+            - Include a Markdown table: `File (clickable link) | Kind | Summary`.
 
             ## 2. Detailed Change Breakdown
-            - Explain what each module/file change does, how control flow, data flow, and state transitions change, and key implementation details, linking symbols/lines via `diffcode://`.
+            - Explain what each module/file change does, how control flow, data flow, and state transitions change, and key implementation details, linking symbols/lines via standard `file://...#L<line>` links.
 
             ## 3. Flow / Sequence Diagram (Conditional)
             - **Required when complex**: If the changes implement complex logic involving **more than 3 functional nodes/branches** OR **data flow across servers, services, processes, or client-server boundaries**, you **MUST** include a valid `mermaid` flowchart (`flowchart TD` / `flowchart LR`) or sequence diagram (`sequenceDiagram`).
@@ -1537,10 +1537,10 @@ enum AICodeReviewer {
 
             ## 4. Potential Issues & Risks
             - Identify bugs, concurrency/race conditions, edge cases, missing error handling, performance/memory regressions, security issues, or breaking compatibility changes.
-            - Categorize by severity (`🔴 Critical / Bug`, `🟡 Warning / Risk`, `🔵 Suggestion`), each with a `diffcode://` link, root cause, and concrete fix recommendation.
+            - Categorize by severity (`🔴 Critical / Bug`, `🟡 Warning / Risk`, `🔵 Suggestion`), each with a file/line link, root cause, and concrete fix recommendation.
 
             ## 5. Reviewer Focus Checklist
-            - Provide an actionable `- [ ]` checklist of critical invariants, edge cases, compatibility concerns, and verification points the human reviewer should verify, each linked via `diffcode://`.
+            - Provide an actionable `- [ ]` checklist of critical invariants, edge cases, compatibility concerns, and verification points the human reviewer should verify, each linked to its file and line.
             """
         }
 
@@ -1647,6 +1647,7 @@ enum AICodeReviewer {
         revisionSummary: String? = nil,
         provider: AgentProvider,
         model: String?,
+        providerDisplayName: String? = nil,
         fileCount: Int,
         hunkCount: Int,
         generatedAt: Date = Date(),
@@ -1655,7 +1656,8 @@ enum AICodeReviewer {
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
         let timestamp = formatter.string(from: generatedAt)
-        let modelLabel = model.flatMap { $0.isEmpty ? nil : "\(provider.displayName) · \($0)" } ?? provider.displayName
+        let providerLabel = providerDisplayName ?? provider.displayName
+        let modelLabel = model.flatMap { $0.isEmpty ? nil : "\(providerLabel) · \($0)" } ?? providerLabel
         let trimmedRevision = revisionSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
         let metaBlock: String
         if isChinese {
@@ -1783,14 +1785,16 @@ enum AICodeReviewer {
 
     // MARK: - End-to-End Generation
 
-    /// Collects changes for `scope`, generates a Markdown review via `LocalAgentService`,
-    /// writes it to disk, and returns the resulting `AIReviewResult`.
+    /// Collects changes for `scope`, generates a Markdown review via `ProviderRegistry` (when `modelSelection`
+    /// is provided on `.shared` service) or legacy `LocalAgentService`, writes it to disk, and returns `AIReviewResult`.
     static func generate(
         repoRoot: URL,
         scope: AIReviewScope,
         repoContext: AIReviewRepoContext? = nil,
         provider: AgentProvider = .agy,
         model: String? = nil,
+        modelSelection: ModelSelection? = nil,
+        providerDisplayName: String? = nil,
         isChinese: Bool = true,
         toolAccess: AgentToolAccess = .readOnly,
         persistSession: Bool = true,
@@ -1819,18 +1823,31 @@ enum AICodeReviewer {
 
         let prompt = buildPrompt(payload: payload, repoRoot: repoRoot, isChinese: isChinese)
         onPromptReady?(prompt)
-        let generated = try await service.generateWithSession(
-            provider: provider,
-            model: model,
-            cwd: repoRoot,
-            prompt: prompt,
-            jsonSchema: nil,
-            toolAccess: toolAccess,
-            resumeSessionID: nil,
-            persistSession: persistSession,
-            timeout: timeout,
-            onEvent: onEvent
-        )
+        let generated: AgentGenerateResult
+        if let modelSelection, service === LocalAgentService.shared {
+            generated = try await ProviderRegistry.shared.generateTextWithStream(
+                prompt: prompt,
+                modelSelection: modelSelection,
+                cwd: repoRoot,
+                runtimeMode: RuntimeMode(toolAccess: toolAccess),
+                resumeSessionID: nil,
+                timeoutSeconds: timeout,
+                onEvent: onEvent
+            )
+        } else {
+            generated = try await service.generateWithSession(
+                provider: provider,
+                model: model,
+                cwd: repoRoot,
+                prompt: prompt,
+                jsonSchema: nil,
+                toolAccess: toolAccess,
+                resumeSessionID: nil,
+                persistSession: persistSession,
+                timeout: timeout,
+                onEvent: onEvent
+            )
+        }
         let raw = generated.text
         try Task.checkCancellation()
 
@@ -1839,14 +1856,18 @@ enum AICodeReviewer {
             throw AIReviewError.emptyResponse
         }
 
+        let effectiveProvider = modelSelection?.provider.legacyAgentProvider ?? provider
+        let effectiveModel = modelSelection?.modelID ?? model
+        let resolvedProviderLabel = providerDisplayName ?? modelSelection?.provider.displayName
         let now = Date()
         let finalMarkdown = withMetadataHeader(
             cleaned,
             repoName: repoRoot.lastPathComponent,
             scopeTitle: payload.title,
             revisionSummary: payload.revisionSummary,
-            provider: provider,
-            model: model,
+            provider: effectiveProvider,
+            model: effectiveModel,
+            providerDisplayName: resolvedProviderLabel,
             fileCount: payload.fileCount,
             hunkCount: payload.totalHunks,
             generatedAt: now,
@@ -1862,8 +1883,8 @@ enum AICodeReviewer {
         return AIReviewResult(
             markdown: finalMarkdown,
             fileURL: fileURL,
-            provider: provider,
-            model: model,
+            provider: effectiveProvider,
+            model: effectiveModel,
             fileCount: payload.fileCount,
             hunkCount: payload.totalHunks,
             generatedAt: now,

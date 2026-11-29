@@ -196,8 +196,44 @@ enum MarkdownDocumentParser {
         }
     }
 
+    @MainActor
+    private static var inlineLinkCache: [String: String] = [:]
+    @MainActor
+    private static var inlineLinkOrder: [String] = []
+    @MainActor
+    private static var fileExistsCache: [String: (exists: Bool, at: CFAbsoluteTime)] = [:]
+
+    /// Cached UI fast-path around `rewriteRepoPathLinks` eliminating repeated regex scans and `stat()` syscalls during thread switches.
+    @MainActor
+    static func rewriteRepoPathLinksCached(in text: String, repoRootPath: String?) -> String {
+        guard let repoRootPath, !repoRootPath.isEmpty else { return text }
+        let cacheKey = "\(repoRootPath)\0\(text)"
+        if let hit = inlineLinkCache[cacheKey] {
+            return hit
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let rewritten = rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
+            if let cached = fileExistsCache[path], (now - cached.at) < 5.0 {
+                return cached.exists
+            }
+            let exists = FileManager.default.fileExists(atPath: path)
+            if fileExistsCache.count >= 2048 {
+                fileExistsCache.removeAll(keepingCapacity: true)
+            }
+            fileExistsCache[path] = (exists, now)
+            return exists
+        }
+        if inlineLinkOrder.count >= 1024 {
+            let oldest = inlineLinkOrder.removeFirst()
+            inlineLinkCache.removeValue(forKey: oldest)
+        }
+        inlineLinkCache[cacheKey] = rewritten
+        inlineLinkOrder.append(cacheKey)
+        return rewritten
+    }
+
     /// Rewrites inline-code and bare repo file path tokens (e.g. `` `Sources/Dif/App/Store.swift:404` `` or
-    /// `path/to/file.swift:12:4`) into `diffcode://open?...` markdown links when the resolved file exists.
+    /// `path/to/file.swift:12:4` or `path/to/file.swift#L12`) into clickable `file:///...#L...` markdown links when resolved.
     static func rewriteRepoPathLinks(
         in text: String,
         repoRootPath: String?,
@@ -210,6 +246,112 @@ enum MarkdownDocumentParser {
         // Then rewrite bare path tokens outside markdown links `[...](...)`, URLs, and inline code spans.
         result = rewriteBarePaths(in: result, repoRootPath: repoRootPath, fileExists: fileExists)
         return result
+    }
+
+    /// Converts unescaped `<br>` / `<br/>` / `<br />` HTML line breaks into `\n` outside inline code spans
+    /// and Markdown link URLs so GFM table cells and prose wrap onto separate lines instead of showing `<br>`.
+    static func normalizeInlineHTMLBreaks(in text: String) -> String {
+        guard text.contains("<") else { return text }
+        var output = ""
+        output.reserveCapacity(text.count)
+        var index = text.startIndex
+
+        while index < text.endIndex {
+            let ch = text[index]
+
+            // Preserve backslash-escaped characters verbatim (e.g. `\<br>`).
+            if ch == "\\" {
+                let next = text.index(after: index)
+                output.append(ch)
+                if next < text.endIndex {
+                    output.append(text[next])
+                    index = text.index(after: next)
+                } else {
+                    index = next
+                }
+                continue
+            }
+
+            // Preserve inline code spans (`...` / ``...``) untouched.
+            if ch == "`" {
+                var tickEnd = index
+                while tickEnd < text.endIndex, text[tickEnd] == "`" {
+                    tickEnd = text.index(after: tickEnd)
+                }
+                let fence = String(text[index..<tickEnd])
+                if let closeRange = text.range(of: fence, range: tickEnd..<text.endIndex) {
+                    output.append(contentsOf: text[index..<closeRange.upperBound])
+                    index = closeRange.upperBound
+                } else {
+                    output.append(contentsOf: fence)
+                    index = tickEnd
+                }
+                continue
+            }
+
+            // Preserve Markdown link destinations `](...)` untouched.
+            if ch == "]",
+               case let afterBracket = text.index(after: index),
+               afterBracket < text.endIndex,
+               text[afterBracket] == "(" {
+                var cursor = text.index(after: afterBracket)
+                var depth = 1
+                var escapedInURL = false
+                while cursor < text.endIndex, depth > 0 {
+                    let uCh = text[cursor]
+                    if escapedInURL {
+                        escapedInURL = false
+                    } else if uCh == "\\" {
+                        escapedInURL = true
+                    } else if uCh == "(" {
+                        depth += 1
+                    } else if uCh == ")" {
+                        depth -= 1
+                    }
+                    cursor = text.index(after: cursor)
+                }
+                output.append(contentsOf: text[index..<cursor])
+                index = cursor
+                continue
+            }
+
+            if ch == "<", let brEnd = matchInlineHTMLBreak(in: text, from: index) {
+                while let last = output.last, last == " " || last == "\t" {
+                    output.removeLast()
+                }
+                output.append("\n")
+                var after = brEnd
+                while after < text.endIndex, text[after] == " " || text[after] == "\t" {
+                    after = text.index(after: after)
+                }
+                index = after
+                continue
+            }
+
+            output.append(ch)
+            index = text.index(after: index)
+        }
+        return output
+    }
+
+    private static func matchInlineHTMLBreak(in text: String, from start: String.Index) -> String.Index? {
+        guard start < text.endIndex, text[start] == "<" else { return nil }
+        var cursor = text.index(after: start)
+        guard cursor < text.endIndex, text[cursor] == "b" || text[cursor] == "B" else { return nil }
+        cursor = text.index(after: cursor)
+        guard cursor < text.endIndex, text[cursor] == "r" || text[cursor] == "R" else { return nil }
+        cursor = text.index(after: cursor)
+        while cursor < text.endIndex, text[cursor] == " " || text[cursor] == "\t" {
+            cursor = text.index(after: cursor)
+        }
+        if cursor < text.endIndex, text[cursor] == "/" {
+            cursor = text.index(after: cursor)
+            while cursor < text.endIndex, text[cursor] == " " || text[cursor] == "\t" {
+                cursor = text.index(after: cursor)
+            }
+        }
+        guard cursor < text.endIndex, text[cursor] == ">" else { return nil }
+        return text.index(after: cursor)
     }
 
     // MARK: - Block Parsing Internals
@@ -677,11 +819,11 @@ enum MarkdownDocumentParser {
 
     private static let inlineCodeRegex = try! NSRegularExpression(pattern: "`([^`\n]+)`", options: [])
     private static let barePathRegex = try! NSRegularExpression(
-        pattern: #"(?<![\w:/(\[`])((?:\./|\../|/)?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.[A-Za-z0-9]{1,10})(?::(\d+)(?::(\d+))?)?(?![\w/\-`]|\.\w)"#,
+        pattern: #"(?<![\w:/(\[`])((?:\./|\../|/)?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)*\.[A-Za-z0-9]{1,10})(?::(\d+)(?::(\d+))?|#[Ll]?(\d+)(?:-[Ll]?\d+)?(?::(\d+))?)?(?![\w/\-`]|\.\w)"#,
         options: []
     )
     private static let markdownLinkRegex = try! NSRegularExpression(
-        pattern: #"\[[^\]]*\]\([^)]+\)|`[^`\n]+`|https?://[^\s)>]+"#,
+        pattern: #"\[[^\]]*\]\([^)]+\)|`[^`\n]+`|(?:https?|file)://[^\s)>]+"#,
         options: []
     )
 
@@ -771,16 +913,35 @@ enum MarkdownDocumentParser {
         }
 
         guard fileExists(resolvedPath) else { return nil }
-        return ExternalOpenParser.makeOpenURL(
+        return ExternalOpenParser.makeFileURL(
             path: resolvedPath,
             line: line,
-            column: column,
-            root: repoRootPath,
-            mode: .auto
+            column: column
         )
     }
 
     private static func splitPathAndLineColumn(_ token: String) -> (path: String, line: Int?, column: Int?) {
+        if let hashIdx = token.lastIndex(of: "#") {
+            let base = String(token[..<hashIdx])
+            var frag = String(token[token.index(after: hashIdx)...])
+            if frag.hasPrefix("L") || frag.hasPrefix("l") {
+                frag.removeFirst()
+            }
+            if let dash = frag.firstIndex(of: "-") {
+                frag = String(frag[..<dash])
+            }
+            var col: Int? = nil
+            if let colon = frag.lastIndex(of: ":") {
+                let colStr = String(frag[frag.index(after: colon)...])
+                if let colVal = Int(colStr), colVal >= 1 {
+                    col = colVal
+                    frag = String(frag[..<colon])
+                }
+            }
+            if !base.isEmpty, let line = Int(frag), line >= 1 {
+                return (base, line, col)
+            }
+        }
         let parts = token.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count >= 2 else { return (token, nil, nil) }
         if parts.count >= 3,
@@ -803,29 +964,47 @@ enum MarkdownDocumentParser {
 private final class MarkdownBlockCache {
     static let shared = MarkdownBlockCache()
 
-    private struct Entry {
-        let text: String
-        let blocks: [MarkdownBlock]
-    }
-
-    private var entries: [Int: Entry] = [:]
-    private var order: [Int] = []
-    private let maxEntries = 96
+    private var entries: [String: [MarkdownBlock]] = [:]
+    private var order: [String] = []
+    private let maxEntries = 1024
 
     func blocks(for text: String) -> [MarkdownBlock] {
         guard !text.isEmpty else { return [] }
-        let key = text.hashValue
-        if let hit = entries[key], hit.text == text {
-            return hit.blocks
+        if let hit = entries[text] {
+            return hit
         }
         let parsed = MarkdownDocumentParser.parse(text)
-        entries[key] = Entry(text: text, blocks: parsed)
-        order.append(key)
+        entries[text] = parsed
+        order.append(text)
         if order.count > maxEntries {
             let oldest = order.removeFirst()
             entries.removeValue(forKey: oldest)
         }
         return parsed
+    }
+}
+
+@MainActor
+private final class MarkdownAttributedRenderCache {
+    static let shared = MarkdownAttributedRenderCache()
+
+    private var entries: [AlmaSelectableMarkdownText.Coordinator.RenderSignature: NSAttributedString] = [:]
+    private var order: [AlmaSelectableMarkdownText.Coordinator.RenderSignature] = []
+    private let maxEntries = 1024
+
+    func get(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> NSAttributedString? {
+        entries[key]
+    }
+
+    func set(_ value: NSAttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
+        if entries[key] == nil {
+            if order.count >= maxEntries {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            order.append(key)
+        }
+        entries[key] = value
     }
 }
 
@@ -836,6 +1015,7 @@ struct AlmaMarkdownView: View {
     let markdown: String
     var repoRootPath: String? = nil
     var fontSize: CGFloat = 12.5
+    var isStreaming: Bool = false
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onAskSelection: ((String) -> Void)? = nil
     var onSideChatSelection: ((String) -> Void)? = nil
@@ -863,6 +1043,7 @@ struct AlmaMarkdownView: View {
             ForEach(Array(tailBlocks.enumerated()), id: \.offset) { index, block in
                 MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
                     .id("tail-\(prefixBlocks.count + index)")
+                    .modifier(AlmaStreamingTailRevealModifier(isStreaming: isStreaming))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -901,6 +1082,8 @@ private struct MarkdownBlockView: View {
     let repoRootPath: String?
     let fontSize: CGFloat
 
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+
     var body: some View {
         switch block {
         case .heading(let level, let text):
@@ -926,14 +1109,12 @@ private struct MarkdownBlockView: View {
                     }
                 }
                 .foregroundStyle(Color.difText2)
+                .environment(\.almaMarkdownMaxWidth, envMaxWidth.map { max(100, $0 - 33) })
             }
-            .padding(.vertical, 3)
-            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .padding(.horizontal, 11)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.difChip.opacity(0.45))
-            )
+            .almaGlassPanel(.blockquote, cornerRadius: 9)
 
         case .list(let ordered, let startIndex, let items):
             VStack(alignment: .leading, spacing: 5) {
@@ -1007,6 +1188,8 @@ private struct MarkdownListItemView: View {
     let repoRootPath: String?
     let fontSize: CGFloat
 
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -1019,6 +1202,7 @@ private struct MarkdownListItemView: View {
                     weight: .regular,
                     color: item.isTask && item.isChecked ? .difText2 : .difText
                 )
+                .environment(\.almaMarkdownMaxWidth, envMaxWidth.map { max(100, $0 - UI.s(15) - 7) })
             }
             if !item.children.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
@@ -1027,6 +1211,7 @@ private struct MarkdownListItemView: View {
                     }
                 }
                 .padding(.leading, UI.s(20))
+                .environment(\.almaMarkdownMaxWidth, envMaxWidth.map { max(100, $0 - UI.s(20)) })
             }
         }
     }
@@ -1049,65 +1234,444 @@ private struct MarkdownListItemView: View {
     }
 }
 
-private struct MarkdownTableView: View {
+struct MarkdownTableView: View {
     let headers: [String]
     let alignments: [MarkdownTableAlignment]
     let rows: [[String]]
     let repoRootPath: String?
     let fontSize: CGFloat
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @State private var copiedMode: String? = nil
+    @State private var tableViewportWidth: CGFloat = 0
+
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
-                GridRow {
-                    ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
-                        AlmaInlineMarkdownText(
-                            text: header,
-                            repoRootPath: repoRootPath,
-                            fontSize: fontSize * 0.92,
-                            weight: .semibold,
-                            color: .difText
+        VStack(alignment: .leading, spacing: 0) {
+            if !isSnapshotRender {
+                HStack(spacing: 6) {
+                    Image(systemName: "tablecells")
+                        .font(.ui(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                    Text(L("Table", "表格"))
+                        .font(.code(10, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+
+                    Spacer(minLength: 4)
+
+                    Menu {
+                        Button {
+                            let md = Self.markdownSource(headers: headers, alignments: alignments, rows: rows)
+                            AgentSnapshotClipboard.copyText(md)
+                            flashCopied("text")
+                        } label: {
+                            Label(L("Copy Original (Markdown)", "复制原内容 (Markdown)"), systemImage: "doc.on.text")
+                        }
+
+                        Button {
+                            _ = AgentSnapshotClipboard.copyTableAsImage(
+                                headers: headers,
+                                alignments: alignments,
+                                rows: rows,
+                                repoRootPath: repoRootPath,
+                                fontSize: fontSize,
+                                colorScheme: colorScheme
+                            )
+                            flashCopied("image")
+                        } label: {
+                            Label(L("Copy as Image", "复制为图片"), systemImage: "photo")
+                        }
+                    } label: {
+                        Label(
+                            copiedMode == "image"
+                                ? L("Copied Image", "已复制图片")
+                                : (copiedMode == "text" ? L("Copied", "已复制") : L("Copy", "复制")),
+                            systemImage: copiedMode != nil ? "checkmark" : "doc.on.doc"
                         )
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .frame(maxWidth: .infinity, alignment: swiftAlignment(for: col))
-                        .background(Color.difChip.opacity(0.9))
+                        .font(.ui(size: 10, weight: .medium))
+                        .foregroundStyle(copiedMode != nil ? Color.difAdded : Color.difText2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .almaGlassChip(tint: copiedMode != nil ? .difAdded : nil)
                     }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .difHelp(L("Copy Markdown table or render as image", "复制表格 Markdown 原内容或复制为图片"))
                 }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5.5)
+                .background(AlmaGlassPanelRole.table.appearance(isDark: colorScheme == .dark).headerFill)
 
                 Rectangle()
                     .fill(Color.difHairline)
-                    .frame(height: 1)
+                    .frame(height: 0.75)
+            }
 
-                ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
-                    GridRow {
-                        ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
-                            AlmaInlineMarkdownText(
-                                text: cell,
-                                repoRootPath: repoRootPath,
-                                fontSize: fontSize * 0.9,
-                                weight: .regular,
-                                color: .difText
-                            )
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .frame(maxWidth: .infinity, alignment: swiftAlignment(for: col))
-                            .background(rowIndex.isMultiple(of: 2) ? Color.clear : Color.difChip.opacity(0.32))
+            if isSnapshotRender {
+                let snapshotTableWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+                    ?? MarkdownTableColumnLayout.preferredSnapshotWidth(
+                        headers: headers,
+                        rows: rows,
+                        fontSize: fontSize
+                    )
+                let snapshotColumnWidths = MarkdownTableColumnLayout.resolveSnapshotColumnWidths(
+                    headers: headers,
+                    rows: rows,
+                    availableWidth: snapshotTableWidth,
+                    fontSize: fontSize
+                )
+                MarkdownTableGridContent(
+                    headers: headers,
+                    alignments: alignments,
+                    rows: rows,
+                    repoRootPath: repoRootPath,
+                    fontSize: fontSize,
+                    columnWidths: snapshotColumnWidths
+                )
+                .frame(width: snapshotTableWidth, alignment: .leading)
+            } else {
+                Color.clear
+                    .frame(height: 0)
+                    .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                        if abs(tableViewportWidth - newWidth) > 0.5 {
+                            tableViewportWidth = newWidth
                         }
                     }
 
-                    if rowIndex + 1 < rows.count {
-                        Rectangle()
-                            .fill(Color.difHairline.opacity(0.7))
-                            .frame(height: 0.75)
+                let effectiveTableWidth: CGFloat = {
+                    if let env = envMaxWidth, env > 1 {
+                        return tableViewportWidth > 1 ? min(tableViewportWidth, env) : env
+                    }
+                    return tableViewportWidth > 1 ? tableViewportWidth : 0
+                }()
+                let resolvedColumnWidths = MarkdownTableColumnLayout.resolveColumnWidths(
+                    headers: headers,
+                    rows: rows,
+                    availableWidth: effectiveTableWidth,
+                    fontSize: fontSize
+                )
+                Group {
+                    if let resolvedColumnWidths {
+                        MarkdownTableGridContent(
+                            headers: headers,
+                            alignments: alignments,
+                            rows: rows,
+                            repoRootPath: repoRootPath,
+                            fontSize: fontSize,
+                            columnWidths: resolvedColumnWidths
+                        )
+                        .frame(width: effectiveTableWidth, alignment: .leading)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: true) {
+                            MarkdownTableGridContent(
+                                headers: headers,
+                                alignments: alignments,
+                                rows: rows,
+                                repoRootPath: repoRootPath,
+                                fontSize: fontSize
+                            )
+                            .frame(minWidth: max(0, effectiveTableWidth), alignment: .leading)
+                        }
                     }
                 }
+                .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(Color.difHairline, lineWidth: 1)
-            )
+        }
+        .almaGlassPanel(.table, cornerRadius: 10)
+    }
+
+    private func flashCopied(_ mode: String) {
+        copiedMode = mode
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedMode == mode { copiedMode = nil }
+        }
+    }
+
+    /// Reconstructs clean GFM pipe-table Markdown from parsed cells and alignments.
+    static func markdownSource(
+        headers: [String],
+        alignments: [MarkdownTableAlignment],
+        rows: [[String]]
+    ) -> String {
+        func escapedRow(_ cells: [String]) -> String {
+            "| " + cells.map { $0.replacingOccurrences(of: "|", with: "\\|") }.joined(separator: " | ") + " |"
+        }
+        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        guard colCount > 0 else { return "" }
+        let paddedHeaders = (0..<colCount).map { $0 < headers.count ? headers[$0] : "" }
+        let dividerCells = (0..<colCount).map { col -> String in
+            let align = col < alignments.count ? alignments[col] : .leading
+            switch align {
+            case .leading: return ":---"
+            case .center: return ":---:"
+            case .trailing: return "---:"
+            }
+        }
+        var lines = [escapedRow(paddedHeaders), escapedRow(dividerCells)]
+        for row in rows {
+            let padded = (0..<colCount).map { $0 < row.count ? row[$0] : "" }
+            lines.append(escapedRow(padded))
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// Deterministic column width allocator so standard Markdown tables wrap long description columns instead of clipping horizontally.
+@MainActor
+enum MarkdownTableColumnLayout {
+    static func resolveColumnWidths(
+        headers: [String],
+        rows: [[String]],
+        availableWidth: CGFloat,
+        fontSize: CGFloat
+    ) -> [CGFloat]? {
+        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        guard colCount > 0, availableWidth > 1 else { return nil }
+
+        let minColumnFloor: CGFloat = colCount <= 4 ? 64 : 76
+        if CGFloat(colCount) * minColumnFloor > availableWidth {
+            return nil
+        }
+
+        var desiredWidths = Array(repeating: minColumnFloor, count: colCount)
+        let scaledFont = fontSize * 0.92 * UI.scale
+        for col in 0..<colCount {
+            var maxWidth = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
+            for row in rows where col < row.count {
+                maxWidth = max(maxWidth, estimatedCellWidth(row[col], fontSize: scaledFont))
+            }
+            desiredWidths[col] = max(minColumnFloor, maxWidth + 24)
+        }
+
+        let totalDesired = desiredWidths.reduce(0, +)
+        if totalDesired <= availableWidth {
+            let extra = availableWidth - totalDesired
+            var allocated = desiredWidths
+            let totalWeight = max(1, totalDesired)
+            var used: CGFloat = 0
+            for col in 0..<colCount {
+                if col == colCount - 1 {
+                    allocated[col] = max(minColumnFloor, availableWidth - used)
+                } else {
+                    let add = floor(extra * (desiredWidths[col] / totalWeight))
+                    allocated[col] += add
+                    used += allocated[col]
+                }
+            }
+            return allocated
+        }
+
+        // Preserve concise short columns (e.g. Status / Category) on single lines, dedicating remaining width to verbose columns.
+        let compactThreshold = min(180, availableWidth * 0.28)
+        var fixedShortIndices = Set<Int>()
+        for col in 0..<colCount where desiredWidths[col] <= compactThreshold {
+            fixedShortIndices.insert(col)
+        }
+        // Only lock short columns if the remaining wide columns still retain comfortable wrapping room.
+        let lockedSum = fixedShortIndices.reduce(CGFloat(0)) { $0 + desiredWidths[$1] }
+        let flexCount = colCount - fixedShortIndices.count
+        if flexCount == 0 || (availableWidth - lockedSum) < CGFloat(flexCount) * minColumnFloor {
+            fixedShortIndices.removeAll()
+        }
+
+        var result = desiredWidths
+        var usedWidth: CGFloat = 0
+        var flexIndices: [Int] = []
+        for col in 0..<colCount {
+            if fixedShortIndices.contains(col) {
+                usedWidth += desiredWidths[col]
+            } else {
+                flexIndices.append(col)
+            }
+        }
+
+        if flexIndices.isEmpty {
+            let scale = availableWidth / max(1, totalDesired)
+            var acc: CGFloat = 0
+            for col in 0..<colCount {
+                if col == colCount - 1 {
+                    result[col] = max(minColumnFloor, availableWidth - acc)
+                } else {
+                    result[col] = max(minColumnFloor, floor(desiredWidths[col] * scale))
+                    acc += result[col]
+                }
+            }
+            return result
+        }
+
+        let remainingForFlex = max(CGFloat(flexIndices.count) * minColumnFloor, availableWidth - usedWidth)
+        let flexDesiredSum = max(1, flexIndices.reduce(CGFloat(0)) { $0 + desiredWidths[$1] })
+        var flexUsed: CGFloat = 0
+        for (i, col) in flexIndices.enumerated() {
+            if i == flexIndices.count - 1 {
+                result[col] = max(minColumnFloor, remainingForFlex - flexUsed)
+            } else {
+                let share = floor(remainingForFlex * (desiredWidths[col] / flexDesiredSum))
+                result[col] = max(minColumnFloor, share)
+                flexUsed += result[col]
+            }
+        }
+        return result
+    }
+
+    static func preferredSnapshotWidth(
+        headers: [String],
+        rows: [[String]],
+        fontSize: CGFloat,
+        minWidth: CGFloat = 560,
+        maxWidth: CGFloat = 860
+    ) -> CGFloat {
+        let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        guard colCount > 0 else { return minWidth }
+        let scaledFont = fontSize * 0.92 * UI.scale
+        var totalDesired: CGFloat = 0
+        for col in 0..<colCount {
+            var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
+            for row in rows where col < row.count {
+                maxCell = max(maxCell, estimatedCellWidth(row[col], fontSize: scaledFont))
+            }
+            totalDesired += max(72, maxCell + 26)
+        }
+        return min(maxWidth, max(minWidth, ceil(totalDesired)))
+    }
+
+    static func resolveSnapshotColumnWidths(
+        headers: [String],
+        rows: [[String]],
+        availableWidth: CGFloat,
+        fontSize: CGFloat
+    ) -> [CGFloat] {
+        if let resolved = resolveColumnWidths(
+            headers: headers,
+            rows: rows,
+            availableWidth: availableWidth,
+            fontSize: fontSize
+        ) {
+            return resolved
+        }
+        let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 0))
+        let scaledFont = fontSize * 0.92 * UI.scale
+        let minFloor = max(36, floor(availableWidth / CGFloat(colCount) * 0.65))
+        var weights: [CGFloat] = []
+        weights.reserveCapacity(colCount)
+        for col in 0..<colCount {
+            var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
+            for row in rows where col < row.count {
+                maxCell = max(maxCell, estimatedCellWidth(row[col], fontSize: scaledFont))
+            }
+            weights.append(max(minFloor, maxCell + 24))
+        }
+        let total = max(1, weights.reduce(0, +))
+        var used: CGFloat = 0
+        return weights.enumerated().map { idx, w in
+            if idx == colCount - 1 {
+                return max(minFloor, availableWidth - used)
+            }
+            let width = max(minFloor, floor(availableWidth * (w / total)))
+            used += width
+            return width
+        }
+    }
+
+    private static func estimatedCellWidth(_ rawMarkdown: String, fontSize: CGFloat) -> CGFloat {
+        // Strip markdown link destinations `[label](url)` and inline backticks so long file URLs don't skew width estimates.
+        var visible = rawMarkdown
+            .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "<br>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<br/>", with: "\n", options: .caseInsensitive)
+            .replacingOccurrences(of: "<br />", with: "\n", options: .caseInsensitive)
+        visible = visible.components(separatedBy: .newlines).max(by: { $0.count < $1.count }) ?? visible
+
+        var units: CGFloat = 0
+        for scalar in visible.unicodeScalars {
+            let v = scalar.value
+            let isWide = (v >= 0x2E80 && v <= 0x9FFF)
+                || (v >= 0xF900 && v <= 0xFAFF)
+                || (v >= 0xFF00 && v <= 0xFFEF)
+            units += isWide ? 1.05 : 0.62
+        }
+        return ceil(units * fontSize)
+    }
+}
+
+/// Non-scrolling Grid renderer shared by inline `MarkdownTableView` and image export snapshots.
+struct MarkdownTableGridContent: View {
+    let headers: [String]
+    let alignments: [MarkdownTableAlignment]
+    let rows: [[String]]
+    let repoRootPath: String?
+    let fontSize: CGFloat
+    var columnWidths: [CGFloat]? = nil
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+            GridRow {
+                ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
+                    let colWidth = columnWidths.flatMap { col < $0.count ? $0[col] : nil }
+                    AlmaInlineMarkdownText(
+                        text: header,
+                        repoRootPath: repoRootPath,
+                        fontSize: fontSize * 0.92,
+                        weight: .semibold,
+                        color: .difText
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(
+                        width: colWidth,
+                        alignment: swiftAlignment(for: col)
+                    )
+                    .frame(
+                        maxWidth: colWidth == nil ? .infinity : nil,
+                        alignment: swiftAlignment(for: col)
+                    )
+                    .background(Color.difText.opacity(0.06))
+                }
+            }
+
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(height: 1)
+
+            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                GridRow {
+                    ForEach(Array(row.enumerated()), id: \.offset) { col, cell in
+                        let colWidth = columnWidths.flatMap { col < $0.count ? $0[col] : nil }
+                        AlmaInlineMarkdownText(
+                            text: cell,
+                            repoRootPath: repoRootPath,
+                            fontSize: fontSize * 0.9,
+                            weight: .regular,
+                            color: .difText
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(
+                            width: colWidth,
+                            alignment: swiftAlignment(for: col)
+                        )
+                        .frame(
+                            maxWidth: colWidth == nil ? .infinity : nil,
+                            alignment: swiftAlignment(for: col)
+                        )
+                        .background(rowIndex.isMultiple(of: 2) ? Color.clear : Color.difText.opacity(0.032))
+                    }
+                }
+
+                if rowIndex + 1 < rows.count {
+                    Rectangle()
+                        .fill(Color.difHairline.opacity(0.7))
+                        .frame(height: 0.75)
+                }
+            }
         }
     }
 
@@ -1121,13 +1685,46 @@ private struct MarkdownTableView: View {
     }
 }
 
+@MainActor
+private final class MarkdownCodeHighlightCache {
+    static let shared = MarkdownCodeHighlightCache()
+
+    struct Key: Hashable {
+        let code: String
+        let lang: String
+        let isDark: Bool
+    }
+
+    private var entries: [Key: AttributedString] = [:]
+    private var order: [Key] = []
+    private let maxEntries = 512
+
+    func get(_ key: Key) -> AttributedString? {
+        entries[key]
+    }
+
+    func set(_ value: AttributedString, for key: Key) {
+        if entries[key] == nil {
+            if order.count >= maxEntries {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            order.append(key)
+        }
+        entries[key] = value
+    }
+}
+
 private struct MarkdownCodeBlockView: View {
     let lang: String?
     let code: String
     let fontSize: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @State private var copied = false
+    @State private var copiedKind: String? = nil
     @State private var showMermaidSource = false
     @State private var showMermaidFullscreen = false
     @State private var mermaidViewportWidth: CGFloat = 0
@@ -1145,13 +1742,40 @@ private struct MarkdownCodeBlockView: View {
     }
 
     var body: some View {
+        let measuredWidth: CGFloat? = mermaidViewportWidth > 1 ? mermaidViewportWidth : nil
+        let effectiveAvailableWidth: CGFloat? = switch (measuredWidth, envMaxWidth) {
+        case let (m?, e?) where e > 1: min(m, e)
+        case let (m?, _): m
+        case let (nil, e?) where e > 1: e
+        default: nil
+        }
+
         let mermaidStatus: MermaidParseStatus? = isMermaid ? MermaidDiagramParser.inspect(code) : nil
-        let parsedMermaid: MermaidDiagram? = if case let .parsed(diagram) = mermaidStatus { diagram } else { nil }
-        let desiredMermaidCardWidth: CGFloat? = if let parsedMermaid, !showMermaidSource {
-            max(320, ceil(MermaidDiagramView.preferredContentSize(for: parsedMermaid, zoomScale: 1.0).width) + 24)
+        let rawMermaid: MermaidDiagram? = if case let .parsed(diagram) = mermaidStatus { diagram } else { nil }
+        let effectiveMermaid: MermaidDiagram? = rawMermaid.map {
+            MermaidDiagramView.responsiveDiagram(
+                for: $0,
+                availableWidth: isSnapshotRender ? nil : effectiveAvailableWidth
+            )
+        }
+        let parsedMermaid = effectiveMermaid
+        let desiredMermaidCardWidth: CGFloat? = if let effectiveMermaid, !showMermaidSource {
+            max(320, ceil(MermaidDiagramView.preferredContentSize(for: effectiveMermaid, zoomScale: 1.0).width) + 24)
         } else {
             nil
         }
+        let boundedMermaidCardWidth: CGFloat? = if let desiredMermaidCardWidth {
+            if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
+                min(desiredMermaidCardWidth, effectiveAvailableWidth)
+            } else {
+                desiredMermaidCardWidth
+            }
+        } else {
+            nil
+        }
+
+        let panelRole: AlmaGlassPanelRole = parsedMermaid != nil ? .mermaid : .codeBlock
+        let roleAppearance = panelRole.appearance(isDark: colorScheme == .dark)
 
         let card = VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: parsedMermaid != nil ? 4 : 8) {
@@ -1175,126 +1799,149 @@ private struct MarkdownCodeBlockView: View {
 
                 Spacer(minLength: parsedMermaid != nil ? 4 : 8)
 
-                if parsedMermaid != nil {
-                    Button {
-                        withAnimation(.snappy(duration: 0.16)) {
-                            showMermaidSource.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 3.5) {
-                            Image(systemName: showMermaidSource ? "chart.bar.doc.horizontal" : "chevron.left.forwardslash.chevron.right")
-                                .font(.ui(size: 9.5, weight: .semibold))
-                            Text(showMermaidSource ? L("Diagram", "图表") : L("Source", "源码"))
-                                .font(.ui(size: 10, weight: .medium))
-                                .lineLimit(1)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .foregroundStyle(Color.difText2)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Color.difChip))
-                    }
-                    .buttonStyle(.plain)
-                    .help(showMermaidSource ? L("Show rendered diagram", "显示渲染图表") : L("Show Mermaid source", "显示 Mermaid 源码"))
-
-                    Button {
-                        showMermaidFullscreen = true
-                    } label: {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.ui(size: 9.5, weight: .semibold))
+                if !isSnapshotRender {
+                    if parsedMermaid != nil {
+                        Button {
+                            withAnimation(.snappy(duration: 0.16)) {
+                                showMermaidSource.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: showMermaidSource ? "chart.bar.doc.horizontal" : "chevron.left.forwardslash.chevron.right")
+                                    .font(.ui(size: 9.5, weight: .semibold))
+                                Text(showMermaidSource ? L("Diagram", "图表") : L("Source", "源码"))
+                                    .font(.ui(size: 10, weight: .medium))
+                                    .lineLimit(1)
+                            }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(Color.difText2)
                             .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.difChip))
-                    }
-                    .buttonStyle(.plain)
-                    .help(L("Fullscreen zoomable diagram preview", "全屏缩放预览"))
-                    .accessibilityLabel(L("Zoom", "放大"))
-                }
+                            .padding(.vertical, 2.5)
+                            .almaGlassChip()
+                        }
+                        .buttonStyle(.plain)
+                        .help(showMermaidSource ? L("Show rendered diagram", "显示渲染图表") : L("Show Mermaid source", "显示 Mermaid 源码"))
 
-                if supportsBrowserPreview {
-                    Button {
-                        openInBrowser()
-                    } label: {
-                        if parsedMermaid != nil {
-                            Image(systemName: "safari")
-                                .font(.ui(size: 10, weight: .semibold))
-                                .foregroundStyle(Color.difAccent)
+                        Button {
+                            showMermaidFullscreen = true
+                        } label: {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.ui(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.difText2)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
-                                .background(Capsule().fill(Color.difSelection.opacity(0.7)))
-                        } else {
-                            HStack(spacing: 4) {
+                                .almaGlassChip()
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Fullscreen zoomable diagram preview", "全屏缩放预览"))
+                        .accessibilityLabel(L("Zoom", "放大"))
+                    }
+
+                    if supportsBrowserPreview {
+                        Button {
+                            openInBrowser()
+                        } label: {
+                            if parsedMermaid != nil {
                                 Image(systemName: "safari")
                                     .font(.ui(size: 10, weight: .semibold))
-                                Text(L("Open in Browser", "在浏览器打开"))
-                                    .font(.ui(size: 10.5, weight: .medium))
+                                    .foregroundStyle(Color.difAccent)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 3)
+                                    .almaGlassChip(tint: .difAccent)
+                            } else {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "safari")
+                                        .font(.ui(size: 10, weight: .semibold))
+                                    Text(L("Open in Browser", "在浏览器打开"))
+                                        .font(.ui(size: 10.5, weight: .medium))
+                                }
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2.5)
+                                .almaGlassChip(tint: .difAccent)
                             }
-                            .foregroundStyle(Color.difAccent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(Capsule().fill(Color.difSelection.opacity(0.7)))
                         }
+                        .buttonStyle(.plain)
+                        .help(L("Render in default browser", "在默认浏览器中预览"))
+                        .accessibilityLabel(L("Open in Browser", "在浏览器打开"))
                     }
-                    .buttonStyle(.plain)
-                    .help(L("Render in default browser", "在默认浏览器中预览"))
-                    .accessibilityLabel(L("Open in Browser", "在浏览器打开"))
-                }
 
-                Button {
-                    copyToPasteboard(code)
-                } label: {
-                    if parsedMermaid != nil {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.ui(size: 10, weight: .semibold))
-                            .foregroundStyle(copied ? Color.difAdded : Color.difText2)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Capsule().fill(Color.difChip))
-                    } else {
-                        HStack(spacing: 4) {
+                    if let parsedMermaid {
+                        Menu {
+                            Button {
+                                copyToPasteboard(code, kind: "text")
+                            } label: {
+                                Label(L("Copy Original (Mermaid)", "复制原内容 (Mermaid 代码)"), systemImage: "doc.on.text")
+                            }
+
+                            Button {
+                                if AgentSnapshotClipboard.copyMermaidDiagramAsImage(parsedMermaid, colorScheme: colorScheme) {
+                                    flashCopied(kind: "image")
+                                }
+                            } label: {
+                                Label(L("Copy as Image", "复制为图片"), systemImage: "photo")
+                            }
+                        } label: {
                             Image(systemName: copied ? "checkmark" : "doc.on.doc")
                                 .font(.ui(size: 10, weight: .semibold))
-                            Text(copied ? L("Copied", "已复制") : L("Copy", "复制"))
-                                .font(.ui(size: 10.5, weight: .medium))
+                                .foregroundStyle(copied ? Color.difAdded : Color.difText2)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .almaGlassChip(tint: copied ? .difAdded : nil)
                         }
-                        .foregroundStyle(copied ? Color.difAdded : Color.difText2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(Capsule().fill(Color.difChip))
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .difHelp(copiedKind == "image" ? L("Copied Diagram Image", "已复制图表图片") : (copied ? L("Copied", "已复制") : L("Copy Original or Image", "复制原内容或复制为图片")))
+                    } else {
+                        Button {
+                            copyToPasteboard(code, kind: "text")
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.ui(size: 10, weight: .semibold))
+                                Text(copied ? L("Copied", "已复制") : L("Copy", "复制"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(copied ? Color.difAdded : Color.difText2)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .almaGlassChip(tint: copied ? .difAdded : nil)
+                        }
+                        .buttonStyle(.plain)
+                        .help(copied ? L("Copied", "已复制") : L("Copy", "复制"))
+                        .accessibilityLabel(copied ? L("Copied", "已复制") : L("Copy", "复制"))
                     }
                 }
-                .buttonStyle(.plain)
-                .help(copied ? L("Copied", "已复制") : L("Copy", "复制"))
-                .accessibilityLabel(copied ? L("Copied", "已复制") : L("Copy", "复制"))
             }
             .padding(.horizontal, parsedMermaid != nil ? 9 : 10)
             .padding(.vertical, 6)
-            .background(Color.difChip.opacity(0.65))
+            .background(roleAppearance.headerFill)
 
             Rectangle()
                 .fill(Color.difHairline)
                 .frame(height: 0.75)
 
             if let parsedMermaid, !showMermaidSource {
-                ScrollView(.horizontal, showsIndicators: true) {
+                if isSnapshotRender {
+                    let size = MermaidDiagramView.preferredContentSize(for: parsedMermaid, zoomScale: 1.0)
                     MermaidDiagramView(diagram: parsedMermaid)
+                        .frame(width: max(260, ceil(size.width)), height: max(80, ceil(size.height)))
                         .padding(10)
-                        .frame(minWidth: max(0, mermaidViewportWidth), alignment: .center)
+                        .background(roleAppearance.innerBodyTint)
+                } else {
+                    let outerWidth = effectiveAvailableWidth ?? mermaidViewportWidth
+                    let innerViewport = max(0, outerWidth - 20)
+                    let innerDesired = boundedMermaidCardWidth.map { max(0, $0 - 20) } ?? innerViewport
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        MermaidDiagramView(diagram: parsedMermaid)
+                            .frame(minWidth: min(innerViewport, innerDesired), alignment: .center)
+                            .padding(10)
+                    }
+                    .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
+                    .background(roleAppearance.innerBodyTint)
                 }
-                .background(
-                    Color.difWindow.opacity(0.5)
-                        .background(
-                            GeometryReader { proxy in
-                                Color.clear
-                                    .onChange(of: proxy.size.width, initial: true) { _, newWidth in
-                                        if abs(mermaidViewportWidth - newWidth) > 0.5 {
-                                            mermaidViewportWidth = newWidth
-                                        }
-                                    }
-                            }
-                        )
-                )
             } else {
                 if isMermaid, mermaidStatus == .incomplete {
                     HStack(spacing: 6) {
@@ -1309,38 +1956,58 @@ private struct MarkdownCodeBlockView: View {
                     .padding(.top, 7)
                 }
 
-                ScrollView(.horizontal, showsIndicators: true) {
+                if isSnapshotRender {
                     Text(highlightedAttributedCode)
                         .font(.code(fontSize * 0.92))
-                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        Text(highlightedAttributedCode)
+                            .font(.code(fontSize * 0.92))
+                            .textSelection(.enabled)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
                 }
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.difPanel)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.difHairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .almaGlassPanel(panelRole, cornerRadius: 10)
 
         Group {
-            if let desiredMermaidCardWidth {
+            Color.clear
+                .frame(height: 0)
+                .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                    if abs(mermaidViewportWidth - newWidth) > 0.5 {
+                        mermaidViewportWidth = newWidth
+                    }
+                }
+
+            if let boundedMermaidCardWidth {
+                if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
+                    card
+                        .frame(maxWidth: boundedMermaidCardWidth)
+                        .frame(maxWidth: effectiveAvailableWidth, alignment: .center)
+                } else {
+                    card
+                        .frame(maxWidth: boundedMermaidCardWidth)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            } else if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
                 card
-                    .frame(maxWidth: desiredMermaidCardWidth)
-                    .frame(maxWidth: .infinity, alignment: .center)
+                    .frame(maxWidth: effectiveAvailableWidth, alignment: .leading)
             } else {
                 card
             }
         }
+        .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
         .sheet(isPresented: $showMermaidFullscreen) {
-            if let parsedMermaid {
+            if let rawMermaid {
                 MermaidFullscreenPreviewSheet(
-                    diagram: parsedMermaid,
+                    diagram: rawMermaid,
                     sourceCode: code,
                     onCopy: { copyToPasteboard(code) },
                     onOpenInBrowser: { openInBrowser() }
@@ -1350,13 +2017,20 @@ private struct MarkdownCodeBlockView: View {
     }
 
     private var highlightedAttributedCode: AttributedString {
+        let isDark = colorScheme == .dark
+        let cacheKey = MarkdownCodeHighlightCache.Key(code: code, lang: normalizedLang, isDark: isDark)
+        if let cached = MarkdownCodeHighlightCache.shared.get(cacheKey) {
+            return cached
+        }
+
         let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let theme: CanvasTheme = colorScheme == .dark ? .dark : .light
+        let theme: CanvasTheme = isDark ? .dark : .light
         let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
 
         guard spec.family != .plain, lines.count <= 450 else {
             var plain = AttributedString(code)
             plain[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(cgColor: theme.text)
+            MarkdownCodeHighlightCache.shared.set(plain, for: cacheKey)
             return plain
         }
 
@@ -1389,16 +2063,24 @@ private struct MarkdownCodeBlockView: View {
             }
             result.append(attrLine)
         }
+        MarkdownCodeHighlightCache.shared.set(result, for: cacheKey)
         return result
     }
 
-    private func copyToPasteboard(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+    private func copyToPasteboard(_ value: String, kind: String = "text") {
+        AgentSnapshotClipboard.copyText(value)
+        flashCopied(kind: kind)
+    }
+
+    private func flashCopied(kind: String) {
         copied = true
+        copiedKind = kind
         Task { @MainActor in
             try? await Task.sleep(for: .seconds(1.5))
-            copied = false
+            if copiedKind == kind {
+                copied = false
+                copiedKind = nil
+            }
         }
     }
 
@@ -1446,6 +2128,9 @@ private struct MarkdownDiffBlockView: View {
     let code: String
     let fontSize: CGFloat
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @State private var copied = false
 
     var body: some View {
@@ -1469,61 +2154,73 @@ private struct MarkdownDiffBlockView: View {
                         .foregroundStyle(Color.difRemoved)
                 }
                 Spacer(minLength: 8)
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(code, forType: .string)
-                    copied = true
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .seconds(1.5))
-                        copied = false
+                if !isSnapshotRender {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(code, forType: .string)
+                        copied = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copied = false
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                .font(.ui(size: 10, weight: .semibold))
+                            Text(copied ? L("Copied", "已复制") : L("Copy", "复制"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                        }
+                        .foregroundStyle(copied ? Color.difAdded : Color.difText2)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .almaGlassChip(tint: copied ? .difAdded : nil)
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.ui(size: 10, weight: .semibold))
-                        Text(copied ? L("Copied", "已复制") : L("Copy", "复制"))
-                            .font(.ui(size: 10.5, weight: .medium))
-                    }
-                    .foregroundStyle(copied ? Color.difAdded : Color.difText2)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Capsule().fill(Color.difChip))
+                    .buttonStyle(.plain)
+                    .difHelp(copied ? L("Copied diff text", "已复制 Diff 文本") : L("Copy raw diff block", "复制该 Diff 块内容"))
                 }
-                .buttonStyle(.plain)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(Color.difChip.opacity(0.65))
+            .background(AlmaGlassPanelRole.diffBlock.appearance(isDark: colorScheme == .dark).headerFill)
 
             Rectangle()
                 .fill(Color.difHairline)
                 .frame(height: 0.75)
 
-            ScrollView(.horizontal, showsIndicators: true) {
+            if isSnapshotRender {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
                         Text(line.text.isEmpty ? " " : line.text)
                             .font(.code(fontSize * 0.91))
                             .foregroundStyle(foreground(for: line.kind))
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 1.5)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(background(for: line.kind))
                     }
                 }
-                .textSelection(.enabled)
                 .padding(.vertical, 4)
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            Text(line.text.isEmpty ? " " : line.text)
+                                .font(.code(fontSize * 0.91))
+                                .foregroundStyle(foreground(for: line.kind))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 1.5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(background(for: line.kind))
+                        }
+                    }
+                    .textSelection(.enabled)
+                    .padding(.vertical, 4)
+                }
             }
         }
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.difPanel)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.difHairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .almaGlassPanel(.diffBlock, cornerRadius: 10)
+        .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
     }
 
     private func foreground(for kind: MarkdownDiffLineKind) -> Color {
@@ -1556,10 +2253,12 @@ struct AlmaInlineMarkdownText: View {
     var color: Color = .difText
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
 
     var body: some View {
-        let linked = MarkdownDocumentParser.rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath)
+        let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: text)
+        let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
         if let selectionCoordinator {
             AlmaSelectableMarkdownText(
                 linkedMarkdown: linked,
@@ -1581,12 +2280,14 @@ struct AlmaInlineMarkdownText: View {
                 .tint(Color.difAccent)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: isSnapshotRender)
         } else {
             Text(text)
                 .font(.ui(size: fontSize, weight: weight))
                 .foregroundStyle(color)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: isSnapshotRender)
         }
     }
 
@@ -1812,10 +2513,19 @@ private struct AlmaMarkdownSelectionKey: EnvironmentKey {
     static let defaultValue: AlmaMarkdownSelectionCoordinator? = nil
 }
 
-private extension EnvironmentValues {
-    var almaMarkdownSelectionCoordinator: AlmaMarkdownSelectionCoordinator? {
+private struct AlmaMarkdownMaxWidthKey: EnvironmentKey {
+    static let defaultValue: CGFloat? = nil
+}
+
+extension EnvironmentValues {
+    fileprivate var almaMarkdownSelectionCoordinator: AlmaMarkdownSelectionCoordinator? {
         get { self[AlmaMarkdownSelectionKey.self] }
         set { self[AlmaMarkdownSelectionKey.self] = newValue }
+    }
+
+    var almaMarkdownMaxWidth: CGFloat? {
+        get { self[AlmaMarkdownMaxWidthKey.self] }
+        set { self[AlmaMarkdownMaxWidthKey.self] = newValue }
     }
 }
 
@@ -1831,6 +2541,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     let onOpenURL: (URL) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
 
     final class SelectableTextView: NSTextView {
         weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator?
@@ -1838,7 +2549,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var isDraggingSelection = false
         var isUpdatingFromSwiftUI = false
         var lastAppliedSignature: Coordinator.RenderSignature?
+        var lastAppliedEnvMaxWidth: CGFloat?
         private var isPublishScheduled = false
+
+        override func setFrameSize(_ newSize: NSSize) {
+            let widthChanged = abs(bounds.width - newSize.width) > 0.5
+            super.setFrameSize(newSize)
+            if widthChanged, newSize.width > 1, let textContainer, let layoutManager {
+                textContainer.containerSize = NSSize(
+                    width: max(1, newSize.width - textContainerInset.width * 2),
+                    height: .greatestFiniteMagnitude
+                )
+                layoutManager.ensureLayout(for: textContainer)
+                needsDisplay = true
+            }
+        }
 
         override func scrollWheel(with event: NSEvent) {
             nextResponder?.scrollWheel(with: event)
@@ -2011,7 +2736,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var cachedSignature: RenderSignature?
         var cachedAttributed: NSAttributedString = NSAttributedString()
 
-        struct RenderSignature: Equatable {
+        struct RenderSignature: Hashable {
             let linkedMarkdown: String
             let rawFallbackText: String
             let fontSize: CGFloat
@@ -2043,6 +2768,11 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             if signature == cachedSignature {
                 return cachedAttributed
             }
+            if let globalHit = MarkdownAttributedRenderCache.shared.get(signature) {
+                cachedSignature = signature
+                cachedAttributed = globalHit
+                return globalHit
+            }
             let built = Self.buildAttributedString(
                 linkedMarkdown: parent.linkedMarkdown,
                 rawFallbackText: parent.rawFallbackText,
@@ -2052,6 +2782,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             )
             cachedSignature = signature
             cachedAttributed = built
+            MarkdownAttributedRenderCache.shared.set(built, for: signature)
             return built
         }
 
@@ -2185,7 +2916,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
         let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
-        if nsView.lastAppliedSignature != sig {
+        let signatureChanged = nsView.lastAppliedSignature != sig
+        if signatureChanged {
             let attr = context.coordinator.attributedString(for: self, signature: sig)
             nsView.isUpdatingFromSwiftUI = true
             let prevSelection = nsView.selectedRange()
@@ -2196,13 +2928,46 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nsView.lastAppliedSignature = sig
             nsView.isUpdatingFromSwiftUI = false
         }
+        let maxWidthChanged: Bool = switch (nsView.lastAppliedEnvMaxWidth, envMaxWidth) {
+        case (nil, nil): false
+        case let (lhs?, rhs?): abs(lhs - rhs) > 0.5
+        default: true
+        }
+        if signatureChanged || maxWidthChanged {
+            nsView.lastAppliedEnvMaxWidth = envMaxWidth
+            if let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager {
+                let targetWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+                    ?? (nsView.bounds.width > 1 ? nsView.bounds.width : nil)
+                if let targetWidth {
+                    textContainer.containerSize = NSSize(
+                        width: max(1, targetWidth - nsView.textContainerInset.width * 2),
+                        height: .greatestFiniteMagnitude
+                    )
+                    layoutManager.ensureLayout(for: textContainer)
+                }
+            }
+            nsView.invalidateIntrinsicContentSize()
+            nsView.needsLayout = true
+            nsView.needsDisplay = true
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableTextView, context: Context) -> CGSize? {
         let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
         let attr = context.coordinator.attributedString(for: self, signature: sig)
-        let targetWidth: CGFloat? = if let w = proposal.width, w.isFinite, w > 0 { w } else { nil }
-        return MarkdownAttributedMeasurer.measure(attr, maxWidth: targetWidth)
+        if let w = proposal.width {
+            if !w.isFinite {
+                return MarkdownAttributedMeasurer.measure(attr, maxWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil })
+            }
+            if w <= 0 {
+                // Minimum-width probe (e.g. inside HStack/Grid) must not fall back to unbounded single-line width.
+                let measured = MarkdownAttributedMeasurer.measure(attr, maxWidth: 1)
+                return CGSize(width: 1, height: measured.height)
+            }
+            let capped = envMaxWidth.flatMap { $0 > 1 ? min(w, $0) : nil } ?? w
+            return MarkdownAttributedMeasurer.measure(attr, maxWidth: capped)
+        }
+        return MarkdownAttributedMeasurer.measure(attr, maxWidth: nil, maxMeasuredWidth: envMaxWidth)
     }
 }
 
@@ -2221,15 +2986,24 @@ private enum MarkdownAttributedMeasurer {
         return tc
     }()
 
-    static func measure(_ attr: NSAttributedString, maxWidth: CGFloat?) -> CGSize {
+    static func measure(_ attr: NSAttributedString, maxWidth: CGFloat?, maxMeasuredWidth: CGFloat? = nil) -> CGSize {
+        let containerWidth = maxWidth ?? maxMeasuredWidth.flatMap { $0 > 1 ? $0 : nil } ?? CGFloat.greatestFiniteMagnitude
         textStorage.setAttributedString(attr)
         textContainer.containerSize = NSSize(
-            width: maxWidth ?? CGFloat.greatestFiniteMagnitude,
+            width: containerWidth,
             height: CGFloat.greatestFiniteMagnitude
         )
         layoutManager.ensureLayout(for: textContainer)
         let used = layoutManager.usedRect(for: textContainer)
-        let width = maxWidth ?? max(1, ceil(used.width))
+        let naturalWidth = max(1, ceil(used.width))
+        let width: CGFloat
+        if let maxWidth {
+            width = maxWidth
+        } else if let maxMeasuredWidth, maxMeasuredWidth > 1 {
+            width = min(naturalWidth, maxMeasuredWidth)
+        } else {
+            width = naturalWidth
+        }
         let height = max(1, ceil(used.height))
         return CGSize(width: width, height: height)
     }
@@ -2288,6 +3062,7 @@ private struct AlmaMarkdownSelectionOverlay: View {
                                 .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Quote selection into the current thread composer", "引用选中内容并在当前会话继续提问"))
                         }
 
                         if coordinator.onAskSelection != nil && coordinator.onSideChatSelection != nil {
@@ -2312,6 +3087,7 @@ private struct AlmaMarkdownSelectionOverlay: View {
                                 .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Open selection in a focused side chat drawer", "用选中内容打开旁聊深入讨论"))
                         }
                     }
                     .padding(.horizontal, 4)
@@ -2450,5 +3226,38 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
         nsView.coordinator = coordinator
         nsView.onResolveRect = onResolveRect
         nsView.scheduleResolveIfReady()
+    }
+}
+
+/// Subtle upward float + opacity reveal matching Alma's `streamingTextReveal` keyframes for newly arriving tail blocks.
+private struct AlmaStreamingTailRevealModifier: ViewModifier {
+    let isStreaming: Bool
+    @State private var revealed: Bool
+
+    init(isStreaming: Bool) {
+        self.isStreaming = isStreaming
+        _revealed = State(initialValue: !isStreaming)
+    }
+
+    func body(content: Content) -> some View {
+        let isVisible = revealed || !isStreaming
+        content
+            .opacity(isVisible ? 1 : 0)
+            .offset(y: isVisible ? 0 : 4)
+            .onAppear {
+                guard !revealed else { return }
+                if !isStreaming {
+                    revealed = true
+                    return
+                }
+                withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.22)) {
+                    revealed = true
+                }
+            }
+            .onChange(of: isStreaming) { _, active in
+                if !active && !revealed {
+                    revealed = true
+                }
+            }
     }
 }

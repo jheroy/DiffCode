@@ -136,6 +136,7 @@ EXTRA_KEYS="    <key>LSEnvironment</key><dict><key>MallocSpaceEfficient</key><st
 "
 if [ "$EDITION" = direct ]; then
     EXTRA_KEYS+="    <key>NSLocalNetworkUsageDescription</key><string>DiffCode uses the local network for optional T3 Connect mobile pairing.</string>
+    <key>NSBonjourServices</key><array><string>_t3connect._tcp</string><string>_http._tcp</string></array>
     <key>NSScreenCaptureUsageDescription</key><string>DiffCode uses screen capture when you attach a screenshot to an AI agent prompt.</string>
 "
 fi

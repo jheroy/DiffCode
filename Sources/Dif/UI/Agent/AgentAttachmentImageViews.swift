@@ -730,6 +730,7 @@ struct AgentComposerAttachmentStrip: View {
                                         .foregroundStyle(Color.difText3)
                                 }
                                 .buttonStyle(.plain)
+                                .difHelp(L("Remove attachment \(item.name)", "移除附件 \(item.name)"))
                             }
                             .padding(.horizontal, 7)
                             .padding(.vertical, 3.5)
@@ -1051,6 +1052,7 @@ struct AgentImageLightboxOverlay: View {
                                         .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
                                 }
                                 .buttonStyle(.plain)
+                                .difHelp(L("Previous image", "上一张图片"))
 
                                 Spacer()
 
@@ -1065,6 +1067,7 @@ struct AgentImageLightboxOverlay: View {
                                         .overlay(Circle().strokeBorder(Color.white.opacity(0.22), lineWidth: 1))
                                 }
                                 .buttonStyle(.plain)
+                                .difHelp(L("Next image", "下一张图片"))
                             }
                             .padding(.horizontal, 12)
                         }
@@ -1121,6 +1124,7 @@ struct AgentImageLightboxOverlay: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(zoomScale <= 0.5)
+                .difHelp(L("Zoom out image", "缩小图片"))
 
                 Button {
                     withAnimation(.snappy(duration: 0.18)) {
@@ -1134,7 +1138,7 @@ struct AgentImageLightboxOverlay: View {
                         .frame(height: 28)
                 }
                 .buttonStyle(.plain)
-                .help(L("Reset Zoom", "重置缩放"))
+                .difHelp(L("Reset Zoom", "重置缩放"))
 
                 Button {
                     withAnimation(.snappy(duration: 0.16)) {
@@ -1148,6 +1152,7 @@ struct AgentImageLightboxOverlay: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(zoomScale >= 4.0)
+                .difHelp(L("Zoom in image", "放大图片"))
             }
             .padding(.horizontal, 6)
             .background(Capsule().fill(Color.white.opacity(0.14)))
@@ -1170,6 +1175,7 @@ struct AgentImageLightboxOverlay: View {
                 .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
             }
             .buttonStyle(.plain)
+            .difHelp(L("Copy image to clipboard", "复制图片到剪贴板"))
 
             if let path = attachment.path, FileManager.default.fileExists(atPath: path) {
                 Button {
@@ -1184,6 +1190,7 @@ struct AgentImageLightboxOverlay: View {
                         .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.8))
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Open image in system default app", "用系统默认应用打开图片"))
             }
 
             Button(action: onDismiss) {

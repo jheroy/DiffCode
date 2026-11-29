@@ -1206,6 +1206,8 @@ actor EffectRPCRouter {
         case .kiro: return "kiro"
         case .fx: return "fx"
         case .acpCustom: return "acpRegistry"
+        case .openAIAPI: return "openaiApi"
+        case .anthropicAPI: return "anthropicApi"
         }
     }
 

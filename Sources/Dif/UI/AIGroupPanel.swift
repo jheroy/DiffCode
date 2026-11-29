@@ -165,6 +165,7 @@ struct AIGroupPanel: View {
                                 .liquidGlassControl(.accent, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Cancel ongoing AI grouping", "取消正在进行的 AI 分组"))
 
                             if let groupConv = project.activeGroupingConversation {
                                 AgentStreamPillButton(
@@ -208,6 +209,7 @@ struct AIGroupPanel: View {
                             .buttonStyle(.plain)
                             .disabled(!hasTargetChanges)
                             .opacity(hasTargetChanges ? 1 : 0.48)
+                            .difHelp(hasTargetChanges ? L("Split current changes into logical review groups with AI", "使用 AI 将当前代码变更拆分为语义清晰的评审分组") : L("No changes available to group", "当前没有可分组的变更"))
 
                             if let groupConv = project.activeGroupingConversation {
                                 AgentStreamPillButton(
@@ -634,6 +636,7 @@ struct AIGroupPanel: View {
                         .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difChip))
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Dismiss error message", "关闭错误提示"))
 
                 Button {
                     store.retryFailedAIGroupGeneration(for: project)
@@ -647,6 +650,7 @@ struct AIGroupPanel: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(retryDisabled)
+                .difHelp(L("Retry failed AI grouping", "重新执行失败的 AI 分组任务"))
             }
         }
         .padding(8)
@@ -821,6 +825,7 @@ private struct AIGroupSessionPill: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Switch to AI grouping session “\(session.source.tabTitle)”", "切换到分组标签“\(session.source.tabTitle)”"))
 
             if canDelete {
                 Button(action: onDelete) {
@@ -1432,9 +1437,7 @@ private struct AIGroupCommitBox: View {
     }
 
     private func aiHelp(isGenerating: Bool, hasFiles: Bool) -> String {
-        let provider = store.settings.aiProvider(for: .commit)
-        let model = store.settings.aiModel(for: provider, task: .commit)
-        let agentDesc = model.map { "\(provider.displayName) · \($0)" } ?? provider.displayName
+        let agentDesc = store.aiTaskAgentDescription(for: .commit)
         if isGenerating {
             return L("Generating commit message with \(agentDesc)… Click to cancel",
                      "正在使用 \(agentDesc) 生成提交信息… 点击取消")
@@ -1469,43 +1472,31 @@ private struct AgentModelSelectorCard: View {
     @Environment(AppStore.self) private var store
 
     var body: some View {
-        let provider = store.settings.aiProvider(for: task)
-        let availability = store.availability(for: provider)
-        let models = store.agentModelsByProvider[provider] ?? []
-        let isLoading = store.loadingModelsProviders.contains(provider)
-        let modelError = store.agentModelErrors[provider]
-        let selectedModel = store.settings.aiModel(for: provider, task: task)
-        let defaultModel = models.first(where: \.isDefault)
-        let missingModel: String? = selectedModel.flatMap { chosen in
-            models.contains(where: { $0.id == chosen }) ? nil : chosen
+        let selection = store.settings.aiTaskModelSelection(for: task)
+        let legacyProvider = selection.provider.legacyAgentProvider
+        let legacyAvailability = legacyProvider.flatMap { store.availability(for: $0) }
+        let t3Health = store.agentWorkspace.availableProviders.first {
+            ($0.instanceID != nil && $0.instanceID == selection.instanceID) || $0.provider == selection.provider
         }
+        let isMissingCLI: Bool = {
+            guard !selection.provider.isHTTPAPI else { return false }
+            if let t3Health { return !t3Health.isInstalled }
+            if store.agentAvailabilityChecked, let legacyAvailability { return !legacyAvailability.isInstalled }
+            return false
+        }()
+        let isLoading = legacyProvider.map { store.loadingModelsProviders.contains($0) } ?? false
+        let modelError = legacyProvider.flatMap { store.agentModelErrors[$0] }
 
         VStack(alignment: .leading, spacing: compact ? 4 : 7) {
             if compact {
-                HStack(spacing: 5) {
-                    providerMenu(provider: provider, availability: availability)
-                    modelMenu(provider: provider, models: models, selectedModel: selectedModel,
-                              defaultModel: defaultModel, missingModel: missingModel)
-                    refreshModelsButton(provider: provider, isLoading: isLoading)
-                }
+                pickerControl(selection: selection, isLoading: isLoading)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(L("Agent", "助手"))
-                            .font(.ui(size: 11, weight: .medium))
-                            .foregroundStyle(Color.difText2)
-                            .frame(width: UI.s(42), alignment: .leading)
-                        providerMenu(provider: provider, availability: availability)
-                    }
-                    HStack(spacing: 6) {
-                        Text(L("Model", "模型"))
-                            .font(.ui(size: 11, weight: .medium))
-                            .foregroundStyle(Color.difText2)
-                            .frame(width: UI.s(42), alignment: .leading)
-                        modelMenu(provider: provider, models: models, selectedModel: selectedModel,
-                                  defaultModel: defaultModel, missingModel: missingModel)
-                        refreshModelsButton(provider: provider, isLoading: isLoading)
-                    }
+                HStack(spacing: 6) {
+                    Text(L("Model", "模型"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: UI.s(36), alignment: .leading)
+                    pickerControl(selection: selection, isLoading: isLoading)
                 }
                 .padding(9)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difChip.opacity(0.65)))
@@ -1515,11 +1506,11 @@ private struct AgentModelSelectorCard: View {
                 )
             }
 
-            if store.agentAvailabilityChecked, availability?.isInstalled == false {
+            if isMissingCLI {
                 HStack(spacing: 4) {
                     Circle().fill(Color.difRemoved).frame(width: 5, height: 5)
-                    Text(L("\(provider.executableName) not found in PATH",
-                           "未在 PATH 中找到 \(provider.executableName)"))
+                    Text(L("\(selection.provider.displayName) CLI not found in PATH",
+                           "未在 PATH 中找到 \(selection.provider.displayName)"))
                         .font(.ui(size: 10.5))
                         .foregroundStyle(Color.difRemoved)
                         .lineLimit(1)
@@ -1533,80 +1524,36 @@ private struct AgentModelSelectorCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-
-    private func providerMenu(provider: AgentProvider, availability: AgentAvailability?) -> some View {
-        Picker("", selection: Binding<AgentProvider>(
-            get: { store.settings.aiProvider(for: task) },
-            set: { store.selectAgentProvider($0, for: task) }
-        )) {
-            ForEach(AgentProvider.allCases) { item in
-                let avail = store.availability(for: item)
-                let suffix = (store.agentAvailabilityChecked && avail?.isInstalled == false)
-                    ? L(" (not installed)", "（未安装）") : ""
-                Text(item.displayName + suffix).tag(item)
-            }
+        .task(id: selection.provider) {
+            store.ensureAgentEnvironmentReady(for: task)
         }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .controlSize(.small)
-        .frame(maxWidth: .infinity)
-        .help(availability?.executablePath ?? provider.displayName)
     }
 
-    private func modelMenu(
-        provider: AgentProvider,
-        models: [AgentModel],
-        selectedModel: String?,
-        defaultModel: AgentModel?,
-        missingModel: String?
-    ) -> some View {
-        Picker("", selection: Binding<String?>(
-            get: { selectedModel },
-            set: { store.selectAgentModel($0, for: provider, task: task) }
-        )) {
-            Text(defaultModel.map { L("Default (\($0.name))", "默认（\($0.name)）") }
-                 ?? L("Auto (Default)", "自动（默认）"))
-                .tag(String?.none)
-            if !models.isEmpty || missingModel != nil {
-                Divider()
-            }
-            ForEach(models) { model in
-                Text(model.isDefault ? "\(model.name) (\(L("default", "默认")))" : model.name)
-                    .tag(String?.some(model.id))
-            }
-            if let missingModel {
-                Text(models.isEmpty ? missingModel : "\(missingModel) (\(L("saved", "已保存")))")
-                    .tag(String?.some(missingModel))
-            }
-        }
-        .id(provider)
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .controlSize(.small)
-        .frame(maxWidth: .infinity)
-        .help(selectedModel ?? defaultModel?.name ?? L("Provider default model", "使用默认模型"))
-    }
-
-    private func refreshModelsButton(provider: AgentProvider, isLoading: Bool) -> some View {
-        ZStack {
-            IconButton(symbol: "arrow.clockwise",
-                       help: L("Refresh model list", "刷新模型列表"),
-                       size: 11) {
+    private func pickerControl(selection: ModelSelection, isLoading: Bool) -> some View {
+        UnifiedProviderModelPicker(
+            selection: selection,
+            instances: store.agentWorkspace.providerInstances,
+            availableModels: store.agentWorkspace.availableModels,
+            availableProviders: store.agentWorkspace.availableProviders,
+            style: .compactCard,
+            isRefreshing: isLoading,
+            showRefreshButton: true,
+            onSelect: { updated in
+                store.selectAITaskModelSelection(updated, for: task)
+            },
+            onRefresh: {
                 Task {
                     await store.refreshAgentAvailability(forceRefresh: true)
-                    store.loadAgentModels(for: provider, forceRefresh: true)
+                    if let legacy = selection.provider.legacyAgentProvider {
+                        store.loadAgentModels(for: legacy, forceRefresh: true)
+                    }
+                    await store.refreshProviderModels(for: selection.provider, forceRefresh: true)
                 }
+            },
+            onManageProviders: {
+                store.agentWorkspace.onOpenSettingsTab?("providers")
             }
-            .opacity(isLoading ? 0 : 1)
-            .disabled(isLoading)
-            if isLoading {
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(0.5)
-                    .frame(width: UI.s(20), height: UI.s(20))
-            }
-        }
+        )
     }
 }
 
@@ -1803,6 +1750,7 @@ private struct AIGroupBlacklistPopover: View {
                             .foregroundStyle(Color.difRemoved)
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Remove all paths from AI grouping blacklist", "清空 AI 分组黑名单中的所有文件"))
                 }
             }
             .padding(.horizontal, 12)

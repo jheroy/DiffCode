@@ -332,6 +332,6 @@ extension AppStore {
         let next = ordered[(last + 1)...].first { !gone.contains($0) } ?? ordered[..<last].last { !gone.contains($0) }
         guard let next, project.browsedPath == nil else { return }
         project.selectedChangeID = next
-        if project.id == selectedProjectID, project.tab == .changes { changeSelectionChanged(project) }
+        if project.id == selectedProjectID, project.tab == .changes { changeSelectionChanged(project, revealViewer: false) }
     }
 }

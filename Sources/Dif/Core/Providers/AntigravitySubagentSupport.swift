@@ -1,0 +1,1101 @@
+import Foundation
+
+/// Parses and reconciles native Antigravity ACP subagent / swarm launches and on-disk brain transcripts.
+enum AntigravitySubagentSupport: Sendable {
+    private static let subagentLaunchTitles: Set<String> = [
+        "running start_subagent",
+        "run start_subagent?",
+        "run start_subagent",
+        "running invoke_subagent",
+        "run invoke_subagent?",
+        "run invoke_subagent",
+        "invoke_subagent",
+        "start_subagent",
+    ]
+
+    private static let swarmAddTitles: Set<String> = [
+        "running swarm",
+        "run swarm?",
+        "run swarm",
+        "swarm",
+        "add swarm worker",
+    ]
+
+    private static let readToolNames: Set<String> = [
+        "read_file", "view_file", "view_file_outline", "view_code_item", "list_dir",
+    ]
+    private static let editToolNames: Set<String> = [
+        "edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
+    ]
+    private static let executeToolNames: Set<String> = [
+        "run_command", "bash", "shell",
+    ]
+    private static let searchToolNames: Set<String> = [
+        "grep_search", "find_by_name", "glob", "ripgrep", "search_web", "web_search",
+    ]
+    private static let fetchToolNames: Set<String> = [
+        "read_url_content", "fetch_url",
+    ]
+    private static let nonToolResultStepTypes: Set<String> = [
+        "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "USER_INPUT", "CHECKPOINT", "ERROR_MESSAGE",
+    ]
+
+    private static let maxTranscriptReadBytes = 1024 * 1024
+    private static let maxInboxFiles = 256
+    private static let maxDetachedChildren = 64
+    private static let maxSwarmLaunches = 64
+
+    struct LaunchDescriptor: Equatable, Sendable {
+        var subagentID: String
+        var parentToolCallID: String
+        var role: String?
+        var agentType: String?
+        var modelID: String?
+        var prompt: String?
+        var title: String?
+        var childSessionID: String?
+        var resultText: String?
+        var isSwarm: Bool
+    }
+
+    struct ScannedSubagentSnapshot: Equatable, Sendable {
+        var update: SubagentUpdatePayload
+        var transcript: SubagentChildSnapshot
+    }
+
+    // MARK: - Live Tool Call Classification
+
+    /// Extracts subagent launches when an ACP `tool_call` / `tool_call_update` starts or updates a native Antigravity subagent or swarm worker.
+    /// Returns `nil` for ordinary tool calls and MCP lookalikes (`_meta.is_mcp_tool_call == true`).
+    static func classifyToolCall(
+        toolCallID: String,
+        title: String,
+        kind: String?,
+        rawInput: JSONValue?,
+        rawOutput: JSONValue?,
+        meta: JSONValue?,
+        status: ToolCallStatus
+    ) -> [LaunchDescriptor]? {
+        if let normalizedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !normalizedKind.isEmpty,
+           normalizedKind != "other" {
+            return nil
+        }
+        if meta?["is_mcp_tool_call"]?.boolValue == true {
+            return nil
+        }
+
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerTitle = cleanTitle.lowercased()
+
+        let swarmMeta = meta?["antigravity"]?["swarm"]
+        let swarmMetaTool = swarmMeta?["tool"]?.stringValue?.lowercased()
+        let swarmMetaAction = swarmMeta?["action"]?.stringValue?.lowercased()
+        let inputAction = rawInput?["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let isSwarmAdd: Bool = {
+            if swarmMetaTool == "swarm" {
+                return (swarmMetaAction ?? inputAction) == "add"
+            }
+            if swarmAddTitles.contains(lowerTitle) || lowerTitle.hasPrefix("add swarm worker") || lowerTitle.hasPrefix("add ") && lowerTitle.contains("swarm worker") {
+                return (swarmMetaAction ?? inputAction) == "add" || rawInput == nil
+            }
+            return false
+        }()
+
+        let isNativeInvoke = subagentLaunchTitles.contains(lowerTitle)
+        guard isNativeInvoke || isSwarmAdd else {
+            return nil
+        }
+
+        let outputInfo = parseOutputMetadata(rawOutput)
+
+        if isSwarmAdd {
+            return extractSwarmLaunches(
+                toolCallID: toolCallID,
+                rawInput: rawInput,
+                rawOutput: rawOutput,
+                outputInfo: outputInfo
+            )
+        }
+
+        // Batch `invoke_subagent` (`Subagents: [...]`) vs flat `agy 1.5+` single launch (`Role`, `Prompt`, `TypeName`, `Model`).
+        if let batch = rawInput?["Subagents"]?.arrayValue ?? rawInput?["subagents"]?.arrayValue, !batch.isEmpty {
+            var launches: [LaunchDescriptor] = []
+            for (index, entry) in batch.enumerated() {
+                let role = stringValue(in: entry, keys: ["Role", "role"])
+                let agentType = stringValue(in: entry, keys: ["TypeName", "typeName", "type_name"])
+                let model = stringValue(in: entry, keys: ["Model", "model"])
+                let prompt = stringValue(in: entry, keys: ["Prompt", "prompt"])
+                let id = batch.count == 1 ? toolCallID : "\(toolCallID)#\(index)"
+                let resolvedChildID = batch.count == 1 ? outputInfo.conversationID : nil
+                let fallback = AgentThreadRecord.resolvedSubagentFallbackTitle(
+                    title: nil,
+                    role: role,
+                    prompt: prompt,
+                    agentType: agentType,
+                    ordinal: index + 1
+                ).title
+                launches.append(LaunchDescriptor(
+                    subagentID: id,
+                    parentToolCallID: toolCallID,
+                    role: role,
+                    agentType: agentType,
+                    modelID: model ?? outputInfo.modelID,
+                    prompt: prompt,
+                    title: fallback,
+                    childSessionID: resolvedChildID,
+                    resultText: status == .outputAvailable ? outputInfo.nonAckResultText : nil,
+                    isSwarm: false
+                ))
+            }
+            return launches
+        }
+
+        let role = stringValue(in: rawInput, keys: ["Role", "role"])
+        let agentType = stringValue(in: rawInput, keys: ["TypeName", "typeName", "type_name"])
+        let model = stringValue(in: rawInput, keys: ["Model", "model"]) ?? outputInfo.modelID
+        let prompt = stringValue(in: rawInput, keys: ["Prompt", "prompt"])
+        let fallback = AgentThreadRecord.resolvedSubagentFallbackTitle(
+            title: nil,
+            role: role,
+            prompt: prompt,
+            agentType: agentType,
+            ordinal: 1
+        ).title
+
+        return [LaunchDescriptor(
+            subagentID: toolCallID,
+            parentToolCallID: toolCallID,
+            role: role,
+            agentType: agentType,
+            modelID: model,
+            prompt: prompt,
+            title: role ?? fallback,
+            childSessionID: outputInfo.conversationID,
+            resultText: status == .outputAvailable ? outputInfo.nonAckResultText : nil,
+            isSwarm: false
+        )]
+    }
+
+    private static func extractSwarmLaunches(
+        toolCallID: String,
+        rawInput: JSONValue?,
+        rawOutput: JSONValue?,
+        outputInfo: (conversationID: String?, modelID: String?, nonAckResultText: String?)
+    ) -> [LaunchDescriptor] {
+        let baseName = (stringValue(in: rawInput, keys: ["name"]) ?? "")
+            .replacingOccurrences(of: "^@", with: "", options: .regularExpression)
+        let roleVal = stringValue(in: rawInput, keys: ["role"])
+        let roleSuffix = (roleVal != nil && roleVal != "worker") ? " (\(roleVal!))" : ""
+        let brief = stringValue(in: rawInput, keys: ["brief"])
+        let tasks = (rawInput?["tasks"]?.arrayValue ?? []).compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let requestedN = rawInput?["n"]?.intValue ?? 0
+        let count = min(max(tasks.count, requestedN, 1), maxSwarmLaunches)
+        let model = stringValue(in: rawInput, keys: ["model"]) ?? outputInfo.modelID
+
+        var result: [LaunchDescriptor] = []
+        for idx in 0..<count {
+            let taskText = idx < tasks.count ? tasks[idx] : ""
+            let combinedPrompt: String? = {
+                switch (brief, taskText.isEmpty ? nil : taskText) {
+                case let (b?, t?): return "\(b)\n\n\(t)"
+                case let (b?, nil): return b
+                case let (nil, t?): return t
+                case (nil, nil): return nil
+                }
+            }()
+            let handle: String = {
+                if count == 1 {
+                    return baseName.isEmpty ? "Swarm worker\(roleSuffix)" : "@\(baseName)\(roleSuffix)"
+                }
+                return baseName.isEmpty ? "Swarm worker \(idx + 1)\(roleSuffix)" : "@\(baseName)-\(idx + 1)\(roleSuffix)"
+            }()
+            let childID = count == 1 ? outputInfo.conversationID : nil
+            result.append(LaunchDescriptor(
+                subagentID: count == 1 ? toolCallID : "\(toolCallID):swarm:\(idx)",
+                parentToolCallID: toolCallID,
+                role: handle,
+                agentType: "swarm",
+                modelID: model,
+                prompt: combinedPrompt,
+                title: handle,
+                childSessionID: childID,
+                resultText: nil,
+                isSwarm: true
+            ))
+        }
+        return result
+    }
+
+    static func parseOutputMetadata(
+        _ rawOutput: JSONValue?
+    ) -> (conversationID: String?, modelID: String?, nonAckResultText: String?) {
+        guard let rawOutput else { return (nil, nil, nil) }
+        if let conv = stringValue(in: rawOutput, keys: ["conversationId", "conversation_id"]),
+           isSafeSessionID(conv) {
+            return (conv, stringValue(in: rawOutput, keys: ["model"]), nil)
+        }
+
+        guard let text = rawOutput.compactText()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return (nil, nil, nil)
+        }
+
+        // Handle "Created the following subagent:\n{ \"conversationId\": \"...\" }\n..."
+        var conversationID: String?
+        if let jsonStart = text.firstIndex(of: "{"),
+           let jsonEnd = text.lastIndex(of: "}"),
+           jsonStart < jsonEnd {
+            let candidate = String(text[jsonStart...jsonEnd])
+            if let data = candidate.data(using: .utf8),
+               let parsed = try? JSONValue.decode(from: data) {
+                if let cid = stringValue(in: parsed, keys: ["conversationId", "conversation_id"]),
+                   isSafeSessionID(cid) {
+                    conversationID = cid
+                }
+            }
+        }
+        if conversationID == nil {
+            conversationID = extractFirstUUID(in: text)
+        }
+
+        let isLaunchAck = text.contains("Created the following subagent")
+            || text.contains("The subagent will send you a message")
+            || text.hasPrefix("Started agent")
+        return (conversationID, nil, isLaunchAck ? nil : text)
+    }
+
+    // MARK: - Detached On-Disk Child Transcript & Inbox Scanner
+
+    /// Scans `antigravity-acp/brain/<rootSessionID>` for child subagents, matches each child to its launching tool call,
+    /// parses `<childID>/.system_generated/logs/transcript.jsonl`, and checks `<rootSessionID>/.system_generated/messages/` for replies.
+    static func scanSubagentSnapshots(
+        profileDirectory: URL,
+        rootSessionID: String,
+        knownLaunchesBySubagentID: [String: LaunchDescriptor],
+        finalize: Bool
+    ) -> [ScannedSubagentSnapshot] {
+        guard isSafeSessionID(rootSessionID) else { return [] }
+        let brainRoot = profileDirectory
+            .appendingPathComponent("antigravity-acp", isDirectory: true)
+            .appendingPathComponent("brain", isDirectory: true)
+            .resolvingSymlinksInPath()
+
+        guard let rootDir = safeSubpath(brainRoot, components: [rootSessionID], expectingDirectory: true) else {
+            return []
+        }
+
+        let subagentsDir = safeSubpath(rootDir, components: [".system_generated", "subagents"], expectingDirectory: true)
+        let detachedChildIDs: [String] = {
+            guard let subagentsDir,
+                  let items = try? FileManager.default.contentsOfDirectory(atPath: subagentsDir.path) else {
+                return []
+            }
+            return items
+                .filter { $0.hasSuffix(".json") }
+                .map { String($0.dropLast(5)) }
+                .filter { isSafeSessionID($0) }
+                .prefix(maxDetachedChildren)
+                .map { $0 }
+        }()
+
+        // Gather all child IDs known either from `.system_generated/subagents/*.json` or direct launch ACKs.
+        var orderedChildIDs: [String] = detachedChildIDs
+        for launch in knownLaunchesBySubagentID.values {
+            if let cid = launch.childSessionID, isSafeSessionID(cid), !orderedChildIDs.contains(cid) {
+                orderedChildIDs.append(cid)
+            }
+        }
+        guard !orderedChildIDs.isEmpty else { return [] }
+
+        let parentInboxMessages = readInboxMessages(brainRoot: brainRoot, conversationID: rootSessionID)
+        var repliesBySender: [String: (text: String, timestamp: Date?)] = [:]
+        for msg in parentInboxMessages {
+            guard let sender = msg.sender, isSafeSessionID(sender),
+                  let content = msg.content?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !content.isEmpty else {
+                continue
+            }
+            if let existing = repliesBySender[sender] {
+                if let ts = msg.timestamp, let oldTs = existing.timestamp, ts < oldTs {
+                    continue
+                }
+            }
+            repliesBySender[sender] = (content, msg.timestamp)
+        }
+
+        let swarmRoster = readSwarmMembers(rootDir: rootDir)
+
+        var snapshots: [ScannedSubagentSnapshot] = []
+        for childID in orderedChildIDs {
+            let detachedMeta = readDetachedSubagentRecord(subagentsDir: subagentsDir, childID: childID)
+            let childInbox = readInboxMessages(brainRoot: brainRoot, conversationID: childID)
+            let launchMsg = childInbox.first {
+                $0.sender == rootSessionID
+                    && ($0.toolName == "invoke_subagent" || $0.toolName == "start_subagent" || $0.toolName == "swarm")
+            }
+
+            let parsedLaunchArgs = parseArgumentsJSON(launchMsg?.argumentsJSON)
+            let matchingTracked = matchTrackedLaunch(
+                childID: childID,
+                launchToolCallID: launchMsg?.toolCallID,
+                knownLaunches: knownLaunchesBySubagentID
+            )
+
+            let subagentID = matchingTracked?.subagentID
+                ?? launchMsg?.toolCallID
+                ?? "agy-child:\(childID)"
+            let parentToolCallID = matchingTracked?.parentToolCallID ?? launchMsg?.toolCallID
+            let role = matchingTracked?.role
+                ?? stringValue(in: parsedLaunchArgs, keys: ["Role", "role"])
+                ?? normalizedSwarmRole(detachedMeta?.role)
+                ?? swarmRoster[childID]?.role
+            let agentType = matchingTracked?.agentType
+                ?? detachedMeta?.typeName
+                ?? stringValue(in: parsedLaunchArgs, keys: ["TypeName", "typeName", "type_name"])
+            let prompt = matchingTracked?.prompt
+                ?? stringValue(in: parsedLaunchArgs, keys: ["Prompt", "prompt", "brief"])
+                ?? launchMsg?.content
+            let requestedModel = matchingTracked?.modelID
+                ?? stringValue(in: parsedLaunchArgs, keys: ["Model", "model"])
+
+            let transcriptParsed = parseChildTranscript(
+                brainRoot: brainRoot,
+                childID: childID,
+                launchPrompt: prompt,
+                finalize: finalize
+            )
+
+            let replyFromInbox = repliesBySender[childID]?.text
+            let deliveredResult = replyFromInbox
+                ?? (transcriptParsed.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? nil
+                    : transcriptParsed.assistantMarkdown)
+
+            let resolvedStatus: AgentSubagentStatus = {
+                if detachedMeta?.state == "SUBAGENT_STATE_KILLED" || swarmRoster[childID]?.killed == true {
+                    return .cancelled
+                }
+                if transcriptParsed.hasFatalError && (deliveredResult?.isEmpty ?? true) {
+                    return .failed
+                }
+                if replyFromInbox != nil && !transcriptParsed.isRunning {
+                    return .completed
+                }
+                if !transcriptParsed.items.isEmpty && !transcriptParsed.isRunning && (finalize || replyFromInbox != nil || transcriptParsed.lastStepStatus == "DONE") {
+                    return transcriptParsed.hasFatalError && deliveredResult == nil ? .failed : .completed
+                }
+                if swarmRoster[childID]?.parked == true && deliveredResult != nil {
+                    return .completed
+                }
+                if finalize {
+                    return transcriptParsed.hasFatalError ? .failed : .completed
+                }
+                return .running
+            }()
+
+            let resolvedTitle = matchingTracked?.title
+                ?? AgentThreadRecord.resolvedSubagentFallbackTitle(
+                    title: nil,
+                    role: role,
+                    prompt: prompt,
+                    agentType: agentType
+                ).title
+
+            let durationMs: Int? = {
+                if let start = transcriptParsed.startedAt, let end = transcriptParsed.finishedAt {
+                    return max(0, Int(end.timeIntervalSince(start) * 1000))
+                }
+                return nil
+            }()
+
+            let effectiveModel = transcriptParsed.modelID ?? requestedModel
+            let update = SubagentUpdatePayload(
+                subagentID: subagentID,
+                parentToolCallID: parentToolCallID,
+                childSessionID: childID,
+                title: resolvedTitle,
+                role: role,
+                agentType: agentType,
+                modelID: effectiveModel,
+                status: resolvedStatus,
+                prompt: prompt,
+                resultText: deliveredResult,
+                errorMessage: transcriptParsed.errorMessage,
+                usage: transcriptParsed.usage,
+                durationMs: durationMs
+            )
+
+            let snapshot = SubagentChildSnapshot(
+                items: transcriptParsed.items,
+                assistantMarkdown: transcriptParsed.assistantMarkdown,
+                thinkingText: transcriptParsed.thinkingText,
+                prompt: prompt,
+                modelID: effectiveModel,
+                usage: transcriptParsed.usage,
+                statusOverride: resolvedStatus,
+                resultText: deliveredResult,
+                errorMessage: transcriptParsed.errorMessage,
+                startedAt: transcriptParsed.startedAt,
+                finishedAt: resolvedStatus.isTerminal ? (transcriptParsed.finishedAt ?? Date()) : nil
+            )
+            snapshots.append(ScannedSubagentSnapshot(update: update, transcript: snapshot))
+        }
+
+        return snapshots
+    }
+
+    // MARK: - Child transcript.jsonl Parser
+
+    struct ParsedChildTranscript: Equatable, Sendable {
+        var items: [AgentTurnItem]
+        var assistantMarkdown: String
+        var thinkingText: String
+        var modelID: String?
+        var usage: MessageTraceUsage?
+        var isRunning: Bool
+        var hasFatalError: Bool
+        var errorMessage: String?
+        var lastStepStatus: String?
+        var startedAt: Date?
+        var finishedAt: Date?
+    }
+
+    /// Parses `<childID>/.system_generated/logs/transcript.jsonl` into deterministic DiffCode `AgentTurnItem`s and usage metrics.
+    static func parseTranscriptJSONL(
+        _ rawContents: String,
+        childID: String,
+        launchPrompt: String?,
+        finalize: Bool
+    ) -> ParsedChildTranscript {
+        struct RawStep {
+            var index: Int
+            var type: String
+            var status: String?
+            var createdAt: Date?
+            var model: String?
+            var inputTokens: Int?
+            var cacheReadTokens: Int?
+            var outputTokens: Int?
+            var thinking: String?
+            var content: String?
+            var error: String?
+            var toolCalls: [(name: String, args: JSONValue?)]
+        }
+
+        var steps: [RawStep] = []
+        for line in rawContents.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let data = line.data(using: .utf8),
+                  let json = try? JSONValue.decode(from: data),
+                  let stepIndex = json["step_index"]?.intValue,
+                  let stepType = json["type"]?.stringValue else {
+                continue
+            }
+            let toolCalls: [(name: String, args: JSONValue?)] = (json["tool_calls"]?.arrayValue ?? []).compactMap { entry in
+                guard let name = entry["name"]?.stringValue, !name.isEmpty else { return nil }
+                return (name: name, args: entry["args"])
+            }
+            steps.append(RawStep(
+                index: stepIndex,
+                type: stepType,
+                status: json["status"]?.stringValue,
+                createdAt: json["created_at"]?.stringValue.flatMap(parseISO8601Date),
+                model: json["model"]?.stringValue,
+                inputTokens: json["input_tokens"]?.intValue,
+                cacheReadTokens: json["cache_read_tokens"]?.intValue,
+                outputTokens: json["output_tokens"]?.intValue,
+                thinking: json["thinking"]?.stringValue,
+                content: json["content"]?.stringValue,
+                error: json["error"]?.stringValue,
+                toolCalls: toolCalls
+            ))
+        }
+
+        let trimmedLaunchPrompt = launchPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var items: [AgentTurnItem] = []
+        var assistantChunks: [String] = []
+        var thinkingChunks: [String] = []
+        var detectedModel: String?
+        var totalInputTokens = 0
+        var totalCachedRead = 0
+        var totalOutputTokens = 0
+        var sawTokenStats = false
+        var totalToolCount = 0
+        var isStillRunning = false
+        var hasFatalError = false
+        var latestError: String?
+        var plannerStepsCount = 0
+
+        var cursor = 0
+        while cursor < steps.count {
+            let step = steps[cursor]
+            if step.type == "CHECKPOINT" {
+                cursor += 1
+                continue
+            }
+
+            if step.type == "SYSTEM_MESSAGE" {
+                if step.index == 0,
+                   trimmedLaunchPrompt.isEmpty || (step.content?.contains(trimmedLaunchPrompt) == true) {
+                    cursor += 1
+                    continue
+                }
+                if let delivered = extractDeliveredSystemMessage(from: step.content) {
+                    items.append(AgentTurnItem(
+                        id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):sys"),
+                        createdAt: step.createdAt ?? Date(),
+                        kind: .statusNote(text: delivered, isError: false)
+                    ))
+                }
+                cursor += 1
+                continue
+            }
+
+            if step.type == "USER_INPUT" {
+                if let text = step.content?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                    let clean = extractUserRequestBody(from: text)
+                    items.append(AgentTurnItem(
+                        id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):usr"),
+                        createdAt: step.createdAt ?? Date(),
+                        kind: .statusNote(text: "User: \(clean)", isError: false)
+                    ))
+                }
+                cursor += 1
+                continue
+            }
+
+            if step.type == "ERROR_MESSAGE" {
+                let err = (step.error ?? step.content ?? "Subagent error").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !err.isEmpty {
+                    hasFatalError = true
+                    latestError = err
+                    items.append(AgentTurnItem(
+                        id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):err"),
+                        createdAt: step.createdAt ?? Date(),
+                        kind: .error(err)
+                    ))
+                }
+                cursor += 1
+                continue
+            }
+
+            if step.type == "PLANNER_RESPONSE" {
+                plannerStepsCount += 1
+                if let model = step.model, !model.isEmpty {
+                    detectedModel = model
+                }
+                if step.inputTokens != nil || step.outputTokens != nil || step.cacheReadTokens != nil {
+                    sawTokenStats = true
+                    totalInputTokens += step.inputTokens ?? 0
+                    totalCachedRead += step.cacheReadTokens ?? 0
+                    totalOutputTokens += step.outputTokens ?? 0
+                }
+                let stepStatusUpper = step.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+                let stepRunning = !finalize && (stepStatusUpper == "RUNNING" || stepStatusUpper == "PENDING" || stepStatusUpper == "IN_PROGRESS")
+                if stepRunning {
+                    isStillRunning = true
+                }
+
+                if let thinking = step.thinking?.trimmingCharacters(in: .whitespacesAndNewlines), !thinking.isEmpty {
+                    thinkingChunks.append(thinking)
+                    items.append(AgentTurnItem(
+                        id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):think"),
+                        createdAt: step.createdAt ?? Date(),
+                        kind: .thinking(text: thinking, isStreaming: stepRunning, durationSeconds: nil)
+                    ))
+                }
+
+                if let content = step.content?.trimmingCharacters(in: .whitespacesAndNewlines), !content.isEmpty {
+                    assistantChunks.append(content)
+                    items.append(AgentTurnItem(
+                        id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):md"),
+                        createdAt: step.createdAt ?? Date(),
+                        kind: .markdown(text: content)
+                    ))
+                }
+
+                if !step.toolCalls.isEmpty {
+                    var resultSteps: [RawStep] = []
+                    var scan = cursor + 1
+                    while scan < steps.count && resultSteps.count < step.toolCalls.count {
+                        let candidate = steps[scan]
+                        if candidate.type == "CHECKPOINT" {
+                            scan += 1
+                            continue
+                        }
+                        if nonToolResultStepTypes.contains(candidate.type) {
+                            break
+                        }
+                        resultSteps.append(candidate)
+                        scan += 1
+                    }
+                    cursor = scan
+
+                    for (toolIdx, call) in step.toolCalls.enumerated() {
+                        totalToolCount += 1
+                        let resultStep = toolIdx < resultSteps.count ? resultSteps[toolIdx] : nil
+                        let resultStatusUpper = resultStep?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+                        let callStatus: ToolCallStatus = {
+                            if resultStep != nil {
+                                if resultStatusUpper == "ERROR" || resultStatusUpper == "FAILED" {
+                                    return .outputError
+                                }
+                                if resultStatusUpper == "CANCELLED" || resultStatusUpper == "CANCELED" {
+                                    return .cancelled
+                                }
+                                if resultStatusUpper == "RUNNING" || resultStatusUpper == "PENDING" || resultStatusUpper == "WAITING" {
+                                    if !finalize {
+                                        isStillRunning = true
+                                        return .inputAvailable
+                                    }
+                                    return .cancelled
+                                }
+                                return .outputAvailable
+                            }
+                            if !finalize {
+                                isStillRunning = true
+                                return .inputAvailable
+                            }
+                            return .cancelled
+                        }()
+
+                        let decodedArgs = decodeToolArgs(call.args)
+                        let formatted = formatTranscriptToolCall(name: call.name, args: decodedArgs)
+                        let rawOut = cleanToolResultContent(resultStep?.error ?? resultStep?.content)
+                        let itemUUID = deterministicUUID(seed: "agy:\(childID):step:\(step.index):tool:\(toolIdx)")
+                        let durationMs: Int? = {
+                            if let start = step.createdAt, let end = resultStep?.createdAt {
+                                return max(0, Int(end.timeIntervalSince(start) * 1000))
+                            }
+                            return nil
+                        }()
+                        items.append(AgentTurnItem(
+                            id: itemUUID,
+                            createdAt: resultStep?.createdAt ?? step.createdAt ?? Date(),
+                            kind: .toolCall(
+                                id: "agy-child-tool-\(step.index)-\(toolIdx)",
+                                title: formatted.title,
+                                kind: formatted.kind,
+                                input: decodedArgs?.compactText(),
+                                output: rawOut,
+                                status: callStatus,
+                                segmentKey: formatted.kind,
+                                durationMs: durationMs
+                            )
+                        ))
+                    }
+                    continue
+                }
+
+                cursor += 1
+                continue
+            }
+
+            if step.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "ERROR" {
+                let err = (step.error ?? cleanToolResultContent(step.content) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !err.isEmpty {
+                    hasFatalError = true
+                    latestError = err
+                    items.append(AgentTurnItem(
+                        id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):err"),
+                        createdAt: step.createdAt ?? Date(),
+                        kind: .error(err)
+                    ))
+                }
+            }
+            cursor += 1
+        }
+
+        let startedAt = steps.first(where: { $0.createdAt != nil })?.createdAt
+        let finishedAt = steps.last(where: { $0.createdAt != nil })?.createdAt
+        let durationMs = (startedAt != nil && finishedAt != nil)
+            ? max(0, Int(finishedAt!.timeIntervalSince(startedAt!) * 1000))
+            : nil
+
+        let usage: MessageTraceUsage? = (sawTokenStats || totalToolCount > 0 || durationMs != nil)
+            ? MessageTraceUsage(
+                inputTokens: sawTokenStats ? totalInputTokens : nil,
+                outputTokens: sawTokenStats ? totalOutputTokens : nil,
+                cachedInputTokens: sawTokenStats ? totalCachedRead : nil,
+                totalTokens: sawTokenStats ? (totalInputTokens + totalCachedRead + totalOutputTokens) : nil,
+                toolCallsCount: totalToolCount,
+                stepsCount: max(1, plannerStepsCount),
+                durationMs: durationMs,
+                stopReason: steps.last?.status,
+                inputIncludesCachedTokens: false
+            )
+            : nil
+
+        return ParsedChildTranscript(
+            items: items,
+            assistantMarkdown: assistantChunks.joined(separator: "\n\n"),
+            thinkingText: thinkingChunks.joined(separator: "\n\n"),
+            modelID: detectedModel,
+            usage: usage,
+            isRunning: isStillRunning,
+            hasFatalError: hasFatalError,
+            errorMessage: latestError,
+            lastStepStatus: steps.last?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+            startedAt: startedAt,
+            finishedAt: finishedAt
+        )
+    }
+
+    // MARK: - Helpers & Disk Readers
+
+    private struct InboxMessage {
+        var sender: String?
+        var timestamp: Date?
+        var content: String?
+        var toolCallID: String?
+        var toolName: String?
+        var argumentsJSON: String?
+    }
+
+    private struct DetachedSubagentMeta {
+        var state: String?
+        var typeName: String?
+        var role: String?
+    }
+
+    private struct SwarmMemberInfo {
+        var role: String
+        var killed: Bool
+        var parked: Bool
+    }
+
+    private static func readInboxMessages(brainRoot: URL, conversationID: String) -> [InboxMessage] {
+        guard let inboxDir = safeSubpath(
+            brainRoot,
+            components: [conversationID, ".system_generated", "messages"],
+            expectingDirectory: true
+        ),
+              let files = try? FileManager.default.contentsOfDirectory(atPath: inboxDir.path) else {
+            return []
+        }
+        var results: [InboxMessage] = []
+        for fileName in files.sorted().prefix(maxInboxFiles) where fileName.hasSuffix(".json") && fileName != "read.json" {
+            guard let fileURL = safeSubpath(inboxDir, components: [fileName], expectingDirectory: false),
+                  let data = readBoundedData(at: fileURL, maxBytes: maxTranscriptReadBytes),
+                  let json = try? JSONValue.decode(from: data) else {
+                continue
+            }
+            let toolCall = json["sourceMetadata"]?["tool"]?["toolCall"]
+            results.append(InboxMessage(
+                sender: json["sender"]?.stringValue,
+                timestamp: json["timestamp"]?.stringValue.flatMap(parseISO8601Date),
+                content: json["content"]?.stringValue,
+                toolCallID: toolCall?["id"]?.stringValue,
+                toolName: toolCall?["name"]?.stringValue,
+                argumentsJSON: toolCall?["argumentsJson"]?.stringValue
+            ))
+        }
+        return results
+    }
+
+    private static func readDetachedSubagentRecord(subagentsDir: URL?, childID: String) -> DetachedSubagentMeta? {
+        guard let subagentsDir,
+              let fileURL = safeSubpath(subagentsDir, components: ["\(childID).json"], expectingDirectory: false),
+              let data = readBoundedData(at: fileURL, maxBytes: 256 * 1024),
+              let json = try? JSONValue.decode(from: data) else {
+            return nil
+        }
+        if let conv = json["conversationId"]?.stringValue, !conv.isEmpty, conv != childID {
+            return nil
+        }
+        let descriptor = json["subagentDescriptor"]
+        return DetachedSubagentMeta(
+            state: json["state"]?.stringValue,
+            typeName: descriptor?["typeName"]?.stringValue,
+            role: descriptor?["role"]?.stringValue
+        )
+    }
+
+    private static func readSwarmMembers(rootDir: URL) -> [String: SwarmMemberInfo] {
+        guard let membersURL = safeSubpath(
+            rootDir,
+            components: [".system_generated", "swarm", "members.json"],
+            expectingDirectory: false
+        ),
+              let data = readBoundedData(at: membersURL, maxBytes: 256 * 1024),
+              let json = try? JSONValue.decode(from: data),
+              let members = json["members"]?.objectValue else {
+            return [:]
+        }
+        var result: [String: SwarmMemberInfo] = [:]
+        for (name, member) in members {
+            guard let convID = member["conversation_id"]?.stringValue, isSafeSessionID(convID) else {
+                continue
+            }
+            let role = member["role"]?.stringValue ?? "worker"
+            if role == "coordinator" { continue }
+            let desired = member["desired_state"]?.stringValue ?? ""
+            let phase = member["phase"]?.stringValue ?? ""
+            let wakeMode = member["wake_mode"]?.stringValue ?? ""
+            let label = role == "worker" ? "@\(name)" : "@\(name) (\(role))"
+            result[convID] = SwarmMemberInfo(
+                role: label,
+                killed: desired == "KILLED" || phase == "KILLED",
+                parked: wakeMode == "mentions" || wakeMode == "anything"
+            )
+        }
+        return result
+    }
+
+    private static func parseChildTranscript(
+        brainRoot: URL,
+        childID: String,
+        launchPrompt: String?,
+        finalize: Bool
+    ) -> ParsedChildTranscript {
+        guard let transcriptURL = safeSubpath(
+            brainRoot,
+            components: [childID, ".system_generated", "logs", "transcript.jsonl"],
+            expectingDirectory: false
+        ),
+              let raw = readTailUTF8(at: transcriptURL, maxBytes: maxTranscriptReadBytes) else {
+            return ParsedChildTranscript(
+                items: [],
+                assistantMarkdown: "",
+                thinkingText: "",
+                modelID: nil,
+                usage: nil,
+                isRunning: false,
+                hasFatalError: false,
+                errorMessage: nil,
+                lastStepStatus: nil,
+                startedAt: nil,
+                finishedAt: nil
+            )
+        }
+        return parseTranscriptJSONL(raw, childID: childID, launchPrompt: launchPrompt, finalize: finalize)
+    }
+
+    private static func matchTrackedLaunch(
+        childID: String,
+        launchToolCallID: String?,
+        knownLaunches: [String: LaunchDescriptor]
+    ) -> LaunchDescriptor? {
+        if let exact = knownLaunches.values.first(where: { $0.childSessionID == childID }) {
+            return exact
+        }
+        if let launchToolCallID {
+            return knownLaunches.values.first(where: { $0.parentToolCallID == launchToolCallID || $0.subagentID == launchToolCallID })
+        }
+        return nil
+    }
+
+    private static func normalizedSwarmRole(_ descriptorRole: String?) -> String? {
+        guard let trimmed = descriptorRole?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed.hasPrefix("Swarm Worker (") && trimmed.hasSuffix(")") {
+            let inner = String(trimmed.dropFirst("Swarm Worker (".count).dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty { return "@\(inner)" }
+        }
+        return trimmed
+    }
+
+    private static func parseArgumentsJSON(_ raw: String?) -> JSONValue? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let data = raw.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONValue.decode(from: data)
+    }
+
+    private static func decodeToolArgs(_ args: JSONValue?) -> JSONValue? {
+        guard let dict = args?.objectValue else { return args }
+        var out: [String: JSONValue] = [:]
+        for (key, val) in dict {
+            if let s = val.stringValue,
+               let data = s.data(using: .utf8),
+               let decoded = try? JSONValue.decode(from: data) {
+                out[key] = decoded
+            } else {
+                out[key] = val
+            }
+        }
+        return .object(out)
+    }
+
+    private static func formatTranscriptToolCall(name: String, args: JSONValue?) -> (title: String, kind: String) {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let summary = stringValue(in: args, keys: ["toolSummary"])
+        if readToolNames.contains(lower) {
+            let path = stringValue(in: args, keys: ["Path", "AbsolutePath", "File", "DirectoryPath", "path", "file_path", "filePath"])
+            return (summary ?? path.map { "Read \($0)" } ?? name, "read")
+        }
+        if editToolNames.contains(lower) {
+            let path = stringValue(in: args, keys: ["Path", "TargetFile", "AbsolutePath", "path", "file_path", "filePath"])
+            return (summary ?? path.map { "Edit \($0)" } ?? name, "edit")
+        }
+        if executeToolNames.contains(lower) {
+            let cmd = stringValue(in: args, keys: ["CommandLine", "command", "Command"])
+            return (summary ?? cmd ?? name, "execute")
+        }
+        if searchToolNames.contains(lower) {
+            let query = stringValue(in: args, keys: ["Query", "Pattern", "query", "pattern", "search_query", "q"])
+            return (summary ?? query.map { "Search \($0)" } ?? name, "search")
+        }
+        if fetchToolNames.contains(lower) {
+            let url = stringValue(in: args, keys: ["Url", "url", "URL"])
+            return (summary ?? url ?? name, "fetch")
+        }
+        return (summary ?? name, "other")
+    }
+
+    private static func cleanToolResultContent(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        // Strip leading `Created At: ...\nCompleted At: ...\n` metadata lines emitted in transcript steps.
+        let lines = trimmed.components(separatedBy: .newlines)
+        var startIdx = 0
+        while startIdx < lines.count {
+            let line = lines[startIdx].trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("Created At:") || line.hasPrefix("Completed At:") {
+                startIdx += 1
+            } else {
+                break
+            }
+        }
+        let remainder = lines[startIdx...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return remainder.isEmpty ? trimmed : remainder
+    }
+
+    private static func extractDeliveredSystemMessage(from raw: String?) -> String? {
+        guard let raw, let start = raw.range(of: "<SYSTEM_MESSAGE>"), let end = raw.range(of: "</SYSTEM_MESSAGE>", range: start.upperBound..<raw.endIndex) else {
+            return nil
+        }
+        let body = String(raw[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let contentRange = body.range(of: "content=") {
+            let extracted = String(body[contentRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return extracted.isEmpty ? nil : extracted
+        }
+        return body.isEmpty ? nil : body
+    }
+
+    private static func extractUserRequestBody(from raw: String) -> String {
+        if let start = raw.range(of: "<USER_REQUEST>"), let end = raw.range(of: "</USER_REQUEST>", range: start.upperBound..<raw.endIndex) {
+            let inner = String(raw[start.upperBound..<end.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !inner.isEmpty { return inner }
+        }
+        return raw
+    }
+
+    private static func stringValue(in json: JSONValue?, keys: [String]) -> String? {
+        guard let json else { return nil }
+        for key in keys {
+            if let value = json[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+                return value
+            }
+        }
+        return nil
+    }
+
+    private static func isSafeSessionID(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("..") else {
+            return false
+        }
+        return true
+    }
+
+    private static func extractFirstUUID(in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: #"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"#) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let match = regex.firstMatch(in: text, range: range),
+              let swiftRange = Range(match.range, in: text) else {
+            return nil
+        }
+        return String(text[swiftRange])
+    }
+
+    private static func safeSubpath(
+        _ base: URL,
+        components: [String],
+        expectingDirectory: Bool
+    ) -> URL? {
+        let baseResolved = base.resolvingSymlinksInPath()
+        var target = baseResolved
+        for comp in components {
+            guard isSafeSessionID(comp) else { return nil }
+            target.appendPathComponent(comp, isDirectory: expectingDirectory && comp == components.last)
+        }
+        let resolved = target.resolvingSymlinksInPath()
+        guard resolved.path == baseResolved.path || resolved.path.hasPrefix(baseResolved.path + "/") else {
+            return nil
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: resolved.path, isDirectory: &isDir),
+              isDir.boolValue == expectingDirectory else {
+            return nil
+        }
+        return resolved
+    }
+
+    private static func readBoundedData(at url: URL, maxBytes: Int) -> Data? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.intValue,
+              size <= maxBytes else {
+            return nil
+        }
+        return try? Data(contentsOf: url)
+    }
+
+    private static func readTailUTF8(at url: URL, maxBytes: Int) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        if fileSize == 0 { return nil }
+        let tailStart = fileSize > UInt64(maxBytes) ? (fileSize - UInt64(maxBytes)) : 0
+        try? handle.seek(toOffset: tailStart)
+        let data = (try? handle.readToEnd()) ?? Data()
+        guard !data.isEmpty else { return nil }
+        var slice = data
+        if tailStart > 0, let firstNewline = slice.firstIndex(of: 0x0A) {
+            slice = slice[slice.index(after: firstNewline)...]
+        }
+        return String(data: slice, encoding: .utf8)
+    }
+
+    private static func parseISO8601Date(_ raw: String) -> Date? {
+        let withFractional = ISO8601DateFormatter()
+        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFractional.date(from: raw) { return d }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        return plain.date(from: raw)
+    }
+
+    /// Generates a stable UUID v5-like deterministic identifier so transcript polls update items in place without SwiftUI identity churn.
+    static func deterministicUUID(seed: String) -> UUID {
+        var h1: UInt64 = 14695981039346656037
+        var h2: UInt64 = 1099511628211
+        for byte in seed.utf8 {
+            h1 ^= UInt64(byte)
+            h1 &*= 1099511628211
+            h2 &*= 14695981039346656037
+            h2 ^= UInt64(byte) &+ 0x9e3779b97f4a7c15
+        }
+        var bytes = withUnsafeBytes(of: h1.bigEndian) { Array($0) }
+        bytes.append(contentsOf: withUnsafeBytes(of: h2.bigEndian) { Array($0) })
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+}

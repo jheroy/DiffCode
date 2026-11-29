@@ -409,6 +409,9 @@ enum Highlighter {
         var delimiter: UInt8 = 0
         var triple = false
         var goBlock: UInt8 = 0 // 0 = none, 1 = const (...), 2 = var (...)
+        var goBraceDepth: UInt8 = 0
+        var goFuncLiteralDepth: UInt8 = 0 // non-zero inside `{ ... }` of `map[...]func(...)` or `[]func(...)`
+        var goFuncLiteralIsMap = false
     }
 
     static func highlight(_ lines: [String], language: LanguageSpec) -> [[SyntaxSpan]] {
@@ -552,6 +555,58 @@ enum Highlighter {
     // MARK: C-like
 
     private enum GoDecl { case none, packageName, importAlias, typeName, funcOrReceiver, methodName, constName, varName, funcParams }
+    private enum GoCompositeFuncKind: UInt8 { case none, map, slice }
+
+    /// Recognizes `map[K]func(...)` or `[]func(...)` / `[N]func(...)` composite literal types ending right before `func`.
+    private static func goCompositeFuncKind(_ buf: UnsafeBufferPointer<UInt8>, beforeFunc index: Int) -> GoCompositeFuncKind {
+        var next = index + 4
+        let n = buf.count
+        while next < n, isSpace(buf[next]) { next += 1 }
+        guard next < n, buf[next] == 40 else { return .none } // `func(`
+
+        var closeBracket = index - 1
+        while closeBracket >= 0, isSpace(buf[closeBracket]) { closeBracket -= 1 }
+        guard closeBracket >= 0, buf[closeBracket] == 93 else { return .none } // `]`
+
+        var openBracket = closeBracket - 1
+        var depth = 1
+        while openBracket >= 0, depth > 0 {
+            let b = buf[openBracket]
+            if b == 93 { depth += 1 } else if b == 91 { depth -= 1 }
+            if depth == 0 { break }
+            openBracket -= 1
+        }
+        guard depth == 0 else { return .none }
+
+        var beforeOpen = openBracket - 1
+        while beforeOpen >= 0, isSpace(buf[beforeOpen]) { beforeOpen -= 1 }
+        guard beforeOpen >= 0, isIdentPart(buf[beforeOpen]) else { return .slice }
+        let wordEnd = beforeOpen + 1
+        var wordStart = beforeOpen
+        while wordStart > 0, isIdentPart(buf[wordStart - 1]) { wordStart -= 1 }
+        let word = String(decoding: UnsafeBufferPointer(rebasing: buf[wordStart..<wordEnd]), as: UTF8.self)
+        return word == "map" ? .map : .slice
+    }
+
+    /// True when a `var` identifier is declared with a function type (`var fn func(...)`) or initialized directly to `func(...)`.
+    private static func isGoFuncVarDecl(_ buf: UnsafeBufferPointer<UInt8>, after identEnd: Int) -> Bool {
+        let n = buf.count
+        var k = identEnd
+        while k < n, isSpace(buf[k]) { k += 1 }
+        guard k < n else { return false }
+        if buf[k] == 61 { // `=`
+            guard k + 1 >= n || buf[k + 1] != 61 else { return false }
+            k += 1
+            while k < n, isSpace(buf[k]) { k += 1 }
+        }
+        guard k + 4 <= n,
+              buf[k] == 102, buf[k + 1] == 117, buf[k + 2] == 110, buf[k + 3] == 99 else { // "func"
+            return false
+        }
+        var afterFunc = k + 4
+        while afterFunc < n, isSpace(buf[afterFunc]) { afterFunc += 1 }
+        return afterFunc < n && (buf[afterFunc] == 40 || buf[afterFunc] == 91)
+    }
 
     private static func isGoExported(_ buf: UnsafeBufferPointer<UInt8>, start: Int, end: Int) -> Bool {
         guard start < end else { return false }
@@ -600,6 +655,8 @@ enum Highlighter {
         var goDecl = GoDecl.none
         var goBlockLineDecl = spec.goReceivers && state.goBlock != 0
         var goParenDepth = 0
+        var compositeFuncKind: GoCompositeFuncKind = .none
+        var inGoFuncMapValue = false
 
         while i < n {
             let c = buf[i]
@@ -692,7 +749,12 @@ enum Highlighter {
                         typeish = false
                         if spec.goReceivers {
                             switch word {
-                            case "func": goDecl = .funcOrReceiver
+                            case "func":
+                                if prevNonSpace == 93 {
+                                    let detected = goCompositeFuncKind(buf, beforeFunc: i)
+                                    if detected != .none { compositeFuncKind = detected }
+                                }
+                                goDecl = .funcOrReceiver
                             case "type": goDecl = .typeName
                             case "package": goDecl = .packageName
                             case "import": goDecl = .importAlias
@@ -727,7 +789,11 @@ enum Highlighter {
                             if state.goBlock == 1 {
                                 kind = exported ? .exportedConstant : .constant
                             } else if state.goBlock == 2 {
-                                kind = exported ? .exportedVariable : .plain
+                                if isGoFuncVarDecl(buf, after: j) {
+                                    kind = exported ? .exportedFunction : .function
+                                } else {
+                                    kind = exported ? .exportedVariable : .plain
+                                }
                             }
                             var k = j
                             while k < n, isSpace(buf[k]) { k += 1 }
@@ -766,9 +832,22 @@ enum Highlighter {
                             if state.goBlock == 1 {
                                 kind = exported ? .exportedConstant : .constant
                             } else if state.goBlock == 2 {
-                                kind = exported ? .exportedVariable : .plain
+                                if isGoFuncVarDecl(buf, after: j) {
+                                    kind = exported ? .exportedFunction : .function
+                                } else {
+                                    kind = exported ? .exportedVariable : .plain
+                                }
                             }
                             if next != 44 { goBlockLineDecl = false }
+                        } else if state.goFuncLiteralDepth > 0 && state.goBraceDepth == state.goFuncLiteralDepth,
+                                  !(length == 1 && buf[i] == 95),
+                                  (inGoFuncMapValue || !state.goFuncLiteralIsMap),
+                                  (next == 46 || next == 44 || next == 125 || next == 47 || next == 0) {
+                            if next == 46 {
+                                kind = .namespace
+                            } else {
+                                kind = isGoExported(buf, start: i, end: j) ? .exportedFunction : .function
+                            }
                         } else if next == 40 || (next == 91 && isGoGenericCall(buf, from: k)) {
                             if isGoExported(buf, start: i, end: j) {
                                 kind = .exportedFunction
@@ -924,6 +1003,38 @@ enum Highlighter {
                         goBlockLineDecl = false
                     }
                 }
+
+                if state.goFuncLiteralDepth > 0 && state.goBraceDepth == state.goFuncLiteralDepth {
+                    if c == 58 { // ':' in map entry
+                        let nextColonByte = (i + 1 < n) ? buf[i + 1] : 0
+                        if nextColonByte != 61 { inGoFuncMapValue = true }
+                    } else if c == 44 || c == 59 { // ',' or ';'
+                        inGoFuncMapValue = false
+                    }
+                }
+                if c == 123 { // '{'
+                    if state.goFuncLiteralDepth == 0 && compositeFuncKind != .none {
+                        state.goBraceDepth = 1
+                        state.goFuncLiteralDepth = 1
+                        state.goFuncLiteralIsMap = (compositeFuncKind == .map)
+                        compositeFuncKind = .none
+                        inGoFuncMapValue = false
+                    } else if state.goFuncLiteralDepth > 0 {
+                        state.goBraceDepth = min(250, state.goBraceDepth &+ 1)
+                    }
+                } else if c == 125 { // '}'
+                    inGoFuncMapValue = false
+                    if state.goFuncLiteralDepth > 0 && state.goBraceDepth > 0 {
+                        state.goBraceDepth -= 1
+                        if state.goBraceDepth < state.goFuncLiteralDepth {
+                            state.goBraceDepth = 0
+                            state.goFuncLiteralDepth = 0
+                            state.goFuncLiteralIsMap = false
+                        }
+                    }
+                } else if c == 59 || c == 61 {
+                    compositeFuncKind = .none
+                }
             }
 
             if expectName {
@@ -969,6 +1080,9 @@ enum Highlighter {
         case .constName:
             return exported ? .exportedConstant : .constant
         case .varName:
+            if isGoFuncVarDecl(buf, after: end) {
+                return exported ? .exportedFunction : .function
+            }
             return exported ? .exportedVariable : .plain
         case .funcParams, .none:
             return .plain

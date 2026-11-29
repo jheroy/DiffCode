@@ -101,6 +101,7 @@ extension AppStore {
         let token = conversation.followUpToken
         let provider = conversation.provider
         let model = conversation.model
+        let modelSelection = conversation.modelSelection
         let repoRoot = conversation.repoRoot
         let initialResumeID = conversation.remoteSessionID
         let isChinese = Localization.isChinese
@@ -117,7 +118,18 @@ extension AppStore {
                 let result: AgentGenerateResult
                 do {
                     result = try await self.withAgentStream(for: conversation, turnID: turnID) { onEvent in
-                        try await service.generateWithSession(
+                        if let modelSelection, service === LocalAgentService.shared {
+                            return try await ProviderRegistry.shared.generateTextWithStream(
+                                prompt: trimmed,
+                                modelSelection: modelSelection,
+                                cwd: repoRoot,
+                                runtimeMode: .readOnly,
+                                resumeSessionID: initialResumeID,
+                                timeoutSeconds: AICodeReviewer.defaultTimeout,
+                                onEvent: onEvent
+                            )
+                        }
+                        return try await service.generateWithSession(
                             provider: provider,
                             model: model,
                             cwd: repoRoot,
@@ -130,9 +142,12 @@ extension AppStore {
                             onEvent: onEvent
                         )
                     }
-                } catch let agentError as LocalAgentError where initialResumeID != nil {
-                    if case .timedOut = agentError {
-                        throw agentError
+                } catch let error where initialResumeID != nil {
+                    if let localErr = error as? LocalAgentError, case .timedOut = localErr {
+                        throw localErr
+                    }
+                    if let drvErr = error as? ProviderDriverError, case .timedOut = drvErr {
+                        throw drvErr
                     }
                     let hasAssistantOutput = conversation.turns
                         .first(where: { $0.id == turnID })?
@@ -140,7 +155,7 @@ extension AppStore {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                         .isEmpty == false
                     guard !hasAssistantOutput else {
-                        throw agentError
+                        throw error
                     }
 
                     let fallbackPrompt = conversation.buildTranscriptFallbackPrompt(
@@ -149,12 +164,23 @@ extension AppStore {
                     )
                     conversation.setFullPrompt(fallbackPrompt, forTurnID: turnID)
                     conversation.appendStatusNote(
-                        L("Native session resume unavailable (\(agentError.localizedDescription)); continuing in a new read-only session with prior context.",
-                          "原生会话续接不可用（\(agentError.localizedDescription)），已携带上下文开启只读新会话。"),
+                        L("Native session resume unavailable (\(error.localizedDescription)); continuing in a new read-only session with prior context.",
+                          "原生会话续接不可用（\(error.localizedDescription)），已携带上下文开启只读新会话。"),
                         toTurnID: turnID
                     )
                     result = try await self.withAgentStream(for: conversation, turnID: turnID) { onEvent in
-                        try await service.generateWithSession(
+                        if let modelSelection, service === LocalAgentService.shared {
+                            return try await ProviderRegistry.shared.generateTextWithStream(
+                                prompt: fallbackPrompt,
+                                modelSelection: modelSelection,
+                                cwd: repoRoot,
+                                runtimeMode: .readOnly,
+                                resumeSessionID: nil,
+                                timeoutSeconds: AICodeReviewer.defaultTimeout,
+                                onEvent: onEvent
+                            )
+                        }
+                        return try await service.generateWithSession(
                             provider: provider,
                             model: model,
                             cwd: repoRoot,

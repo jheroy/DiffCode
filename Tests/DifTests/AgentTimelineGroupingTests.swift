@@ -450,4 +450,132 @@ final class AgentTimelineGroupingTests: XCTestCase {
             return XCTFail("Expected fallback assistant markdown to fold preceding steps")
         }
     }
+
+    func testSubagentItemsGroupOutsideToolActivityAndPreserveOrder() {
+        let thinking = AgentTurnItem(kind: .thinking(text: "Planning delegation", isStreaming: false, durationSeconds: 0.4))
+        let readTool = AgentTurnItem(
+            kind: .toolCall(
+                id: "read-1",
+                title: "Read AGENTS.md",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 8
+            )
+        )
+        let sub1 = AgentTurnItem(kind: .subagent(
+            id: "sub-1",
+            title: "HelloWorld Tester",
+            role: "HelloWorld 测试助手",
+            agentType: "self",
+            modelID: "gemini-4-hydrogen-high",
+            status: .completed,
+            prompt: "Reply helloworld",
+            resultText: "helloworld",
+            errorMessage: nil,
+            childThreadID: UUID(),
+            childSessionID: "b0e5d3d9-9137-4f86-ab6d-3b058b051812",
+            usage: MessageTraceUsage(totalTokens: 1500),
+            durationMs: 1200
+        ))
+        let sub2 = AgentTurnItem(kind: .subagent(
+            id: "sub-2",
+            title: "Codebase Scanner",
+            role: "research",
+            agentType: "research",
+            modelID: nil,
+            status: .running,
+            prompt: "Scan files",
+            resultText: nil,
+            errorMessage: nil,
+            childThreadID: UUID(),
+            childSessionID: nil,
+            usage: nil,
+            durationMs: nil
+        ))
+        let reply = AgentTurnItem(kind: .markdown(text: "Both subagents reported back."))
+
+        let segments = AlmaTimelineSegment.group([thinking, readTool, sub1, sub2, reply], isTurnActive: false)
+        XCTAssertEqual(segments.count, 3)
+
+        guard case .activityGroup(_, let steps) = segments[0] else {
+            return XCTFail("Expected leading thinking+tool group before subagents")
+        }
+        XCTAssertEqual(steps.count, 2)
+
+        guard case .subagentGroup(_, let entries) = segments[1] else {
+            return XCTFail("Expected dedicated .subagentGroup instead of generic tool group")
+        }
+        XCTAssertEqual(entries.map(\.subagentID), ["sub-1", "sub-2"])
+        XCTAssertEqual(entries[0].title, "HelloWorld Tester")
+        XCTAssertEqual(entries[1].status, .running)
+
+        guard case .item(let md) = segments[2], case .markdown = md.kind else {
+            return XCTFail("Expected final markdown reply segment")
+        }
+    }
+
+    func testUserSteerMessageActsAsPhaseBoundaryAndStaysStandaloneBetweenGroups() {
+        let thinking1 = AgentTurnItem(kind: .thinking(text: "Initial scan", isStreaming: false, durationSeconds: 0.8))
+        let readTool = AgentTurnItem(kind: .toolCall(
+            id: "tool-pre",
+            title: "Read a.swift",
+            kind: "read",
+            input: nil,
+            output: "ok",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 120
+        ))
+        let steer = AgentTurnItem(kind: .userSteerMessage(
+            text: "Keep it brief",
+            fullPrompt: nil,
+            attachments: [],
+            timestamp: Date()
+        ))
+        let thinking2 = AgentTurnItem(kind: .thinking(text: "Adjusting plan", isStreaming: false, durationSeconds: 0.5))
+        let editTool = AgentTurnItem(kind: .toolCall(
+            id: "tool-post",
+            title: "Edit b.swift",
+            kind: "edit",
+            input: nil,
+            output: "ok",
+            status: .outputAvailable,
+            segmentKey: nil,
+            durationMs: 90
+        ))
+
+        let items = [thinking1, readTool, steer, thinking2, editTool]
+        let activeSegments = AlmaTimelineSegment.group(items, isTurnActive: true)
+        XCTAssertEqual(activeSegments.count, 4)
+        guard case .activityGroup(_, let preSteps) = activeSegments[0] else {
+            return XCTFail("Expected pre-steer steps to fold once steer arrives")
+        }
+        XCTAssertEqual(preSteps.count, 2)
+        guard case .item(let steerSeg) = activeSegments[1], steerSeg.id == steer.id else {
+            return XCTFail("Expected standalone userSteerMessage segment")
+        }
+        guard case .item(let postThinkSeg) = activeSegments[2], postThinkSeg.id == thinking2.id,
+              case .item(let postEditSeg) = activeSegments[3], postEditSeg.id == editTool.id else {
+            return XCTFail("Expected post-steer steps to stay expanded while active")
+        }
+
+        let trailingIDs = AlmaTimelineSegment.trailingPreReplyItemIDs(
+            in: items,
+            isTurnActive: true,
+            hasAssistantMarkdownFallback: false
+        )
+        XCTAssertEqual(trailingIDs, Set([thinking2.id, editTool.id]))
+
+        let completedSegments = AlmaTimelineSegment.group(items, isTurnActive: false)
+        XCTAssertEqual(completedSegments.count, 3)
+        guard case .activityGroup = completedSegments[0],
+              case .item(let doneSteer) = completedSegments[1], doneSteer.id == steer.id,
+              case .activityGroup(_, let postSteps) = completedSegments[2] else {
+            return XCTFail("Expected pre-group, standalone steer bubble, and post-group on completion")
+        }
+        XCTAssertEqual(postSteps.count, 2)
+    }
 }

@@ -3,6 +3,18 @@ import SwiftUI
 /// Hosts the AppKit canvas. The canvas is created once and fed documents imperatively by `ViewerModel`.
 struct CanvasHost: NSViewRepresentable {
     var attach: (CodeScrollContainer) -> Void
+    var onDetach: (CodeScrollContainer) -> Void = { _ in }
+
+    final class Coordinator {
+        var onDetach: (CodeScrollContainer) -> Void
+        init(onDetach: @escaping (CodeScrollContainer) -> Void) {
+            self.onDetach = onDetach
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onDetach: onDetach)
+    }
 
     func makeNSView(context: Context) -> CodeScrollContainer {
         let container = CodeScrollContainer(frame: .zero)
@@ -10,7 +22,13 @@ struct CanvasHost: NSViewRepresentable {
         return container
     }
 
-    func updateNSView(_ view: CodeScrollContainer, context: Context) {}
+    func updateNSView(_ view: CodeScrollContainer, context: Context) {
+        context.coordinator.onDetach = onDetach
+    }
+
+    static func dismantleNSView(_ view: CodeScrollContainer, coordinator: Coordinator) {
+        coordinator.onDetach(view)
+    }
 }
 
 /// Right column: the diff or file viewer.
@@ -18,6 +36,8 @@ struct ViewerPanel: View {
     let project: Project
     @Environment(AppStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
+    @State private var quickAskDraftTarget: ViewerSelectionOverlay?
+    @State private var quickAskQuestion = ""
 
     var body: some View {
         let viewer = store.viewer
@@ -39,10 +59,40 @@ struct ViewerPanel: View {
             }
             ZStack {
                 // Always mounted, so switching between a diff and an image never rebuilds the canvas.
-                CanvasHost { viewer.attach($0) }
+                CanvasHost(
+                    attach: { viewer.attach($0) },
+                    onDetach: { viewer.detach($0) }
+                )
                 overlay(viewer)
                 if let hover = viewer.annotationHover {
                     AnnotationCard(hover: hover, lineHeight: (store.settings.fontSize * 1.5).rounded())
+                }
+                if !AppEnvironment.isAppStore,
+                   store.mergeSession == nil,
+                   (viewer.selectionOverlay != nil || quickAskDraftTarget != nil) {
+                    SelectionQuickAskOverlay(
+                        selection: viewer.selectionOverlay,
+                        draftTarget: $quickAskDraftTarget,
+                        questionText: $quickAskQuestion,
+                        filePath: viewer.request?.path ?? "selection",
+                        isDiff: viewer.document?.isPlainFile == false,
+                        providerName: store.agentWorkspace.selectedModelSelection.provider.displayName,
+                        runtimeMode: store.agentWorkspace.selectedRuntimeMode,
+                        onAskInNewThread: { target, question in
+                            store.createAgentThreadFromViewerSelection(
+                                overlay: target,
+                                question: question,
+                                targetProject: project
+                            )
+                            quickAskQuestion = ""
+                            quickAskDraftTarget = nil
+                        },
+                        onQuoteToCurrentThread: { target in
+                            store.quoteViewerSelectionIntoCurrentThread(overlay: target)
+                            quickAskQuestion = ""
+                            quickAskDraftTarget = nil
+                        }
+                    )
                 }
             }
             if store.settings.showLineDiffBar, !viewer.isSpreadsheet, let snapshot = viewer.lineDiffSnapshot {
@@ -69,12 +119,22 @@ struct ViewerPanel: View {
         .onChange(of: highlightedGroupHunks) { _, newValue in
             viewer.setHighlightedGroupHunks(newValue)
         }
+        .onChange(of: viewer.request) { _, _ in
+            quickAskDraftTarget = nil
+            quickAskQuestion = ""
+            viewer.selectionOverlay = nil
+        }
         .onChange(of: store.settings.semanticDiffOptions) { _, _ in
             viewer.syncSemanticOptions()
         }
         .onChange(of: viewer.diffRevision) { _, _ in
             viewer.refreshChangedSymbols()
         }
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                store.lastFocusedContentSurface = .viewer
+            }
+        )
     }
 
     @ViewBuilder
@@ -162,6 +222,7 @@ private struct ConflictBar: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .difHelp(L("Open interactive 3-way merge resolver", "打开交互式三方冲突合并工具"))
             Button {
                 store.markResolved(path, in: project)
             } label: {
@@ -176,6 +237,7 @@ private struct ConflictBar: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
+            .difHelp(L("Mark all conflicts in this file as resolved", "将该文件的所有冲突标记为已解决"))
         }
         .padding(.horizontal, 12)
         .frame(height: UI.s(36))
@@ -409,6 +471,26 @@ private struct ViewerHeader: View {
                         TerminalToggle(project: project)
                     }
                     if !AppEnvironment.isAppStore {
+                        if store.settings.agentLayoutMode == .replaceViewer && !store.agentPaneVisible {
+                            Button {
+                                store.openAgentWorkspace()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "sparkles")
+                                        .font(.ui(size: 11, weight: .semibold))
+                                    if shed < .buttons {
+                                        Text(L("Back to Agent", "返回 Agent"))
+                                            .font(.ui(size: 11, weight: .semibold))
+                                    }
+                                }
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.accent, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help(L("Return to Agent conversation", "返回 Agent 对话视图"))
+                        }
                         AgentPaneToggle()
                     }
                 }
@@ -999,7 +1081,7 @@ private struct SemanticOptionsMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .onHover { hovered = $0 }
-        .help(L("Semantic Diff Options", "语义 Diff 选项"))
+        .difHelp(L("Semantic Diff Options", "语义 Diff 选项"))
     }
 }
 
@@ -1216,6 +1298,7 @@ private struct RenameGroupsPopover: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Jump to rename pair “\(group.oldName) → \(group.newName)”", "跳转到跨区块重命名 “\(group.oldName) → \(group.newName)”"))
                     }
                 }
             }
@@ -1268,6 +1351,295 @@ private struct ChangedSymbolsMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .onHover { hovered = $0 }
-        .help(L("Jump to symbols modified in this diff", "跳转到本次变更涉及的符号"))
+        .difHelp(L("Jump to symbols modified in this diff", "跳转到本次变更涉及的符号"))
+    }
+}
+
+/// Cursor-style floating selection pill & inline Quick-Ask composer anchored to selected editor/diff lines.
+private struct SelectionQuickAskOverlay: View {
+    let selection: ViewerSelectionOverlay?
+    @Binding var draftTarget: ViewerSelectionOverlay?
+    @Binding var questionText: String
+    let filePath: String
+    let isDiff: Bool
+    let providerName: String
+    let runtimeMode: RuntimeMode
+    let onAskInNewThread: (ViewerSelectionOverlay, String) -> Void
+    let onQuoteToCurrentThread: (ViewerSelectionOverlay) -> Void
+
+    @FocusState private var inputFocused: Bool
+
+    private var activeTarget: ViewerSelectionOverlay? {
+        draftTarget ?? selection
+    }
+
+    private func lineLabel(for range: ClosedRange<Int>) -> String {
+        range.lowerBound == range.upperBound
+            ? "L\(range.lowerBound)"
+            : "L\(range.lowerBound)-L\(range.upperBound)"
+    }
+
+    private var runtimeModeShortLabel: String {
+        switch runtimeMode {
+        case .disabled: return L("Chat Only", "仅对话")
+        case .readOnly: return L("Read-only", "只读")
+        case .approvalRequired: return L("Approval", "需确认")
+        case .autoAcceptEdits: return L("Auto-edit", "自动编辑")
+        case .fullAccess: return L("Full access", "完全访问")
+        }
+    }
+
+    private var snippetPreview: String {
+        guard let target = activeTarget else { return "" }
+        let lines = target.text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+            .prefix(4)
+            .map(String.init)
+        var text = lines.joined(separator: "\n")
+        if target.text.split(separator: "\n", omittingEmptySubsequences: false).count > 4 {
+            text += "\n…"
+        }
+        return text
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            if let target = activeTarget {
+                if draftTarget != nil {
+                    // Transparent click-outside backdrop to dismiss the quick-ask card cleanly.
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                draftTarget = nil
+                                questionText = ""
+                            }
+                        }
+
+                    let cardWidth = min(UI.s(420), max(280, proxy.size.width - 28))
+                    let cardEstHeight = UI.s(215)
+                    let x = min(max(12, target.anchorRect.minX), max(12, proxy.size.width - cardWidth - 12))
+                    let below = target.anchorRect.maxY + 8
+                    let above = target.anchorRect.minY - cardEstHeight - 8
+                    let y = (below + cardEstHeight <= proxy.size.height - 8)
+                        ? below
+                        : max(8, above)
+
+                    quickAskCard(for: target)
+                        .frame(width: cardWidth)
+                        .offset(x: x, y: y)
+                        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
+                } else {
+                    let pillEstWidth = UI.s(170)
+                    let pillHeight = UI.s(30)
+                    let x = min(max(12, target.anchorRect.minX), max(12, proxy.size.width - pillEstWidth - 12))
+                    let below = target.anchorRect.maxY + 6
+                    let above = target.anchorRect.minY - pillHeight - 6
+                    let y = (below + pillHeight <= proxy.size.height - 8)
+                        ? below
+                        : max(8, above)
+
+                    floatingPill(for: target)
+                        .offset(x: x, y: y)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .topLeading)))
+                }
+            }
+        }
+    }
+
+    private func floatingPill(for target: ViewerSelectionOverlay) -> some View {
+        HStack(spacing: 2) {
+            Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                    draftTarget = target
+                }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(40))
+                    inputFocused = true
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.ui(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                    Text(L("Ask Agent", "向 Agent 提问"))
+                        .font(.ui(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(L("Ask Agent about this selection in a new thread", "围绕选中代码创建新会话提问"))
+
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(width: 1, height: 14)
+
+            Button {
+                onQuoteToCurrentThread(target)
+            } label: {
+                Image(systemName: "text.quote")
+                    .font(.ui(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(L("Insert selection into current Agent thread", "插入到当前会话输入框"))
+        }
+        .glassCapsule()
+        .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+    }
+
+    private func quickAskCard(for target: ViewerSelectionOverlay) -> some View {
+        let trimmed = questionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 6) {
+                FileIcon(path: filePath, size: 12)
+                Text((filePath as NSString).lastPathComponent)
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+
+                Text(lineLabel(for: target.lineRange))
+                    .font(.code(10, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difSelection.opacity(0.75)))
+
+                if isDiff {
+                    Text(target.pane == .left ? "HEAD" : L("Current", "当前"))
+                        .font(.ui(size: 9.5, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.difChip))
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    onQuoteToCurrentThread(target)
+                } label: {
+                    Image(systemName: "text.quote")
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText2)
+                }
+                .buttonStyle(.plain)
+                .help(L("Quote in current thread instead", "改为插入当前会话"))
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        draftTarget = nil
+                        questionText = ""
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.ui(size: 9.5, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: UI.s(18), height: UI.s(18))
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Dismiss quick ask popup", "关闭快速提问悬浮框"))
+            }
+
+            if !snippetPreview.isEmpty {
+                Text(snippetPreview)
+                    .font(.code(10.5))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.difPanel)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                    )
+            }
+
+            TextField(
+                L("Ask in new thread… (Enter to send)", "输入问题，按 Enter 创建新会话并发送…"),
+                text: $questionText
+            )
+            .textFieldStyle(.plain)
+            .font(.ui(size: 12.5))
+            .focused($inputFocused)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.difPanel)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(inputFocused ? Color.difAccent.opacity(0.6) : Color.difHairline, lineWidth: 1)
+            )
+            .onSubmit {
+                guard !trimmed.isEmpty else { return }
+                onAskInNewThread(target, trimmed)
+            }
+            .onExitCommand {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    draftTarget = nil
+                    questionText = ""
+                }
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.ui(size: 10))
+                    .foregroundStyle(Color.difAccent)
+                Text("\(providerName) · \(runtimeModeShortLabel)")
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button {
+                    guard !trimmed.isEmpty else { return }
+                    onAskInNewThread(target, trimmed)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(L("New Thread", "新会话提问"))
+                            .font(.ui(size: 11, weight: .semibold))
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.ui(size: 12))
+                    }
+                    .foregroundStyle(trimmed.isEmpty ? Color.difText3 : Color.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(trimmed.isEmpty ? Color.difChip : Color.difAccent)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmed.isEmpty)
+                .difHelp(L("Create a new Agent thread with this question (Enter)", "新建 Agent 会话并发送此问题 (Enter)"))
+            }
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.difElevated)
+                .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.difHairline, lineWidth: 1)
+        )
+        .onAppear {
+            inputFocused = true
+        }
     }
 }

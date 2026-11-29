@@ -114,5 +114,6 @@ private struct NoticeButton: View {
             .liquidGlassControl(isPrimary ? .accent : .neutral, in: Capsule())
         }
         .buttonStyle(.plain)
+        .difHelp(title)
     }
 }

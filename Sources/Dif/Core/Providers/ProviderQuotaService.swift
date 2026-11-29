@@ -1,0 +1,1248 @@
+import Foundation
+
+/// Fetches, caches, and normalizes rate-limit & quota snapshots across built-in providers
+/// (`Antigravity`, `Codex`, `Claude Code`, `OpenCode`, `Grok`) and user-configured custom JSON scripts.
+actor ProviderQuotaService {
+    static let shared = ProviderQuotaService()
+
+    struct CatalogItem: Identifiable, Equatable, Sendable {
+        let id: String
+        let title: String
+        let shortLabel: String?
+        let brandIcon: ProviderQuotaIconBrand?
+    }
+
+    private var cacheByInstanceID: [String: ProviderQuotaSnapshot] = [:]
+    private let minimumAutoRefreshInterval: TimeInterval = 45
+
+    private let realHomeDirectory: String
+    private let urlSession: URLSession
+
+    init(
+        realHomeDirectory: String = Sandbox.realHome,
+        urlSession: URLSession = .shared
+    ) {
+        self.realHomeDirectory = realHomeDirectory
+        self.urlSession = urlSession
+    }
+
+    // MARK: - Known Quota Catalog & Filtering
+
+    nonisolated static func defaultCatalog(for kind: T3ProviderKind) -> [CatalogItem] {
+        switch kind {
+        case .agy:
+            return [
+                CatalogItem(id: "gemini-5h", title: L("Gemini 5h Limit", "Gemini 5 小时用量"), shortLabel: "5h", brandIcon: .gemini),
+                CatalogItem(id: "gemini-weekly", title: L("Gemini Weekly Limit", "Gemini 周用量"), shortLabel: L("7d", "周"), brandIcon: .gemini),
+                CatalogItem(id: "3p-5h", title: L("Claude 5h Limit", "Claude 5 小时用量"), shortLabel: "5h", brandIcon: .claude),
+                CatalogItem(id: "3p-weekly", title: L("Claude Weekly Limit", "Claude 周用量"), shortLabel: L("7d", "周"), brandIcon: .claude),
+            ]
+        case .codex:
+            return [
+                CatalogItem(id: "session", title: L("5h Session Limit", "5 小时用量"), shortLabel: "5h", brandIcon: nil),
+                CatalogItem(id: "weekly", title: L("Weekly Limit", "周用量"), shortLabel: L("7d", "周"), brandIcon: nil),
+                CatalogItem(id: "monthly", title: L("Monthly Limit", "月用量"), shortLabel: L("30d", "月"), brandIcon: nil),
+            ]
+        case .claude:
+            return [
+                CatalogItem(id: "five_hour", title: L("5h Session Limit", "5 小时用量"), shortLabel: "5h", brandIcon: .claude),
+                CatalogItem(id: "seven_day", title: L("Weekly Limit", "周用量"), shortLabel: L("7d", "周"), brandIcon: .claude),
+                CatalogItem(id: "monthly_spend", title: L("Monthly Extra Spend", "月度额外额度"), shortLabel: "$", brandIcon: .claude),
+            ]
+        case .opencode:
+            return [
+                CatalogItem(id: "go_rolling", title: L("Go 5h Limit", "Go 5 小时用量"), shortLabel: "5h", brandIcon: .opencode),
+                CatalogItem(id: "go_weekly", title: L("Go Weekly Limit", "Go 周用量"), shortLabel: L("7d", "周"), brandIcon: .opencode),
+                CatalogItem(id: "go_monthly", title: L("Go Monthly Limit", "Go 月用量"), shortLabel: L("30d", "月"), brandIcon: .opencode),
+            ]
+        case .grok:
+            return [
+                CatalogItem(id: "subscription", title: L("Subscription Limit", "订阅用量"), shortLabel: L("Plan", "套餐"), brandIcon: .grok),
+            ]
+        case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
+            return []
+        }
+    }
+
+    nonisolated static func visibleItems(
+        from snapshot: ProviderQuotaSnapshot,
+        config: ProviderInstanceConfig?
+    ) -> [ProviderQuotaItem] {
+        let hidden = Set(config?.hiddenQuotaItemIDs ?? [])
+        return snapshot.items.filter { !hidden.contains($0.id) }
+    }
+
+    nonisolated static func exampleUsageScript() -> String {
+        """
+        cat <<'JSON'
+        {
+          "items": [
+            { "id": "balance", "label": "余额", "value": "$18.40", "remainingPercent": 74 },
+            { "id": "daily", "label": "日限额", "shortLabel": "24h", "remainingPercent": 88 }
+          ]
+        }
+        JSON
+        """
+    }
+
+    func cachedSnapshot(for instanceID: String) -> ProviderQuotaSnapshot? {
+        cacheByInstanceID[instanceID]
+    }
+
+    func fetchQuota(
+        for config: ProviderInstanceConfig,
+        forceRefresh: Bool = false
+    ) async -> ProviderQuotaSnapshot {
+        if !forceRefresh,
+           let cached = cacheByInstanceID[config.id],
+           Date().timeIntervalSince(cached.fetchedAt) < minimumAutoRefreshInterval {
+            return cached
+        }
+
+        guard !AppEnvironment.isAppStore else {
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: nil,
+                errorMessage: nil
+            )
+        }
+
+        let snapshot: ProviderQuotaSnapshot
+        if let customScript = ProviderInstanceConfig.nonEmpty(config.usageScript) {
+            snapshot = await runCustomUsageScript(customScript, config: config)
+        } else {
+            switch config.kind {
+            case .agy:
+                snapshot = await fetchAntigravityQuota(for: config)
+            case .codex:
+                snapshot = await fetchCodexQuota(for: config)
+            case .claude:
+                snapshot = await fetchClaudeQuota(for: config)
+            case .opencode:
+                snapshot = await fetchOpenCodeQuota(for: config)
+            case .grok:
+                snapshot = await fetchGrokQuota(for: config)
+            case .pi, .kiro, .fx, .acpCustom, .openAIAPI, .anthropicAPI:
+                snapshot = ProviderQuotaSnapshot(
+                    instanceID: config.id,
+                    provider: config.kind,
+                    items: [],
+                    sourceDescription: nil,
+                    errorMessage: nil
+                )
+            }
+        }
+
+        if !snapshot.items.isEmpty || snapshot.errorMessage == nil || cacheByInstanceID[config.id] == nil {
+            cacheByInstanceID[config.id] = snapshot
+            return snapshot
+        }
+
+        // Preserve last good reading if transient network/daemon failure occurs during auto-refresh.
+        if !forceRefresh, var prior = cacheByInstanceID[config.id], !prior.items.isEmpty {
+            prior.errorMessage = snapshot.errorMessage
+            return prior
+        }
+        return snapshot
+    }
+
+    // MARK: - Antigravity Quota (Local Daemon Fast-Path -> Official `agy -p /usage --output-format json`)
+
+    private func fetchAntigravityQuota(for config: ProviderInstanceConfig) async -> ProviderQuotaSnapshot {
+        if config.authMethod == .geminiApiKey || config.authMethod == .agentPlatform || config.authMethod == .apiKey {
+            return ProviderQuotaSnapshot(instanceID: config.id, provider: .agy, items: [])
+        }
+
+        let isolatedHome = ProviderInstanceConfig.expandTildePath(
+            config.isolatedHomePath,
+            homeDirectory: realHomeDirectory
+        )
+
+        var daemonDirs: [URL] = []
+        if let isolatedHome {
+            daemonDirs.append(URL(fileURLWithPath: isolatedHome, isDirectory: true).appendingPathComponent("daemon", isDirectory: true))
+        } else {
+            daemonDirs.append(URL(fileURLWithPath: realHomeDirectory, isDirectory: true).appendingPathComponent(".gemini/antigravity/daemon", isDirectory: true))
+            daemonDirs.append(URL(fileURLWithPath: realHomeDirectory, isDirectory: true).appendingPathComponent(".gemini/antigravity-cli/daemon", isDirectory: true))
+            daemonDirs.append(URL(fileURLWithPath: realHomeDirectory, isDirectory: true).appendingPathComponent(".gemini/antigravity-acp/daemon", isDirectory: true))
+        }
+
+        // Fast-path: query live local Antigravity Language Server loopback RPC when already running (~10-50ms).
+        for dir in daemonDirs {
+            if let snapshot = await fetchAntigravityDaemonQuota(daemonDir: dir, config: config) {
+                return snapshot
+            }
+        }
+
+        // Authoritative CLI fallback: ask official `agy -p /usage --output-format json` (handles OAuth refresh & isolation).
+        if let cliSnapshot = await fetchAntigravityCLIQuota(for: config) {
+            return cliSnapshot
+        }
+
+        return ProviderQuotaSnapshot(instanceID: config.id, provider: .agy, items: [])
+    }
+
+    private func fetchAntigravityDaemonQuota(
+        daemonDir: URL,
+        config: ProviderInstanceConfig
+    ) async -> ProviderQuotaSnapshot? {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: daemonDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        let hubFiles = files
+            .filter { $0.lastPathComponent.hasPrefix("hub_") && $0.pathExtension == "json" }
+            .sorted { lhs, rhs in
+                let d1 = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let d2 = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return d1 > d2
+            }
+
+        for hubURL in hubFiles {
+            guard let data = try? Data(contentsOf: hubURL),
+                  let obj = try? JSONValue.decode(from: data),
+                  let httpPort = obj["httpPort"]?.intValue, httpPort > 0 else {
+                continue
+            }
+            if let pid = obj["pid"]?.intValue, pid > 0 {
+                // Skip stale lock files from exited daemon processes immediately.
+                if Darwin.kill(pid_t(pid), 0) != 0 && errno == ESRCH {
+                    continue
+                }
+            }
+            let csrf = obj["csrfToken"]?.stringValue ?? ""
+            guard let rpcURL = URL(string: "http://127.0.0.1:\(httpPort)/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary") else {
+                continue
+            }
+            var req = URLRequest(url: rpcURL)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 3.0
+            req.httpBody = Data("{}".utf8)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+            if !csrf.isEmpty {
+                req.setValue(csrf, forHTTPHeaderField: "x-codeium-csrf-token")
+            }
+            guard let (respData, resp) = try? await urlSession.data(for: req),
+                  let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode) else {
+                continue
+            }
+            let items = Self.parseAntigravityQuotaSummary(from: respData)
+            if !items.isEmpty {
+                return ProviderQuotaSnapshot(
+                    instanceID: config.id,
+                    provider: .agy,
+                    items: items,
+                    sourceDescription: "Antigravity Language Server"
+                )
+            }
+        }
+        return nil
+    }
+
+    private func fetchAntigravityCLIQuota(for config: ProviderInstanceConfig) async -> ProviderQuotaSnapshot? {
+        let driver = AntigravityDriver(userHome: realHomeDirectory)
+        guard let exe = driver.resolveExecutablePath(config: config),
+              let profile = try? driver.prepareProfile(for: config) else {
+            return nil
+        }
+
+        let env = AntigravityDriver.sanitizedEnvironment(
+            baseEnvironment: LocalAgentEnvironment.environment(),
+            config: config,
+            profileDirectory: profile
+        )
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: exe)
+        proc.arguments = ["-p", "/usage", "--output-format", "json"]
+        proc.environment = env
+        proc.currentDirectoryURL = FileManager.default.temporaryDirectory
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        proc.standardInput = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+
+        let box = AgentProcessBox()
+        box.attach(proc)
+        let deadline = Date().addingTimeInterval(18.0)
+        while proc.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if proc.isRunning {
+            box.cancel()
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: .agy,
+                items: [],
+                sourceDescription: "Antigravity CLI (/usage)",
+                errorMessage: L("`agy -p /usage` timed out after 18s.", "`agy -p /usage` 查询超过 18 秒已超时。")
+            )
+        }
+        box.detach()
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        guard proc.terminationStatus == 0 else {
+            let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: .agy,
+                items: [],
+                sourceDescription: "Antigravity CLI (/usage)",
+                errorMessage: errText.isEmpty ? "agy exit \(proc.terminationStatus)" : errText
+            )
+        }
+
+        let items = Self.parseAntigravityQuotaSummary(from: outData)
+        if !items.isEmpty {
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: .agy,
+                items: items,
+                sourceDescription: "Antigravity CLI (/usage)"
+            )
+        }
+        if let root = try? JSONValue.decode(from: outData),
+           let status = root["status"]?.stringValue,
+           status != "SUCCESS" {
+            let errMsg = root["error"]?.stringValue ?? root["response"]?.stringValue ?? "agy usage returned \(status)"
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: .agy,
+                items: [],
+                sourceDescription: "Antigravity CLI (/usage)",
+                errorMessage: errMsg
+            )
+        }
+        return nil
+    }
+
+    // MARK: - Codex Quota
+
+    private func fetchCodexQuota(for config: ProviderInstanceConfig) async -> ProviderQuotaSnapshot {
+        if config.endpointURL != nil || config.authMethod == .apiKey {
+            return ProviderQuotaSnapshot(instanceID: config.id, provider: .codex, items: [])
+        }
+        let home = ProviderInstanceConfig.expandTildePath(
+            config.shadowHomePath ?? config.isolatedHomePath,
+            homeDirectory: realHomeDirectory
+        ) ?? (realHomeDirectory as NSString).appendingPathComponent(".codex")
+
+        let authURL = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent("auth.json")
+        if let data = try? Data(contentsOf: authURL),
+           let json = try? JSONValue.decode(from: data),
+           let tokens = json["tokens"],
+           let accessToken = tokens["access_token"]?.stringValue,
+           !accessToken.isEmpty,
+           let url = URL(string: "https://chatgpt.com/backend-api/wham/usage") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 6.0
+            req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("codex-1", forHTTPHeaderField: "OpenAI-Beta")
+            req.setValue("Codex Desktop", forHTTPHeaderField: "Originator")
+            if let accountID = tokens["account_id"]?.stringValue, !accountID.isEmpty {
+                req.setValue(accountID, forHTTPHeaderField: "Chatgpt-Account-Id")
+            }
+            if let (respData, resp) = try? await urlSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                let items = Self.parseCodexWhamUsage(from: respData)
+                if !items.isEmpty {
+                    return ProviderQuotaSnapshot(
+                        instanceID: config.id,
+                        provider: .codex,
+                        items: items,
+                        sourceDescription: "ChatGPT WHAM API"
+                    )
+                }
+            }
+        }
+
+        if let rpcItems = await probeCodexAppServerRateLimits(config: config), !rpcItems.isEmpty {
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: .codex,
+                items: rpcItems,
+                sourceDescription: "Codex App-Server RPC"
+            )
+        }
+
+        if config.isolatedHomePath == nil && config.shadowHomePath == nil,
+           let cached = readT3CachedUsageLimits(candidateFileNames: [config.id, "codex"], provider: .codex) {
+            return cached
+        }
+        return ProviderQuotaSnapshot(instanceID: config.id, provider: .codex, items: [])
+    }
+
+    private func probeCodexAppServerRateLimits(config: ProviderInstanceConfig) async -> [ProviderQuotaItem]? {
+        let driver = CodexDriver()
+        guard case .appServer(let executable) = driver.resolveExecutable(config: config) else {
+            return nil
+        }
+        let env = driver.buildEnvironment(config: config)
+        let cwd = URL(fileURLWithPath: realHomeDirectory, isDirectory: true)
+        guard let proc = try? InteractiveLineProcess(
+            executable: executable,
+            arguments: CodexDriver.appServerArguments(),
+            environment: env,
+            workingDirectory: cwd
+        ) else {
+            return nil
+        }
+        let rpc = JSONRPCConnection(provider: .codex, process: proc)
+        defer {
+            Task { await rpc.close() }
+        }
+        do {
+            _ = try await rpc.request(
+                method: "initialize",
+                params: CodexDriver.makeInitializeParams(),
+                timeout: 4.0
+            )
+            try await rpc.notify(method: "initialized", params: .object([:]))
+            let result = try await rpc.request(method: "account/rateLimits/read", params: nil, timeout: 4.0)
+            return Self.parseCodexRateLimitsRPC(result)
+        } catch {
+            return nil
+        }
+    }
+
+    // MARK: - Claude Quota
+
+    private func fetchClaudeQuota(for config: ProviderInstanceConfig) async -> ProviderQuotaSnapshot {
+        if config.endpointURL != nil || config.authMethod == .apiKey {
+            return ProviderQuotaSnapshot(instanceID: config.id, provider: .claude, items: [])
+        }
+        let claudeHome = ProviderInstanceConfig.expandTildePath(
+            config.isolatedHomePath,
+            homeDirectory: realHomeDirectory
+        ) ?? (realHomeDirectory as NSString).appendingPathComponent(".claude")
+
+        let credURL = URL(fileURLWithPath: claudeHome, isDirectory: true).appendingPathComponent(".credentials.json")
+        if let data = try? Data(contentsOf: credURL),
+           let json = try? JSONValue.decode(from: data),
+           let token = json["claudeAiOauth"]?["accessToken"]?.stringValue,
+           !token.isEmpty,
+           let url = URL(string: "https://api.anthropic.com/api/oauth/usage") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 6.0
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+            req.setValue("claude-code/2.1.332", forHTTPHeaderField: "User-Agent")
+            if let (respData, resp) = try? await urlSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                let items = Self.parseClaudeOAuthUsage(from: respData)
+                if !items.isEmpty {
+                    return ProviderQuotaSnapshot(
+                        instanceID: config.id,
+                        provider: .claude,
+                        items: items,
+                        sourceDescription: "Claude OAuth Usage API"
+                    )
+                }
+            }
+        }
+
+        if config.isolatedHomePath == nil,
+           let cached = readT3CachedUsageLimits(candidateFileNames: [config.id, "claudeAgent", "claude"], provider: .claude) {
+            return cached
+        }
+        return ProviderQuotaSnapshot(instanceID: config.id, provider: .claude, items: [])
+    }
+
+    // MARK: - OpenCode Quota
+
+    private func fetchOpenCodeQuota(for config: ProviderInstanceConfig) async -> ProviderQuotaSnapshot {
+        guard config.endpointURL == nil else {
+            return ProviderQuotaSnapshot(instanceID: config.id, provider: .opencode, items: [])
+        }
+        let dataHome = ProcessInfo.processInfo.environment["XDG_DATA_HOME"]
+            ?? (realHomeDirectory as NSString).appendingPathComponent(".local/share")
+        let authURL = URL(fileURLWithPath: dataHome, isDirectory: true)
+            .appendingPathComponent("opencode/auth.json", isDirectory: false)
+        var candidateKeys: [String] = []
+        if let data = try? Data(contentsOf: authURL),
+           let json = try? JSONValue.decode(from: data),
+           let key = json["opencode-go"]?["key"]?.stringValue,
+           !key.isEmpty {
+            candidateKeys.append(key)
+        }
+        if let envKey = config.environmentOverrides["OPENCODE_API_KEY"] ?? ProcessInfo.processInfo.environment["OPENCODE_API_KEY"],
+           !envKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            candidateKeys.append(envKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+
+        for key in candidateKeys {
+            guard let url = URL(string: "https://opencode.ai/zen/go/v1/usage") else { continue }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 6.0
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+            if let (respData, resp) = try? await urlSession.data(for: req),
+               let http = resp as? HTTPURLResponse,
+               (200..<300).contains(http.statusCode) {
+                let items = Self.parseOpenCodeGoUsage(from: respData)
+                if !items.isEmpty {
+                    return ProviderQuotaSnapshot(
+                        instanceID: config.id,
+                        provider: .opencode,
+                        items: items,
+                        sourceDescription: "OpenCode Go API"
+                    )
+                }
+            }
+        }
+
+        if let cached = readT3CachedUsageLimits(candidateFileNames: [config.id, "opencode"], provider: .opencode) {
+            return cached
+        }
+        return ProviderQuotaSnapshot(instanceID: config.id, provider: .opencode, items: [])
+    }
+
+    // MARK: - Grok Quota
+
+    private func fetchGrokQuota(for config: ProviderInstanceConfig) async -> ProviderQuotaSnapshot {
+        guard config.endpointURL == nil, config.authMethod != .apiKey else {
+            return ProviderQuotaSnapshot(instanceID: config.id, provider: .grok, items: [])
+        }
+        let grokHome = ProviderInstanceConfig.expandTildePath(
+            config.isolatedHomePath,
+            homeDirectory: realHomeDirectory
+        ) ?? (realHomeDirectory as NSString).appendingPathComponent(".grok")
+        let authURL = URL(fileURLWithPath: grokHome, isDirectory: true).appendingPathComponent("auth.json")
+        guard let data = try? Data(contentsOf: authURL),
+              let json = try? JSONValue.decode(from: data),
+              case .object(let root) = json else {
+            return ProviderQuotaSnapshot(instanceID: config.id, provider: .grok, items: [])
+        }
+        let preferredKeys = [
+            "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828",
+            "https://accounts.x.ai/sign-in",
+        ]
+        var bearerToken: String?
+        for k in preferredKeys {
+            if let entry = root[k], entry["auth_mode"]?.stringValue != "api_key",
+               let tok = entry["key"]?.stringValue, !tok.isEmpty {
+                bearerToken = tok
+                break
+            }
+        }
+        guard let bearerToken,
+              let url = URL(string: "https://cli-chat-proxy.grok.com/v1/billing?format=credits") else {
+            return ProviderQuotaSnapshot(instanceID: config.id, provider: .grok, items: [])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 6.0
+        req.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("xai-grok-cli", forHTTPHeaderField: "x-xai-token-auth")
+        if let (respData, resp) = try? await urlSession.data(for: req),
+           let http = resp as? HTTPURLResponse,
+           (200..<300).contains(http.statusCode) {
+            let items = Self.parseGrokBillingUsage(from: respData)
+            if !items.isEmpty {
+                return ProviderQuotaSnapshot(
+                    instanceID: config.id,
+                    provider: .grok,
+                    items: items,
+                    sourceDescription: "Grok Billing API"
+                )
+            }
+        }
+        return ProviderQuotaSnapshot(instanceID: config.id, provider: .grok, items: [])
+    }
+
+    // MARK: - Fallback ~/.t3/caches Reader
+
+    private func readT3CachedUsageLimits(candidateFileNames: [String], provider: T3ProviderKind) -> ProviderQuotaSnapshot? {
+        let cacheDir = URL(fileURLWithPath: realHomeDirectory, isDirectory: true)
+            .appendingPathComponent(".t3/caches", isDirectory: true)
+        for name in candidateFileNames {
+            let cleanName = name.hasSuffix(".json") ? name : "\(name).json"
+            let url = cacheDir.appendingPathComponent(cleanName, isDirectory: false)
+            guard let data = try? Data(contentsOf: url),
+                  let json = try? JSONValue.decode(from: data),
+                  let usageLimits = json["usageLimits"],
+                  let windows = usageLimits["windows"]?.arrayValue,
+                  !windows.isEmpty else {
+                continue
+            }
+            var items: [ProviderQuotaItem] = []
+            for win in windows {
+                let id = win["id"]?.stringValue ?? UUID().uuidString
+                let kind = win["kind"]?.stringValue?.lowercased() ?? ""
+                let label = win["label"]?.stringValue ?? id
+                let shortLabel: String? = switch kind {
+                case "session": "5h"
+                case "weekly": L("7d", "周")
+                case "monthly": L("30d", "月")
+                default: label
+                }
+                guard let used = win["usedPercent"]?.doubleValue else { continue }
+                let rem = max(0, min(100, 100 - used))
+                let resetAt = win["resetsAt"]?.stringValue.flatMap(Self.parseISO8601Date)
+                let brand: ProviderQuotaIconBrand? = switch provider {
+                case .claude: .claude
+                case .opencode: .opencode
+                case .grok: .grok
+                default: nil
+                }
+                items.append(ProviderQuotaItem(
+                    id: id,
+                    title: label,
+                    shortLabel: shortLabel,
+                    brandIcon: brand,
+                    remainingPercent: rem,
+                    usedPercent: used,
+                    valueText: nil,
+                    resetAt: resetAt,
+                    detail: nil
+                ))
+            }
+            if !items.isEmpty {
+                let checkedAt = usageLimits["checkedAt"]?.stringValue.flatMap(Self.parseISO8601Date) ?? Date()
+                return ProviderQuotaSnapshot(
+                    instanceID: candidateFileNames.first ?? name,
+                    provider: provider,
+                    items: items,
+                    fetchedAt: checkedAt,
+                    sourceDescription: L("T3 Cache", "T3 本地缓存")
+                )
+            }
+        }
+        return nil
+    }
+
+    // MARK: - Custom Shell Script Runner
+
+    private func runCustomUsageScript(
+        _ script: String,
+        config: ProviderInstanceConfig
+    ) async -> ProviderQuotaSnapshot {
+        var env = LocalAgentEnvironment.environment()
+        for (k, v) in config.environmentOverrides {
+            env[k] = v
+        }
+        env["DIF_PROVIDER_ID"] = config.id
+        env["DIF_PROVIDER_KIND"] = config.kind.rawValue
+        env["DIF_PROVIDER_LABEL"] = config.label
+        if let url = config.endpointURL?.absoluteString {
+            env["DIF_ENDPOINT_URL"] = url
+        }
+        if let apiKey = ProviderInstanceConfig.nonEmpty(config.apiKey) {
+            env["DIF_API_KEY"] = apiKey
+        }
+        if let home = ProviderInstanceConfig.expandTildePath(config.isolatedHomePath, homeDirectory: realHomeDirectory) {
+            env["DIF_ISOLATED_HOME"] = home
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        proc.arguments = ["-l", "-c", script]
+        proc.environment = env
+        proc.currentDirectoryURL = URL(fileURLWithPath: realHomeDirectory, isDirectory: true)
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: L("Custom Script", "自定义脚本"),
+                errorMessage: error.localizedDescription
+            )
+        }
+
+        let box = AgentProcessBox()
+        box.attach(proc)
+        let deadline = Date().addingTimeInterval(10.0)
+        while proc.isRunning && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if proc.isRunning {
+            box.cancel()
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: L("Custom Script", "自定义脚本"),
+                errorMessage: L("Usage script timed out after 10s.", "用量脚本执行超过 10 秒已超时。")
+            )
+        }
+        box.detach()
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        guard proc.terminationStatus == 0 else {
+            let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = errText.isEmpty ? "Exit status \(proc.terminationStatus)" : errText
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: L("Custom Script", "自定义脚本"),
+                errorMessage: msg
+            )
+        }
+
+        do {
+            let items = try Self.parseCustomUsageJSON(outData)
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: items,
+                sourceDescription: L("Custom Script", "自定义脚本"),
+                errorMessage: items.isEmpty ? L("Script JSON produced no quota items.", "脚本返回的 JSON 未包含可显示的用量项。") : nil
+            )
+        } catch {
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: L("Custom Script", "自定义脚本"),
+                errorMessage: error.localizedDescription
+            )
+        }
+    }
+
+    // MARK: - Pure Parsers (Unit-Tested)
+
+    /// Parses both Antigravity Daemon RPC (`RetrieveUserQuotaSummary`) and official `agy -p /usage --output-format json`
+    /// responses into ordered `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly` metrics.
+    nonisolated static func parseAntigravityQuotaSummary(from data: Data) -> [ProviderQuotaItem] {
+        guard let root = try? JSONValue.decode(from: data) else { return [] }
+        if let status = root["status"]?.stringValue, status != "SUCCESS" {
+            return []
+        }
+        let payload = root["command"]?["data"] ?? root["response"] ?? root["quota_summary"] ?? root
+        guard let groups = payload["groups"]?.arrayValue else { return [] }
+
+        var rawItems: [ProviderQuotaItem] = []
+        for group in groups {
+            let groupName = (group["displayName"]?.stringValue ?? group["name"]?.stringValue ?? "").lowercased()
+            let groupDesc = (group["description"]?.stringValue ?? "").lowercased()
+            let isGeminiGroup = groupName.contains("gemini") || groupDesc.contains("gemini")
+            let isClaudeGroup = groupName.contains("claude") || groupName.contains("3p") || groupDesc.contains("claude")
+            guard let buckets = group["buckets"]?.arrayValue else { continue }
+
+            for bucket in buckets {
+                if bucket["disabled"]?.boolValue == true {
+                    continue
+                }
+                let rawID = (bucket["bucketId"]?.stringValue ?? bucket["id"]?.stringValue ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let windowRaw = (bucket["window"]?.stringValue ?? "").lowercased()
+                let is5h = windowRaw == "5h" || rawID.lowercased().contains("5h")
+                let isWeekly = windowRaw == "weekly" || rawID.lowercased().contains("weekly")
+
+                let brand: ProviderQuotaIconBrand?
+                if rawID.lowercased().hasPrefix("gemini") || isGeminiGroup {
+                    brand = .gemini
+                } else if rawID.lowercased().hasPrefix("3p") || isClaudeGroup {
+                    brand = .claude
+                } else {
+                    brand = nil
+                }
+
+                let canonicalID: String = {
+                    if !rawID.isEmpty { return rawID }
+                    let prefix = brand == .gemini ? "gemini" : "3p"
+                    if is5h { return "\(prefix)-5h" }
+                    if isWeekly { return "\(prefix)-weekly" }
+                    return "\(prefix)-\(windowRaw.isEmpty ? "quota" : windowRaw)"
+                }()
+
+                let shortLabel: String = {
+                    if is5h { return "5h" }
+                    if isWeekly { return L("7d", "周") }
+                    return windowRaw.isEmpty ? (bucket["displayName"]?.stringValue ?? bucket["name"]?.stringValue ?? canonicalID) : windowRaw
+                }()
+
+                let title: String = {
+                    switch (brand, is5h, isWeekly) {
+                    case (.gemini, true, _): return L("Gemini 5h Limit", "Gemini 5 小时用量")
+                    case (.gemini, _, true): return L("Gemini Weekly Limit", "Gemini 周用量")
+                    case (.claude, true, _): return L("Claude 5h Limit", "Claude 5 小时用量")
+                    case (.claude, _, true): return L("Claude Weekly Limit", "Claude 周用量")
+                    default: return bucket["displayName"]?.stringValue ?? bucket["name"]?.stringValue ?? canonicalID
+                    }
+                }()
+
+                let fraction = bucket["remainingFraction"]?.doubleValue ?? bucket["remaining_fraction"]?.doubleValue
+                let remainingPct = fraction.map { max(0, min(100, $0 * 100.0)) }
+                let parsedReset = (bucket["resetTime"]?.stringValue ?? bucket["reset_time"]?.stringValue)
+                    .flatMap(parseISO8601Date)
+                let resetAt = parsedReset.flatMap { $0.timeIntervalSince1970 > 86_400 ? $0 : nil }
+                let detail = bucket["description"]?.stringValue
+
+                rawItems.append(ProviderQuotaItem(
+                    id: canonicalID,
+                    title: title,
+                    shortLabel: shortLabel,
+                    brandIcon: brand,
+                    remainingPercent: remainingPct,
+                    usedPercent: remainingPct.map { max(0, min(100, 100 - $0)) },
+                    valueText: nil,
+                    resetAt: resetAt,
+                    detail: detail
+                ))
+            }
+        }
+
+        // Order consistently: Gemini 5h, Gemini Weekly, Claude 5h, Claude Weekly, then any extras.
+        let priority = ["gemini-5h": 0, "gemini-weekly": 1, "3p-5h": 2, "3p-weekly": 3]
+        return rawItems.enumerated().sorted { lhs, rhs in
+            let p1 = priority[lhs.element.id] ?? (100 + lhs.offset)
+            let p2 = priority[rhs.element.id] ?? (100 + rhs.offset)
+            return p1 < p2
+        }.map(\.element)
+    }
+
+    nonisolated static func parseCodexWhamUsage(from data: Data) -> [ProviderQuotaItem] {
+        guard let root = try? JSONValue.decode(from: data) else { return [] }
+        let planType = root["plan_type"]?.stringValue?.lowercased()
+        let rateLimit = root["rate_limit"]
+        return codexWindowsToItems(
+            planType: planType,
+            primaryUsed: rateLimit?["primary_window"]?["used_percent"]?.doubleValue,
+            primaryReset: rateLimit?["primary_window"]?["reset_at"]?.doubleValue,
+            primaryDurationSecs: rateLimit?["primary_window"]?["limit_window_seconds"]?.doubleValue,
+            secondaryUsed: rateLimit?["secondary_window"]?["used_percent"]?.doubleValue,
+            secondaryReset: rateLimit?["secondary_window"]?["reset_at"]?.doubleValue,
+            secondaryDurationSecs: rateLimit?["secondary_window"]?["limit_window_seconds"]?.doubleValue
+        )
+    }
+
+    nonisolated static func parseCodexRateLimitsRPC(_ root: JSONValue) -> [ProviderQuotaItem] {
+        let byLimit = root["rateLimitsByLimitId"]
+        let snapshot = byLimit?["codex"] ?? root["rateLimits"] ?? root
+        let planType = snapshot["planType"]?.stringValue?.lowercased()
+        let primary = snapshot["primary"]
+        let secondary = snapshot["secondary"]
+        var items = codexWindowsToItems(
+            planType: planType,
+            primaryUsed: primary?["usedPercent"]?.doubleValue,
+            primaryReset: primary?["resetsAt"]?.doubleValue,
+            primaryDurationSecs: (primary?["windowDurationMins"]?.doubleValue).map { $0 * 60 },
+            secondaryUsed: secondary?["usedPercent"]?.doubleValue,
+            secondaryReset: secondary?["resetsAt"]?.doubleValue,
+            secondaryDurationSecs: (secondary?["windowDurationMins"]?.doubleValue).map { $0 * 60 }
+        )
+        if let indRem = snapshot["individualLimit"]?["remainingPercent"]?.doubleValue {
+            let clamped = max(0, min(100, indRem))
+            let reset = (snapshot["individualLimit"]?["resetsAt"]?.doubleValue).flatMap {
+                $0 > 0 ? Date(timeIntervalSince1970: $0) : nil
+            }
+            items.append(ProviderQuotaItem(
+                id: "individual",
+                title: L("Monthly Credit Limit", "月度额度上限"),
+                shortLabel: L("Credit", "额度"),
+                brandIcon: nil,
+                remainingPercent: clamped,
+                usedPercent: max(0, min(100, 100 - clamped)),
+                valueText: nil,
+                resetAt: reset,
+                detail: nil
+            ))
+        }
+        return items
+    }
+
+    private nonisolated static func codexWindowsToItems(
+        planType: String?,
+        primaryUsed: Double?,
+        primaryReset: Double?,
+        primaryDurationSecs: Double?,
+        secondaryUsed: Double?,
+        secondaryReset: Double?,
+        secondaryDurationSecs: Double?
+    ) -> [ProviderQuotaItem] {
+        let isMonthlyPlan = planType == "free" || planType == "go"
+        var items: [ProviderQuotaItem] = []
+
+        func appendWindow(used: Double?, resetEpoch: Double?, secs: Double?, defaultMins: Double) {
+            guard let used, used.isFinite else { return }
+            let mins = secs.map { $0 / 60 } ?? defaultMins
+            let id: String
+            let title: String
+            let shortLabel: String
+            if mins >= 30 * 24 * 60 {
+                id = "monthly"
+                title = L("Monthly Limit", "月用量")
+                shortLabel = L("30d", "月")
+            } else if mins >= 7 * 24 * 60 {
+                id = "weekly"
+                title = L("Weekly Limit", "周用量")
+                shortLabel = L("7d", "周")
+            } else {
+                id = "session"
+                title = L("5h Session Limit", "5 小时用量")
+                shortLabel = "5h"
+            }
+            let clampedUsed = max(0, min(100, used))
+            let resetAt = resetEpoch.flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
+            items.append(ProviderQuotaItem(
+                id: id,
+                title: title,
+                shortLabel: shortLabel,
+                brandIcon: nil,
+                remainingPercent: max(0, min(100, 100 - clampedUsed)),
+                usedPercent: clampedUsed,
+                valueText: nil,
+                resetAt: resetAt,
+                detail: nil
+            ))
+        }
+
+        appendWindow(
+            used: primaryUsed,
+            resetEpoch: primaryReset,
+            secs: primaryDurationSecs,
+            defaultMins: isMonthlyPlan ? 30 * 24 * 60 : 5 * 60
+        )
+        appendWindow(
+            used: secondaryUsed,
+            resetEpoch: secondaryReset,
+            secs: secondaryDurationSecs,
+            defaultMins: 7 * 24 * 60
+        )
+        return items
+    }
+
+    nonisolated static func parseClaudeOAuthUsage(from data: Data) -> [ProviderQuotaItem] {
+        guard let root = try? JSONValue.decode(from: data) else { return [] }
+        var items: [ProviderQuotaItem] = []
+
+        if let five = root["five_hour"], let util = five["utilization"]?.doubleValue {
+            let used = max(0, min(100, util))
+            items.append(ProviderQuotaItem(
+                id: "five_hour",
+                title: L("5h Session Limit", "5 小时用量"),
+                shortLabel: "5h",
+                brandIcon: .claude,
+                remainingPercent: max(0, 100 - used),
+                usedPercent: used,
+                valueText: nil,
+                resetAt: five["resets_at"]?.stringValue.flatMap(parseISO8601Date),
+                detail: nil
+            ))
+        }
+        if let seven = root["seven_day"], let util = seven["utilization"]?.doubleValue {
+            let used = max(0, min(100, util))
+            items.append(ProviderQuotaItem(
+                id: "seven_day",
+                title: L("Weekly Limit", "周用量"),
+                shortLabel: L("7d", "周"),
+                brandIcon: .claude,
+                remainingPercent: max(0, 100 - used),
+                usedPercent: used,
+                valueText: nil,
+                resetAt: seven["resets_at"]?.stringValue.flatMap(parseISO8601Date),
+                detail: nil
+            ))
+        }
+        if let extra = root["extra_usage"], extra["is_enabled"]?.boolValue == true {
+            let pct: Double? = {
+                if let usedCredits = extra["used_credits"]?.doubleValue,
+                   let limit = extra["monthly_limit"]?.doubleValue, limit > 0 {
+                    return max(0, min(100, (usedCredits / limit) * 100))
+                }
+                return extra["utilization"]?.doubleValue.map { max(0, min(100, $0)) }
+            }()
+            if let pct {
+                items.append(ProviderQuotaItem(
+                    id: "monthly_spend",
+                    title: L("Monthly Extra Spend", "月度额外额度"),
+                    shortLabel: "$",
+                    brandIcon: .claude,
+                    remainingPercent: max(0, 100 - pct),
+                    usedPercent: pct,
+                    valueText: nil,
+                    resetAt: nil,
+                    detail: nil
+                ))
+            }
+        }
+        return items
+    }
+
+    nonisolated static func parseOpenCodeGoUsage(from data: Data) -> [ProviderQuotaItem] {
+        guard let root = try? JSONValue.decode(from: data) else { return [] }
+        let usage = root["usage"] ?? root
+        let defs: [(key: String, id: String, title: String, short: String)] = [
+            ("rolling", "go_rolling", L("Go 5h Limit", "Go 5 小时用量"), "5h"),
+            ("weekly", "go_weekly", L("Go Weekly Limit", "Go 周用量"), L("7d", "周")),
+            ("monthly", "go_monthly", L("Go Monthly Limit", "Go 月用量"), L("30d", "月")),
+        ]
+        var items: [ProviderQuotaItem] = []
+        for def in defs {
+            guard let win = usage[def.key], let pct = win["percent"]?.doubleValue else { continue }
+            let used = max(0, min(100, pct))
+            items.append(ProviderQuotaItem(
+                id: def.id,
+                title: def.title,
+                shortLabel: def.short,
+                brandIcon: .opencode,
+                remainingPercent: max(0, 100 - used),
+                usedPercent: used,
+                valueText: nil,
+                resetAt: win["resetsAt"]?.stringValue.flatMap(parseISO8601Date),
+                detail: nil
+            ))
+        }
+        return items
+    }
+
+    nonisolated static func parseGrokBillingUsage(from data: Data) -> [ProviderQuotaItem] {
+        guard let root = try? JSONValue.decode(from: data) else { return [] }
+        let config = root["config"] ?? root
+        guard let usedRaw = config["creditUsagePercent"]?.doubleValue else { return [] }
+        let used = max(0, min(100, usedRaw))
+        let periodType = config["currentPeriod"]?["type"]?.stringValue ?? ""
+        let short = periodType.contains("WEEKLY") ? L("7d", "周") : (periodType.contains("MONTHLY") ? L("30d", "月") : L("Plan", "套餐"))
+        let reset = config["currentPeriod"]?["end"]?.stringValue.flatMap(parseISO8601Date)
+        return [
+            ProviderQuotaItem(
+                id: "subscription",
+                title: L("Subscription Limit", "订阅用量"),
+                shortLabel: short,
+                brandIcon: .grok,
+                remainingPercent: max(0, 100 - used),
+                usedPercent: used,
+                valueText: nil,
+                resetAt: reset,
+                detail: nil
+            )
+        ]
+    }
+
+    /// Parses user-supplied shell script JSON stdout into `ProviderQuotaItem` entries.
+    /// Accepts array root, envelope (`items` / `quotas` / `limits` / `windows` / `data`), or flat key-value object.
+    nonisolated static func parseCustomUsageJSON(_ data: Data) throws -> [ProviderQuotaItem] {
+        let trimmedText = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedText.isEmpty, let cleanData = trimmedText.data(using: .utf8) else {
+            throw NSError(domain: "ProviderQuotaService", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: L("Script returned empty output.", "脚本未输出任何内容。")
+            ])
+        }
+        let decoded: JSONValue
+        do {
+            decoded = try JSONValue.decode(from: cleanData)
+        } catch {
+            throw NSError(domain: "ProviderQuotaService", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: L("Invalid JSON output: \(error.localizedDescription)", "JSON 解析失败：\(error.localizedDescription)")
+            ])
+        }
+
+        if case .array(let arr) = decoded {
+            return arr.enumerated().compactMap { idx, entry in
+                parseCustomEntry(entry, index: idx)
+            }
+        }
+
+        guard case .object(let obj) = decoded else {
+            return []
+        }
+
+        for containerKey in ["items", "quotas", "limits", "windows", "data"] {
+            if let nested = obj[containerKey]?.arrayValue {
+                return nested.enumerated().compactMap { idx, entry in
+                    parseCustomEntry(entry, index: idx)
+                }
+            }
+        }
+
+        // Single metric object containing explicit value/percent keys
+        let singleMetricKeys = ["remainingPercent", "remaining_percent", "remainingFraction", "remaining_fraction",
+                                "usedPercent", "used_percent", "percent", "value", "valueText", "text"]
+        if singleMetricKeys.contains(where: { obj[$0] != nil }),
+           let single = parseCustomEntry(decoded, index: 0) {
+            return [single]
+        }
+
+        // Flat dictionary fallback: each scalar entry becomes a quota item (sorted stably by key).
+        let ignoredMetaKeys: Set<String> = ["ok", "status", "error", "message", "resetat", "resettime", "resets_at", "updatedat", "timestamp"]
+        var flatItems: [ProviderQuotaItem] = []
+        for key in obj.keys.sorted() {
+            guard !ignoredMetaKeys.contains(key.lowercased()), let val = obj[key] else { continue }
+            switch val {
+            case .string(let s) where !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+                flatItems.append(ProviderQuotaItem(
+                    id: key,
+                    title: key,
+                    shortLabel: key,
+                    brandIcon: nil,
+                    remainingPercent: nil,
+                    usedPercent: nil,
+                    valueText: s.trimmingCharacters(in: .whitespacesAndNewlines),
+                    resetAt: nil,
+                    detail: nil
+                ))
+            case .int(let i):
+                flatItems.append(ProviderQuotaItem(
+                    id: key,
+                    title: key,
+                    shortLabel: key,
+                    brandIcon: nil,
+                    remainingPercent: key.lowercased().contains("percent") ? max(0, min(100, Double(i))) : nil,
+                    usedPercent: nil,
+                    valueText: key.lowercased().contains("percent") ? nil : "\(i)",
+                    resetAt: nil,
+                    detail: nil
+                ))
+            case .double(let d) where d.isFinite:
+                flatItems.append(ProviderQuotaItem(
+                    id: key,
+                    title: key,
+                    shortLabel: key,
+                    brandIcon: nil,
+                    remainingPercent: key.lowercased().contains("percent") ? max(0, min(100, d)) : nil,
+                    usedPercent: nil,
+                    valueText: key.lowercased().contains("percent") ? nil : String(format: "%.2f", d),
+                    resetAt: nil,
+                    detail: nil
+                ))
+            case .object:
+                if let entry = parseCustomEntry(val, index: flatItems.count, fallbackKey: key) {
+                    flatItems.append(entry)
+                }
+            default:
+                break
+            }
+        }
+        return flatItems
+    }
+
+    private nonisolated static func parseCustomEntry(
+        _ val: JSONValue,
+        index: Int,
+        fallbackKey: String? = nil
+    ) -> ProviderQuotaItem? {
+        guard case .object(let obj) = val else { return nil }
+        let label = obj["label"]?.stringValue
+            ?? obj["title"]?.stringValue
+            ?? obj["name"]?.stringValue
+            ?? fallbackKey
+        let rawID = obj["id"]?.stringValue
+            ?? obj["key"]?.stringValue
+            ?? fallbackKey
+            ?? label
+            ?? "item-\(index + 1)"
+        let title = label ?? rawID
+        let shortLabel = obj["shortLabel"]?.stringValue
+            ?? obj["short_label"]?.stringValue
+            ?? obj["window"]?.stringValue
+            ?? obj["badge"]?.stringValue
+            ?? label
+        let valueText = obj["valueText"]?.stringValue
+            ?? obj["value"]?.stringValue
+            ?? obj["text"]?.stringValue
+            ?? obj["balance"]?.stringValue
+            ?? obj["remainingTokens"]?.stringValue
+            ?? obj["remaining_tokens"]?.stringValue
+            ?? obj["credits"]?.stringValue
+
+        let remainingPercent: Double? = {
+            if let rem = obj["remainingPercent"]?.doubleValue ?? obj["remaining_percent"]?.doubleValue ?? obj["remaining"]?.doubleValue {
+                return max(0, min(100, rem))
+            }
+            if let frac = obj["remainingFraction"]?.doubleValue ?? obj["remaining_fraction"]?.doubleValue {
+                return max(0, min(100, frac <= 1.0 ? frac * 100 : frac))
+            }
+            if let pct = obj["percent"]?.doubleValue {
+                return max(0, min(100, pct))
+            }
+            if let used = obj["usedPercent"]?.doubleValue ?? obj["used_percent"]?.doubleValue {
+                return max(0, min(100, 100 - used))
+            }
+            return nil
+        }()
+
+        let usedPercent: Double? = {
+            if let used = obj["usedPercent"]?.doubleValue ?? obj["used_percent"]?.doubleValue {
+                return max(0, min(100, used))
+            }
+            return remainingPercent.map { max(0, min(100, 100 - $0)) }
+        }()
+
+        guard remainingPercent != nil || (valueText?.isEmpty == false) else {
+            return nil
+        }
+
+        let brand: ProviderQuotaIconBrand? = {
+            guard let raw = (obj["brand"]?.stringValue ?? obj["icon"]?.stringValue ?? obj["family"]?.stringValue)?.lowercased() else {
+                return nil
+            }
+            switch raw {
+            case "gemini": return .gemini
+            case "claude": return .claude
+            case "openai", "codex": return .openai
+            case "grok": return .grok
+            case "opencode": return .opencode
+            default: return nil
+            }
+        }()
+
+        let resetAt: Date? = {
+            let rawStr = obj["resetAt"]?.stringValue
+                ?? obj["resetsAt"]?.stringValue
+                ?? obj["resets_at"]?.stringValue
+                ?? obj["resetTime"]?.stringValue
+            if let rawStr { return parseISO8601Date(rawStr) }
+            if let epoch = obj["resetAt"]?.doubleValue ?? obj["resetsAt"]?.doubleValue, epoch > 0 {
+                return Date(timeIntervalSince1970: epoch > 1_000_000_000_000 ? epoch / 1000 : epoch)
+            }
+            return nil
+        }()
+
+        return ProviderQuotaItem(
+            id: rawID,
+            title: title,
+            shortLabel: shortLabel,
+            brandIcon: brand,
+            remainingPercent: remainingPercent,
+            usedPercent: usedPercent,
+            valueText: valueText,
+            resetAt: resetAt,
+            detail: obj["detail"]?.stringValue ?? obj["description"]?.stringValue
+        )
+    }
+
+    nonisolated static func parseISO8601Date(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = fractional.date(from: trimmed) { return d }
+        let basic = ISO8601DateFormatter()
+        basic.formatOptions = [.withInternetDateTime]
+        return basic.date(from: trimmed)
+    }
+}

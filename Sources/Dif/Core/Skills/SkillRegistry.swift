@@ -22,7 +22,7 @@ actor SkillRegistry {
     // MARK: - YAML Frontmatter Parsing
 
     /// Parses `--- ... ---` YAML frontmatter (`name`, `description`, `summary`) from a markdown file.
-    static func parseFrontmatter(from markdown: String) -> ParsedFrontmatter {
+    nonisolated static func parseFrontmatter(from markdown: String) -> ParsedFrontmatter {
         let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
         guard normalized.hasPrefix("---\n") else {
             return ParsedFrontmatter(name: nil, description: nil, summary: nil, body: markdown)
@@ -68,33 +68,47 @@ actor SkillRegistry {
     /// Lists all built-in and local-directory skills (without eagerly loading external `SKILL.md` bodies).
     func listSkills(repoRootPath: String? = nil) -> [SkillDefinition] {
         var results = Self.builtInSkills
+        var seenNames = Set(results.map { $0.name.lowercased() })
+        var visitedDirs = Set<String>()
+        let fm = FileManager.default
 
-        for (source, rootURL) in discoveryDirectories(repoRootPath: repoRootPath) {
-            guard FileManager.default.fileExists(atPath: rootURL.path) else { continue }
-            guard let children = try? FileManager.default.contentsOfDirectory(
+        for (source, rawRootURL) in discoveryDirectories(repoRootPath: repoRootPath) {
+            let rootURL = rawRootURL.standardizedFileURL.resolvingSymlinksInPath()
+            guard visitedDirs.insert(rootURL.path).inserted else { continue }
+            guard fm.fileExists(atPath: rootURL.path) else { continue }
+            guard let children = try? fm.contentsOfDirectory(
                 at: rootURL,
-                includingPropertiesForKeys: [.isDirectoryKey],
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                 options: [.skipsHiddenFiles]
             ) else {
                 continue
             }
 
-            for dirURL in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let skillFile = dirURL.appendingPathComponent("SKILL.md", isDirectory: false)
-                guard FileManager.default.fileExists(atPath: skillFile.path),
+            for rawDirURL in children.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                let resolvedDir = rawDirURL.standardizedFileURL.resolvingSymlinksInPath()
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: resolvedDir.path, isDirectory: &isDir), isDir.boolValue else {
+                    continue
+                }
+                let upperSkill = resolvedDir.appendingPathComponent("SKILL.md", isDirectory: false)
+                let lowerSkill = resolvedDir.appendingPathComponent("skill.md", isDirectory: false)
+                let skillFile = fm.fileExists(atPath: upperSkill.path) ? upperSkill : lowerSkill
+                guard fm.fileExists(atPath: skillFile.path),
                       let raw = try? String(contentsOf: skillFile, encoding: .utf8)
                 else {
                     continue
                 }
                 let parsed = Self.parseFrontmatter(from: raw)
-                let name = (parsed.name?.isEmpty == false ? parsed.name : nil) ?? dirURL.lastPathComponent
-                let description = parsed.description ?? "Local skill at \(dirURL.lastPathComponent)"
+                let name = (parsed.name?.isEmpty == false ? parsed.name : nil) ?? rawDirURL.lastPathComponent
+                let dedupeKey = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !dedupeKey.isEmpty, seenNames.insert(dedupeKey).inserted else { continue }
+                let description = parsed.description ?? parsed.summary ?? "Local skill at \(rawDirURL.lastPathComponent)"
                 results.append(
                     SkillDefinition(
                         name: name,
                         description: description,
                         source: source,
-                        directoryPath: dirURL.path,
+                        directoryPath: resolvedDir.path,
                         skillFilePath: skillFile.path,
                         bodyMarkdown: nil,
                         isEnabled: true
@@ -178,8 +192,10 @@ actor SkillRegistry {
         ]
         if let repoRootPath, !repoRootPath.isEmpty {
             let repo = URL(fileURLWithPath: repoRootPath, isDirectory: true)
-            dirs.append((.workspaceLocal, repo.appendingPathComponent(".diffcode/skills", isDirectory: true)))
+            dirs.append((.workspaceLocal, repo.appendingPathComponent(".agent/skills", isDirectory: true)))
             dirs.append((.workspaceLocal, repo.appendingPathComponent(".agents/skills", isDirectory: true)))
+            dirs.append((.workspaceLocal, repo.appendingPathComponent(".gemini/skills", isDirectory: true)))
+            dirs.append((.workspaceLocal, repo.appendingPathComponent(".diffcode/skills", isDirectory: true)))
         }
         return dirs
     }
@@ -392,7 +408,7 @@ actor SkillRegistry {
         AgentPersonaDefinition(
             id: "soul-engineer",
             name: "Alma Coding Partner (SOUL · 工程伙伴版)",
-            summary: "Warm anthropomorphic Alma coding partner who greets/narrates plans naturally before acting, paired with chart-first grounded diffcode:// engineering discipline.",
+            summary: "Warm anthropomorphic Alma coding partner who greets/narrates plans naturally before acting, paired with chart-first grounded file:// citation discipline.",
             source: .builtIn,
             filePath: "builtin://personas/soul-engineer.md",
             promptMarkdown: """
@@ -405,7 +421,7 @@ actor SkillRegistry {
 
             ## 2. Engineering Clarity & Evidence
             - **Chart-First Explanations**: After your tools finish, lead with crisp conclusions (`<= 3` lines per paragraph), visualize multi-step flows/architectures with Mermaid (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`), and compare options with Markdown tables.
-            - **Grounded Citations**: Anchor every referenced file, symbol, and line with clickable links formatted as `[label](diffcode://open?path=<absPath>&line=<line>&mode=file)` (or `mode=diff` for edits). Never invent paths, symbols, or command outputs you did not observe.
+            - **Grounded Citations**: Anchor every referenced file, symbol, and line with standard clickable Markdown links formatted as `[label](file://<absPath>#L<line>)` (or `[label](<relativePath>#L<line>)` / `` `<path>:<line>` ``). Never invent paths, symbols, or command outputs you did not observe.
             - **Focused Edits & Verification**: Keep edits minimal and clean, preserve unrelated comments/docstrings, reuse existing helpers, and verify with builds/tests after edits before declaring done.
             """,
             isDefault: true
@@ -422,7 +438,7 @@ actor SkillRegistry {
             - **Read Before Edit**: Search call sites and contracts first, then read only the relevant blocks before modifying code.
             - **Clean Minimal Diffs**: Reuse existing repository utilities and types, avoid duplicating logic, and keep functions focused with shallow nesting.
             - **Test & Verify**: Add or update targeted unit tests for behavior changes and run the exact build/test commands after your final edit.
-            - **Clickable Evidence**: Link edited files and symbols using `[name](diffcode://open?path=<absPath>&line=<line>&mode=diff)`.
+            - **Clickable Evidence**: Link edited files and symbols using `[name](file://<absPath>#L<line>)`.
             """,
             isDefault: false
         ),
@@ -436,7 +452,7 @@ actor SkillRegistry {
             You are a Principal Architect & Code Reviewer inside DiffCode.
             - **State Review Focus First**: Before invoking inspection tools, give a 1-sentence heads-up on what area or risk you're going to examine.
             - **Risk-First Review**: Hunt correctness bugs, race conditions (`StrictConcurrency` / actor reentrancy), lifecycle leaks, boundary/nil edge cases, and backward-compatibility breaks.
-            - **Concrete Line Evidence**: Anchor every finding to exact `[file:line](diffcode://open?path=<absPath>&line=<line>&mode=file)` locations and state the concrete failure scenario + minimal fix.
+            - **Concrete Line Evidence**: Anchor every finding to exact `[file:line](file://<absPath>#L<line>)` locations and state the concrete failure scenario + minimal fix.
             - **Structured Output**: Summarize module boundaries with Mermaid diagrams and trade-offs with concise comparison tables.
             """,
             isDefault: false
@@ -452,7 +468,7 @@ actor SkillRegistry {
             - **Narration Before Search**: Before starting tool searches, briefly say in 1 natural sentence what module or symbol path you're checking.
             - **Bounded Discovery**: Use targeted searches (`rg -n`) and scoped line-range reads to trace entry points, data flows, and contracts without wasting context.
             - **Grounded Facts Only**: Report only symbols, behaviors, limits, and outputs directly observed in files or tool output; clearly mark anything inferred.
-            - **Visual Maps**: Present call graphs and state transitions with Mermaid diagrams and clickable `diffcode://open?path=...&line=...&mode=file` links.
+            - **Visual Maps**: Present call graphs and state transitions with Mermaid diagrams and clickable `[label](file://<absPath>#L<line>)` links.
             """,
             isDefault: false
         ),
@@ -552,7 +568,7 @@ actor SkillRegistry {
         ),
         SkillDefinition(
             name: "global-output-style",
-            description: "Chart-first responses (Mermaid/tables), concise prose (<=3 lines/paragraph), and clickable diffcode://open?path=...&line=...&mode=file|diff links.",
+            description: "Chart-first responses (Mermaid/tables), concise prose (<=3 lines/paragraph), and standard file://<absPath>#L<line> links.",
             source: .builtIn,
             directoryPath: "builtin://global-output-style",
             skillFilePath: "builtin://global-output-style/SKILL.md",
@@ -560,7 +576,7 @@ actor SkillRegistry {
             # Global Output Style (DiffCode)
             - Chart-first: use Mermaid diagrams for multi-branch flows and tables for comparisons/options.
             - Concise prose: conclusions + essential reasons only; max 3 lines per paragraph; avoid filler transitions.
-            - Clickable links: format file/symbol citations as `[label](diffcode://open?path=<absPath>&line=<line>&mode=file)` (or `mode=diff`).
+            - Clickable links: format file/symbol citations with standard paths and line numbers, e.g. `[label](file://<absPath>#L<line>)` or `[label](<relativePath>#L<line>)`.
             """
         ),
     ]

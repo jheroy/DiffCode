@@ -95,6 +95,8 @@ final class AgentConversation: Identifiable {
     var title: String
     let provider: AgentProvider
     let model: String?
+    let modelSelection: ModelSelection?
+    let providerDisplayName: String?
     let toolAccess: AgentToolAccess
     var remoteSessionID: String?
     var reportFileURL: URL?
@@ -127,6 +129,8 @@ final class AgentConversation: Identifiable {
         title: String,
         provider: AgentProvider,
         model: String?,
+        modelSelection: ModelSelection? = nil,
+        providerDisplayName: String? = nil,
         toolAccess: AgentToolAccess,
         initialUserPromptDisplay: String,
         initialFullPrompt: String? = nil,
@@ -140,6 +144,8 @@ final class AgentConversation: Identifiable {
         self.title = title
         self.provider = provider
         self.model = model
+        self.modelSelection = modelSelection
+        self.providerDisplayName = providerDisplayName
         self.toolAccess = toolAccess
         self.turns = [
             AgentConversationTurn(
@@ -247,13 +253,13 @@ final class AgentConversation: Identifiable {
             sections.append("""
             你是正在协助用户审查/分析仓库的资深工程师。以下是本次「\(title)」任务之前的对话上下文；请基于这些上下文与**只读**仓库查询回答用户的后续问题，禁止修改仓库文件。
             仓库根目录：`\(canonicalRoot)`
-            如果引用具体文件位置，可使用 DiffCode 魔术链接：`[文件:行号](diffcode://open?path=<URL编码后的绝对路径>&line=<行号>)`。
+            如果引用具体文件位置，可使用标准文件路径链接：`[文件:行号](file://<URL编码后的绝对路径>#L<行号>)`（或相对路径 `[文件:行号](<相对路径>#L<行号>)`）。
             """)
         } else {
             sections.append("""
             You are continuing a local read-only engineering conversation for "\(title)". Answer the user's follow-up question below using this transcript and read-only repository inspection only (never modify files).
             Repository root: `\(canonicalRoot)`
-            When referencing files/lines, you may emit clickable DiffCode links: `[file:line](diffcode://open?path=<percent-encoded-absolute-path>&line=<line>)`.
+            When referencing files/lines, you may emit standard clickable links: `[file:line](file://<percent-encoded-absolute-path>#L<line>)` (or `[file:line](<relative-path>#L<line>)`).
             """)
         }
 

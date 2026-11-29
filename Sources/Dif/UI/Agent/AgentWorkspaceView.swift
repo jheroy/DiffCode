@@ -15,6 +15,7 @@ struct WorkspaceProjectItem: Identifiable, Equatable, Hashable, Sendable {
     let isWorktree: Bool
     let parentID: UUID?
     let changesCount: Int
+    var customIconData: Data?
 
     init(
         id: UUID,
@@ -23,7 +24,8 @@ struct WorkspaceProjectItem: Identifiable, Equatable, Hashable, Sendable {
         path: String,
         isWorktree: Bool = false,
         parentID: UUID? = nil,
-        changesCount: Int = 0
+        changesCount: Int = 0,
+        customIconData: Data? = nil
     ) {
         self.id = id
         self.name = name
@@ -32,7 +34,17 @@ struct WorkspaceProjectItem: Identifiable, Equatable, Hashable, Sendable {
         self.isWorktree = isWorktree
         self.parentID = parentID
         self.changesCount = changesCount
+        self.customIconData = customIconData
     }
+}
+
+/// Branch entry shown inside the Composer branch selector for an active project/worktree.
+struct WorkspaceBranchChoice: Identifiable, Equatable, Hashable, Sendable {
+    let id: String
+    let shortName: String
+    let fullRef: String
+    let isRemote: Bool
+    let isHead: Bool
 }
 
 /// Target payload for presenting `AlmaRollbackFilesSheet` above layout-mode transitions.
@@ -44,18 +56,87 @@ struct RollbackFilesSheetTarget: Identifiable, Equatable, Sendable {
     let repoRootPath: String?
 }
 
+/// Ephemeral unsent draft thread kept out of persistent storage until the user actually types/attaches
+/// (at which point it surfaces in the sidebar with a draft badge) and materialized only upon Send.
+struct AgentDraftThread: Identifiable, Equatable, Hashable, Sendable {
+    let id: UUID
+    var projectID: UUID?
+    var repoRootPath: String?
+    var worktreePath: String?
+    var createNewWorktree: Bool
+    var draftText: String
+    var pendingAttachments: [ChatAttachment]
+    var modelSelection: ModelSelection
+    var runtimeMode: RuntimeMode
+    var interactionMode: InteractionMode
+    var personaID: String?
+    var createdAt: Date
+    var updatedAt: Date
+
+    var hasUserContent: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+    }
+
+    var sidebarPreviewTitle: String {
+        let singleLine = draftText
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !singleLine.isEmpty {
+            return singleLine
+        }
+        if let first = pendingAttachments.first {
+            return pendingAttachments.count == 1
+                ? first.name
+                : "\(first.name) +\(pendingAttachments.count - 1)"
+        }
+        return L("New Agent Thread", "新建 Agent 会话")
+    }
+}
+
 // MARK: - View Model
 
 /// Decoupled observable state and action bridge for `AgentWorkspaceView` and `AgentStandaloneWindowView`.
 @MainActor
 @Observable
 final class AgentWorkspaceViewModel {
+    enum AgentCloseOutcome: Equatable {
+        case none
+        case closedImagePreview
+        case closedProjectPicker
+        case closedSideChat
+        case closedDraft
+        case closedThread
+    }
+
     // Thread & conversation state
     var threads: [AgentThreadRecord] = []
-    var selectedThreadID: UUID?
+    var selectedThreadID: UUID? {
+        didSet {
+            if selectedThreadID != nil {
+                hasClosedActiveSession = false
+            }
+        }
+    }
+    var draftThreads: [AgentDraftThread] = []
+    var activeDraftID: UUID? = nil
+    var pendingDraft: AgentDraftThread? = nil
+    var hasClosedActiveSession: Bool = false
     var includeArchivedThreads: Bool = false
     var layoutMode: AgentWorkspaceLayoutMode = .rightPane
+    var chatWidthMode: AgentChatWidthMode = .comfortable
+
+    /// Right sidebar mode always uses `.full` width (ignoring `.narrow` / `.comfortable`),
+    /// while `.replaceViewer` and `.detachedWindow` apply the selected `chatWidthMode`.
+    var effectiveChatWidthMode: AgentChatWidthMode {
+        layoutMode == .rightPane ? .full : chatWidthMode
+    }
     var activeSideChatThreadID: UUID? = nil
+    var threadIDsWithUnsentInput: Set<UUID> = []
+
+    @ObservationIgnored var isSendingCurrentComposer = false
+    @ObservationIgnored var isMainComposerFocused = false
+    @ObservationIgnored var isSideChatComposerFocused = false
+    @ObservationIgnored var unsentComposerByThreadID: [UUID: (text: String, attachments: [ChatAttachment])] = [:]
 
     // Composer & provider controls
     var draftText: String = ""
@@ -65,14 +146,22 @@ final class AgentWorkspaceViewModel {
     var schedulesSheetToken: Int = 0
     var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
     var activeImagePreview: AgentImageLightboxTarget? = nil
+    var newThreadProjectPickerPresented: Bool = false
+    var newThreadProjectPickerFocusToken: Int = 0
+    var recentSentTurnIDs: Set<UUID> = []
+    var scrollToBottomOnSendToken: Int = 0
     var availableProviders: [ProviderHealthStatus] = []
     var providerInstances: [ProviderInstanceConfig] = []
     var availableModels: [ProviderModelDescriptor] = []
+    var providerSlashCommandsByProvider: [T3ProviderKind: [ProviderSlashCommandDescriptor]] = [:]
     var availablePersonas: [AgentPersonaDefinition] = []
     var selectedPersonaID: String? = nil
     var selectedModelSelection: ModelSelection = ModelSelection()
     var selectedRuntimeMode: RuntimeMode = .approvalRequired
     var selectedInteractionMode: InteractionMode = .default
+    var activeTurnSendPreference: ActiveTurnSendPreference = .steer
+    var quotaByInstanceID: [String: ProviderQuotaSnapshot] = [:]
+    var refreshingQuotaInstanceIDs: Set<String> = []
 
     // Workspace & projects context
     var projectsSnapshot: [WorkspaceProjectItem] = []
@@ -80,6 +169,8 @@ final class AgentWorkspaceViewModel {
     var activeRepoRootPath: String?
     var activeWorktreePath: String?
     var activeBranchName: String?
+    var branchCacheByWorktreePath: [String: String] = [:]
+    var branchesByWorktreePath: [String: [WorkspaceBranchChoice]] = [:]
     var workspaceFiles: [String] = []
 
     // Auxiliary Connect, Schedules, Skills & TCC state
@@ -98,11 +189,23 @@ final class AgentWorkspaceViewModel {
     // Callbacks wired by host (`AppStore` or standalone preview)
     var onOpenLink: ((URL) -> OpenURLAction.Result)?
     var onClosePanel: (() -> Void)?
+    var onUserInteraction: (() -> Void)?
     var onChangeLayoutMode: ((AgentWorkspaceLayoutMode) -> Void)?
+    var onChangeChatWidthMode: ((AgentChatWidthMode) -> Void)?
+    var onChangeActiveTurnSendPreference: ((ActiveTurnSendPreference) -> Void)?
+    var onRefreshProviderQuota: ((String, Bool) -> Void)?
+    var onTestProviderUsageScript: ((ProviderInstanceConfig, String) async -> ProviderQuotaSnapshot)?
     var onSelectThread: ((UUID) -> Void)?
+    var onSelectDraft: ((UUID) -> Void)?
+    var onDiscardDraft: ((UUID) -> Void)?
+    var onMarkThreadRead: ((UUID) -> Void)?
     var onCreateThread: ((AgentThreadOrigin) -> Void)?
     var onCreateWorktreeAndThread: ((UUID?) -> Void)?
     var onCreateThreadInProject: ((UUID, Bool) -> Void)?
+    var onAddProject: (() -> Void)?
+    var onSwitchThreadWorktree: ((UUID?, UUID?) -> Void)?
+    var onSwitchGitBranch: ((UUID?, WorkspaceBranchChoice) -> Void)?
+    var onRefreshBranches: ((String) -> Void)?
     var onSelectProject: ((UUID) -> Void)?
     var onForkThread: ((UUID) -> Void)?
     var onRenameThread: ((UUID, String) -> Void)?
@@ -118,12 +221,14 @@ final class AgentWorkspaceViewModel {
     var onUpdateRuntimeMode: ((UUID?, RuntimeMode) -> Void)?
     var onUpdateInteractionMode: ((UUID?, InteractionMode) -> Void)?
     var onResolveRuntimeRequest: ((UUID, String, RuntimeRequestResolution) -> Void)?
+    var onUpdateQuestionDraft: ((UUID, String, RuntimeRequestDraft) -> Void)?
     var onRollbackCheckpoint: ((UUID, UUID, Bool) -> Void)?
     var onRewindThread: ((UUID, UUID) -> Void)?
     var onRollbackTurnFiles: ((UUID, UUID, Bool) -> Void)?
     var onOpenTurnChangedFileDiff: ((TurnChangedFile) -> Void)?
     var onOpenSideChat: ((UUID, String) -> Void)?
     var onBringBackSideChat: ((UUID) -> Void)?
+    var onOpenSubagentThread: ((UUID) -> Void)?
 
     // Queue management
     var onEditQueuedMessage: ((UUID, UUID, String) -> Void)?
@@ -162,9 +267,29 @@ final class AgentWorkspaceViewModel {
 
     init() {}
 
+    func markRecentSentTurn(_ turnID: UUID) {
+        recentSentTurnIDs.insert(turnID)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            self?.recentSentTurnIDs.remove(turnID)
+        }
+    }
+
+    func acknowledgeActiveThreadInteraction() {
+        onUserInteraction?()
+        if let selectedID = selectedThreadID,
+           threads.first(where: { $0.id == selectedID })?.hasUnread == true {
+            onMarkThreadRead?(selectedID)
+        }
+        if let sideID = activeSideChatThreadID,
+           threads.first(where: { $0.id == sideID })?.hasUnread == true {
+            onMarkThreadRead?(sideID)
+        }
+    }
+
     var visibleThreads: [AgentThreadRecord] {
         let filtered = threads.filter { thread in
-            if thread.origin == .sideChat && thread.id != selectedThreadID {
+            if thread.origin.isChildThread && thread.id != selectedThreadID {
                 return false
             }
             return includeArchivedThreads || !thread.isArchived
@@ -176,11 +301,11 @@ final class AgentWorkspaceViewModel {
     }
 
     var unsettledThreads: [AgentThreadRecord] {
-        visibleThreads.filter { $0.origin != .sideChat && !$0.isSettled }
+        visibleThreads.filter { !$0.origin.isChildThread && !$0.isSettled }
     }
 
     var settledThreads: [AgentThreadRecord] {
-        visibleThreads.filter { $0.origin != .sideChat && $0.isSettled }
+        visibleThreads.filter { !$0.origin.isChildThread && $0.isSettled }
     }
 
     /// Returns visible main threads scoped to a DiffCode project/worktree, optionally including linked worktrees under the same repo root.
@@ -193,7 +318,7 @@ final class AgentWorkspaceViewModel {
         let canonicalProject = Self.canonicalPath(projectPath)
         let canonicalRepoRoot = repoRootPath.map(Self.canonicalPath) ?? canonicalProject
         return visibleThreads.filter { thread in
-            guard thread.origin != .sideChat else { return false }
+            guard !thread.origin.isChildThread else { return false }
             if thread.projectID == projectID { return true }
             if let wt = thread.worktreePath, Self.canonicalPath(wt) == canonicalProject {
                 return true
@@ -211,14 +336,476 @@ final class AgentWorkspaceViewModel {
     }
 
     private static func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        CanonicalPathCache.resolve(path)
+    }
+
+    /// Resolves the branch pill label pinned to `thread`'s owning worktree (or active draft target).
+    func branchLabel(forThread thread: AgentThreadRecord?) -> String? {
+        guard let thread else {
+            if let draft = activeDraft {
+                if draft.createNewWorktree {
+                    return L("New Worktree", "新建 Worktree")
+                }
+                if let ownerPath = ProviderInstanceConfig.nonEmpty(draft.worktreePath)
+                    ?? ProviderInstanceConfig.nonEmpty(draft.repoRootPath) {
+                    let key = Self.canonicalPath(ownerPath)
+                    if let cached = branchCacheByWorktreePath[key], !cached.isEmpty {
+                        return cached
+                    }
+                    if let projectMatch = projectsSnapshot.first(where: { Self.canonicalPath($0.path) == key }),
+                       !projectMatch.branch.isEmpty {
+                        return projectMatch.branch
+                    }
+                    if let liveHead = Self.readGitHeadBranch(atWorktreePath: ownerPath), !liveHead.isEmpty {
+                        return liveHead
+                    }
+                    return (ownerPath as NSString).lastPathComponent
+                }
+            }
+            if let branch = activeBranchName, !branch.isEmpty {
+                return branch
+            }
+            if let path = activeWorktreePath, !path.isEmpty {
+                return (path as NSString).lastPathComponent
+            }
+            return nil
+        }
+
+        let ownerPath = ProviderInstanceConfig.nonEmpty(thread.worktreePath)
+            ?? ProviderInstanceConfig.nonEmpty(thread.repoRootPath)
+        if let ownerPath {
+            let canonicalOwner = Self.canonicalPath(ownerPath)
+            if let match = projectsSnapshot.first(where: { Self.canonicalPath($0.path) == canonicalOwner }) {
+                if !match.branch.isEmpty { return match.branch }
+            }
+            if let cached = branchCacheByWorktreePath[canonicalOwner], !cached.isEmpty {
+                return cached
+            }
+            if let headBranch = Self.readGitHeadBranch(atWorktreePath: ownerPath), !headBranch.isEmpty {
+                return headBranch
+            }
+            return (ownerPath as NSString).lastPathComponent
+        }
+
+        if let pid = thread.projectID,
+           let proj = projectsSnapshot.first(where: { $0.id == pid }),
+           !proj.branch.isEmpty {
+            return proj.branch
+        }
+        return nil
+    }
+
+    private static let gitHeadBranchLock = NSLock()
+    nonisolated(unsafe) private static var gitHeadBranchCache: [String: (branch: String?, at: CFAbsoluteTime)] = [:]
+
+    private static func readGitHeadBranch(atWorktreePath path: String) -> String? {
+        let now = CFAbsoluteTimeGetCurrent()
+        gitHeadBranchLock.lock()
+        if let cached = gitHeadBranchCache[path], (now - cached.at) < 5.0 {
+            gitHeadBranchLock.unlock()
+            return cached.branch
+        }
+        gitHeadBranchLock.unlock()
+
+        let resolved: String? = {
+            let rootURL = URL(fileURLWithPath: path, isDirectory: true)
+            let dotGit = rootURL.appendingPathComponent(".git")
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: dotGit.path, isDirectory: &isDir) else { return nil }
+            let headURL: URL
+            if isDir.boolValue {
+                headURL = dotGit.appendingPathComponent("HEAD")
+            } else if let content = try? String(contentsOf: dotGit, encoding: .utf8),
+                      let line = content.components(separatedBy: .newlines).first(where: { $0.hasPrefix("gitdir:") }) {
+                let rawGitDir = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolvedDir = rawGitDir.hasPrefix("/")
+                    ? URL(fileURLWithPath: rawGitDir, isDirectory: true)
+                    : rootURL.appendingPathComponent(rawGitDir, isDirectory: true)
+                headURL = resolvedDir.appendingPathComponent("HEAD")
+            } else {
+                return nil
+            }
+            guard let head = try? String(contentsOf: headURL, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !head.isEmpty else { return nil }
+            if head.hasPrefix("ref: refs/heads/") {
+                return String(head.dropFirst("ref: refs/heads/".count))
+            }
+            if head.hasPrefix("ref: ") {
+                return (String(head.dropFirst("ref: ".count)) as NSString).lastPathComponent
+            }
+            return head.count >= 8 ? String(head.prefix(8)) : head
+        }()
+
+        gitHeadBranchLock.lock()
+        if gitHeadBranchCache.count >= 256 {
+            gitHeadBranchCache.removeAll(keepingCapacity: true)
+        }
+        gitHeadBranchCache[path] = (resolved, now)
+        gitHeadBranchLock.unlock()
+        return resolved
+    }
+
+    var visibleDraftThreads: [AgentDraftThread] {
+        draftThreads
+            .filter(\.hasUserContent)
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    var activeDraft: AgentDraftThread? {
+        if activeDraftID == nil, hasClosedActiveSession {
+            return nil
+        }
+        guard activeDraftID != nil || (selectedThreadID == nil && visibleThreads.isEmpty) else {
+            return nil
+        }
+        if let activeDraftID {
+            if let saved = draftThreads.first(where: { $0.id == activeDraftID }) {
+                return saved
+            }
+            if let pendingDraft, pendingDraft.id == activeDraftID {
+                return pendingDraft
+            }
+        }
+        return pendingDraft
+    }
+
+    var hasActiveDraftInput: Bool {
+        selectedThread == nil && (activeDraft?.hasUserContent == true
+            || !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !pendingAttachments.isEmpty)
     }
 
     var selectedThread: AgentThreadRecord? {
+        if activeDraftID != nil {
+            return nil
+        }
         if let selectedThreadID, let match = threads.first(where: { $0.id == selectedThreadID }) {
             return match
         }
+        if hasClosedActiveSession {
+            return nil
+        }
         return visibleThreads.first
+    }
+
+    /// Opens an empty new-thread composer for `(projectID, repoRootPath, worktreePath)` without creating
+    /// a persisted thread or worktree on disk (no sidebar item appears until the user enters text/attachments).
+    func beginNewDraft(
+        projectID: UUID?,
+        repoRootPath: String?,
+        worktreePath: String?,
+        createNewWorktree: Bool,
+        modelSelection: ModelSelection,
+        runtimeMode: RuntimeMode,
+        interactionMode: InteractionMode,
+        personaID: String?
+    ) {
+        if let currentThreadID = selectedThread?.id {
+            saveComposerForRealThread(currentThreadID)
+        } else if activeDraftID != nil {
+            syncActiveDraftContent()
+        }
+
+        let now = Date()
+        let fresh = AgentDraftThread(
+            id: UUID(),
+            projectID: projectID,
+            repoRootPath: repoRootPath,
+            worktreePath: createNewWorktree ? nil : (worktreePath ?? repoRootPath),
+            createNewWorktree: createNewWorktree,
+            draftText: "",
+            pendingAttachments: [],
+            modelSelection: modelSelection,
+            runtimeMode: runtimeMode,
+            interactionMode: interactionMode,
+            personaID: personaID,
+            createdAt: now,
+            updatedAt: now
+        )
+        hasClosedActiveSession = false
+        selectedThreadID = nil
+        pendingDraft = fresh
+        activeDraftID = fresh.id
+        selectedModelSelection = modelSelection
+        selectedRuntimeMode = runtimeMode
+        selectedInteractionMode = interactionMode
+        selectedPersonaID = personaID
+        if !draftText.isEmpty { draftText = "" }
+        if !pendingAttachments.isEmpty { pendingAttachments = [] }
+        composerFocusToken += 1
+    }
+
+    /// Synchronizes current composer text/attachments into `draftThreads` (shown in sidebar only when non-empty)
+    /// or `pendingDraft` (hidden until the user enters content).
+    func syncActiveDraftContent() {
+        guard !isSendingCurrentComposer, selectedThread == nil else { return }
+        let hasComposerContent = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+        if hasClosedActiveSession {
+            guard hasComposerContent else { return }
+            hasClosedActiveSession = false
+        }
+        let now = Date()
+        var current: AgentDraftThread = {
+            if let existing = activeDraft {
+                return existing
+            }
+            return AgentDraftThread(
+                id: activeDraftID ?? UUID(),
+                projectID: activeProjectID,
+                repoRootPath: activeRepoRootPath,
+                worktreePath: activeWorktreePath ?? activeRepoRootPath,
+                createNewWorktree: false,
+                draftText: "",
+                pendingAttachments: [],
+                modelSelection: selectedModelSelection,
+                runtimeMode: selectedRuntimeMode,
+                interactionMode: selectedInteractionMode,
+                personaID: selectedPersonaID,
+                createdAt: now,
+                updatedAt: now
+            )
+        }()
+
+        let textChanged = current.draftText != draftText
+        let attachmentsChanged = current.pendingAttachments != pendingAttachments
+        current.draftText = draftText
+        current.pendingAttachments = pendingAttachments
+        current.modelSelection = selectedModelSelection
+        current.runtimeMode = selectedRuntimeMode
+        current.interactionMode = selectedInteractionMode
+        current.personaID = selectedPersonaID
+        if textChanged || attachmentsChanged {
+            current.updatedAt = now
+        }
+        activeDraftID = current.id
+
+        if current.hasUserContent {
+            pendingDraft = nil
+            if let idx = draftThreads.firstIndex(where: { $0.id == current.id }) {
+                draftThreads[idx] = current
+            } else {
+                draftThreads.insert(current, at: 0)
+            }
+        } else {
+            draftThreads.removeAll { $0.id == current.id }
+            pendingDraft = current
+        }
+    }
+
+    func updateActiveDraftWorktree(
+        projectID: UUID?,
+        repoRootPath: String?,
+        worktreePath: String?,
+        createNewWorktree: Bool
+    ) {
+        guard selectedThread == nil else { return }
+        if var draft = activeDraft {
+            draft.projectID = projectID
+            draft.repoRootPath = repoRootPath
+            draft.worktreePath = createNewWorktree ? nil : (worktreePath ?? repoRootPath)
+            draft.createNewWorktree = createNewWorktree
+            draft.updatedAt = Date()
+            if draft.hasUserContent {
+                if let idx = draftThreads.firstIndex(where: { $0.id == draft.id }) {
+                    draftThreads[idx] = draft
+                } else {
+                    draftThreads.insert(draft, at: 0)
+                }
+                pendingDraft = nil
+            } else {
+                pendingDraft = draft
+            }
+        } else {
+            beginNewDraft(
+                projectID: projectID,
+                repoRootPath: repoRootPath,
+                worktreePath: worktreePath,
+                createNewWorktree: createNewWorktree,
+                modelSelection: selectedModelSelection,
+                runtimeMode: selectedRuntimeMode,
+                interactionMode: selectedInteractionMode,
+                personaID: selectedPersonaID
+            )
+        }
+    }
+
+    func selectRealThread(_ threadID: UUID) {
+        if let currentID = selectedThread?.id, currentID != threadID {
+            saveComposerForRealThread(currentID)
+        } else if activeDraftID != nil {
+            syncActiveDraftContent()
+        }
+        hasClosedActiveSession = false
+        activeDraftID = nil
+        pendingDraft = nil
+        selectedThreadID = threadID
+        restoreComposerForRealThread(threadID)
+    }
+
+    func selectDraft(_ draftID: UUID) {
+        guard let draft = draftThreads.first(where: { $0.id == draftID }) ?? (pendingDraft?.id == draftID ? pendingDraft : nil) else {
+            return
+        }
+        if let currentID = selectedThread?.id {
+            saveComposerForRealThread(currentID)
+        }
+        hasClosedActiveSession = false
+        selectedThreadID = nil
+        pendingDraft = draft.hasUserContent ? nil : draft
+        activeDraftID = draft.id
+        selectedModelSelection = draft.modelSelection
+        selectedRuntimeMode = draft.runtimeMode
+        selectedInteractionMode = draft.interactionMode
+        selectedPersonaID = draft.personaID
+        draftText = draft.draftText
+        pendingAttachments = draft.pendingAttachments
+        composerFocusToken += 1
+    }
+
+    func discardDraft(_ draftID: UUID) {
+        draftThreads.removeAll { $0.id == draftID }
+        if pendingDraft?.id == draftID {
+            pendingDraft = nil
+        }
+        if activeDraftID == draftID {
+            activeDraftID = nil
+            draftText = ""
+            pendingAttachments = []
+            selectedThreadID = visibleThreads.first?.id
+            if let fallbackID = selectedThreadID {
+                restoreComposerForRealThread(fallbackID)
+            }
+        }
+    }
+
+    /// Closes only the active preview / picker / side-chat / draft / thread session without closing any window.
+    /// Non-empty drafts stay saved in `draftThreads`; real threads save unsent composer input before deselecting.
+    @discardableResult
+    func closeActiveSession() -> AgentCloseOutcome {
+        if activeImagePreview != nil {
+            activeImagePreview = nil
+            return .closedImagePreview
+        }
+        if newThreadProjectPickerPresented {
+            newThreadProjectPickerPresented = false
+            return .closedProjectPicker
+        }
+        if activeSideChatThreadID != nil {
+            activeSideChatThreadID = nil
+            isSideChatComposerFocused = false
+            return .closedSideChat
+        }
+        if let draft = activeDraft ?? activeDraftID.flatMap({ id in
+            draftThreads.first(where: { $0.id == id }) ?? (pendingDraft?.id == id ? pendingDraft : nil)
+        }) {
+            if !draft.hasUserContent {
+                draftThreads.removeAll { $0.id == draft.id }
+            } else {
+                syncActiveDraftContent()
+            }
+            pendingDraft = nil
+            activeDraftID = nil
+            selectedThreadID = nil
+            hasClosedActiveSession = true
+            draftText = ""
+            pendingAttachments = []
+            return .closedDraft
+        }
+        if let current = selectedThread {
+            if current.origin == .subagent, let parentID = current.parentThreadID {
+                onSelectThread?(parentID)
+                return .closedSideChat
+            }
+            saveComposerForRealThread(current.id)
+            activeSideChatThreadID = nil
+            isSideChatComposerFocused = false
+            activeDraftID = nil
+            pendingDraft = nil
+            selectedThreadID = nil
+            hasClosedActiveSession = true
+            draftText = ""
+            pendingAttachments = []
+            return .closedThread
+        }
+        return .none
+    }
+
+    /// Consumes and returns any matching draft context (`draftThreads` or `pendingDraft`) right when Send fires.
+    func consumeDraftForSend(id: UUID) -> AgentDraftThread? {
+        hasClosedActiveSession = false
+        var matched: AgentDraftThread?
+        if let idx = draftThreads.firstIndex(where: { $0.id == id }) {
+            matched = draftThreads.remove(at: idx)
+        } else if pendingDraft?.id == id {
+            matched = pendingDraft
+            pendingDraft = nil
+        } else if activeDraftID == id {
+            matched = activeDraft
+            draftThreads.removeAll { $0.id == id }
+            pendingDraft = nil
+        }
+        if activeDraftID == id {
+            activeDraftID = nil
+        }
+        if pendingDraft?.id == id {
+            pendingDraft = nil
+        }
+        return matched
+    }
+
+    private func saveComposerForRealThread(_ threadID: UUID) {
+        let hasText = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasContent = hasText || !pendingAttachments.isEmpty
+        if hasContent {
+            unsentComposerByThreadID[threadID] = (draftText, pendingAttachments)
+            if !threadIDsWithUnsentInput.contains(threadID) {
+                threadIDsWithUnsentInput.insert(threadID)
+            }
+        } else {
+            unsentComposerByThreadID.removeValue(forKey: threadID)
+            threadIDsWithUnsentInput.remove(threadID)
+        }
+    }
+
+    private func restoreComposerForRealThread(_ threadID: UUID) {
+        if let saved = unsentComposerByThreadID[threadID] {
+            draftText = saved.text
+            pendingAttachments = saved.attachments
+            if !threadIDsWithUnsentInput.contains(threadID) {
+                threadIDsWithUnsentInput.insert(threadID)
+            }
+        } else {
+            draftText = ""
+            pendingAttachments = []
+            threadIDsWithUnsentInput.remove(threadID)
+        }
+    }
+
+    func hasUnsentInput(for threadID: UUID) -> Bool {
+        if activeDraftID == nil, selectedThread?.id == threadID {
+            return !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+        }
+        return threadIDsWithUnsentInput.contains(threadID)
+    }
+
+    func syncActiveRealThreadUnsentState(for threadID: UUID) {
+        guard !isSendingCurrentComposer else { return }
+        let hasContent = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
+        if hasContent {
+            unsentComposerByThreadID[threadID] = (draftText, pendingAttachments)
+            if !threadIDsWithUnsentInput.contains(threadID) {
+                threadIDsWithUnsentInput.insert(threadID)
+            }
+        } else {
+            unsentComposerByThreadID.removeValue(forKey: threadID)
+            threadIDsWithUnsentInput.remove(threadID)
+        }
+    }
+
+    func clearUnsentInput(for threadID: UUID) {
+        unsentComposerByThreadID.removeValue(forKey: threadID)
+        threadIDsWithUnsentInput.remove(threadID)
     }
 
     var activeSideChatThread: AgentThreadRecord? {
@@ -256,12 +843,47 @@ final class AgentWorkspaceViewModel {
 
     var activeModelDescriptor: ProviderModelDescriptor? {
         let selection = selectedThread?.modelSelection ?? selectedModelSelection
-        if let modelID = selection.modelID,
-           let exact = availableModels.first(where: { $0.id == modelID && $0.provider == selection.provider }) {
+        let scoped = availableModels.filter { $0.provider == selection.provider }
+        let base = AgentModelDisplayHelpers.baseModels(from: scoped, selectedModelID: nil)
+        if let matched = AgentModelDisplayHelpers.matchingBaseDescriptor(
+            selectedID: selection.modelID,
+            provider: selection.provider,
+            baseModels: base,
+            rawAvailableModels: scoped
+        ) {
+            return matched
+        }
+        return base.first(where: \.isDefault) ?? base.first ?? scoped.first(where: \.isDefault) ?? scoped.first
+    }
+
+    func activeInstance(for selection: ModelSelection) -> ProviderInstanceConfig? {
+        if let instanceID = selection.instanceID,
+           let exact = providerInstances.first(where: { $0.id == instanceID && $0.kind == selection.provider }) {
             return exact
         }
-        return availableModels.first(where: { $0.provider == selection.provider && $0.isDefault })
-            ?? availableModels.first(where: { $0.provider == selection.provider })
+        let enabled = providerInstances.filter(\.isEnabled)
+        return enabled.first(where: { $0.kind == selection.provider })
+            ?? providerInstances.first(where: { $0.kind == selection.provider })
+    }
+
+    func providerDisplayLabel(for selection: ModelSelection) -> String {
+        activeInstance(for: selection)?.label ?? selection.provider.displayName
+    }
+
+    func resolvedModelDisplayName(for selection: ModelSelection) -> String? {
+        AgentModelDisplayHelpers.resolvedModelDisplayName(
+            for: selection,
+            instance: activeInstance(for: selection),
+            availableModels: availableModels
+        )
+    }
+
+    func displayTitle(for selection: ModelSelection) -> String {
+        let providerLabel = providerDisplayLabel(for: selection)
+        if let modelDisplay = resolvedModelDisplayName(for: selection) {
+            return "\(providerLabel) · \(modelDisplay)"
+        }
+        return providerLabel
     }
 }
 
@@ -302,10 +924,13 @@ enum AgentModelDisplayHelpers {
             let preferred = variants.first(where: { $0.id == selectedModelID })
                 ?? variants.first(where: \.isDefault)
                 ?? first
+            let strippedPreferred = ProviderRegistry.stripEffortSuffix(id: preferred.id, name: preferred.name)
             var mergedEfforts: [String] = []
             var seenEfforts: Set<String> = []
             for variant in variants {
-                for effort in variant.supportedReasoningEfforts {
+                let extracted = ProviderRegistry.stripEffortSuffix(id: variant.id, name: variant.name).extractedEffort
+                let candidates = variant.supportedReasoningEfforts + (extracted.map { [$0] } ?? [])
+                for effort in candidates {
                     let norm = effort.lowercased()
                     if seenEfforts.insert(norm).inserted {
                         mergedEfforts.append(effort)
@@ -313,8 +938,8 @@ enum AgentModelDisplayHelpers {
                 }
             }
             return ProviderModelDescriptor(
-                id: preferred.id,
-                name: cleanBaseModelName(preferred.name),
+                id: strippedPreferred.baseID,
+                name: cleanBaseModelName(strippedPreferred.baseName),
                 provider: preferred.provider,
                 isDefault: variants.contains(where: \.isDefault),
                 supportedReasoningEfforts: mergedEfforts.isEmpty ? preferred.supportedReasoningEfforts : mergedEfforts,
@@ -323,6 +948,173 @@ enum AgentModelDisplayHelpers {
                 contextWindow: preferred.contextWindow ?? variants.compactMap(\.contextWindow).first
             )
         }
+    }
+
+    /// Merges discovered `baseModels` with `instance`'s enabled/custom model IDs and applies any custom display name aliases.
+    static func mergedModels(
+        for instance: ProviderInstanceConfig?,
+        kind: T3ProviderKind,
+        baseModels: [ProviderModelDescriptor]
+    ) -> [ProviderModelDescriptor] {
+        let disabledSet = Set(instance?.disabledModelIDs ?? [])
+        var result = baseModels.filter { !disabledSet.contains($0.id) }
+        var existingIDs = Set(result.map(\.id))
+        for rawCustom in instance?.customModelIDs ?? [] {
+            let trimmed = rawCustom.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !disabledSet.contains(trimmed),
+                  existingIDs.insert(trimmed).inserted else { continue }
+            result.append(ProviderModelDescriptor(
+                id: trimmed,
+                name: trimmed,
+                provider: kind,
+                supportedReasoningEfforts: []
+            ))
+        }
+        let normalized = self.baseModels(from: result, selectedModelID: nil)
+        guard let instance else { return normalized }
+        return normalized.map { descriptor in
+            var copy = descriptor
+            copy.name = instance.displayName(forModelID: descriptor.id, defaultName: descriptor.name)
+            return copy
+        }
+    }
+
+    static func isModelMatch(
+        _ baseModel: ProviderModelDescriptor,
+        selectedID: String?,
+        availableModels: [ProviderModelDescriptor]
+    ) -> Bool {
+        guard let selectedID = ProviderInstanceConfig.nonEmpty(selectedID) else { return false }
+        if baseModel.id == selectedID { return true }
+        let baseNormalized = ProviderRegistry.stripEffortSuffix(id: baseModel.id, name: baseModel.name).baseID
+        let selectedNormalized = ProviderRegistry.stripEffortSuffix(id: selectedID, name: selectedID).baseID
+        if baseNormalized.caseInsensitiveCompare(selectedNormalized) == .orderedSame {
+            return true
+        }
+        if let selectedDesc = availableModels.first(where: { $0.id == selectedID }) {
+            let cleanDesc = cleanBaseModelName(selectedDesc.name)
+            if cleanDesc.caseInsensitiveCompare(baseModel.name) == .orderedSame {
+                return true
+            }
+            let descStripped = ProviderRegistry.stripEffortSuffix(id: selectedDesc.id, name: selectedDesc.name).baseID
+            if descStripped.caseInsensitiveCompare(baseNormalized) == .orderedSame {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Resolves the canonical base `ProviderModelDescriptor` matching `selectedID`,
+    /// handling legacy or variant IDs such as `"gemini-4-hydrogen-low"`.
+    static func matchingBaseDescriptor(
+        selectedID: String?,
+        provider: T3ProviderKind,
+        baseModels: [ProviderModelDescriptor],
+        rawAvailableModels: [ProviderModelDescriptor]
+    ) -> ProviderModelDescriptor? {
+        guard let selectedID = ProviderInstanceConfig.nonEmpty(selectedID) else { return nil }
+        if let exact = baseModels.first(where: { $0.id == selectedID }) {
+            return exact
+        }
+        let scoped = rawAvailableModels.filter { $0.provider == provider }
+        if let matched = baseModels.first(where: {
+            isModelMatch($0, selectedID: selectedID, availableModels: scoped)
+        }) {
+            return matched
+        }
+        return scoped.first(where: { $0.id == selectedID })
+    }
+
+    /// Resolves the UI display label for `selection`, prioritizing user-customized aliases over clean base names.
+    static func resolvedModelDisplayName(
+        for selection: ModelSelection,
+        instance: ProviderInstanceConfig?,
+        availableModels: [ProviderModelDescriptor]
+    ) -> String? {
+        guard let rawModelID = ProviderInstanceConfig.nonEmpty(selection.modelID) else {
+            return nil
+        }
+        let scoped = availableModels.filter { $0.provider == selection.provider }
+        let baseModels = baseModels(from: scoped, selectedModelID: nil)
+        let instModels = mergedModels(for: instance, kind: selection.provider, baseModels: baseModels)
+
+        if let instMatch = instModels.first(where: {
+            isModelMatch($0, selectedID: rawModelID, availableModels: scoped)
+        }) {
+            return instMatch.name
+        }
+
+        let strippedID = ProviderRegistry.stripEffortSuffix(id: rawModelID, name: rawModelID).baseID
+        let rawDescName = scoped.first(where: { $0.id == rawModelID })?.name
+            ?? scoped.first(where: { $0.id == strippedID })?.name
+            ?? strippedID
+        let clean = cleanBaseModelName(rawDescName)
+        return instance?.displayName(forModelID: rawModelID, defaultName: clean) ?? clean
+    }
+
+    /// Extracts explicit or variant-suffix reasoning effort for `selection` + optional base `descriptor`.
+    static func resolvedReasoningEffort(
+        for selection: ModelSelection,
+        descriptor: ProviderModelDescriptor?
+    ) -> String? {
+        if let direct = ProviderInstanceConfig.nonEmpty(selection.reasoningEffort) {
+            return direct
+        }
+        if let optionID = thinkingOption(in: descriptor)?.id,
+           let val = ProviderInstanceConfig.nonEmpty(selection.options.first(where: { $0.optionID == optionID })?.value) {
+            return val
+        }
+        if let rawID = ProviderInstanceConfig.nonEmpty(selection.modelID) {
+            let stripped = ProviderRegistry.stripEffortSuffix(id: rawID, name: rawID)
+            if let inferred = ProviderInstanceConfig.nonEmpty(stripped.extractedEffort) {
+                return inferred
+            }
+        }
+        return ProviderInstanceConfig.nonEmpty(descriptor?.defaultReasoningEffort)
+    }
+
+    /// Normalizes a `ModelSelection` to hold a base model ID while keeping reasoning effort separated.
+    static func normalizedBaseSelection(
+        _ selection: ModelSelection,
+        availableModels: [ProviderModelDescriptor]
+    ) -> ModelSelection {
+        var copy = selection
+        let scoped = availableModels.filter { $0.provider == selection.provider }
+        let baseModels = baseModels(from: scoped, selectedModelID: nil)
+        if let rawID = ProviderInstanceConfig.nonEmpty(selection.modelID) {
+            if let matched = matchingBaseDescriptor(
+                selectedID: rawID,
+                provider: selection.provider,
+                baseModels: baseModels,
+                rawAvailableModels: scoped
+            ) {
+                copy.modelID = matched.id
+                if copy.reasoningEffort == nil {
+                    copy.reasoningEffort = ProviderRegistry.stripEffortSuffix(id: rawID, name: rawID).extractedEffort
+                }
+            } else {
+                let stripped = ProviderRegistry.stripEffortSuffix(id: rawID, name: rawID)
+                if stripped.baseID != rawID {
+                    copy.modelID = stripped.baseID
+                    if copy.reasoningEffort == nil {
+                        copy.reasoningEffort = stripped.extractedEffort
+                    }
+                }
+            }
+        }
+        let descriptor = matchingBaseDescriptor(
+            selectedID: copy.modelID,
+            provider: copy.provider,
+            baseModels: baseModels,
+            rawAvailableModels: scoped
+        )
+        if let optionID = thinkingOption(in: descriptor)?.id,
+           let effort = ProviderInstanceConfig.nonEmpty(copy.reasoningEffort) {
+            copy.options.removeAll { $0.optionID == optionID }
+            copy.options.append(ProviderOptionSelection(optionID: optionID, value: effort))
+        }
+        return copy
     }
 
     /// Finds the reasoning/thinking option exposed by a model descriptor, if any.
@@ -394,21 +1186,52 @@ enum AgentModelDisplayHelpers {
         )
     }
 
-    /// Maps raw effort strings (`low`, `medium`, `high`, `xhigh`) to localized user-friendly labels.
+    /// Returns the exact reasoning effort choices supported by `descriptor` (or conservative provider fallback only when unprobed).
+    static func reasoningChoices(
+        for descriptor: ProviderModelDescriptor?,
+        provider: T3ProviderKind
+    ) -> [(value: String, label: String)] {
+        if let thoughtOption = thinkingOption(in: descriptor), !thoughtOption.choices.isEmpty {
+            return thoughtOption.choices.map {
+                ($0.value, friendlyReasoningLabel($0.value, fallback: $0.label))
+            }
+        }
+        if let supported = descriptor?.supportedReasoningEfforts, !supported.isEmpty {
+            return supported.map {
+                ($0, friendlyReasoningLabel($0))
+            }
+        }
+        // Known model without any declared reasoning efforts: do not fabricate unsupported tiers.
+        if descriptor != nil {
+            return []
+        }
+        switch provider {
+        case .codex:
+            return ["low", "medium", "high", "xhigh"].map { ($0, friendlyReasoningLabel($0)) }
+        case .agy, .claude, .opencode:
+            return ["low", "medium", "high"].map { ($0, friendlyReasoningLabel($0)) }
+        default:
+            return []
+        }
+    }
+
+    /// Maps raw effort strings (`low`, `medium`, `high`, `xhigh`, `max`) to localized user-friendly labels.
     static func friendlyReasoningLabel(_ value: String, fallback: String? = nil) -> String {
         switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "off", "none":
             return L("Off", "关闭")
         case "minimal", "min":
-            return L("Minimal", "极简")
+            return L("Minimal", "极低")
         case "low":
             return L("Low", "低")
         case "medium", "med":
             return L("Medium", "中")
         case "high":
             return L("High", "高")
-        case "xhigh", "max", "very_high", "very-high":
-            return L("Max", "极高")
+        case "xhigh", "very_high", "very-high", "veryhigh":
+            return L("Very High", "极高")
+        case "max":
+            return L("Max", "最高")
         default:
             if let fallback, !fallback.isEmpty {
                 return fallback
@@ -428,51 +1251,53 @@ struct AgentWorkspaceView: View {
     @State private var showSchedulesSkillsSheet = false
     @State private var schedulesInitialTab: SchedulesAndSkillsSheet.Tab = .schedules
     @State private var showChangedFilesPopover = false
-    @State private var isSideChatCollapsed = false
+    @State private var composerDockHeight: CGFloat = 120
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
     var body: some View {
         GeometryReader { geo in
-            let isWide = geo.size.width >= 680
-            let hasSideChat = viewModel.activeSideChatThread != nil
-
             VStack(spacing: 0) {
                 threadHeaderBar
+                    .frame(minWidth: 0, maxWidth: .infinity)
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-
-                if hasSideChat && isWide {
-                    HStack(spacing: 0) {
-                        mainConversationColumn
-                        Rectangle().fill(Color.difHairline).frame(width: 1)
-                        if let sideThread = viewModel.activeSideChatThread {
-                            AgentSideChatDrawer(
-                                viewModel: viewModel,
-                                sideThread: sideThread,
-                                isCompact: false,
-                                isCollapsed: $isSideChatCollapsed
-                            )
-                            .frame(width: min(380, max(280, geo.size.width * 0.40)))
-                        }
-                    }
-                } else {
-                    VStack(spacing: 0) {
-                        mainConversationColumn
-                        if let sideThread = viewModel.activeSideChatThread {
-                            Rectangle().fill(Color.difHairline).frame(height: 1)
-                            AgentSideChatDrawer(
-                                viewModel: viewModel,
-                                sideThread: sideThread,
-                                isCompact: true,
-                                isCollapsed: $isSideChatCollapsed
-                            )
-                            .frame(height: isSideChatCollapsed ? 38 : min(320, max(210, geo.size.height * 0.45)))
-                        }
-                    }
+                mainConversationColumn(availableWidth: geo.size.width)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+            .clipped()
+            .overlay(alignment: .bottom) {
+                AgentFloatingQuestionOverlay(
+                    viewModel: viewModel,
+                    thread: thread,
+                    containerSize: geo.size,
+                    composerDockHeight: composerDockHeight
+                )
+            }
+            .overlay {
+                if let sideThread = viewModel.activeSideChatThread {
+                    AgentFloatingSideChatOverlay(
+                        viewModel: viewModel,
+                        sideThread: sideThread,
+                        containerSize: geo.size
+                    )
                 }
             }
         }
-        .background(Color.difWindow)
+        .background(Color.clear)
+        .background(
+            AgentSurfaceClickMonitorBridge {
+                viewModel.acknowledgeActiveThreadInteraction()
+            }
+        )
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                viewModel.acknowledgeActiveThreadInteraction()
+            }
+        )
+        .onDisappear {
+            viewModel.isMainComposerFocused = false
+            viewModel.isSideChatComposerFocused = false
+        }
         .sheet(isPresented: $showConnectSheet) {
             ConnectPairingSheet(viewModel: viewModel)
         }
@@ -486,37 +1311,72 @@ struct AgentWorkspaceView: View {
             schedulesInitialTab = .schedules
             showSchedulesSkillsSheet = true
         }
-        .onChange(of: viewModel.activeSideChatThreadID) { _, newValue in
-            if newValue != nil {
-                isSideChatCollapsed = false
-            }
-        }
     }
 
-    private var mainConversationColumn: some View {
+    private func mainConversationColumn(availableWidth: CGFloat) -> some View {
         VStack(spacing: 0) {
-            AgentTimelineScrollView(viewModel: viewModel, thread: thread)
-
-            if let thread, !thread.queuedMessages.isEmpty {
+            if let thread, thread.origin == .subagent {
+                AgentSubagentHeaderBanner(
+                    viewModel: viewModel,
+                    subagentThread: thread
+                )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-                AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread)
+            } else if let thread, !thread.subagentEntries.isEmpty {
+                AgentParentSubagentsStrip(
+                    viewModel: viewModel,
+                    entries: thread.subagentEntries
+                )
+                Rectangle().fill(Color.difHairline).frame(height: 1)
+            }
+
+            AgentTimelineScrollView(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
+
+            if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
+                AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
+                    .padding(.top, 4)
             }
 
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
-            AgentComposerPanel(
-                viewModel: viewModel,
-                thread: thread,
-                onOpenPersonasManager: {
-                    if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                        onOpenSettingsTab("agent")
-                    } else {
-                        schedulesInitialTab = .personas
-                        showSchedulesSkillsSheet = true
+            if let thread, thread.origin == .subagent {
+                AgentSubagentFooterBar(
+                    viewModel: viewModel,
+                    subagentThread: thread
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    if abs(newHeight - composerDockHeight) > 0.5 {
+                        composerDockHeight = newHeight
                     }
                 }
-            )
+            } else {
+                AgentComposerPanel(
+                    viewModel: viewModel,
+                    thread: thread,
+                    containerWidth: availableWidth,
+                    onOpenPersonasManager: {
+                        if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                            onOpenSettingsTab("agent")
+                        } else {
+                            schedulesInitialTab = .personas
+                            showSchedulesSkillsSheet = true
+                        }
+                    }
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    if abs(newHeight - composerDockHeight) > 0.5 {
+                        composerDockHeight = newHeight
+                    }
+                }
+            }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                viewModel.acknowledgeActiveThreadInteraction()
+            }
+        )
     }
 
     // MARK: - Header & Thread Switcher
@@ -525,23 +1385,6 @@ struct AgentWorkspaceView: View {
         let changedFiles = viewModel.activeThreadAggregatedChangedFiles
         return HStack(spacing: 5) {
             AgentThreadSwitcherMenu(viewModel: viewModel, currentThread: thread)
-
-            if let branchLabel = activeContextPillLabel {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.ui(size: 9, weight: .semibold))
-                    Text(branchLabel)
-                        .font(.code(9.5))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-                .foregroundStyle(Color.difText2)
-                .padding(.horizontal, 6)
-                .frame(height: UI.s(22))
-                .frame(maxWidth: 96)
-                .background(Capsule().fill(Color.difChip))
-                .help(viewModel.activeRepoOrWorktreeRoot ?? branchLabel)
-            }
 
             if !changedFiles.isEmpty {
                 AgentChangedFilesPopoverButton(
@@ -628,6 +1471,16 @@ struct AgentWorkspaceView: View {
             .buttonStyle(.plain)
             .help(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
 
+            if viewModel.layoutMode != .rightPane {
+                AgentChatWidthSwitcher(
+                    currentMode: viewModel.chatWidthMode,
+                    onSelect: { mode in
+                        viewModel.chatWidthMode = mode
+                        viewModel.onChangeChatWidthMode?(mode)
+                    }
+                )
+            }
+
             AgentLayoutModeSwitcher(
                 currentMode: viewModel.layoutMode,
                 onSelect: { mode in
@@ -653,17 +1506,760 @@ struct AgentWorkspaceView: View {
     }
 
     private var activeContextPillLabel: String? {
-        if let branch = viewModel.activeBranchName, !branch.isEmpty {
-            return branch
-        }
-        if let path = thread?.worktreePath ?? viewModel.activeWorktreePath, !path.isEmpty {
-            return (path as NSString).lastPathComponent
-        }
-        return nil
+        viewModel.branchLabel(forThread: thread)
     }
 }
 
-// MARK: - Shared Header & Navigation Controls
+// MARK: - Composer Workspace & Branch Controls
+
+/// Bottom-composer bar showing `[Project / Worktree]` (editable before sending, locked after sending)
+/// and `[Branch]` (switchable whenever idle / stopped), matching harness conventions.
+struct AgentComposerWorkspaceControls: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord?
+    let isRunning: Bool
+
+    private func canonical(_ raw: String?) -> String? {
+        guard let raw = ProviderInstanceConfig.nonEmpty(raw) else { return nil }
+        return URL(fileURLWithPath: raw).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private var isPendingNewWorktree: Bool {
+        thread == nil && viewModel.activeDraft?.createNewWorktree == true
+    }
+
+    private var targetWorkspacePath: String? {
+        if isPendingNewWorktree {
+            return ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.repoRootPath)
+                ?? ProviderInstanceConfig.nonEmpty(viewModel.activeRepoRootPath)
+        }
+        return ProviderInstanceConfig.nonEmpty(thread?.worktreePath)
+            ?? ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.worktreePath)
+            ?? ProviderInstanceConfig.nonEmpty(thread?.repoRootPath)
+            ?? ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.repoRootPath)
+            ?? ProviderInstanceConfig.nonEmpty(viewModel.activeWorktreePath)
+            ?? ProviderInstanceConfig.nonEmpty(viewModel.activeRepoRootPath)
+    }
+
+    private var currentWorkspaceItem: WorkspaceProjectItem? {
+        let all = viewModel.projectsSnapshot
+        guard !all.isEmpty else { return nil }
+        if !isPendingNewWorktree, let canon = canonical(targetWorkspacePath),
+           let byPath = all.first(where: { canonical($0.path) == canon }) {
+            return byPath
+        }
+        if let pid = thread?.projectID ?? viewModel.activeDraft?.projectID ?? viewModel.activeProjectID,
+           let byID = all.first(where: { $0.id == pid }) {
+            return byID
+        }
+        if let canon = canonical(targetWorkspacePath),
+           let byPath = all.first(where: { canonical($0.path) == canon }) {
+            return byPath
+        }
+        return all.first
+    }
+
+    private var rootProjectItem: WorkspaceProjectItem? {
+        guard let current = currentWorkspaceItem else { return nil }
+        if let parentID = current.parentID,
+           let parent = viewModel.projectsSnapshot.first(where: { $0.id == parentID }) {
+            return parent
+        }
+        return current
+    }
+
+    private var canSwitchWorkspace: Bool {
+        guard !viewModel.projectsSnapshot.isEmpty else { return false }
+        if thread == nil { return true }
+        return thread?.turns.isEmpty == true && !isRunning
+    }
+
+    var body: some View {
+        let branchTargetPath = isPendingNewWorktree ? nil : targetWorkspacePath
+        let branchTargetKey = canonical(branchTargetPath)
+        let currentBranchText = isPendingNewWorktree
+            ? L("Auto New Branch", "自动新建分支")
+            : (viewModel.branchLabel(forThread: thread) ?? L("Branch", "分支"))
+        let showWorkspacePills = !viewModel.projectsSnapshot.isEmpty || thread != nil
+        let activeSelection = thread?.modelSelection ?? viewModel.selectedModelSelection
+        let activeInstance = viewModel.activeInstance(for: activeSelection)
+
+        HStack(spacing: 8) {
+            if showWorkspacePills {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        projectWorktreePill
+                        branchSelectorPill(
+                            targetPath: branchTargetPath,
+                            targetKey: branchTargetKey,
+                            branchText: currentBranchText
+                        )
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(-1)
+            }
+
+            Spacer(minLength: 4)
+
+            if let activeInstance {
+                providerQuotaBar(for: activeInstance)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onAppear {
+            if let branchTargetPath {
+                viewModel.onRefreshBranches?(branchTargetPath)
+            }
+            if let activeInstance {
+                viewModel.onRefreshProviderQuota?(activeInstance.id, false)
+            }
+        }
+        .onChange(of: branchTargetKey) { _, _ in
+            if let branchTargetPath {
+                viewModel.onRefreshBranches?(branchTargetPath)
+            }
+        }
+        .onChange(of: activeInstance?.id) { _, newID in
+            if let newID {
+                viewModel.onRefreshProviderQuota?(newID, false)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var projectWorktreePill: some View {
+        let current = currentWorkspaceItem
+        let root = rootProjectItem ?? current
+        let iconName = root?.name ?? "P"
+        let iconPath = root?.path
+        let iconData = root?.customIconData ?? current?.customIconData
+
+        let workspaceTitle: String = {
+            if isPendingNewWorktree {
+                return "\(root?.name ?? L("Project", "项目")) / \(L("New Worktree", "新建 Worktree"))"
+            }
+            if let current, current.isWorktree {
+                if let root, root.id != current.id {
+                    return "\(root.name) / \(current.name)"
+                }
+                return current.name
+            }
+            if let current {
+                return current.name
+            }
+            if let targetWorkspacePath {
+                return (targetWorkspacePath as NSString).lastPathComponent
+            }
+            return L("Project", "项目")
+        }()
+
+        let pillLabel = HStack(spacing: 4.5) {
+            ProjectAvatarView(
+                name: iconName,
+                repoPath: iconPath,
+                customIconData: iconData,
+                size: 13
+            )
+            .opacity(canSwitchWorkspace ? 1.0 : 0.72)
+
+            Text(workspaceTitle)
+                .font(.ui(size: 11, weight: .medium))
+                .foregroundStyle(canSwitchWorkspace ? Color.difText : Color.difText3)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Image(systemName: "chevron.down")
+                .font(.ui(size: 7.5, weight: .bold))
+                .foregroundStyle(Color.difText3)
+                .opacity(canSwitchWorkspace ? 1 : 0)
+        }
+        .padding(.horizontal, 4)
+        .frame(height: UI.s(21))
+        .fixedSize(horizontal: true, vertical: true)
+
+        if canSwitchWorkspace {
+            Menu {
+                let roots = viewModel.projectsSnapshot.filter { !$0.isWorktree }
+                let listRoots = roots.isEmpty ? viewModel.projectsSnapshot : roots
+                ForEach(listRoots) { rootProj in
+                    let children = viewModel.projectsSnapshot.filter { $0.isWorktree && $0.parentID == rootProj.id }
+                    let rootCanon = canonical(rootProj.path)
+                    let rootSelected = !isPendingNewWorktree && rootCanon == canonical(targetWorkspacePath)
+                    let rootIcon = EntityIconUtils.projectMenuNSImage(
+                        name: rootProj.name,
+                        repoPath: rootProj.path,
+                        customIconData: rootProj.customIconData,
+                        pointSize: 15
+                    )
+                    let rootSubtitle = rootProj.branch.isEmpty ? "" : " · \(rootProj.branch)"
+
+                    AlignedMenuChoiceRow(
+                        title: "\(rootProj.name)\(rootSubtitle)",
+                        isSelected: rootSelected
+                    ) {
+                        viewModel.onSwitchThreadWorktree?(thread?.id, rootProj.id)
+                    } icon: {
+                        Image(nsImage: rootIcon)
+                    }
+
+                    ForEach(children) { wt in
+                        let wtCanon = canonical(wt.path)
+                        let wtSelected = !isPendingNewWorktree && wtCanon == canonical(targetWorkspacePath)
+                        let wtBranch = wt.branch.isEmpty ? "" : " · \(wt.branch)"
+                        AlignedMenuChoiceRow(
+                            title: "  \(rootProj.name) / \(wt.name)\(wtBranch)",
+                            isSelected: wtSelected
+                        ) {
+                            viewModel.onSwitchThreadWorktree?(thread?.id, wt.id)
+                        } icon: {
+                            Image(nsImage: rootIcon)
+                        }
+                    }
+                }
+
+                Divider()
+
+                let baseTitle = root?.name ?? L("Current Project", "当前项目")
+                AlignedMenuChoiceRow(
+                    title: thread == nil
+                        ? L("New Worktree under \(baseTitle) (On Send)", "在 \(baseTitle) 下新建 Worktree（发送时创建）")
+                        : L("New Worktree…", "新建 Worktree…"),
+                    isSelected: isPendingNewWorktree
+                ) {
+                    viewModel.onSwitchThreadWorktree?(thread?.id, nil)
+                } icon: {
+                    Image(systemName: "plus.circle")
+                }
+            } label: {
+                pillLabel
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .difHelp(L("Switch Project or Worktree (editable before sending)", "切换项目或 Worktree（发送前可修改）"))
+        } else {
+            pillLabel
+                .difHelp(L("Project & Worktree locked after sending", "会话发送后已锁定项目与 Worktree"))
+        }
+    }
+
+    @ViewBuilder
+    private func branchSelectorPill(
+        targetPath: String?,
+        targetKey: String?,
+        branchText: String
+    ) -> some View {
+        let branches = targetKey.flatMap { viewModel.branchesByWorktreePath[$0] } ?? []
+        let localBranches = branches.filter { !$0.isRemote }
+        let remoteBranches = Array(branches.filter(\.isRemote).prefix(25))
+        let canSwitchBranch = !isRunning && !isPendingNewWorktree && targetPath != nil
+
+        let labelView = HStack(spacing: 3.5) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.ui(size: 9.5, weight: .semibold))
+                .foregroundStyle(canSwitchBranch ? Color.difAccent : Color.difText3)
+                .opacity(canSwitchBranch ? 1.0 : 0.72)
+            Text(branchText)
+                .font(.code(10.5))
+                .foregroundStyle(canSwitchBranch ? Color.difText : Color.difText3)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Image(systemName: "chevron.down")
+                .font(.ui(size: 7.5, weight: .bold))
+                .foregroundStyle(Color.difText3)
+                .opacity(canSwitchBranch ? 1 : 0)
+        }
+        .padding(.horizontal, 4)
+        .frame(height: UI.s(21))
+        .fixedSize(horizontal: true, vertical: true)
+
+        if canSwitchBranch, let targetPath {
+            Menu {
+                if localBranches.isEmpty && remoteBranches.isEmpty {
+                    Button {
+                        viewModel.onRefreshBranches?(targetPath)
+                    } label: {
+                        Label(L("Refresh Branches", "刷新分支列表"), systemImage: "arrow.clockwise")
+                    }
+                } else {
+                    if !localBranches.isEmpty {
+                        Section(L("Local Branches", "本地分支")) {
+                            ForEach(localBranches) { branch in
+                                AlignedMenuChoiceRow(
+                                    title: branch.shortName,
+                                    isSelected: branch.isHead || branch.shortName == branchText
+                                ) {
+                                    viewModel.onSwitchGitBranch?(thread?.id, branch)
+                                } icon: {
+                                    Image(systemName: "arrow.triangle.branch")
+                                }
+                            }
+                        }
+                    }
+
+                    if !remoteBranches.isEmpty {
+                        Section(L("Remote Branches", "远程分支")) {
+                            ForEach(remoteBranches) { branch in
+                                AlignedMenuChoiceRow(
+                                    title: branch.shortName,
+                                    isSelected: false
+                                ) {
+                                    viewModel.onSwitchGitBranch?(thread?.id, branch)
+                                } icon: {
+                                    Image(systemName: "globe")
+                                }
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    Button {
+                        viewModel.onRefreshBranches?(targetPath)
+                    } label: {
+                        Label(L("Refresh Branches", "刷新分支"), systemImage: "arrow.clockwise")
+                    }
+                }
+            } label: {
+                labelView
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .difHelp(L("Switch branch of this worktree", "切换当前 Worktree 所在分支"))
+        } else {
+            labelView
+                .difHelp(
+                    isRunning
+                        ? L("Wait for agent to stop before switching branches", "Agent 停止工作后才可切换分支")
+                        : (targetPath ?? branchText)
+                )
+        }
+    }
+
+    @State private var showQuotaDetailPopover = false
+
+    @ViewBuilder
+    private func providerQuotaBar(for instance: ProviderInstanceConfig) -> some View {
+        let snapshot = viewModel.quotaByInstanceID[instance.id]
+        let visibleItems = snapshot.map {
+            ProviderQuotaService.visibleItems(from: $0, config: instance)
+        } ?? []
+        let isRefreshing = viewModel.refreshingQuotaInstanceIDs.contains(instance.id)
+
+        if !visibleItems.isEmpty || isRefreshing {
+            let grouped = Self.groupQuotaItemsForDisplay(visibleItems)
+            HStack(spacing: 5) {
+                ForEach(grouped) { group in
+                    Button {
+                        showQuotaDetailPopover = true
+                        if let fetchedAt = snapshot?.fetchedAt,
+                           Date().timeIntervalSince(fetchedAt) >= 45 {
+                            viewModel.onRefreshProviderQuota?(instance.id, false)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if let brand = group.brandIcon {
+                                ProviderQuotaBrandGlyphView(brand: brand, size: UI.s(11.5))
+                            }
+                            ForEach(Array(group.items.enumerated()), id: \.element.id) { idx, item in
+                                if idx > 0 {
+                                    Text("·")
+                                        .font(.code(9.5))
+                                        .foregroundStyle(Color.difText3)
+                                }
+                                HStack(spacing: 2.5) {
+                                    if group.brandIcon == nil, let label = item.shortLabel, !label.isEmpty {
+                                        Text(label)
+                                            .font(.ui(size: 10, weight: .medium))
+                                            .foregroundStyle(Color.difText2)
+                                    } else if group.brandIcon != nil, let short = item.shortLabel, !short.isEmpty {
+                                        Text(short)
+                                            .font(.code(9.5, weight: .medium))
+                                            .foregroundStyle(Color.difText3)
+                                    }
+                                    Text(Self.compactQuotaValueText(for: item))
+                                        .font(.code(10, weight: .semibold))
+                                        .foregroundStyle(Self.quotaValueColor(for: item))
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 7)
+                        .frame(height: UI.s(21))
+                        .almaGlassChip()
+                    }
+                    .buttonStyle(.plain)
+                    .help(Self.quotaTooltip(for: group.items, source: snapshot?.sourceDescription))
+                }
+
+                if isRefreshing && visibleItems.isEmpty {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.5)
+                        .frame(width: 12, height: 12)
+                        .help(L("Fetching quota…", "正在获取配额…"))
+                }
+            }
+            .fixedSize(horizontal: true, vertical: true)
+            .popover(isPresented: $showQuotaDetailPopover, arrowEdge: .top) {
+                AgentProviderQuotaDetailPopover(
+                    instance: instance,
+                    snapshot: snapshot,
+                    visibleItems: visibleItems,
+                    isRefreshing: isRefreshing,
+                    onRefresh: {
+                        viewModel.onRefreshProviderQuota?(instance.id, true)
+                    }
+                )
+            }
+        }
+    }
+
+    private struct QuotaDisplayGroup: Identifiable {
+        let id: String
+        let brandIcon: ProviderQuotaIconBrand?
+        let items: [ProviderQuotaItem]
+    }
+
+    private static func groupQuotaItemsForDisplay(_ items: [ProviderQuotaItem]) -> [QuotaDisplayGroup] {
+        var groups: [QuotaDisplayGroup] = []
+        for item in items {
+            if let brand = item.brandIcon,
+               let lastIdx = groups.indices.last,
+               groups[lastIdx].brandIcon == brand {
+                let updated = groups[lastIdx].items + [item]
+                groups[lastIdx] = QuotaDisplayGroup(id: groups[lastIdx].id, brandIcon: brand, items: updated)
+            } else if let brand = item.brandIcon,
+                      let existingIdx = groups.firstIndex(where: { $0.brandIcon == brand }) {
+                let updated = groups[existingIdx].items + [item]
+                groups[existingIdx] = QuotaDisplayGroup(id: groups[existingIdx].id, brandIcon: brand, items: updated)
+            } else {
+                groups.append(QuotaDisplayGroup(id: item.id, brandIcon: item.brandIcon, items: [item]))
+            }
+        }
+        return groups
+    }
+
+    private static func compactQuotaValueText(for item: ProviderQuotaItem) -> String {
+        if let valueText = item.valueText, !valueText.isEmpty {
+            return valueText
+        }
+        if let rem = item.effectiveRemainingPercent {
+            return "\(Int(rem.rounded()))%"
+        }
+        return "--"
+    }
+
+    private static func quotaValueColor(for item: ProviderQuotaItem) -> Color {
+        guard let rem = item.effectiveRemainingPercent else {
+            return .difText
+        }
+        if rem < 20 { return .difRemoved }
+        if rem < 50 { return .orange }
+        return .difAdded
+    }
+
+    nonisolated static func quotaTooltip(for items: [ProviderQuotaItem], source: String?) -> String {
+        let lines = items.map { item -> String in
+            var parts: [String] = [item.title]
+            if let rem = item.effectiveRemainingPercent {
+                parts.append(L("Remaining \(Int(rem.rounded()))%", "剩余 \(Int(rem.rounded()))%"))
+            }
+            if let value = item.valueText, !value.isEmpty {
+                parts.append(value)
+            }
+            if let resetAt = item.resetAt {
+                parts.append(formatResetSummary(resetAt))
+            }
+            if let detail = item.detail, !detail.isEmpty {
+                parts.append(detail)
+            }
+            return parts.joined(separator: " · ")
+        }
+        let footer = L("Click for details", "点击查看详细配额与重置时间")
+        if let source, !source.isEmpty {
+            return (lines + ["\(source) · \(footer)"]).joined(separator: "\n")
+        }
+        return (lines + [footer]).joined(separator: "\n")
+    }
+
+    nonisolated static func formatResetSummary(_ date: Date, relativeTo now: Date = Date()) -> String {
+        let rel = formatResetRelative(date, relativeTo: now)
+        let exact = formatResetExactTime(date, relativeTo: now)
+        return L("Resets in \(rel) (\(exact))", "将于 \(rel)重置（\(exact)）")
+    }
+
+    nonisolated static func formatResetExactTime(_ date: Date, relativeTo now: Date = Date()) -> String {
+        let calendar = Calendar.current
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: L("en_US_POSIX", "zh_CN"))
+        if calendar.isDate(date, inSameDayAs: now) {
+            formatter.dateFormat = "HH:mm"
+        } else {
+            formatter.dateFormat = "MM-dd HH:mm"
+        }
+        return formatter.string(from: date)
+    }
+
+    nonisolated static func formatResetRelative(_ date: Date, relativeTo now: Date = Date()) -> String {
+        let diff = max(0, Int(date.timeIntervalSince(now)))
+        if diff < 60 {
+            return L("<1m", "1分钟内")
+        }
+        let days = diff / 86_400
+        let hours = (diff % 86_400) / 3600
+        let mins = (diff % 3600) / 60
+        if days > 0 {
+            return L("\(days)d \(hours)h", "\(days)天\(hours)小时后")
+        }
+        if hours > 0 {
+            return L("\(hours)h \(mins)m", "\(hours)小时\(mins)分钟后")
+        }
+        return L("\(mins)m", "\(mins)分钟后")
+    }
+}
+
+private struct AgentProviderQuotaDetailPopover: View {
+    let instance: ProviderInstanceConfig
+    let snapshot: ProviderQuotaSnapshot?
+    let visibleItems: [ProviderQuotaItem]
+    let isRefreshing: Bool
+    let onRefresh: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                ProviderIconView(
+                    instance: instance,
+                    kind: instance.kind,
+                    size: UI.s(18)
+                )
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(instance.label)
+                        .font(.ui(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                    if let source = snapshot?.sourceDescription, !source.isEmpty {
+                        Text(source)
+                            .font(.ui(size: 10))
+                            .foregroundStyle(Color.difText3)
+                    }
+                }
+                Spacer(minLength: 8)
+                Button(action: onRefresh) {
+                    HStack(spacing: 4) {
+                        if isRefreshing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.55)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.ui(size: 10, weight: .semibold))
+                        }
+                        Text(L("Refresh", "刷新"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshing)
+                .difHelp(L("Refresh provider quota usage", "刷新当前 Provider 用量配额"))
+            }
+
+            if let errorMessage = snapshot?.errorMessage, !errorMessage.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difRemoved)
+                    Text(errorMessage)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difRemoved)
+                        .lineLimit(3)
+                }
+                .padding(7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .almaGlassPanel(.toolError, cornerRadius: 8)
+            }
+
+            if visibleItems.isEmpty {
+                Text(L("No quota metrics available yet.", "暂无可展示的用量数据。"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(visibleItems) { item in
+                        quotaDetailRow(item)
+                    }
+                }
+            }
+
+            if let fetchedAt = snapshot?.fetchedAt {
+                HStack {
+                    Text(L("Updated at \(formatTimestamp(fetchedAt))", "更新于 \(formatTimestamp(fetchedAt))"))
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                    Spacer()
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: UI.s(310))
+    }
+
+    private func quotaDetailRow(_ item: ProviderQuotaItem) -> some View {
+        let rem = item.effectiveRemainingPercent
+        let used = item.usedPercent ?? rem.map { max(0, min(100, 100 - $0)) }
+        let barColor: Color = {
+            guard let rem else { return .difAccent }
+            if rem < 20 { return .difRemoved }
+            if rem < 50 { return .orange }
+            return .difAdded
+        }()
+
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if let brand = item.brandIcon {
+                    ProviderQuotaBrandGlyphView(brand: brand, size: UI.s(13))
+                }
+                Text(item.title)
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                if let short = item.shortLabel, !short.isEmpty {
+                    Text(short)
+                        .font(.code(9, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .almaGlassChip()
+                }
+                Spacer(minLength: 4)
+                if let value = item.valueText, !value.isEmpty {
+                    Text(value)
+                        .font(.code(11, weight: .semibold))
+                        .foregroundStyle(barColor)
+                } else if let rem {
+                    Text(L("\(Int(rem.rounded()))% left", "剩余 \(Int(rem.rounded()))%"))
+                        .font(.code(11, weight: .semibold))
+                        .foregroundStyle(barColor)
+                }
+            }
+
+            if let rem {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(Color.difChip.opacity(0.65))
+                        Capsule()
+                            .fill(barColor.opacity(0.85))
+                            .frame(width: max(4, geo.size.width * CGFloat(max(0, min(1, rem / 100)))))
+                    }
+                }
+                .frame(height: 5)
+            }
+
+            HStack(spacing: 8) {
+                if let used {
+                    Text(L("Used \(Int(used.rounded()))%", "已用 \(Int(used.rounded()))%"))
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                }
+                Spacer(minLength: 4)
+                if let resetAt = item.resetAt {
+                    Label {
+                        Text(AgentComposerWorkspaceControls.formatResetSummary(resetAt))
+                            .font(.code(9.5))
+                    } icon: {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.ui(size: 9))
+                    }
+                    .foregroundStyle(Color.difText2)
+                } else {
+                    Text(L("No reset window reported", "未提供重置时间"))
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                }
+            }
+
+            if let detail = item.detail, !detail.isEmpty {
+                Text(detail)
+                    .font(.ui(size: 10))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(2)
+            }
+        }
+        .padding(8)
+        .almaGlassWell(.toolRow, cornerRadius: 8)
+    }
+
+    private func formatTimestamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: date)
+    }
+}
+
+/// Shared menu items for thread actions (reused by header menu and standalone window right-click menu).
+struct AgentThreadContextMenuItems: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord
+
+    var body: some View {
+        Button {
+            viewModel.onRegenerateThreadTitle?(thread.id)
+        } label: {
+            Label(L("Regenerate Title (AI)", "AI 重新生成标题"), systemImage: "wand.and.stars")
+        }
+
+        Divider()
+
+        Button {
+            viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
+        } label: {
+            Label(
+                thread.isSettled ? L("Reopen as Active", "重新标记为待处理") : L("Mark Settled", "标记为已沉淀"),
+                systemImage: thread.isSettled ? "arrow.uturn.backward.circle" : "checkmark.circle"
+            )
+        }
+
+        Button {
+            viewModel.onPinThread?(thread.id, !thread.isPinned)
+        } label: {
+            Label(
+                thread.isPinned ? L("Unpin Thread", "取消置顶") : L("Pin Thread", "置顶会话"),
+                systemImage: thread.isPinned ? "pin.slash" : "pin"
+            )
+        }
+
+        Button {
+            viewModel.onForkThread?(thread.id)
+        } label: {
+            Label(L("Fork Thread", "分支会话"), systemImage: "arrow.branch")
+        }
+
+        Button {
+            viewModel.onArchiveThread?(thread.id, !thread.isArchived)
+        } label: {
+            Label(
+                thread.isArchived ? L("Unarchive", "取消归档") : L("Archive Thread", "归档会话"),
+                systemImage: "archivebox"
+            )
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            viewModel.onDeleteThread?(thread.id)
+        } label: {
+            Label(L("Delete Thread", "删除会话"), systemImage: "trash")
+        }
+    }
+}
 
 /// Grouped thread switcher menu separating Pinned, Active (Unsettled), and Settled threads.
 struct AgentThreadSwitcherMenu: View {
@@ -671,11 +2267,27 @@ struct AgentThreadSwitcherMenu: View {
     let currentThread: AgentThreadRecord?
 
     var body: some View {
+        let drafts = viewModel.visibleDraftThreads
         let pinned = viewModel.visibleThreads.filter(\.isPinned)
         let active = viewModel.unsettledThreads.filter { !$0.isPinned }
         let settled = viewModel.settledThreads.filter { !$0.isPinned }
 
         return Menu {
+            if !drafts.isEmpty {
+                Section(L("Drafts", "草稿")) {
+                    ForEach(drafts) { draft in
+                        AlignedMenuChoiceRow(
+                            title: draft.sidebarPreviewTitle,
+                            isSelected: currentThread == nil && viewModel.activeDraftID == draft.id
+                        ) {
+                            viewModel.onSelectDraft?(draft.id)
+                        } icon: {
+                            Image(systemName: "square.and.pencil")
+                        }
+                    }
+                }
+            }
+
             if !pinned.isEmpty {
                 Section(L("Pinned", "已置顶")) {
                     ForEach(pinned) { item in
@@ -685,17 +2297,35 @@ struct AgentThreadSwitcherMenu: View {
             }
 
             if !active.isEmpty {
+                let primaryActive = Array(active.prefix(12))
+                let extraActive = Array(active.dropFirst(12))
                 Section(L("Active", "待处理")) {
-                    ForEach(active) { item in
+                    ForEach(primaryActive) { item in
                         threadMenuRow(item)
+                    }
+                    if !extraActive.isEmpty {
+                        Menu(L("More Active (\(extraActive.count))…", "更多待处理 (\(extraActive.count))…")) {
+                            ForEach(extraActive) { item in
+                                threadMenuRow(item)
+                            }
+                        }
                     }
                 }
             }
 
             if !settled.isEmpty {
+                let primarySettled = Array(settled.prefix(6))
+                let extraSettled = Array(settled.dropFirst(6))
                 Section(L("Settled", "已沉淀")) {
-                    ForEach(settled) { item in
+                    ForEach(primarySettled) { item in
                         threadMenuRow(item)
+                    }
+                    if !extraSettled.isEmpty {
+                        Menu(L("Older Settled (\(extraSettled.count))…", "更多已沉淀 (\(extraSettled.count))…")) {
+                            ForEach(extraSettled) { item in
+                                threadMenuRow(item)
+                            }
+                        }
                     }
                 }
             }
@@ -724,23 +2354,40 @@ struct AgentThreadSwitcherMenu: View {
             }
         } label: {
             HStack(spacing: 5) {
-                if currentThread?.isRunning == true {
+                if let pendingInput = currentThread?.pendingInputKind {
+                    AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
+                } else if currentThread?.isRunning == true {
                     AlmaWorkingDotGrid()
                 } else if currentThread?.hasUnread == true {
                     Circle()
                         .fill(Color.difAccent)
                         .frame(width: 6.5, height: 6.5)
+                } else if currentThread == nil && viewModel.activeDraft?.hasUserContent == true {
+                    Image(systemName: "square.and.pencil")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.orange)
+                } else if currentThread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession {
+                    Image(systemName: "bubble.left")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
                 } else {
                     Image(systemName: currentThread?.isSettled == true ? "checkmark.circle.fill" : "sparkles")
                         .font(.ui(size: 11, weight: .semibold))
                         .foregroundStyle(currentThread?.isSettled == true ? Color.difAdded : Color.difAccent)
                 }
 
-                Text(currentThread?.title ?? L("New Agent Thread", "新建 Agent 会话"))
+                Text(
+                    currentThread?.title
+                        ?? (viewModel.activeDraft?.hasUserContent == true ? viewModel.activeDraft?.sidebarPreviewTitle : nil)
+                        ?? (viewModel.activeDraft == nil && viewModel.hasClosedActiveSession
+                            ? L("No Active Thread", "无打开会话")
+                            : L("New Agent Thread", "新建 Agent 会话"))
+                )
                     .font(.ui(size: 12, weight: .semibold))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
                     .truncationMode(.middle)
+                    .frame(maxWidth: UI.s(210), alignment: .leading)
 
                 Image(systemName: "chevron.down")
                     .font(.ui(size: 8.5, weight: .bold))
@@ -751,21 +2398,32 @@ struct AgentThreadSwitcherMenu: View {
             .liquidGlassControl(.neutral, in: Capsule())
         }
         .menuStyle(.borderlessButton)
-        .frame(minWidth: 72)
-        .fixedSize(horizontal: false, vertical: true)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .difHelp(L("Switch or create agent threads", "切换或新建 Agent 会话"))
     }
 
     private func threadMenuRow(_ item: AgentThreadRecord) -> some View {
-        Button {
+        let iconName: String = if item.isRunning {
+            "bolt.horizontal.circle.fill"
+        } else if item.isPinned {
+            "pin.fill"
+        } else if item.isSettled {
+            "checkmark.circle.fill"
+        } else {
+            "sparkles"
+        }
+        let rawTitle = item.isRunning ? "\(item.title) ●" : item.title
+        let compactTitle = rawTitle.count > 44 ? String(rawTitle.prefix(41)) + "…" : rawTitle
+        return AlignedMenuChoiceRow(
+            title: compactTitle,
+            isSelected: item.id == currentThread?.id
+        ) {
             viewModel.selectedThreadID = item.id
+            viewModel.onMarkThreadRead?(item.id)
             viewModel.onSelectThread?(item.id)
-        } label: {
-            HStack {
-                if item.isPinned { Image(systemName: "pin.fill") }
-                Text(item.title)
-                if item.isRunning { Text("●") }
-                if item.id == currentThread?.id { Image(systemName: "checkmark") }
-            }
+        } icon: {
+            Image(systemName: iconName)
         }
     }
 }
@@ -846,7 +2504,7 @@ struct AgentThreadActionsMenu: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(L("Thread Actions", "会话操作"))
+        .difHelp(L("Thread Actions", "会话操作"))
         .popover(isPresented: $showRenamePopover, arrowEdge: .bottom) {
             renameThreadPopover
         }
@@ -912,6 +2570,7 @@ struct AgentThreadActionsMenu: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Cancel renaming without saving", "取消重命名"))
 
                 Button {
                     commitRename()
@@ -925,6 +2584,7 @@ struct AgentThreadActionsMenu: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(trimmed.isEmpty)
+                .difHelp(trimmed.isEmpty ? L("Enter a non-empty thread title", "请输入会话标题") : L("Save thread title", "保存会话标题"))
             }
         }
         .padding(12)
@@ -987,6 +2647,62 @@ struct AgentLayoutModeSwitcher: View {
         case .rightPane: return L("Right Sidebar", "右侧边栏")
         case .replaceViewer: return L("Center Stage", "主视图居中")
         case .detachedWindow: return L("Detached Window", "独立新窗口")
+        }
+    }
+}
+
+/// Compact header selector for switching thread display width (`narrow` / `comfortable` / `full`) like t3code.
+struct AgentChatWidthSwitcher: View {
+    let currentMode: AgentChatWidthMode
+    let onSelect: (AgentChatWidthMode) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(AgentChatWidthMode.allCases) { mode in
+                AlignedMenuChoiceRow(
+                    title: label(for: mode),
+                    isSelected: currentMode == mode
+                ) {
+                    onSelect(mode)
+                } icon: {
+                    Image(systemName: symbol(for: mode))
+                }
+            }
+        } label: {
+            Image(systemName: symbol(for: currentMode))
+                .font(.ui(size: 10.5, weight: currentMode == .comfortable ? .medium : .semibold))
+                .foregroundStyle(currentMode == .comfortable ? Color.difText2 : Color.difAccent)
+                .frame(width: UI.s(22), height: UI.s(22))
+                .liquidGlassControl(currentMode == .comfortable ? .neutral : .accent, in: Capsule())
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help(L("Thread Width: \(shortTitle(for: currentMode))", "会话显示宽度：\(shortTitle(for: currentMode))"))
+    }
+
+    private func symbol(for mode: AgentChatWidthMode) -> String {
+        switch mode {
+        case .narrow: return "rectangle.compress.vertical"
+        case .comfortable: return "arrow.left.and.right"
+        case .full: return "arrow.up.left.and.arrow.down.right"
+        }
+    }
+
+    private func shortTitle(for mode: AgentChatWidthMode) -> String {
+        switch mode {
+        case .narrow: return L("Narrow", "窄")
+        case .comfortable: return L("Comfortable", "舒适")
+        case .full: return L("Full Width", "全宽")
+        }
+    }
+
+    private func label(for mode: AgentChatWidthMode) -> String {
+        switch mode {
+        case .narrow: return L("Narrow (880 pt)", "窄 (880 pt)")
+        case .comfortable: return L("Comfortable (default)", "舒适（默认）")
+        case .full: return L("Full Width", "全宽")
         }
     }
 }
@@ -1111,6 +2827,7 @@ struct AgentChangedFilesListView: View {
                     .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difPanel))
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Open diff for \(file.path)", "查看 \(file.path) 的 Diff"))
             }
         }
     }
@@ -1159,17 +2876,451 @@ private struct MinimapCardHeightPreferenceKey: PreferenceKey {
     }
 }
 
+private struct TimelineContentFramePreferenceKey: PreferenceKey {
+    static var defaultValue: CGRect { .null }
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if !next.isNull {
+            value = next
+        }
+    }
+}
+
 /// Mutable reference cache for turn frames so scroll position tracking does not invalidate SwiftUI state on every pixel.
 @MainActor
 private final class TimelineTurnFramesCache {
     var frames: [UUID: CGRect] = [:]
 }
 
+/// Pure step result for the timeline's damped spring chase integrator.
+struct TimelineSpringStep: Equatable, Sendable {
+    var position: CGFloat
+    var velocity: CGFloat
+    var isSettled: Bool
+}
+
+/// Second-order critically damped spring physics providing natural acceleration from rest and smooth deceleration into target.
+enum TimelineScrollPhysics {
+    nonisolated static func step(
+        position: CGFloat,
+        velocity: CGFloat,
+        target: CGFloat,
+        dt: CGFloat,
+        omega: CGFloat = 9.2,
+        zeta: CGFloat = 1.0
+    ) -> TimelineSpringStep {
+        let clampedDt = min(max(dt, 0.001), 0.032)
+        let disp = position - target
+        if abs(disp) < 0.35 && abs(velocity) < 3.0 {
+            return TimelineSpringStep(position: target, velocity: 0, isSettled: true)
+        }
+        let accel = -(omega * omega) * disp - (2.0 * zeta * omega) * velocity
+        var nextVel = velocity + accel * clampedDt
+        var nextPos = position + nextVel * clampedDt
+        if (position < target && nextPos > target) || (position > target && nextPos < target) {
+            nextPos = target
+            nextVel = 0
+        }
+        let settled = abs(nextPos - target) < 0.35 && abs(nextVel) < 3.0
+        return TimelineSpringStep(
+            position: settled ? target : nextPos,
+            velocity: settled ? 0 : nextVel,
+            isSettled: settled
+        )
+    }
+}
+
+/// Drives AppKit `NSScrollView` clip origin at 120Hz with damped spring physics for Alma-like streaming & jump-to-bottom inertia.
+@MainActor
+private final class TimelineDampedScroller {
+    private weak var scrollView: NSScrollView?
+    private weak var observedDocumentView: NSView?
+    nonisolated(unsafe) private var liveScrollObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var endLiveScrollObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var documentFrameObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var scrollWheelMonitor: Any?
+    nonisolated(unsafe) private var timer: Timer?
+    nonisolated(unsafe) private var manualScrollerHideTimer: Timer?
+    private var velocity: CGFloat = 0
+    private var lastTickTime: CFTimeInterval = 0
+    private var lastAppliedY: CGFloat?
+    private var activeOmega: CGFloat = 9.2
+    private var onSettled: (@MainActor () -> Void)?
+    private var isUserLiveScrolling = false
+    private var isManualScrollerVisible = false
+    private var lastUserScrollInputAt: CFTimeInterval = 0
+
+    var isAttached: Bool { scrollView != nil }
+    var isActivelyUserScrolling: Bool { isUserLiveScrolling }
+    var hasRecentUserScrollInput: Bool {
+        isUserLiveScrolling || (CACurrentMediaTime() - lastUserScrollInputAt) < 0.85
+    }
+
+    deinit {
+        timer?.invalidate()
+        manualScrollerHideTimer?.invalidate()
+        if let liveScrollObserver {
+            NotificationCenter.default.removeObserver(liveScrollObserver)
+        }
+        if let endLiveScrollObserver {
+            NotificationCenter.default.removeObserver(endLiveScrollObserver)
+        }
+        if let documentFrameObserver {
+            NotificationCenter.default.removeObserver(documentFrameObserver)
+        }
+        if let scrollWheelMonitor {
+            NSEvent.removeMonitor(scrollWheelMonitor)
+        }
+    }
+
+    func attach(to candidate: NSScrollView?) {
+        guard let candidate else { return }
+        if candidate === scrollView {
+            attachDocumentObserverIfNeeded(on: candidate)
+            syncScrollerVisibility()
+            clampToBoundsIfOvershot()
+            return
+        }
+        detach()
+        scrollView = candidate
+        syncScrollerVisibility()
+        attachDocumentObserverIfNeeded(on: candidate)
+        liveScrollObserver = NotificationCenter.default.addObserver(
+            forName: NSScrollView.willStartLiveScrollNotification,
+            object: candidate,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.stop()
+                self?.beginUserLiveScroll()
+            }
+        }
+        endLiveScrollObserver = NotificationCenter.default.addObserver(
+            forName: NSScrollView.didEndLiveScrollNotification,
+            object: candidate,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.endUserLiveScroll()
+            }
+        }
+        scrollWheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown]) { [weak self] event in
+            guard let self else { return event }
+            return self.handleLocalEvent(event)
+        }
+    }
+
+    private func attachDocumentObserverIfNeeded(on scrollView: NSScrollView) {
+        let docView = scrollView.documentView
+        guard docView !== observedDocumentView else { return }
+        if let obs = documentFrameObserver {
+            NotificationCenter.default.removeObserver(obs)
+            documentFrameObserver = nil
+        }
+        observedDocumentView = docView
+        guard let docView else { return }
+        docView.postsFrameChangedNotifications = true
+        documentFrameObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: docView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.clampToBoundsIfOvershot()
+            }
+        }
+    }
+
+    func detach() {
+        stop()
+        manualScrollerHideTimer?.invalidate()
+        manualScrollerHideTimer = nil
+        isUserLiveScrolling = false
+        isManualScrollerVisible = false
+        if let obs = liveScrollObserver {
+            NotificationCenter.default.removeObserver(obs)
+            liveScrollObserver = nil
+        }
+        if let obs = endLiveScrollObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endLiveScrollObserver = nil
+        }
+        if let obs = documentFrameObserver {
+            NotificationCenter.default.removeObserver(obs)
+            documentFrameObserver = nil
+        }
+        observedDocumentView = nil
+        if let monitor = scrollWheelMonitor {
+            NSEvent.removeMonitor(monitor)
+            scrollWheelMonitor = nil
+        }
+        scrollView = nil
+    }
+
+    func detach(ifOwnedBy candidate: NSScrollView?) {
+        guard let candidate, candidate === scrollView else { return }
+        detach()
+    }
+
+    /// Ensures overlay scrollbar stays hidden unless the user is actively scrolling manually.
+    func syncScrollerVisibility() {
+        guard let scrollView else { return }
+        if scrollView.scrollerStyle != .overlay {
+            scrollView.scrollerStyle = .overlay
+        }
+        if isManualScrollerVisible {
+            if !scrollView.hasVerticalScroller {
+                scrollView.hasVerticalScroller = true
+            }
+            scrollView.verticalScroller?.isHidden = false
+        } else {
+            if scrollView.verticalScroller?.isHidden == false {
+                scrollView.verticalScroller?.isHidden = true
+            }
+            if scrollView.hasVerticalScroller {
+                scrollView.hasVerticalScroller = false
+            }
+        }
+    }
+
+    private func handleLocalEvent(_ event: NSEvent) -> NSEvent {
+        guard let scrollView, let window = scrollView.window, event.window === window else {
+            return event
+        }
+        if event.type == .scrollWheel {
+            let pt = scrollView.convert(event.locationInWindow, from: nil)
+            if scrollView.bounds.contains(pt),
+               (abs(event.scrollingDeltaY) > 0.01 || abs(event.deltaY) > 0.01) {
+                lastUserScrollInputAt = CACurrentMediaTime()
+                stop()
+                revealManualScrollerTemporarily(scheduleAutoHide: !isUserLiveScrolling)
+            }
+        } else if event.type == .leftMouseDown {
+            if let vScroller = scrollView.verticalScroller, !vScroller.isHidden {
+                let pt = vScroller.convert(event.locationInWindow, from: nil)
+                if vScroller.bounds.contains(pt) {
+                    lastUserScrollInputAt = CACurrentMediaTime()
+                    stop()
+                    revealManualScrollerTemporarily(scheduleAutoHide: false)
+                }
+            }
+        }
+        return event
+    }
+
+    private func beginUserLiveScroll() {
+        isUserLiveScrolling = true
+        lastUserScrollInputAt = CACurrentMediaTime()
+        manualScrollerHideTimer?.invalidate()
+        manualScrollerHideTimer = nil
+        revealManualScrollerTemporarily(scheduleAutoHide: false)
+    }
+
+    private func endUserLiveScroll() {
+        isUserLiveScrolling = false
+        lastUserScrollInputAt = CACurrentMediaTime()
+        scheduleHideManualScroller(after: 0.85)
+    }
+
+    private func revealManualScrollerTemporarily(scheduleAutoHide: Bool) {
+        guard let scrollView else { return }
+        isManualScrollerVisible = true
+        scrollView.scrollerStyle = .overlay
+        if !scrollView.hasVerticalScroller {
+            scrollView.hasVerticalScroller = true
+        }
+        scrollView.verticalScroller?.isHidden = false
+        scrollView.flashScrollers()
+        if scheduleAutoHide {
+            scheduleHideManualScroller(after: 0.85)
+        } else {
+            manualScrollerHideTimer?.invalidate()
+            manualScrollerHideTimer = nil
+        }
+    }
+
+    private func scheduleHideManualScroller(after delay: TimeInterval) {
+        manualScrollerHideTimer?.invalidate()
+        let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, !self.isUserLiveScrolling else { return }
+                self.hideManualScroller()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        manualScrollerHideTimer = t
+    }
+
+    func hideManualScroller() {
+        manualScrollerHideTimer?.invalidate()
+        manualScrollerHideTimer = nil
+        isUserLiveScrolling = false
+        isManualScrollerVisible = false
+        syncScrollerVisibility()
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        velocity = 0
+        lastAppliedY = nil
+        onSettled = nil
+    }
+
+    /// Snaps immediately without spring animation (used when switching threads or clamping blank voids).
+    func snapToBottom() {
+        stop()
+        hideManualScroller()
+        guard let scrollView, let docView = scrollView.documentView else { return }
+        let targetY = bottomOriginY(for: scrollView, documentView: docView)
+        let clipView = scrollView.contentView
+        clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+        scrollView.reflectScrolledClipView(clipView)
+        syncScrollerVisibility()
+    }
+
+    /// Synchronously clamps `contentView` inside document bounds if content shrinkage stranded viewport past the bottom.
+    func clampToBoundsIfOvershot() {
+        guard !isUserLiveScrolling, let scrollView, let docView = scrollView.documentView else { return }
+        let clipView = scrollView.contentView
+        let currentY = clipView.bounds.origin.y
+        if let clampedY = AgentTimelineScrollView.clampedOriginYIfOvershot(
+            currentOriginY: currentY,
+            documentBounds: docView.bounds,
+            viewportHeight: clipView.bounds.height,
+            isFlipped: docView.isFlipped,
+            topInset: clipView.contentInsets.top,
+            bottomInset: clipView.contentInsets.bottom
+        ) {
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+            scrollView.reflectScrolledClipView(clipView)
+            syncScrollerVisibility()
+            if timer != nil {
+                lastAppliedY = clampedY
+            }
+        }
+    }
+
+    /// Starts or continuously updates a critically damped spring chasing the live document bottom.
+    func chaseBottom(omega: CGFloat = 9.2, onSettled: (@MainActor () -> Void)? = nil) -> Bool {
+        hideManualScroller()
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            snapToBottom()
+            onSettled?()
+            return scrollView != nil
+        }
+        guard let scrollView, scrollView.documentView != nil else {
+            return false
+        }
+        activeOmega = omega
+        if let onSettled {
+            self.onSettled = onSettled
+        }
+        if timer == nil {
+            lastTickTime = CACurrentMediaTime()
+            lastAppliedY = scrollView.contentView.bounds.origin.y
+            let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.tick()
+                }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        }
+        return true
+    }
+
+    private func bottomOriginY(for scrollView: NSScrollView, documentView: NSView) -> CGFloat {
+        let docBounds = documentView.bounds
+        let clipView = scrollView.contentView
+        let clipHeight = clipView.bounds.height
+        return documentView.isFlipped
+            ? max(docBounds.minY - clipView.contentInsets.top, docBounds.maxY + clipView.contentInsets.bottom - clipHeight)
+            : docBounds.minY - clipView.contentInsets.bottom
+    }
+
+    private func tick() {
+        guard let scrollView, let docView = scrollView.documentView else {
+            stop()
+            return
+        }
+        let clipView = scrollView.contentView
+        let currentY = clipView.bounds.origin.y
+
+        // Yield immediately if user trackpad/wheel moved scroll position away from our programmatic chase.
+        if let expectedY = lastAppliedY, abs(currentY - expectedY) > 6.0 {
+            stop()
+            return
+        }
+
+        let targetY = bottomOriginY(for: scrollView, documentView: docView)
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(max(0.001, now - lastTickTime))
+        lastTickTime = now
+
+        let step = TimelineScrollPhysics.step(
+            position: currentY,
+            velocity: velocity,
+            target: targetY,
+            dt: dt,
+            omega: activeOmega,
+            zeta: 1.0
+        )
+        velocity = step.velocity
+        clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: step.position))
+        scrollView.reflectScrolledClipView(clipView)
+        syncScrollerVisibility()
+        lastAppliedY = step.position
+
+        if step.isSettled {
+            let settledCallback = onSettled
+            stop()
+            settledCallback?()
+        }
+    }
+}
+
+/// Passive probe view inside `ScrollView` that resolves the backing AppKit `NSScrollView` without intercepting events.
+private struct TimelineNSScrollViewBridge: NSViewRepresentable {
+    let scroller: TimelineDampedScroller
+
+    final class ProbeNSView: NSView {
+        weak var scroller: TimelineDampedScroller?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            scroller?.attach(to: enclosingScrollView)
+        }
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            scroller?.attach(to: enclosingScrollView)
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeNSView {
+        let view = ProbeNSView(frame: .zero)
+        view.scroller = scroller
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeNSView, context: Context) {
+        nsView.scroller = scroller
+        scroller.attach(to: nsView.enclosingScrollView)
+    }
+
+    static func dismantleNSView(_ nsView: ProbeNSView, coordinator: ()) {
+        let enclosing = nsView.enclosingScrollView
+        nsView.scroller?.detach(ifOwnedBy: enclosing)
+        nsView.scroller = nil
+    }
+}
+
 /// Smoothly auto-scrolling timeline shared by the main pane, standalone window, and side-chat drawer.
 struct AgentTimelineScrollView: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let thread: AgentThreadRecord?
-    var horizontalPadding: CGFloat = 14
+    var containerWidth: CGFloat? = nil
+    var horizontalPadding: CGFloat? = nil
     var verticalPadding: CGFloat = 14
     var emptyTitle: String = L("Ready to Assist", "准备就绪")
     var emptyDetail: String = L(
@@ -1367,14 +3518,125 @@ struct AgentTimelineScrollView: View {
         return bestIndex ?? (turns.count - 1)
     }
 
+    /// Decides whether auto-follow stays locked during streaming bursts vs yielding when the user scrolls upward.
+    nonisolated static func resolvedNearBottom(
+        wasNearBottom: Bool,
+        previousDistanceFromBottom: CGFloat,
+        distanceFromBottom: CGFloat,
+        previousContentOffsetY: CGFloat,
+        contentOffsetY: CGFloat,
+        hasPinnedAnchor: Bool,
+        isUserScrolling: Bool = true,
+        threshold: CGFloat = 96
+    ) -> Bool {
+        if distanceFromBottom <= threshold {
+            return true
+        }
+        if hasPinnedAnchor {
+            return false
+        }
+        guard wasNearBottom else {
+            return false
+        }
+        // Only yield auto-follow when the user actually scrolled upward; ignore LazyVStack height re-estimation above viewport.
+        if isUserScrolling && contentOffsetY < previousContentOffsetY - 6 {
+            return false
+        }
+        // Content grew downward while viewport stayed put — keep auto-follow locked so the next scroll tick catches up.
+        if distanceFromBottom > previousDistanceFromBottom {
+            return true
+        }
+        return true
+    }
+
+    /// Splits a timeline into an optional older lazy prefix and an eagerly measured recent tail so bottom scroll never drifts.
+    nonisolated static func splitPrefixAndTailCount(
+        totalTurns: Int,
+        eagerTailThreshold: Int = 28,
+        eagerTailCount: Int = 8
+    ) -> (lazyPrefixCount: Int, eagerStartIndex: Int) {
+        guard totalTurns > 0 else { return (0, 0) }
+        if totalTurns <= eagerTailThreshold {
+            return (0, 0)
+        }
+        let prefix = max(0, totalTurns - eagerTailCount)
+        return (prefix, prefix)
+    }
+
+    /// Detects SwiftUI `ScrollView` / `LazyVStack` landing in blank space below content after an active block collapses.
+    nonisolated static func isViewportStrandedBelowContent(
+        contentFrame: CGRect,
+        viewportHeight: CGFloat,
+        tolerance: CGFloat = 8
+    ) -> Bool {
+        guard !contentFrame.isNull, viewportHeight > 1 else { return false }
+        return contentFrame.minY < -tolerance && contentFrame.maxY < (viewportHeight - tolerance)
+    }
+
+    /// Returns a clamped clip origin Y when `currentOriginY` extends past document bounds (e.g. after completion collapse), or `nil` if already inside bounds.
+    nonisolated static func clampedOriginYIfOvershot(
+        currentOriginY: CGFloat,
+        documentBounds: CGRect,
+        viewportHeight: CGFloat,
+        isFlipped: Bool,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0,
+        tolerance: CGFloat = 0.5
+    ) -> CGFloat? {
+        guard viewportHeight > 1 else { return nil }
+        _ = isFlipped
+        let minValidY = documentBounds.minY - topInset
+        let maxValidY = max(minValidY, documentBounds.maxY + bottomInset - viewportHeight)
+        if currentOriginY > maxValidY + tolerance {
+            return maxValidY
+        }
+        if currentOriginY < minValidY - tolerance {
+            return minValidY
+        }
+        return nil
+    }
+
     @State private var isNearBottom = true
     @State private var scrollToBottomToken = 0
+    @State private var clampToBottomToken = 0
     @State private var lastAutoScrollAt: Date = .distantPast
     @State private var scrollThrottleTask: Task<Void, Never>?
+    @State private var postCompletionClampTask: Task<Void, Never>?
     @State private var viewportSize: CGSize = .zero
     @State private var activeTurnIndex: Int?
     @State private var pinnedTurnID: UUID?
     @State private var framesCache = TimelineTurnFramesCache()
+    @State private var dampedScroller = TimelineDampedScroller()
+    @State private var lastContentOffsetY: CGFloat = 0
+    @State private var lastDistanceFromBottom: CGFloat = 0
+
+    private func resolvedHorizontalInsets(for width: CGFloat?) -> (leading: CGFloat, trailing: CGFloat) {
+        if let horizontalPadding {
+            return (horizontalPadding, horizontalPadding)
+        }
+        let resolved = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(for: Double(width ?? 1000))
+        return (CGFloat(resolved.leading), CGFloat(resolved.trailing))
+    }
+
+    private var currentMarkdownMaxWidth: CGFloat? {
+        let resolvedViewportWidth = (containerWidth.flatMap { $0 > 1 ? $0 : nil })
+            ?? (viewportSize.width > 1 ? viewportSize.width : nil)
+        let modeMaxWidth = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+        let targetColumnWidth: CGFloat? = {
+            if let resolvedViewportWidth {
+                if let modeMaxWidth {
+                    return min(resolvedViewportWidth, modeMaxWidth)
+                }
+                return resolvedViewportWidth
+            }
+            return modeMaxWidth
+        }()
+        let insets = resolvedHorizontalInsets(for: targetColumnWidth ?? resolvedViewportWidth)
+        return targetColumnWidth.map {
+            let w = max(120, $0 - insets.leading - insets.trailing)
+            return (w * 2).rounded() / 2
+        }
+    }
 
     private var timelineFingerprint: Int {
         var hasher = Hasher()
@@ -1394,6 +3656,9 @@ struct AgentTimelineScrollView: View {
                     hasher.combine(s)
                 case .markdown(let t):
                     hasher.combine(t.count)
+                case .userSteerMessage(let t, _, let atts, _):
+                    hasher.combine(t.count)
+                    hasher.combine(atts.count)
                 case .toolCall(_, _, _, _, let out, let st, _, _):
                     hasher.combine(out?.count ?? 0)
                     hasher.combine(st)
@@ -1401,8 +3666,24 @@ struct AgentTimelineScrollView: View {
                     hasher.combine(res?.decision)
                 case .statusNote(let t, _):
                     hasher.combine(t)
+                case .subagent(let id, let title, _, _, _, let st, _, let res, let err, let childTID, _, _, _):
+                    hasher.combine(id)
+                    hasher.combine(title)
+                    hasher.combine(st)
+                    hasher.combine(res?.count ?? 0)
+                    hasher.combine(err?.count ?? 0)
+                    hasher.combine(childTID)
                 case .error(let t):
                     hasher.combine(t)
+                }
+            }
+            for item in last.items {
+                if case .subagent(let id, let title, _, _, _, let st, _, let res, _, let childTID, _, _, _) = item.kind {
+                    hasher.combine(id)
+                    hasher.combine(title)
+                    hasher.combine(st)
+                    hasher.combine(res?.count ?? 0)
+                    hasher.combine(childTID)
                 }
             }
         }
@@ -1412,83 +3693,69 @@ struct AgentTimelineScrollView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             if let thread, !thread.turns.isEmpty {
+                let resolvedViewportWidth = (containerWidth.flatMap { $0 > 1 ? $0 : nil })
+                    ?? (viewportSize.width > 1 ? viewportSize.width : nil)
+                let modeMaxWidth = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+                let targetColumnWidth: CGFloat? = {
+                    if let resolvedViewportWidth {
+                        if let modeMaxWidth {
+                            return min(resolvedViewportWidth, modeMaxWidth)
+                        }
+                        return resolvedViewportWidth
+                    }
+                    return modeMaxWidth
+                }()
+                let insets = resolvedHorizontalInsets(for: targetColumnWidth ?? resolvedViewportWidth)
+                let effectiveMarkdownMaxWidth = currentMarkdownMaxWidth
+
                 ScrollViewReader { proxy in
+                    let turnSplit = Self.splitPrefixAndTailCount(totalTurns: thread.turns.count)
                     ZStack(alignment: .bottom) {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 18) {
-                                ForEach(Array(thread.turns.enumerated()), id: \.element.id) { index, turn in
-                                    AlmaThreadTurnView(
-                                        turn: turn,
-                                        turnNumber: index + 1,
-                                        repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
-                                        onOpenURL: viewModel.onOpenLink,
-                                        onResolveRuntimeRequest: { reqID, resolution in
-                                            viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
-                                        },
-                                        onRollback: { turnID, filesOnly in
-                                            viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
-                                        },
-                                        onOpenChangedFileDiff: { file in
-                                            viewModel.onOpenTurnChangedFileDiff?(file)
-                                        },
-                                        onRewindConversation: { turnID in
-                                            viewModel.onRewindThread?(thread.id, turnID)
-                                        },
-                                        onConfirmRollbackFiles: { turnID, _, rollbackConversationToo in
-                                            let filesOnly = !rollbackConversationToo
-                                            if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
-                                                onRollbackTurnFiles(thread.id, turnID, filesOnly)
-                                            } else {
-                                                viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
-                                            }
-                                        },
-                                        onRequestRollbackFiles: { requestedTurn, requestedTurnNumber in
-                                            viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
-                                                threadID: thread.id,
-                                                turnNumber: requestedTurnNumber,
-                                                turn: requestedTurn,
-                                                repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
-                                            )
-                                        },
-                                        onAskSelectionInCurrentThread: { quote in
-                                            quoteTextIntoComposer(quote)
-                                        },
-                                        onOpenSelectionInSideChat: { quote in
-                                            let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
-                                            viewModel.onOpenSideChat?(targetThreadID, quote)
-                                        },
-                                        onPreviewImage: { images, selectedID in
-                                            viewModel.presentImagePreview(images, selectedID: selectedID)
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 18) {
+                                if turnSplit.lazyPrefixCount > 0 {
+                                    LazyVStack(alignment: .leading, spacing: 18) {
+                                        ForEach(0..<turnSplit.lazyPrefixCount, id: \.self) { index in
+                                            turnRow(for: thread.turns[index], turnNumber: index + 1, in: thread)
+                                                .id(thread.turns[index].id)
                                         }
-                                    )
-                                    .id(turn.id)
-                                    .background(
-                                        GeometryReader { turnGeo in
-                                            Color.clear.preference(
-                                                key: TimelineTurnFramesPreferenceKey.self,
-                                                value: [turn.id: turnGeo.frame(in: .named("agentTimelineScroll"))]
-                                            )
-                                        }
-                                    )
+                                    }
+                                }
+
+                                ForEach(turnSplit.eagerStartIndex..<thread.turns.count, id: \.self) { index in
+                                    turnRow(for: thread.turns[index], turnNumber: index + 1, in: thread)
+                                        .id(thread.turns[index].id)
                                 }
 
                                 Color.clear
-                                    .frame(height: 20)
+                                    .frame(height: 16)
                                     .id("workspace-timeline-bottom")
-                                    .onAppear {
-                                        isNearBottom = true
-                                        pinnedTurnID = nil
-                                        refreshActiveTurnIndex(turns: thread.turns)
-                                    }
-                                    .onDisappear {
-                                        isNearBottom = false
-                                        refreshActiveTurnIndex(turns: thread.turns)
-                                    }
                             }
-                            .padding(.leading, horizontalPadding)
-                            .padding(.trailing, horizontalPadding + 28)
+                            .padding(.leading, insets.leading)
+                            .padding(.trailing, insets.trailing)
                             .padding(.vertical, verticalPadding)
+                            .frame(
+                                width: targetColumnWidth,
+                                alignment: .leading
+                            )
+                            .frame(
+                                maxWidth: .infinity,
+                                alignment: modeMaxWidth != nil ? .center : .leading
+                            )
+                            .environment(\.almaMarkdownMaxWidth, effectiveMarkdownMaxWidth)
+                            .background(
+                                GeometryReader { contentGeo in
+                                    Color.clear.preference(
+                                        key: TimelineContentFramePreferenceKey.self,
+                                        value: contentGeo.frame(in: .named("agentTimelineScroll"))
+                                    )
+                                }
+                            )
+                            .background(TimelineNSScrollViewBridge(scroller: dampedScroller))
                         }
+                        .id(thread.id)
+                        .defaultScrollAnchor(.bottom)
+                        .clipped()
                         .coordinateSpace(name: "agentTimelineScroll")
                         .background(
                             GeometryReader { viewportGeo in
@@ -1500,35 +3767,88 @@ struct AgentTimelineScrollView: View {
                         )
                         .onPreferenceChange(TimelineViewportSizePreferenceKey.self) { newSize in
                             if abs(newSize.width - viewportSize.width) > 0.5 || abs(newSize.height - viewportSize.height) > 0.5 {
+                                let shrank = viewportSize.height > 1 && newSize.height < viewportSize.height - 1
                                 viewportSize = newSize
                                 refreshActiveTurnIndex(turns: thread.turns)
+                                if shrank && isNearBottom && !dampedScroller.hasRecentUserScrollInput {
+                                    if dampedScroller.isAttached {
+                                        dampedScroller.snapToBottom()
+                                    } else {
+                                        proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                    }
+                                }
                             }
                         }
                         .onPreferenceChange(TimelineTurnFramesPreferenceKey.self) { frames in
                             framesCache.frames = frames
                             refreshActiveTurnIndex(turns: thread.turns)
                         }
+                        .onPreferenceChange(TimelineContentFramePreferenceKey.self) { contentFrame in
+                            guard !contentFrame.isNull, viewportSize.height > 1 else { return }
+                            let contentOffsetY = max(0, -contentFrame.minY)
+                            let distanceFromBottom = contentFrame.maxY - viewportSize.height
 
-                        if !isNearBottom {
-                            Button {
+                            if Self.isViewportStrandedBelowContent(
+                                contentFrame: contentFrame,
+                                viewportHeight: viewportSize.height
+                            ) {
+                                lastContentOffsetY = contentOffsetY
+                                lastDistanceFromBottom = max(0, distanceFromBottom)
                                 pinnedTurnID = nil
-                                isNearBottom = true
-                                scrollToBottomToken += 1
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "arrow.down")
-                                        .font(.ui(size: 10, weight: .bold))
-                                    Text(L("Jump to latest", "回到底部"))
-                                        .font(.ui(size: 11, weight: .semibold))
+                                if !isNearBottom {
+                                    isNearBottom = true
                                 }
-                                .foregroundStyle(Color.difText)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .glassCapsule()
+                                clampToBottomToken += 1
+                                refreshActiveTurnIndex(turns: thread.turns)
+                                return
                             }
-                            .buttonStyle(.plain)
-                            .padding(.bottom, 10)
+
+                            let near = Self.resolvedNearBottom(
+                                wasNearBottom: isNearBottom,
+                                previousDistanceFromBottom: lastDistanceFromBottom,
+                                distanceFromBottom: distanceFromBottom,
+                                previousContentOffsetY: lastContentOffsetY,
+                                contentOffsetY: contentOffsetY,
+                                hasPinnedAnchor: pinnedTurnID != nil,
+                                isUserScrolling: dampedScroller.hasRecentUserScrollInput || !dampedScroller.isAttached
+                            )
+                            lastContentOffsetY = contentOffsetY
+                            lastDistanceFromBottom = distanceFromBottom
+                            if near != isNearBottom {
+                                isNearBottom = near
+                                if near {
+                                    pinnedTurnID = nil
+                                }
+                                refreshActiveTurnIndex(turns: thread.turns)
+                            }
                         }
+
+                        Group {
+                            if !isNearBottom {
+                                Button {
+                                    pinnedTurnID = nil
+                                    isNearBottom = true
+                                    scrollToBottomToken += 1
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "arrow.down")
+                                            .font(.ui(size: 10, weight: .bold))
+                                        Text(L("Jump to latest", "回到底部"))
+                                            .font(.ui(size: 11, weight: .semibold))
+                                    }
+                                    .foregroundStyle(Color.difText)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .glassCapsule()
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.bottom, 10)
+                                .difHelp(L("Jump to latest message and resume auto-follow", "回到底部并恢复自动跟随最新消息"))
+                                .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.94)))
+                                .zIndex(15)
+                            }
+                        }
+                        .animation(.almaEaseOut(duration: 0.2), value: isNearBottom)
 
                         if viewportSize.height > 72 {
                             AgentTimelineTurnMinimapOverlay(
@@ -1537,15 +3857,17 @@ struct AgentTimelineScrollView: View {
                                 viewportSize: viewportSize,
                                 onJumpToTurn: { index in
                                     guard thread.turns.indices.contains(index) else { return }
+                                    dampedScroller.stop()
                                     let targetTurn = thread.turns[index]
                                     pinnedTurnID = targetTurn.id
                                     activeTurnIndex = index
-                                    withAnimation(.easeInOut(duration: 0.22)) {
+                                    withAnimation(.almaEaseOut(duration: 0.24)) {
                                         proxy.scrollTo(targetTurn.id, anchor: .top)
                                     }
                                 },
                                 onScrubToTurn: { index in
                                     guard thread.turns.indices.contains(index) else { return }
+                                    dampedScroller.stop()
                                     let targetTurn = thread.turns[index]
                                     pinnedTurnID = targetTurn.id
                                     activeTurnIndex = index
@@ -1555,24 +3877,38 @@ struct AgentTimelineScrollView: View {
                                     quoteTextIntoComposer(Self.formatTurnQuote(for: turn))
                                 }
                             )
+                            .zIndex(20)
                         }
                     }
                     .onAppear {
+                        let appearThreadID = thread.id
                         activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
+                        dampedScroller.stop()
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                        scheduleBottomSettle(for: appearThreadID, proxy: proxy)
                     }
                     .onDisappear {
                         scrollThrottleTask?.cancel()
                         scrollThrottleTask = nil
+                        postCompletionClampTask?.cancel()
+                        postCompletionClampTask = nil
+                        dampedScroller.detach()
                     }
-                    .onChange(of: thread.id) { _, _ in
+                    .onChange(of: thread.id) { _, newThreadID in
                         scrollThrottleTask?.cancel()
                         scrollThrottleTask = nil
+                        postCompletionClampTask?.cancel()
+                        postCompletionClampTask = nil
+                        dampedScroller.stop()
+                        framesCache.frames = [:]
                         pinnedTurnID = nil
                         isNearBottom = true
+                        lastContentOffsetY = 0
+                        lastDistanceFromBottom = 0
                         activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         lastAutoScrollAt = Date()
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                        scheduleBottomSettle(for: newThreadID, proxy: proxy)
                     }
                     .onChange(of: thread.turns.count) { _, newCount in
                         pinnedTurnID = nil
@@ -1582,7 +3918,44 @@ struct AgentTimelineScrollView: View {
                     }
                     .onChange(of: timelineFingerprint) { _, _ in
                         guard isNearBottom else { return }
-                        scheduleSmoothAutoScroll(proxy: proxy)
+                        let streaming = thread.isRunning || (thread.turns.last?.status.isActive ?? false)
+                        scheduleSmoothAutoScroll(proxy: proxy, isStreaming: streaming)
+                    }
+                    .onChange(of: thread.isRunning) { wasRunning, nowRunning in
+                        if wasRunning && !nowRunning {
+                            dampedScroller.clampToBoundsIfOvershot()
+                            postCompletionClampTask?.cancel()
+                            postCompletionClampTask = Task { @MainActor in
+                                await Task.yield()
+                                guard !Task.isCancelled else { return }
+                                dampedScroller.clampToBoundsIfOvershot()
+                                if isNearBottom {
+                                    if dampedScroller.isAttached {
+                                        dampedScroller.snapToBottom()
+                                    } else {
+                                        if let lastTurnID = thread.turns.last?.id {
+                                            proxy.scrollTo(lastTurnID, anchor: .bottom)
+                                        }
+                                        proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .onChange(of: clampToBottomToken) { _, _ in
+                        scrollThrottleTask?.cancel()
+                        scrollThrottleTask = nil
+                        pinnedTurnID = nil
+                        activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
+                        lastAutoScrollAt = Date()
+                        if dampedScroller.isAttached {
+                            dampedScroller.snapToBottom()
+                        } else {
+                            if let lastTurnID = thread.turns.last?.id {
+                                proxy.scrollTo(lastTurnID, anchor: .bottom)
+                            }
+                            proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                        }
                     }
                     .onChange(of: scrollToBottomToken) { _, _ in
                         scrollThrottleTask?.cancel()
@@ -1590,19 +3963,52 @@ struct AgentTimelineScrollView: View {
                         pinnedTurnID = nil
                         activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         lastAutoScrollAt = Date()
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        if !dampedScroller.chaseBottom(omega: 12.0, onSettled: {
                             proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                        }) {
+                            withAnimation(.almaEaseOut(duration: 0.28)) {
+                                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .onChange(of: viewModel.scrollToBottomOnSendToken) { _, _ in
+                        scrollThrottleTask?.cancel()
+                        scrollThrottleTask = nil
+                        pinnedTurnID = nil
+                        isNearBottom = true
+                        activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
+                        lastAutoScrollAt = Date()
+                        Task { @MainActor in
+                            await Task.yield()
+                            if !dampedScroller.chaseBottom(omega: 10.5, onSettled: {
+                                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                            }) {
+                                withAnimation(.almaEaseOut(duration: 0.28)) {
+                                    proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                }
+                            }
                         }
                     }
                 }
             } else {
+                let isClosedEmpty = (thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession)
+                let isPendingNewWorktree = (thread == nil && viewModel.activeDraft?.createNewWorktree == true)
                 EmptyListState(
-                    symbol: "bubble.left.and.sparkles",
-                    title: emptyTitle,
-                    detail: emptyDetail
+                    symbol: isPendingNewWorktree ? "arrow.triangle.branch" : (isClosedEmpty ? "bubble.left" : "bubble.left.and.sparkles"),
+                    title: isPendingNewWorktree
+                        ? L("New Worktree Thread", "新建 Worktree 会话")
+                        : (isClosedEmpty ? L("No Active Thread", "无打开会话") : emptyTitle),
+                    detail: isPendingNewWorktree
+                        ? L("Type a prompt below — a new worktree, branch, and thread will be created when you send.",
+                            "在下方输入任务 — 发送时将自动新建 Worktree、分支与会话。")
+                        : (isClosedEmpty
+                            ? L("Select a thread from the sidebar, press ⌘N, or type below to start a new conversation.",
+                                "可在左侧选择会话、按 ⌘N，或在下方直接输入开始新会话。")
+                            : emptyDetail)
                 )
             }
         }
+        .clipped()
     }
 
     private func quoteTextIntoComposer(_ quote: String) {
@@ -1633,14 +4039,42 @@ struct AgentTimelineScrollView: View {
         }
     }
 
-    private func scheduleSmoothAutoScroll(proxy: ScrollViewProxy) {
+    private func scheduleBottomSettle(for targetThreadID: UUID, proxy: ScrollViewProxy) {
+        postCompletionClampTask?.cancel()
+        postCompletionClampTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled, self.thread?.id == targetThreadID, isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+            if dampedScroller.isAttached {
+                dampedScroller.snapToBottom()
+            } else {
+                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+            }
+            for delayMs in [60, 180] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, self.thread?.id == targetThreadID, isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+                if dampedScroller.isAttached {
+                    dampedScroller.snapToBottom()
+                } else {
+                    proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                }
+            }
+        }
+    }
+
+    private func scheduleSmoothAutoScroll(proxy: ScrollViewProxy, isStreaming: Bool) {
+        if dampedScroller.chaseBottom(omega: isStreaming ? 8.8 : 10.5) {
+            return
+        }
+
+        let minInterval: TimeInterval = isStreaming ? 0.045 : 0.08
+        let animDuration: Double = isStreaming ? 0.24 : 0.28
         let now = Date()
         let elapsed = now.timeIntervalSince(lastAutoScrollAt)
-        if elapsed >= 0.09 {
+        if elapsed >= minInterval {
             scrollThrottleTask?.cancel()
             scrollThrottleTask = nil
             lastAutoScrollAt = now
-            withAnimation(.easeOut(duration: 0.16)) {
+            withAnimation(.almaEaseOut(duration: animDuration)) {
                 proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
             }
             return
@@ -1648,13 +4082,98 @@ struct AgentTimelineScrollView: View {
 
         scrollThrottleTask?.cancel()
         scrollThrottleTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(90))
+            try? await Task.sleep(for: .milliseconds(Int(minInterval * 1000)))
             guard !Task.isCancelled, isNearBottom else { return }
             lastAutoScrollAt = Date()
-            withAnimation(.easeOut(duration: 0.16)) {
-                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+            if !dampedScroller.chaseBottom(omega: isStreaming ? 8.8 : 10.5) {
+                withAnimation(.almaEaseOut(duration: animDuration)) {
+                    proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private func turnRow(for turn: AgentTurnRecord, turnNumber: Int, in thread: AgentThreadRecord) -> some View {
+        let animatedSteers = Set(turn.items.compactMap { item -> UUID? in
+            if case .userSteerMessage = item.kind, viewModel.recentSentTurnIDs.contains(item.id) {
+                return item.id
+            }
+            return nil
+        })
+        AlmaThreadTurnView(
+            turn: turn,
+            turnNumber: turnNumber,
+            repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+            animateEntry: viewModel.recentSentTurnIDs.contains(turn.id),
+            animatedSteerItemIDs: animatedSteers,
+            hidePendingInteractiveQuestions: true,
+            questionDraftsByRequestID: thread.questionDraftsByRequestID,
+            availableContentWidth: currentMarkdownMaxWidth,
+            onOpenURL: viewModel.onOpenLink,
+            onResolveRuntimeRequest: { reqID, resolution in
+                viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
+            },
+            onUpdateQuestionDraft: { reqID, draft in
+                viewModel.onUpdateQuestionDraft?(thread.id, reqID, draft)
+            },
+            onRollback: { turnID, filesOnly in
+                viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
+            },
+            onOpenChangedFileDiff: { file in
+                viewModel.onOpenTurnChangedFileDiff?(file)
+            },
+            onRewindConversation: { turnID in
+                viewModel.onRewindThread?(thread.id, turnID)
+            },
+            onConfirmRollbackFiles: { turnID, _, rollbackConversationToo in
+                let filesOnly = !rollbackConversationToo
+                if let onRollbackTurnFiles = viewModel.onRollbackTurnFiles {
+                    onRollbackTurnFiles(thread.id, turnID, filesOnly)
+                } else {
+                    viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
+                }
+            },
+            onRequestRollbackFiles: { requestedTurn, requestedTurnNumber in
+                viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
+                    threadID: thread.id,
+                    turnNumber: requestedTurnNumber,
+                    turn: requestedTurn,
+                    repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
+                )
+            },
+            onAskSelectionInCurrentThread: { quote in
+                quoteTextIntoComposer(quote)
+            },
+            onOpenSelectionInSideChat: { quote in
+                let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
+                viewModel.onOpenSideChat?(targetThreadID, quote)
+            },
+            onPreviewImage: { images, selectedID in
+                viewModel.presentImagePreview(images, selectedID: selectedID)
+            },
+            onOpenSubagent: { childThreadID, subagentID in
+                if let childThreadID {
+                    viewModel.onOpenSubagentThread?(childThreadID)
+                } else if let match = viewModel.threads.first(where: {
+                    $0.origin == .subagent
+                        && $0.parentThreadID == thread.id
+                        && $0.subagentMetadata?.providerSubagentID == subagentID
+                }) {
+                    viewModel.onOpenSubagentThread?(match.id)
+                }
+            }
+        )
+        .equatable()
+        .id(turn.id)
+        .background(
+            GeometryReader { turnGeo in
+                Color.clear.preference(
+                    key: TimelineTurnFramesPreferenceKey.self,
+                    value: [turn.id: turnGeo.frame(in: .named("agentTimelineScroll"))]
+                )
+            }
+        )
     }
 }
 
@@ -2083,6 +4602,7 @@ struct AgentTimelineTurnPreviewCard: View {
                 .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
+            .difHelp(L("Jump to this turn", "跳转到本轮对话"))
 
             Button(action: onQuote) {
                 Image(systemName: isRecentlyQuoted ? "checkmark" : "plus")
@@ -2132,140 +4652,585 @@ struct AgentTimelineTurnPreviewCard: View {
 struct AgentQueuedMessagesStrip: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let thread: AgentThreadRecord
+    var containerWidth: CGFloat? = nil
 
+    @State private var isCollapsed = false
     @State private var editingQueuedID: UUID?
     @State private var editingQueuedText = ""
 
+    private var queued: [QueuedThreadMessage] {
+        thread.queuedMessages
+    }
+
+    nonisolated static func singleLinePreview(for rawText: String) -> String {
+        let userText = AgentPromptContextEnvelope.extract(from: rawText).userMessage
+        let collapsed = userText
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsed
+    }
+
+    nonisolated static func collapsedSummaryText(for queued: [QueuedThreadMessage]) -> String {
+        guard !queued.isEmpty else { return "" }
+        var parts: [String] = [
+            L("\(queued.count) queued", "\(queued.count) 条排队中")
+        ]
+        let attachmentCount = queued.reduce(0) { $0 + $1.attachments.count }
+        if attachmentCount > 0 {
+            parts.append(L("\(attachmentCount) attached", "含 \(attachmentCount) 个附件"))
+        }
+        if let first = queued.first {
+            let preview = singleLinePreview(for: first.text)
+            if !preview.isEmpty {
+                parts.append(preview)
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    nonisolated static func rawEnvelopeContext(in rawText: String) -> String? {
+        guard rawText.hasPrefix(AgentPromptContextEnvelope.startTag) else { return nil }
+        let afterStart = rawText.index(rawText.startIndex, offsetBy: AgentPromptContextEnvelope.startTag.count)
+        guard let endRange = rawText.range(of: AgentPromptContextEnvelope.endTag, range: afterStart..<rawText.endIndex) else {
+            return nil
+        }
+        let ctx = String(rawText[afterStart..<endRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ctx.isEmpty ? nil : ctx
+    }
+
+    private func saveEditedMessage(_ item: QueuedThreadMessage) {
+        let trimmed = editingQueuedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            editingQueuedID = nil
+            return
+        }
+        let finalPayload: String
+        if let ctx = Self.rawEnvelopeContext(in: item.text) {
+            finalPayload = AgentPromptContextEnvelope.wrap(context: ctx, userMessage: trimmed)
+        } else {
+            finalPayload = trimmed
+        }
+        viewModel.onEditQueuedMessage?(thread.id, item.id, finalPayload)
+        editingQueuedID = nil
+    }
+
     var body: some View {
+        let modeMaxWidth = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+        let safeContainer = containerWidth.flatMap { $0 > 1 ? $0 : nil }
+        let targetWidth: CGFloat? = {
+            if let safeContainer {
+                return modeMaxWidth.map { min(safeContainer, $0) } ?? safeContainer
+            }
+            return modeMaxWidth
+        }()
+        let insets = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(for: Double(targetWidth ?? safeContainer ?? 1000))
+
         VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Image(systemName: "text.line.first.and.arrowtriangle.forward")
-                    .font(.ui(size: 10, weight: .semibold))
+            if isCollapsed {
+                collapsedSummaryBar
+            } else {
+                expandedQueueRows
+            }
+        }
+        .padding(.leading, CGFloat(insets.leading))
+        .padding(.trailing, CGFloat(insets.trailing))
+        .padding(.vertical, 5)
+        .frame(
+            width: targetWidth,
+            alignment: .leading
+        )
+        .frame(maxWidth: .infinity, alignment: modeMaxWidth != nil ? .center : .leading)
+        .background(Color.clear)
+        .animation(.almaDisclosureSpring, value: isCollapsed)
+        .animation(.almaDisclosureSpring, value: queued.count)
+        .onChange(of: thread.queuedMessages) { _, newValue in
+            if newValue.isEmpty {
+                isCollapsed = false
+                editingQueuedID = nil
+            } else if let editingID = editingQueuedID, !newValue.contains(where: { $0.id == editingID }) {
+                editingQueuedID = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var collapsedSummaryBar: some View {
+        HStack(spacing: 7) {
+            Button {
+                withAnimation(.almaDisclosureSpring) {
+                    isCollapsed = false
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.ui(size: 9, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                    Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                        .font(.ui(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                    Text(Self.collapsedSummaryText(for: queued))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .difHelp(L("Expand queued messages", "展开排队消息列表"))
+
+            if let first = queued.first {
+                Button {
+                    viewModel.onPromoteQueuedMessageToSteer?(thread.id, first.id)
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "arrow.triangle.turn.up.right.diamond")
+                            .font(.ui(size: 9.5, weight: .semibold))
+                        Text(L("Steer", "插队"))
+                            .font(.ui(size: 10, weight: .semibold))
+                    }
                     .foregroundStyle(Color.difAccent)
-                Text(L("Queued (\(thread.queuedMessages.count))", "排队中 (\(thread.queuedMessages.count))"))
-                    .font(.ui(size: 10.5, weight: .semibold))
-                    .foregroundStyle(Color.difText2)
-                Spacer()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .almaGlassChip(tint: .difAccent)
+                }
+                .buttonStyle(.plain)
+                .help(L("Send next queued message now", "立即插队发送第一条消息"))
             }
 
-            ForEach(Array(thread.queuedMessages.enumerated()), id: \.element.id) { idx, item in
-                HStack(spacing: 6) {
-                    if editingQueuedID == item.id {
-                        TextField("", text: $editingQueuedText)
-                            .textFieldStyle(.plain)
-                            .font(.ui(size: 11))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.difWindow))
-                            .onSubmit {
-                                viewModel.onEditQueuedMessage?(thread.id, item.id, editingQueuedText)
-                                editingQueuedID = nil
-                            }
-                        Button {
-                            viewModel.onEditQueuedMessage?(thread.id, item.id, editingQueuedText)
-                            editingQueuedID = nil
-                        } label: {
-                            Image(systemName: "checkmark")
-                                .font(.ui(size: 10, weight: .bold))
-                                .foregroundStyle(Color.difAdded)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Text(AgentPromptContextEnvelope.extract(from: item.text).userMessage)
-                            .font(.ui(size: 11))
-                            .foregroundStyle(Color.difText)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            if queued.count == 1, let only = queued.first {
+                Button {
+                    isCollapsed = false
+                    editingQueuedID = only.id
+                    editingQueuedText = AgentPromptContextEnvelope.extract(from: only.text).userMessage
+                } label: {
+                    Image(systemName: "pencil")
+                        .font(.ui(size: 10, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help(L("Edit queued message", "编辑排队消息"))
 
-                        if !item.attachments.isEmpty {
-                            Text("+\(item.attachments.count)")
+                Button {
+                    viewModel.onRemoveQueuedMessage?(thread.id, only.id)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.ui(size: 10, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help(L("Delete queued message", "删除排队消息"))
+            } else {
+                Button {
+                    withAnimation(.almaDisclosureSpring) {
+                        isCollapsed = false
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help(L("Expand queued messages", "展开排队消息列表"))
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5.5)
+        .almaGlassPanel(.activitySummary, cornerRadius: 9)
+    }
+
+    @ViewBuilder
+    private var expandedQueueRows: some View {
+        if queued.count > 1 {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.almaDisclosureSpring) {
+                        isCollapsed = true
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.down")
+                            .font(.ui(size: 8.5, weight: .bold))
+                            .foregroundStyle(Color.difText3)
+                        Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                            .font(.ui(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                        Text(L("Queued (\(queued.count))", "排队中 (\(queued.count))"))
+                            .font(.ui(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.difText2)
+                        let attachmentTotal = queued.reduce(0) { $0 + $1.attachments.count }
+                        if attachmentTotal > 0 {
+                            Text("· +\(attachmentTotal)")
                                 .font(.code(9.5))
                                 .foregroundStyle(Color.difText3)
                         }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(L("Collapse to summary bar", "折叠为单行摘要统计"))
 
-                        if idx > 0 {
-                            Button {
-                                viewModel.onReorderQueuedMessage?(thread.id, item.id, idx - 1)
-                            } label: {
-                                Image(systemName: "chevron.up")
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText2)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                Spacer(minLength: 4)
 
-                        if idx + 1 < thread.queuedMessages.count {
-                            Button {
-                                viewModel.onReorderQueuedMessage?(thread.id, item.id, idx + 1)
-                            } label: {
-                                Image(systemName: "chevron.down")
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText2)
-                            }
-                            .buttonStyle(.plain)
-                        }
+                Button {
+                    withAnimation(.almaDisclosureSpring) {
+                        isCollapsed = true
+                    }
+                } label: {
+                    Text(L("Collapse", "折叠"))
+                        .font(.ui(size: 10, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .almaGlassChip()
+                }
+                .buttonStyle(.plain)
+                .help(L("Collapse queue into a single summary line", "折叠为单行简略统计"))
+            }
+            .padding(.horizontal, 2)
+        }
 
-                        Button {
-                            editingQueuedID = item.id
-                            editingQueuedText = item.text
-                        } label: {
-                            Image(systemName: "pencil")
-                                .font(.ui(size: 10))
-                                .foregroundStyle(Color.difText2)
+        Group {
+            if queued.count > 4 {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(queued.enumerated()), id: \.element.id) { idx, item in
+                            queuedSingleLineRow(item: item, idx: idx)
                         }
-                        .buttonStyle(.plain)
-                        .help(L("Edit queued message", "编辑排队消息"))
-
-                        Button {
-                            viewModel.onPromoteQueuedMessageToSteer?(thread.id, item.id)
-                        } label: {
-                            Text(L("Steer", "插话"))
-                                .font(.ui(size: 10, weight: .semibold))
-                                .foregroundStyle(Color.difAccent)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.difSelection.opacity(0.65)))
-                        }
-                        .buttonStyle(.plain)
-                        .help(L("Send now as steering prompt", "立即作为引导指令发送"))
-
-                        Button {
-                            viewModel.onRemoveQueuedMessage?(thread.id, item.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.ui(size: 9.5, weight: .bold))
-                                .foregroundStyle(Color.difText3)
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difPanel))
+                .frame(maxHeight: 136)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(queued.enumerated()), id: \.element.id) { idx, item in
+                        queuedSingleLineRow(item: item, idx: idx)
+                    }
+                }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(Color.difChip.opacity(0.45))
+    }
+
+    private func queuedSingleLineRow(item: QueuedThreadMessage, idx: Int) -> some View {
+        HStack(spacing: 6) {
+            if queued.count == 1 {
+                Button {
+                    withAnimation(.almaDisclosureSpring) {
+                        isCollapsed = true
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.ui(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: 14, height: 18)
+                }
+                .buttonStyle(.plain)
+                .help(L("Collapse queue into a single summary line", "折叠为单行简略统计"))
+
+                HStack(spacing: 4) {
+                    Image(systemName: "text.line.first.and.arrowtriangle.forward")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                    Text(L("Queued", "排队"))
+                        .font(.code(9.5, weight: .semibold))
+                }
+                .foregroundStyle(Color.difAccent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .almaGlassChip(tint: .difAccent)
+            } else {
+                Text("#\(idx + 1)")
+                    .font(.code(9.5, weight: .semibold))
+                    .foregroundStyle(idx == 0 ? Color.difAccent : Color.difText3)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill((idx == 0 ? Color.difAccent : Color.difText3).opacity(0.12)))
+            }
+
+            if editingQueuedID == item.id {
+                TextField("", text: $editingQueuedText)
+                    .textFieldStyle(.plain)
+                    .font(.ui(size: 11))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .glassRecessed(cornerRadius: 5)
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .onSubmit {
+                        saveEditedMessage(item)
+                    }
+                Button {
+                    saveEditedMessage(item)
+                } label: {
+                    Image(systemName: "checkmark")
+                        .font(.ui(size: 10, weight: .bold))
+                        .foregroundStyle(Color.difAdded)
+                        .frame(width: 20, height: 20)
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Save edited queued message", "保存修改后的排队消息"))
+
+                Button {
+                    editingQueuedID = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                        .frame(width: 18, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help(L("Cancel editing", "取消编辑"))
+            } else {
+                Text(Self.singleLinePreview(for: item.text))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                    .help(AgentPromptContextEnvelope.extract(from: item.text).userMessage)
+
+                if !item.attachments.isEmpty {
+                    Text("+\(item.attachments.count)")
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.difChip))
+                }
+
+                queuedItemActions(item: item, idx: idx)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .almaGlassPanel(.activitySummary, cornerRadius: 9)
+    }
+
+    @ViewBuilder
+    private func queuedItemActions(item: QueuedThreadMessage, idx: Int) -> some View {
+        HStack(spacing: 4) {
+            if queued.count > 1 {
+                if idx > 0 {
+                    Button {
+                        viewModel.onReorderQueuedMessage?(thread.id, item.id, idx - 1)
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.ui(size: 9, weight: .semibold))
+                            .foregroundStyle(Color.difText3)
+                            .frame(width: 16, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Move earlier", "前移"))
+                }
+
+                if idx + 1 < queued.count {
+                    Button {
+                        viewModel.onReorderQueuedMessage?(thread.id, item.id, idx + 1)
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.ui(size: 9, weight: .semibold))
+                            .foregroundStyle(Color.difText3)
+                            .frame(width: 16, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Move later", "后移"))
+                }
+            }
+
+            Button {
+                viewModel.onPromoteQueuedMessageToSteer?(thread.id, item.id)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: "arrow.triangle.turn.up.right.diamond")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                    Text(L("Steer", "插队"))
+                        .font(.ui(size: 10, weight: .semibold))
+                }
+                .foregroundStyle(Color.difAccent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .almaGlassChip(tint: .difAccent)
+            }
+            .buttonStyle(.plain)
+            .help(L("Send now as steering prompt", "立即插队发送"))
+
+            Button {
+                editingQueuedID = item.id
+                editingQueuedText = AgentPromptContextEnvelope.extract(from: item.text).userMessage
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.ui(size: 10, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .frame(width: 20, height: 20)
+                    .almaGlassChip()
+            }
+            .buttonStyle(.plain)
+            .help(L("Edit queued message", "编辑排队消息"))
+
+            Button {
+                viewModel.onRemoveQueuedMessage?(thread.id, item.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.ui(size: 10, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .frame(width: 20, height: 20)
+                    .almaGlassChip()
+            }
+            .buttonStyle(.plain)
+            .help(L("Delete queued message", "删除排队消息"))
+        }
     }
 }
 
 // MARK: - Composer Panel & Context Meter
 
-/// IME-safe composer with separated Model / Thinking Strength menus, Persona picker, and Context Remaining ring + popover.
+/// Pure parser & merger for `/` slash command/skill and `@` workspace-file autocomplete triggers matching t3code.
+enum AgentComposerTriggerParser {
+    struct TriggerMatch: Equatable {
+        let tokenStartIndex: String.Index
+        let query: String
+    }
+
+    typealias SlashMatch = TriggerMatch
+
+    private static func detectTrigger(in text: String, prefix: Character) -> TriggerMatch? {
+        guard !text.isEmpty else { return nil }
+        var idx = text.endIndex
+        while idx > text.startIndex {
+            let prev = text.index(before: idx)
+            let ch = text[prev]
+            if ch == prefix {
+                if prev == text.startIndex || text[text.index(before: prev)].isWhitespace {
+                    let afterPrefix = text.index(after: prev)
+                    let query = String(text[afterPrefix...])
+                    if !query.contains(where: \.isWhitespace) {
+                        return TriggerMatch(tokenStartIndex: prev, query: query)
+                    }
+                }
+                return nil
+            }
+            if ch.isWhitespace {
+                return nil
+            }
+            idx = prev
+        }
+        return nil
+    }
+
+    static func detectSlashTrigger(in text: String) -> SlashMatch? {
+        detectTrigger(in: text, prefix: "/")
+    }
+
+    static func detectMentionTrigger(in text: String) -> TriggerMatch? {
+        detectTrigger(in: text, prefix: "@")
+    }
+
+    static func mergedSlashCommands(
+        query: String,
+        providerCommands: [ProviderSlashCommandDescriptor],
+        skills: [SkillDefinition]
+    ) -> [ProviderSlashCommandDescriptor] {
+        var combined: [ProviderSlashCommandDescriptor] = []
+        var seen: Set<String> = []
+        for cmd in providerCommands {
+            let normalized = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty, seen.insert(normalized.lowercased()).inserted else { continue }
+            combined.append(cmd)
+        }
+        for skill in skills where skill.isEnabled {
+            let normalized = skill.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !normalized.isEmpty, seen.insert(normalized.lowercased()).inserted else { continue }
+            combined.append(ProviderSlashCommandDescriptor(
+                name: normalized,
+                description: skill.description,
+                inputHint: nil,
+                source: .skill
+            ))
+        }
+
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else { return combined }
+
+        let prefixMatches = combined.filter { $0.name.lowercased().hasPrefix(needle) }
+        let substringMatches = combined.filter {
+            !$0.name.lowercased().hasPrefix(needle)
+                && ($0.name.lowercased().contains(needle) || $0.description.lowercased().contains(needle))
+        }
+        return prefixMatches + substringMatches
+    }
+
+    static func filterWorkspaceFiles(query: String, files: [String], limit: Int = 40) -> [String] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return Array(files.prefix(limit))
+        }
+        let needle = trimmed.lowercased()
+        var basenamePrefix: [String] = []
+        var pathPrefix: [String] = []
+        var basenameContains: [String] = []
+        var pathContains: [String] = []
+
+        for file in files {
+            let lowerPath = file.lowercased()
+            let lowerBase = ((file as NSString).lastPathComponent).lowercased()
+            if lowerBase.hasPrefix(needle) {
+                basenamePrefix.append(file)
+            } else if lowerPath.hasPrefix(needle) {
+                pathPrefix.append(file)
+            } else if lowerBase.contains(needle) {
+                basenameContains.append(file)
+            } else if lowerPath.contains(needle) {
+                pathContains.append(file)
+            }
+        }
+        return Array((basenamePrefix + pathPrefix + basenameContains + pathContains).prefix(limit))
+    }
+
+    private static func replacingTriggerToken(in text: String, prefix: Character, value: String) -> String {
+        let insertion = "\(prefix)\(value) "
+        guard let match = detectTrigger(in: text, prefix: prefix) else {
+            if text.isEmpty || text.last?.isWhitespace == true {
+                return text + insertion
+            }
+            return text + " " + insertion
+        }
+        return String(text[..<match.tokenStartIndex]) + insertion
+    }
+
+    static func replacingSlashToken(in text: String, with commandName: String) -> String {
+        replacingTriggerToken(in: text, prefix: "/", value: commandName)
+    }
+
+    static func replacingMentionToken(in text: String, with filePath: String) -> String {
+        replacingTriggerToken(in: text, prefix: "@", value: filePath)
+    }
+}
+
+/// IME-safe composer with separated Model / Thinking Strength menus, Persona picker, and Context Used ring + popover.
 struct AgentComposerPanel: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let thread: AgentThreadRecord?
+    var containerWidth: CGFloat? = nil
     var onOpenPersonasManager: (() -> Void)? = nil
 
-    @State private var showFileInserter = false
-    @State private var showSkillInserter = false
+    private struct MentionFileItem: Identifiable {
+        let path: String
+        var id: String { path }
+    }
+
     @State private var showContextPopover = false
-    @State private var fileSearchQuery = ""
-    @State private var skillSearchQuery = ""
     @State private var composerFocused = false
     @State private var isDropTargeted = false
+    @State private var slashPopupDismissed = false
+    @State private var selectedSlashIndex = 0
+    @State private var mentionPopupDismissed = false
+    @State private var selectedMentionIndex = 0
+    @State private var requestedSlashRefreshProviders: Set<T3ProviderKind> = []
+    @State private var requestedWorkspaceFileRefresh = false
+    @State private var editorHeight: CGFloat = UI.s(42)
+    @State private var sendButtonPulse = false
 
     private var effectiveModelSelection: ModelSelection {
         thread?.modelSelection ?? viewModel.selectedModelSelection
@@ -2281,20 +5246,84 @@ struct AgentComposerPanel: View {
 
     private var activeDescriptor: ProviderModelDescriptor? {
         let sel = effectiveModelSelection
-        if let modelID = sel.modelID,
-           let exact = viewModel.availableModels.first(where: { $0.id == modelID && $0.provider == sel.provider }) {
-            return exact
+        let scoped = viewModel.availableModels.filter { $0.provider == sel.provider }
+        let base = AgentModelDisplayHelpers.baseModels(from: scoped, selectedModelID: nil)
+        if let matched = AgentModelDisplayHelpers.matchingBaseDescriptor(
+            selectedID: sel.modelID,
+            provider: sel.provider,
+            baseModels: base,
+            rawAvailableModels: scoped
+        ) {
+            return matched
         }
-        return viewModel.availableModels.first(where: { $0.provider == sel.provider && $0.isDefault })
-            ?? viewModel.availableModels.first(where: { $0.provider == sel.provider })
+        return base.first(where: \.isDefault) ?? base.first ?? scoped.first(where: \.isDefault) ?? scoped.first
     }
 
     var body: some View {
         let trimmed = viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRunning = thread?.isRunning ?? false
         let canSend = !trimmed.isEmpty || !viewModel.pendingAttachments.isEmpty
+        let slashTrigger = AgentComposerTriggerParser.detectSlashTrigger(in: viewModel.draftText)
+        let mentionTrigger = AgentComposerTriggerParser.detectMentionTrigger(in: viewModel.draftText)
+        let activeProvider = effectiveModelSelection.provider
+        let slashItems: [ProviderSlashCommandDescriptor] = {
+            guard let trigger = slashTrigger, !slashPopupDismissed else { return [] }
+            return AgentComposerTriggerParser.mergedSlashCommands(
+                query: trigger.query,
+                providerCommands: viewModel.providerSlashCommandsByProvider[activeProvider] ?? [],
+                skills: viewModel.discoveredSkills
+            )
+        }()
+        let displayedSlashItems = Array(slashItems.prefix(40))
+        let displayedMentionItems: [MentionFileItem] = {
+            guard let trigger = mentionTrigger, !mentionPopupDismissed else { return [] }
+            return AgentComposerTriggerParser.filterWorkspaceFiles(
+                query: trigger.query,
+                files: viewModel.workspaceFiles,
+                limit: 40
+            ).map(MentionFileItem.init)
+        }()
+
+        let composerInsets = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(
+            for: Double(containerWidth.flatMap { $0 > 1 ? $0 : nil } ?? 1000)
+        )
+        let composerModeMax = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+        let safeComposerContainer = containerWidth.flatMap { $0 > 1 ? $0 : nil }
+        let targetComposerWidth: CGFloat? = {
+            if let safeComposerContainer {
+                return composerModeMax.map { min(safeComposerContainer, $0) } ?? safeComposerContainer
+            }
+            return composerModeMax
+        }()
 
         return VStack(alignment: .leading, spacing: 7) {
+            if !displayedSlashItems.isEmpty {
+                slashAutocompletePopup(
+                    items: displayedSlashItems,
+                    provider: activeProvider,
+                    selectedIndex: min(selectedSlashIndex, max(0, displayedSlashItems.count - 1))
+                )
+            } else if !displayedMentionItems.isEmpty {
+                mentionAutocompletePopup(
+                    items: displayedMentionItems,
+                    selectedIndex: min(selectedMentionIndex, max(0, displayedMentionItems.count - 1))
+                )
+            }
+
+            let activeComposerSelection = thread?.modelSelection ?? viewModel.selectedModelSelection
+            let activeComposerInstance = viewModel.activeInstance(for: activeComposerSelection)
+            let hasActiveQuota = activeComposerInstance.map {
+                !(viewModel.quotaByInstanceID[$0.id]?.items.isEmpty ?? true)
+                    || viewModel.refreshingQuotaInstanceIDs.contains($0.id)
+            } ?? false
+            if !viewModel.projectsSnapshot.isEmpty || thread != nil || hasActiveQuota {
+                AgentComposerWorkspaceControls(
+                    viewModel: viewModel,
+                    thread: thread,
+                    isRunning: isRunning
+                )
+            }
+
             if !viewModel.pendingAttachments.isEmpty {
                 AgentComposerAttachmentStrip(
                     attachments: viewModel.pendingAttachments,
@@ -2311,15 +5340,24 @@ struct AgentComposerPanel: View {
                 text: $viewModel.draftText,
                 placeholder: isRunning
                     ? L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…")
-                    : L("Message agent… (Enter to send, Shift+Enter for newline)", "向 Agent 发送指令…（Enter 发送，Shift+Enter 换行）"),
+                    : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）"),
                 focusToken: viewModel.composerFocusToken,
+                minHeight: UI.s(42),
+                maxHeight: UI.s(144),
+                onIdealHeightChange: { newHeight in
+                    editorHeight = newHeight
+                },
                 onSubmit: {
                     guard canSend else { return }
-                    dispatchComposerMessage(mode: isRunning ? .steerActive : .startImmediately)
+                    let dispatchMode = isRunning ? viewModel.activeTurnSendPreference.dispatchMode : .startImmediately
+                    dispatchComposerMessage(mode: dispatchMode)
                 },
                 onCancel: {
-                    showFileInserter = false
-                    showSkillInserter = false
+                    if !displayedSlashItems.isEmpty {
+                        slashPopupDismissed = true
+                    } else if !displayedMentionItems.isEmpty {
+                        mentionPopupDismissed = true
+                    }
                 },
                 onFocusChange: { composerFocused = $0 },
                 onPasteAttachments: { outcome in
@@ -2327,21 +5365,40 @@ struct AgentComposerPanel: View {
                     guard !items.isEmpty else { return false }
                     viewModel.pendingAttachments.append(contentsOf: items)
                     return outcome.shouldConsumePaste
+                },
+                onKeyCommand: { keyCode in
+                    if !displayedSlashItems.isEmpty {
+                        return handleAutocompleteKeyCommand(
+                            keyCode: keyCode,
+                            items: displayedSlashItems,
+                            selectedIndex: $selectedSlashIndex,
+                            onSelect: applySlashCommandSelection,
+                            onDismiss: { slashPopupDismissed = true }
+                        )
+                    }
+                    if !displayedMentionItems.isEmpty {
+                        return handleAutocompleteKeyCommand(
+                            keyCode: keyCode,
+                            items: displayedMentionItems,
+                            selectedIndex: $selectedMentionIndex,
+                            onSelect: { applyMentionSelection($0.path) },
+                            onDismiss: { mentionPopupDismissed = true }
+                        )
+                    }
+                    return false
                 }
             )
-            .frame(minHeight: UI.s(42), maxHeight: UI.s(110))
+            .frame(height: editorHeight)
+            .animation(.almaEaseOut(duration: 0.18), value: editorHeight)
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.difPanel)
-            )
+            .glassRecessed(cornerRadius: 10)
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
                         isDropTargeted
                             ? Color.difAccent
-                            : (composerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline),
+                            : (composerFocused ? Color.difAccent.opacity(0.65) : Color.clear),
                         lineWidth: isDropTargeted ? 1.5 : 1
                     )
             )
@@ -2350,15 +5407,20 @@ struct AgentComposerPanel: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         providerAndModelMenu
-                        thinkingStrengthMenu
+                        if !AgentModelDisplayHelpers.reasoningChoices(
+                            for: activeDescriptor,
+                            provider: effectiveModelSelection.provider
+                        ).isEmpty {
+                            thinkingStrengthMenu
+                        }
                         personaPickerMenu
                         runtimeModeMenu
                         interactionModeToggle
-                        fileInserterButton
-                        skillInserterButton
                         attachmentButtons
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(-1)
 
                 Spacer(minLength: 4)
 
@@ -2366,224 +5428,324 @@ struct AgentComposerPanel: View {
 
                 actionButtons(isRunning: isRunning, canSend: canSend)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 12)
+        .padding(.leading, CGFloat(composerInsets.leading))
+        .padding(.trailing, CGFloat(composerInsets.trailing))
         .padding(.vertical, 9)
+        .frame(
+            width: targetComposerWidth,
+            alignment: .leading
+        )
+        .frame(maxWidth: .infinity, alignment: composerModeMax != nil ? .center : .leading)
+        .onChange(of: composerFocused) { _, focused in
+            viewModel.isMainComposerFocused = focused
+            if focused {
+                viewModel.onUserInteraction?()
+                if let thread, thread.hasUnread {
+                    viewModel.onMarkThreadRead?(thread.id)
+                }
+            }
+        }
         .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isDropTargeted) { providers in
             AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
                 viewModel.pendingAttachments.append(contentsOf: dropped)
             }
         }
+        .onChange(of: viewModel.activeRepoOrWorktreeRoot) { _, _ in
+            requestedWorkspaceFileRefresh = false
+            requestedSlashRefreshProviders.removeAll()
+        }
+        .onChange(of: viewModel.pendingAttachments) { _, _ in
+            if let thread {
+                viewModel.syncActiveRealThreadUnsentState(for: thread.id)
+            } else {
+                viewModel.syncActiveDraftContent()
+            }
+        }
+        .onChange(of: viewModel.draftText) { _, newValue in
+            if let thread {
+                viewModel.syncActiveRealThreadUnsentState(for: thread.id)
+            } else {
+                viewModel.syncActiveDraftContent()
+            }
+            selectedSlashIndex = 0
+            selectedMentionIndex = 0
+            slashPopupDismissed = false
+            mentionPopupDismissed = false
+            if AgentComposerTriggerParser.detectSlashTrigger(in: newValue) != nil {
+                let currentProvider = effectiveModelSelection.provider
+                // Lazy-refresh provider slash commands/skills once per active provider if still empty.
+                if !requestedSlashRefreshProviders.contains(currentProvider),
+                   (viewModel.providerSlashCommandsByProvider[currentProvider] ?? []).isEmpty {
+                    requestedSlashRefreshProviders.insert(currentProvider)
+                    viewModel.onRefreshProviders?()
+                }
+            }
+            if AgentComposerTriggerParser.detectMentionTrigger(in: newValue) != nil,
+               viewModel.workspaceFiles.isEmpty,
+               !requestedWorkspaceFileRefresh {
+                requestedWorkspaceFileRefresh = true
+                viewModel.onRefreshWorkspaceFiles?()
+            }
+        }
+    }
+
+    private func handleAutocompleteKeyCommand<Item>(
+        keyCode: UInt16,
+        items: [Item],
+        selectedIndex: Binding<Int>,
+        onSelect: (Item) -> Void,
+        onDismiss: () -> Void
+    ) -> Bool {
+        guard !items.isEmpty else { return false }
+        switch keyCode {
+        case 125: // Down
+            selectedIndex.wrappedValue = (selectedIndex.wrappedValue + 1) % items.count
+            return true
+        case 126: // Up
+            selectedIndex.wrappedValue = (selectedIndex.wrappedValue - 1 + items.count) % items.count
+            return true
+        case 48, 36, 76: // Tab, Return, Keypad Enter
+            let safeIndex = min(max(0, selectedIndex.wrappedValue), items.count - 1)
+            onSelect(items[safeIndex])
+            return true
+        case 53: // Escape
+            onDismiss()
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func applySlashCommandSelection(_ cmd: ProviderSlashCommandDescriptor) {
+        viewModel.draftText = AgentComposerTriggerParser.replacingSlashToken(in: viewModel.draftText, with: cmd.name)
+        slashPopupDismissed = true
+        selectedSlashIndex = 0
+        viewModel.composerFocusToken += 1
+    }
+
+    private func applyMentionSelection(_ path: String) {
+        viewModel.draftText = AgentComposerTriggerParser.replacingMentionToken(in: viewModel.draftText, with: path)
+        mentionPopupDismissed = true
+        selectedMentionIndex = 0
+        if let root = viewModel.activeRepoOrWorktreeRoot {
+            let full = (root as NSString).appendingPathComponent(path)
+            if !viewModel.pendingAttachments.contains(where: { $0.kind == .repoPath && $0.path == full }) {
+                viewModel.pendingAttachments.append(
+                    ChatAttachment(kind: .repoPath, name: (path as NSString).lastPathComponent, path: full)
+                )
+            }
+        }
+        viewModel.composerFocusToken += 1
+    }
+
+    private static func compactProviderDisplayName(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" (ACP)", " API"] {
+            if s.hasSuffix(suffix) {
+                s = String(s.dropLast(suffix.count))
+            }
+        }
+        return s.isEmpty ? raw : s
+    }
+
+    private func slashAutocompletePopup(
+        items: [ProviderSlashCommandDescriptor],
+        provider: T3ProviderKind,
+        selectedIndex: Int
+    ) -> some View {
+        let providerBadge = Self.compactProviderDisplayName(provider.displayName)
+        return composerAutocompletePopup(
+            icon: "command",
+            title: L("Commands & Skills · \(providerBadge)", "命令与 Skills · \(providerBadge)"),
+            items: items,
+            selectedIndex: selectedIndex,
+            onSelect: applySlashCommandSelection
+        ) { item, isSelected in
+            HStack(spacing: 8) {
+                Text("/\(item.name)")
+                    .font(.code(11, weight: .semibold))
+                    .foregroundStyle(isSelected ? Color.difAccent : Color.difText)
+                    .lineLimit(1)
+
+                if let hint = item.inputHint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                }
+
+                if !item.description.isEmpty {
+                    Text(item.description)
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                Spacer(minLength: 4)
+
+                Text(item.source == .providerCommand ? providerBadge : "Skill")
+                    .font(.code(8.5, weight: .semibold))
+                    .foregroundStyle(item.source == .providerCommand ? Color.difAccent : Color.difText2)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Capsule().fill(Color.difChip))
+            }
+        }
+    }
+
+    private func mentionAutocompletePopup(
+        items: [MentionFileItem],
+        selectedIndex: Int
+    ) -> some View {
+        composerAutocompletePopup(
+            icon: "at",
+            title: L("Workspace Files", "工作区文件"),
+            items: items,
+            selectedIndex: selectedIndex,
+            onSelect: { applyMentionSelection($0.path) }
+        ) { item, isSelected in
+            let fileName = (item.path as NSString).lastPathComponent
+            let directory = (item.path as NSString).deletingLastPathComponent
+            HStack(spacing: 8) {
+                Image(systemName: "doc.text")
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(isSelected ? Color.difAccent : Color.difText3)
+
+                Text(fileName)
+                    .font(.code(11, weight: .semibold))
+                    .foregroundStyle(isSelected ? Color.difAccent : Color.difText)
+                    .lineLimit(1)
+
+                if !directory.isEmpty {
+                    Text(directory)
+                        .font(.code(10))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                }
+
+                Spacer(minLength: 4)
+            }
+        }
+    }
+
+    private func composerAutocompletePopup<Item: Identifiable, RowContent: View>(
+        icon: String,
+        title: String,
+        items: [Item],
+        selectedIndex: Int,
+        onSelect: @escaping (Item) -> Void,
+        @ViewBuilder rowContent: @escaping (_ item: Item, _ isSelected: Bool) -> RowContent
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.ui(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                Text(title)
+                    .font(.ui(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+                Spacer()
+                Text("↑↓ · Tab/Enter")
+                    .font(.code(9))
+                    .foregroundStyle(Color.difText3)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            Rectangle().fill(Color.difHairline).frame(height: 0.75)
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                            let isSelected = idx == selectedIndex
+                            Button {
+                                onSelect(item)
+                            } label: {
+                                rowContent(item, isSelected)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(isSelected ? Color.difSelection.opacity(0.65) : Color.clear)
+                                    )
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .difHelp(L("Insert this suggestion", "点击插入该补全项"))
+                            .id(item.id)
+                        }
+                    }
+                    .padding(6)
+                }
+                .frame(maxHeight: UI.s(200))
+                .onChange(of: selectedIndex) { _, newIdx in
+                    if items.indices.contains(newIdx) {
+                        withAnimation(.easeOut(duration: 0.1)) {
+                            proxy.scrollTo(items[newIdx].id, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+        .glassRecessed(cornerRadius: 10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.difHairline, lineWidth: 1)
+        )
     }
 
     // MARK: Model & Thinking Menus (Item 1)
 
     private var providerAndModelMenu: some View {
-        let sel = effectiveModelSelection
-        let enabledInstances = viewModel.providerInstances.filter(\.isEnabled)
-        let activeInstanceName: String? = {
-            if let instanceID = sel.instanceID,
-               let match = viewModel.providerInstances.first(where: { $0.id == instanceID && $0.kind == sel.provider }) {
-                let sameKindCount = enabledInstances.filter { $0.kind == sel.provider }.count
-                if sameKindCount > 1 || match.label.caseInsensitiveCompare(sel.provider.displayName) != .orderedSame {
-                    return match.label
-                }
-            }
-            return nil
-        }()
-        let providerLabel = activeInstanceName ?? sel.provider.displayName
-        let titleText: String = {
-            if let modelID = sel.modelID,
-               let desc = viewModel.availableModels.first(where: { $0.id == modelID && $0.provider == sel.provider }) {
-                return "\(providerLabel) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
-            }
-            if let modelID = sel.modelID {
-                return "\(providerLabel) · \(AgentModelDisplayHelpers.cleanBaseModelName(modelID))"
-            }
-            return providerLabel
-        }()
-
-        return Menu {
-            Button {
-                viewModel.onRefreshProviders?()
-            } label: {
-                Label(L("Refresh Providers & Models", "刷新 Provider 与模型"), systemImage: "arrow.clockwise")
-            }
-            if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                Button {
-                    onOpenSettingsTab("providers")
-                } label: {
-                    Label(L("Manage Providers & Instances…", "管理 Providers 与实例…"), systemImage: "slider.horizontal.3")
-                }
-            }
-            Divider()
-
-            ForEach(T3ProviderKind.allCases) { kind in
-                let kindInstances = enabledInstances.filter { $0.kind == kind }
-                let rawModels = viewModel.availableModels.filter { $0.provider == kind }
-                let models = AgentModelDisplayHelpers.baseModels(from: rawModels, selectedModelID: sel.modelID)
-                let health = viewModel.availableProviders.first(where: { $0.provider == kind })
-
-                if kindInstances.count > 1 {
-                    Menu(kind.displayName) {
-                        ForEach(kindInstances) { instance in
-                            let instModels = mergedModels(for: instance, baseModels: models, selectedModelID: sel.modelID)
-                            let isSelectedInstance = sel.provider == kind && sel.instanceID == instance.id
-                            if instModels.isEmpty {
-                                Button {
-                                    applyModelSelection(ModelSelection(
-                                        provider: kind,
-                                        instanceID: instance.id,
-                                        modelID: nil,
-                                        reasoningEffort: sel.reasoningEffort,
-                                        options: sel.provider == kind ? sel.options : []
-                                    ))
-                                } label: {
-                                    HStack {
-                                        Text(instance.label)
-                                        if isSelectedInstance && sel.modelID == nil {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            } else {
-                                Menu(instance.label) {
-                                    ForEach(instModels) { model in
-                                        Button {
-                                            var updated = AgentModelDisplayHelpers.selectionPreservingEffort(
-                                                for: model,
-                                                provider: kind,
-                                                previous: sel,
-                                                previousDescriptor: activeDescriptor
-                                            )
-                                            updated.instanceID = instance.id
-                                            applyModelSelection(updated)
-                                        } label: {
-                                            HStack {
-                                                Text(model.name)
-                                                if isSelectedInstance && isModelMatch(model, selectedID: sel.modelID) {
-                                                    Image(systemName: "checkmark")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let singleInstance = kindInstances.first
-                    let instModels = singleInstance.map { mergedModels(for: $0, baseModels: models, selectedModelID: sel.modelID) } ?? models
-                    if instModels.isEmpty {
-                        Button {
-                            var next = ModelSelection(
-                                provider: kind,
-                                instanceID: singleInstance?.id,
-                                modelID: nil,
-                                reasoningEffort: sel.reasoningEffort,
-                                options: sel.provider == kind ? sel.options : []
-                            )
-                            if kind != sel.provider {
-                                next.options = []
-                            }
-                            applyModelSelection(next)
-                        } label: {
-                            HStack {
-                                Text(singleInstance?.label ?? kind.displayName)
-                                if let health, !health.isInstalled {
-                                    Text(L("(Not installed)", "(未安装)"))
-                                }
-                                if sel.provider == kind && sel.modelID == nil {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    } else {
-                        Menu(singleInstance?.label ?? kind.displayName) {
-                            ForEach(instModels) { model in
-                                Button {
-                                    var updated = AgentModelDisplayHelpers.selectionPreservingEffort(
-                                        for: model,
-                                        provider: kind,
-                                        previous: sel,
-                                        previousDescriptor: activeDescriptor
-                                    )
-                                    updated.instanceID = singleInstance?.id
-                                    applyModelSelection(updated)
-                                } label: {
-                                    HStack {
-                                        Text(model.name)
-                                        if sel.provider == kind && isModelMatch(model, selectedID: sel.modelID) {
-                                            Image(systemName: "checkmark")
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                    .font(.ui(size: 9.5, weight: .semibold))
-                    .foregroundStyle(Color.difAccent)
-                Text(titleText)
-                    .font(.ui(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color.difText)
-                    .lineLimit(1)
-            }
-            .padding(.horizontal, 7)
-            .frame(height: UI.s(22))
-            .liquidGlassControl(.neutral, in: Capsule())
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
+        UnifiedProviderModelPicker(
+            selection: effectiveModelSelection,
+            instances: viewModel.providerInstances,
+            availableModels: viewModel.availableModels,
+            availableProviders: viewModel.availableProviders,
+            style: .capsule,
+            isRefreshing: false,
+            showRefreshButton: false,
+            showReasoningPicker: false,
+            onSelect: { applyModelSelection($0) },
+            onRefresh: { viewModel.onRefreshProviders?() },
+            onManageProviders: viewModel.onOpenSettingsTab.map { fn in { fn("providers") } }
+        )
     }
 
     private func isModelMatch(_ baseModel: ProviderModelDescriptor, selectedID: String?) -> Bool {
-        guard let selectedID else { return false }
-        if baseModel.id == selectedID { return true }
-        guard let selectedDesc = viewModel.availableModels.first(where: { $0.id == selectedID }) else {
-            return false
-        }
-        return AgentModelDisplayHelpers.cleanBaseModelName(selectedDesc.name)
-            .caseInsensitiveCompare(baseModel.name) == .orderedSame
+        AgentModelDisplayHelpers.isModelMatch(
+            baseModel,
+            selectedID: selectedID,
+            availableModels: viewModel.availableModels
+        )
     }
 
     private var thinkingStrengthMenu: some View {
         let sel = effectiveModelSelection
         let descriptor = activeDescriptor
         let thoughtOption = AgentModelDisplayHelpers.thinkingOption(in: descriptor)
+        let choices = AgentModelDisplayHelpers.reasoningChoices(for: descriptor, provider: sel.provider)
 
-        let choices: [(value: String, label: String)] = {
-            if let thoughtOption, !thoughtOption.choices.isEmpty {
-                return thoughtOption.choices.map {
-                    ($0.value, AgentModelDisplayHelpers.friendlyReasoningLabel($0.value, fallback: $0.label))
-                }
-            }
-            if let supported = descriptor?.supportedReasoningEfforts, !supported.isEmpty {
-                return supported.map {
-                    ($0, AgentModelDisplayHelpers.friendlyReasoningLabel($0))
-                }
-            }
-            return [
-                ("low", L("Low", "低")),
-                ("medium", L("Medium", "中")),
-                ("high", L("High", "高")),
-                ("xhigh", L("Max", "极高")),
-            ]
-        }()
-
+        let rawResolved = AgentModelDisplayHelpers.resolvedReasoningEffort(
+            for: sel,
+            descriptor: descriptor
+        )
         let currentValue: String = {
-            if let direct = sel.reasoningEffort, !direct.isEmpty {
-                return direct
+            if let rawResolved,
+               let matching = choices.first(where: { $0.value.caseInsensitiveCompare(rawResolved) == .orderedSame }) {
+                return matching.value
             }
-            if let optionID = thoughtOption?.id,
-               let match = sel.options.first(where: { $0.optionID == optionID }) {
-                return match.value
+            if let defaultEffort = descriptor?.defaultReasoningEffort,
+               let matchingDefault = choices.first(where: { $0.value.caseInsensitiveCompare(defaultEffort) == .orderedSame }) {
+                return matchingDefault.value
             }
-            return descriptor?.defaultReasoningEffort ?? "medium"
+            return choices.first?.value ?? rawResolved ?? "medium"
         }()
 
         let currentFriendlyLabel = AgentModelDisplayHelpers.friendlyReasoningLabel(
@@ -2593,21 +5755,23 @@ struct AgentComposerPanel: View {
 
         return Menu {
             ForEach(choices, id: \.value) { choice in
-                Button {
-                    var updated = sel
+                let isSelected = currentValue.caseInsensitiveCompare(choice.value) == .orderedSame
+                AlignedMenuChoiceRow(
+                    title: choice.label,
+                    isSelected: isSelected
+                ) {
+                    var updated = AgentModelDisplayHelpers.normalizedBaseSelection(
+                        sel,
+                        availableModels: viewModel.availableModels
+                    )
                     updated.reasoningEffort = choice.value
                     if let optionID = thoughtOption?.id {
                         updated.options.removeAll { $0.optionID == optionID }
                         updated.options.append(ProviderOptionSelection(optionID: optionID, value: choice.value))
                     }
                     applyModelSelection(updated)
-                } label: {
-                    HStack {
-                        Text(choice.label)
-                        if currentValue.caseInsensitiveCompare(choice.value) == .orderedSame {
-                            Image(systemName: "checkmark")
-                        }
-                    }
+                } icon: {
+                    Image(systemName: Self.thinkingEffortSymbol(for: choice.value))
                 }
             }
         } label: {
@@ -2625,7 +5789,19 @@ struct AgentComposerPanel: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(L("Thinking strength / reasoning effort", "思考深度 / 推理强度"))
+        .difHelp(L("Thinking strength / reasoning effort", "思考深度 / 推理强度"))
+    }
+
+    private static func thinkingEffortSymbol(for value: String) -> String {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "none": return "nosign"
+        case "minimal", "min": return "circle.dotted"
+        case "low": return "tortoise"
+        case "medium", "med": return "brain"
+        case "high": return "bolt.fill"
+        case "xhigh", "very_high", "very-high", "veryhigh", "max": return "sparkles"
+        default: return "brain"
+        }
     }
 
     // MARK: Persona Picker Pill (Item 6)
@@ -2648,16 +5824,14 @@ struct AgentComposerPanel: View {
                 Text(L("No persona files loaded yet", "暂未加载人设文件"))
             } else {
                 ForEach(viewModel.availablePersonas) { persona in
-                    Button {
+                    AlignedMenuChoiceRow(
+                        title: persona.isDefault ? "\(persona.name) (\(L("Default", "默认")))" : persona.name,
+                        isSelected: currentID == persona.id
+                    ) {
                         viewModel.selectedPersonaID = persona.id
                         viewModel.onSetThreadPersona?(thread?.id, persona.id)
-                    } label: {
-                        HStack {
-                            Text(persona.isDefault ? "\(persona.name) (\(L("Default", "默认")))" : persona.name)
-                            if currentID == persona.id {
-                                Image(systemName: "checkmark")
-                            }
-                        }
+                    } icon: {
+                        Image(systemName: persona.isDefault ? "sparkles" : "person.crop.circle")
                     }
                 }
 
@@ -2692,19 +5866,33 @@ struct AgentComposerPanel: View {
                 Image(systemName: "person.crop.circle")
                     .font(.ui(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color.difAccent)
-                Text(displayName)
+                Text(Self.compactPersonaLabel(displayName))
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText2)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6.5)
             .frame(height: UI.s(22))
-            .frame(maxWidth: 130)
+            .frame(maxWidth: 82)
             .liquidGlassControl(.neutral, in: Capsule())
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(tooltipText)
+        .difHelp(tooltipText)
+    }
+
+    private static func compactPersonaLabel(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.localizedCaseInsensitiveContains("SOUL") {
+            return "SOUL"
+        }
+        if let parenRange = trimmed.range(of: "(") {
+            let prefix = String(trimmed[..<parenRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                return String(prefix.prefix(10))
+            }
+        }
+        return String(trimmed.prefix(10))
     }
 
     // MARK: Mode, Quick Insert & Attachments
@@ -2713,32 +5901,32 @@ struct AgentComposerPanel: View {
         let mode = effectiveRuntimeMode
         return Menu {
             ForEach(RuntimeMode.allCases) { item in
-                Button {
+                AlignedMenuChoiceRow(
+                    title: runtimeModeLabel(item),
+                    isSelected: mode == item
+                ) {
                     viewModel.selectedRuntimeMode = item
                     viewModel.onUpdateRuntimeMode?(thread?.id, item)
-                } label: {
-                    HStack {
-                        Text(runtimeModeLabel(item))
-                        if mode == item { Image(systemName: "checkmark") }
-                    }
+                } icon: {
+                    Image(systemName: runtimeModeSymbol(item))
                 }
             }
         } label: {
-            HStack(spacing: 3.5) {
+            HStack(spacing: 3) {
                 Image(systemName: runtimeModeSymbol(mode))
                     .font(.ui(size: 9.5, weight: .semibold))
                     .foregroundStyle(mode == .fullAccess ? Color.orange : Color.difText2)
-                Text(runtimeModeLabel(mode))
-                    .font(.ui(size: 10.5, weight: .medium))
+                Text(compactRuntimeModeLabel(mode))
+                    .font(.ui(size: 10, weight: .medium))
                     .foregroundStyle(Color.difText2)
             }
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6.5)
             .frame(height: UI.s(22))
             .liquidGlassControl(.neutral, in: Capsule())
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help(L("Execution permission policy", "工具与文件编辑权限策略"))
+        .difHelp("\(runtimeModeLabel(mode)) — \(L("Execution permission policy", "工具与文件编辑权限策略"))")
     }
 
     private var interactionModeToggle: some View {
@@ -2748,84 +5936,14 @@ struct AgentComposerPanel: View {
             viewModel.selectedInteractionMode = next
             viewModel.onUpdateInteractionMode?(thread?.id, next)
         } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: isPlan ? "list.bullet.clipboard" : "bolt.fill")
-                    .font(.ui(size: 9.5, weight: .semibold))
-                Text(isPlan ? L("Plan", "规划") : L("Build", "执行"))
-                    .font(.ui(size: 10.5, weight: .semibold))
-            }
-            .foregroundStyle(isPlan ? Color.difAccent : Color.difText2)
-            .padding(.horizontal, 7)
-            .frame(height: UI.s(22))
-            .liquidGlassControl(isPlan ? .accent : .neutral, in: Capsule())
+            Image(systemName: isPlan ? "list.bullet.clipboard" : "bolt.fill")
+                .font(.ui(size: 10, weight: .semibold))
+                .foregroundStyle(isPlan ? Color.difAccent : Color.difText2)
+                .frame(width: UI.s(22), height: UI.s(22))
+                .liquidGlassControl(isPlan ? .accent : .neutral, in: Circle())
         }
         .buttonStyle(.plain)
-        .help(L("Toggle Plan vs Build mode", "切换规划模式 / 直接执行模式"))
-    }
-
-    private var fileInserterButton: some View {
-        Button {
-            viewModel.onRefreshWorkspaceFiles?()
-            showFileInserter.toggle()
-        } label: {
-            Text("@file")
-                .font(.code(10, weight: .semibold))
-                .foregroundStyle(Color.difText2)
-                .padding(.horizontal, 6.5)
-                .frame(height: UI.s(22))
-                .liquidGlassControl(.neutral, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .popover(isPresented: $showFileInserter, arrowEdge: .top) {
-            QuickInsertPopover(
-                title: L("Insert Workspace File", "插入工作区文件"),
-                query: $fileSearchQuery,
-                items: viewModel.workspaceFiles.filter {
-                    fileSearchQuery.isEmpty || $0.localizedCaseInsensitiveContains(fileSearchQuery)
-                }.prefix(50).map { ($0, $0) },
-                onSelect: { path in
-                    appendToDraft("@\(path) ")
-                    if let root = viewModel.activeRepoOrWorktreeRoot {
-                        let full = (root as NSString).appendingPathComponent(path)
-                        viewModel.pendingAttachments.append(
-                            ChatAttachment(kind: .repoPath, name: (path as NSString).lastPathComponent, path: full)
-                        )
-                    }
-                    showFileInserter = false
-                }
-            )
-        }
-    }
-
-    private var skillInserterButton: some View {
-        let enabledSkills = viewModel.discoveredSkills.filter(\.isEnabled)
-        return Button {
-            if enabledSkills.isEmpty { viewModel.onReloadSkills?() }
-            showSkillInserter.toggle()
-        } label: {
-            Text("/skill")
-                .font(.code(10, weight: .semibold))
-                .foregroundStyle(Color.difText2)
-                .padding(.horizontal, 6.5)
-                .frame(height: UI.s(22))
-                .liquidGlassControl(.neutral, in: Capsule())
-        }
-        .buttonStyle(.plain)
-        .popover(isPresented: $showSkillInserter, arrowEdge: .top) {
-            QuickInsertPopover(
-                title: L("Insert Skill", "插入 Skill"),
-                query: $skillSearchQuery,
-                items: enabledSkills.filter {
-                    skillSearchQuery.isEmpty
-                        || $0.name.localizedCaseInsensitiveContains(skillSearchQuery)
-                        || $0.description.localizedCaseInsensitiveContains(skillSearchQuery)
-                }.map { ($0.name, "/\($0.name) — \($0.description)") },
-                onSelect: { name in
-                    appendToDraft("/\(name) ")
-                    showSkillInserter = false
-                }
-            )
-        }
+        .help(isPlan ? L("Plan Mode (click to switch to Build)", "规划模式（点击切为直接执行）") : L("Build Mode (click to switch to Plan)", "直接执行模式（点击切为规划）"))
     }
 
     private var attachmentButtons: some View {
@@ -2858,6 +5976,17 @@ struct AgentComposerPanel: View {
 
     @ViewBuilder
     private func actionButtons(isRunning: Bool, canSend: Bool) -> some View {
+        let sendMode = viewModel.activeTurnSendPreference
+        let activeDispatch: MessageDispatchMode = isRunning ? sendMode.dispatchMode : .startImmediately
+        let sendTooltip: String = {
+            if isRunning {
+                return sendMode == .steer
+                    ? L("Steer active turn (switchable next to button)", "插队引导当前回复（可在旁边切换排队）")
+                    : L("Queue after current turn (switchable next to button)", "加入排队等待当前轮完成（可在旁边切换插队）")
+            }
+            return L("Send message", "发送")
+        }()
+
         HStack(spacing: 5) {
             if isRunning {
                 Button {
@@ -2865,67 +5994,59 @@ struct AgentComposerPanel: View {
                         viewModel.onInterruptRun?(id)
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "stop.fill")
-                            .font(.ui(size: 9))
-                        Text(L("Stop", "停止"))
-                            .font(.ui(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.difRemoved)
-                    .padding(.horizontal, 9)
-                    .frame(height: UI.s(24))
-                    .liquidGlassControl(.destructive, in: Capsule())
+                    Image(systemName: "stop.fill")
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.difRemoved)
+                        .frame(width: UI.s(24), height: UI.s(24))
+                        .liquidGlassControl(.destructive, in: Capsule())
                 }
                 .buttonStyle(.plain)
-
-                if canSend {
-                    Menu {
-                        Button {
-                            dispatchComposerMessage(mode: .steerActive)
-                        } label: {
-                            Label(L("Steer Active Turn", "立即引导当前轮次"), systemImage: "arrow.triangle.turn.up.right.diamond")
-                        }
-                        Button {
-                            dispatchComposerMessage(mode: .queueAfterActive)
-                        } label: {
-                            Label(L("Queue After Current Turn", "排入当前轮次之后"), systemImage: "text.append")
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "paperplane.fill")
-                                .font(.ui(size: 10))
-                            Text(L("Steer", "插话"))
-                                .font(.ui(size: 11, weight: .semibold))
-                        }
-                        .foregroundStyle(Color.difAccent)
-                        .padding(.horizontal, 10)
-                        .frame(height: UI.s(24))
-                        .liquidGlassControl(.accent, in: Capsule())
-                    } primaryAction: {
-                        dispatchComposerMessage(mode: .steerActive)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                }
-            } else {
-                Button {
-                    dispatchComposerMessage(mode: .startImmediately)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "paperplane.fill")
-                            .font(.ui(size: 10))
-                        Text(L("Send", "发送"))
-                            .font(.ui(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
-                    .padding(.horizontal, 10)
-                    .frame(height: UI.s(24))
-                    .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
-                }
-                .buttonStyle(.plain)
-                .disabled(!canSend)
-                .opacity(canSend ? 1 : 0.55)
+                .help(L("Stop active turn", "停止当前轮次"))
             }
+
+            GlassTextSegmentedPicker(
+                options: [
+                    (ActiveTurnSendPreference.steer, L("Steer", "插队")),
+                    (ActiveTurnSendPreference.queue, L("Queue", "排队")),
+                ],
+                selection: Binding(
+                    get: { viewModel.activeTurnSendPreference },
+                    set: { next in
+                        if viewModel.activeTurnSendPreference != next {
+                            viewModel.activeTurnSendPreference = next
+                            viewModel.onChangeActiveTurnSendPreference?(next)
+                        }
+                    }
+                ),
+                equalWidth: false,
+                fontSize: 9.5,
+                horizontalPadding: 6,
+                verticalPadding: 3,
+                helps: [
+                    .steer: L("Steer: inject directly into the active turn", "插队：将新消息直接注入当前运行中的轮次"),
+                    .queue: L("Queue: wait above composer until active turn finishes", "排队：先叠放在输入框上方，等当前轮次结束后发送"),
+                ]
+            )
+            .difHelp(L(
+                "Mid-turn dispatch mode: Steer sends directly into the active turn; Queue stacks above the input until done",
+                "运行中发送策略：插队直接继续当前轮次；排队将消息叠放在输入框上方等待"
+            ))
+
+            Button {
+                dispatchComposerMessage(mode: activeDispatch)
+            } label: {
+                Image(systemName: isRunning && sendMode == .queue ? "text.append" : "paperplane.fill")
+                    .font(.ui(size: 10.5, weight: .semibold))
+                    .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
+                    .frame(width: UI.s(26), height: UI.s(24))
+                    .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .opacity(canSend ? 1 : 0.55)
+            .scaleEffect(sendButtonPulse ? 0.90 : 1.0)
+            .animation(.almaEaseOut(duration: 0.16), value: sendButtonPulse)
+            .help(sendTooltip)
         }
     }
 
@@ -2951,77 +6072,83 @@ struct AgentComposerPanel: View {
 
     private var contextMeterIconButton: some View {
         let usage = resolvedContextUsage
-        let remainingFraction = usage.map { max(0.0, min(1.0, 1.0 - $0.fraction)) }
+        let usedFraction = usage.map { max(0.0, min(1.0, $0.fraction)) }
         let ringColor: Color = {
-            guard let remainingFraction else { return Color.difText3.opacity(0.35) }
-            if remainingFraction < 0.15 { return .difRemoved }
-            if remainingFraction < 0.40 { return .orange }
+            guard let usedFraction else { return Color.difText3.opacity(0.35) }
+            if usedFraction >= 0.85 { return .difRemoved }
+            if usedFraction >= 0.65 { return .orange }
             return .difAdded
         }()
         let trackColor: Color = {
-            guard let remainingFraction else { return Color.difText3.opacity(0.32) }
-            return remainingFraction == 0 ? Color.difRemoved.opacity(0.42) : Color.difHairline
+            guard let usedFraction else { return Color.difText3.opacity(0.32) }
+            return usedFraction >= 1.0 ? Color.difRemoved.opacity(0.42) : Color.difHairline
+        }()
+        let compactPercentText: String = {
+            guard let usedFraction else { return "--%" }
+            let pct = usedFraction * 100
+            if pct > 0 && pct < 1 {
+                return "<1%"
+            }
+            return "\(Int(pct.rounded()))%"
         }()
         let helpText: String = {
-            if let usage, let remainingFraction {
-                let remainingPct = String(format: "%.1f%%", remainingFraction * 100)
-                let remainingTokens = formatTokenCount(max(0, usage.limit - usage.used))
+            if let usage, let usedFraction {
+                let usedPct = String(format: "%.1f%%", usedFraction * 100)
+                let usedTokens = formatTokenCount(usage.used)
                 let limitLabel = formatTokenCount(usage.limit)
                 return L(
-                    "Context remaining: \(remainingPct) (\(remainingTokens) left of \(limitLabel))",
-                    "剩余上下文 \(remainingPct)（剩余 \(remainingTokens) / 共 \(limitLabel)）"
+                    "Context used: \(usedPct) (\(usedTokens) of \(limitLabel))",
+                    "已用上下文 \(usedPct)（\(usedTokens) / 共 \(limitLabel)）"
                 )
             }
             return L(
-                "Context remaining (waiting for first turn usage)",
-                "剩余上下文（等待首轮用量数据）"
+                "Context usage (waiting for first turn usage)",
+                "上下文用量（等待首轮用量数据）"
             )
         }()
 
         return Button {
             showContextPopover.toggle()
         } label: {
-            ZStack {
-                Circle()
-                    .stroke(trackColor, lineWidth: 2)
-                if let remainingFraction, remainingFraction > 0 {
+            HStack(spacing: 4) {
+                ZStack {
                     Circle()
-                        .trim(from: 0, to: CGFloat(remainingFraction))
-                        .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
+                        .stroke(trackColor, lineWidth: 2)
+                    if let usedFraction, usedFraction > 0 {
+                        Circle()
+                            .trim(from: 0, to: CGFloat(usedFraction))
+                            .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(-90))
+                    }
                 }
+                .frame(width: 11, height: 11)
+
+                Text(compactPercentText)
+                    .font(.code(9.5, weight: .semibold))
+                    .foregroundStyle(usedFraction == nil ? Color.difText3 : Color.difText2)
             }
-            .frame(width: 12, height: 12)
-            .frame(width: UI.s(22), height: UI.s(22))
-            .liquidGlassControl(.neutral, in: Circle())
+            .padding(.horizontal, 6.5)
+            .frame(height: UI.s(22))
+            .liquidGlassControl(.neutral, in: Capsule())
         }
         .buttonStyle(.plain)
         .help(helpText)
         .popover(isPresented: $showContextPopover, arrowEdge: .top) {
             contextUsagePopover(
                 usage: usage,
-                remainingFraction: remainingFraction,
-                ringColor: remainingFraction == nil ? Color.difText3 : ringColor
+                usedFraction: usedFraction,
+                ringColor: usedFraction == nil ? Color.difText3 : ringColor
             )
         }
     }
 
     private func contextUsagePopover(
         usage: (used: Int, limit: Int, fraction: Double)?,
-        remainingFraction: Double?,
+        usedFraction: Double?,
         ringColor: Color
     ) -> some View {
         let sel = effectiveModelSelection
-        let modelLabel: String = {
-            if let modelID = sel.modelID,
-               let desc = viewModel.availableModels.first(where: { $0.id == modelID }) {
-                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(desc.name))"
-            }
-            if let modelID = sel.modelID {
-                return "\(sel.provider.displayName) · \(AgentModelDisplayHelpers.cleanBaseModelName(modelID))"
-            }
-            return sel.provider.displayName
-        }()
+        let modelLabel = viewModel.displayTitle(for: sel)
         let personaLabel = viewModel.activePersona?.name ?? L("Default (SOUL)", "默认人设")
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -3029,9 +6156,9 @@ struct AgentComposerPanel: View {
                 ZStack {
                     Circle()
                         .stroke(Color.difHairline, lineWidth: 2.2)
-                    if let remainingFraction, remainingFraction > 0 {
+                    if let usedFraction, usedFraction > 0 {
                         Circle()
-                            .trim(from: 0, to: CGFloat(remainingFraction))
+                            .trim(from: 0, to: CGFloat(usedFraction))
                             .stroke(ringColor, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
                             .rotationEffect(.degrees(-90))
                     }
@@ -3044,16 +6171,16 @@ struct AgentComposerPanel: View {
 
                 Spacer()
 
-                if let remainingFraction {
-                    Text(L("\(String(format: "%.1f%%", remainingFraction * 100)) left",
-                           "剩余 \(String(format: "%.1f%%", remainingFraction * 100))"))
+                if let usedFraction {
+                    Text(L("\(String(format: "%.1f%%", usedFraction * 100)) used",
+                           "已用 \(String(format: "%.1f%%", usedFraction * 100))"))
                         .font(.code(10.5, weight: .semibold))
                         .foregroundStyle(ringColor)
                 }
             }
 
-            if let usage, let remainingFraction {
-                let usedFraction = max(0.0, min(1.0, usage.fraction))
+            if let usage, let usedFraction {
+                let remainingFraction = max(0.0, min(1.0, 1.0 - usedFraction))
                 let remainingTokens = max(0, usage.limit - usage.used)
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -3063,19 +6190,19 @@ struct AgentComposerPanel: View {
                                 .fill(Color.difHairline)
                             Capsule()
                                 .fill(ringColor)
-                                .frame(width: max(0, barGeo.size.width * CGFloat(remainingFraction)))
+                                .frame(width: max(0, barGeo.size.width * CGFloat(usedFraction)))
                         }
                     }
                     .frame(height: 6)
 
                     HStack {
-                        Text(L("Remaining \(String(format: "%.1f%%", remainingFraction * 100))",
-                               "剩余 \(String(format: "%.1f%%", remainingFraction * 100))"))
+                        Text(L("Used \(String(format: "%.1f%%", usedFraction * 100))",
+                               "已用 \(String(format: "%.1f%%", usedFraction * 100))"))
                             .font(.code(10, weight: .medium))
                             .foregroundStyle(Color.difText2)
                         Spacer()
-                        Text(L("Used \(String(format: "%.1f%%", usedFraction * 100))",
-                               "已用 \(String(format: "%.1f%%", usedFraction * 100))"))
+                        Text(L("Remaining \(String(format: "%.1f%%", remainingFraction * 100))",
+                               "剩余 \(String(format: "%.1f%%", remainingFraction * 100))"))
                             .font(.code(10, weight: .medium))
                             .foregroundStyle(Color.difText3)
                     }
@@ -3083,13 +6210,13 @@ struct AgentComposerPanel: View {
 
                 HStack(spacing: 8) {
                     contextMetricColumn(
-                        title: L("Remaining", "剩余"),
-                        value: formatTokenCount(remainingTokens),
+                        title: L("Used", "已用"),
+                        value: formatTokenCount(usage.used),
                         valueColor: ringColor
                     )
                     contextMetricColumn(
-                        title: L("Used", "已用"),
-                        value: formatTokenCount(usage.used),
+                        title: L("Remaining", "剩余"),
+                        value: formatTokenCount(remainingTokens),
                         valueColor: Color.difText
                     )
                     contextMetricColumn(
@@ -3181,36 +6308,44 @@ struct AgentComposerPanel: View {
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
             return
         }
-        let targetThreadID = thread?.id ?? UUID()
-        viewModel.draftText = ""
-        viewModel.pendingAttachments = []
-        viewModel.onSendMessage?(targetThreadID, message, attachments, mode)
-    }
-
-    private func appendToDraft(_ snippet: String) {
-        if viewModel.draftText.isEmpty || viewModel.draftText.hasSuffix(" ") || viewModel.draftText.hasSuffix("\n") {
-            viewModel.draftText.append(snippet)
-        } else {
-            viewModel.draftText.append(" \(snippet)")
+        sendButtonPulse = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(140))
+            sendButtonPulse = false
         }
-        viewModel.composerFocusToken += 1
+        let targetThreadID = thread?.id ?? viewModel.activeDraftID ?? UUID()
+        viewModel.isSendingCurrentComposer = true
+        if thread != nil {
+            viewModel.clearUnsentInput(for: targetThreadID)
+        }
+        viewModel.onSendMessage?(targetThreadID, message, attachments, mode)
+        withAnimation(.almaEaseOut(duration: 0.18)) {
+            viewModel.draftText = ""
+            viewModel.pendingAttachments = []
+        }
+        viewModel.isSendingCurrentComposer = false
     }
 
     private func applyModelSelection(_ selection: ModelSelection) {
         viewModel.selectedModelSelection = selection
+        if thread == nil {
+            viewModel.syncActiveDraftContent()
+        }
         viewModel.onUpdateModelSelection?(thread?.id, selection)
     }
 
     private func mergedModels(
         for instance: ProviderInstanceConfig,
-        baseModels: [ProviderModelDescriptor],
-        selectedModelID: String?
+        baseModels: [ProviderModelDescriptor]
     ) -> [ProviderModelDescriptor] {
-        var result = baseModels
-        var existingIDs = Set(baseModels.map(\.id))
+        let disabledSet = Set(instance.disabledModelIDs)
+        var result = baseModels.filter { !disabledSet.contains($0.id) }
+        var existingIDs = Set(result.map(\.id))
         for rawCustom in instance.customModelIDs {
             let trimmed = rawCustom.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, existingIDs.insert(trimmed).inserted else { continue }
+            guard !trimmed.isEmpty,
+                  !disabledSet.contains(trimmed),
+                  existingIDs.insert(trimmed).inserted else { continue }
             result.append(ProviderModelDescriptor(
                 id: trimmed,
                 name: trimmed,
@@ -3218,7 +6353,7 @@ struct AgentComposerPanel: View {
                 supportedReasoningEfforts: []
             ))
         }
-        return AgentModelDisplayHelpers.baseModels(from: result, selectedModelID: selectedModelID)
+        return AgentModelDisplayHelpers.baseModels(from: result, selectedModelID: nil)
     }
 
     private func runtimeModeLabel(_ mode: RuntimeMode) -> String {
@@ -3228,6 +6363,16 @@ struct AgentComposerPanel: View {
         case .approvalRequired: return L("Ask Approvals", "需审批")
         case .autoAcceptEdits: return L("Auto-Edit", "自动编辑")
         case .fullAccess: return L("Full Access", "完全访问")
+        }
+    }
+
+    private func compactRuntimeModeLabel(_ mode: RuntimeMode) -> String {
+        switch mode {
+        case .disabled: return L("Off", "禁用")
+        case .readOnly: return L("Read", "只读")
+        case .approvalRequired: return L("Ask", "审批")
+        case .autoAcceptEdits: return L("Auto", "自动")
+        case .fullAccess: return L("Full", "全权")
         }
     }
 
@@ -3242,21 +6387,493 @@ struct AgentComposerPanel: View {
     }
 }
 
-// MARK: - Side Chat Split Drawer (Item 10)
+/// Floating translucent Liquid Glass question overlay hovered above the composer without pushing timeline layout.
+struct AgentFloatingQuestionOverlay: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord?
+    let containerSize: CGSize
+    let composerDockHeight: CGFloat
 
-/// Independent contextual side-chat drawer allowing focused follow-up Q&A and 1-click Bring Back to main thread.
-struct AgentSideChatDrawer: View {
+    @State private var intrinsicCardHeight: CGFloat = 0
+
+    nonisolated static func latestPendingInteractiveQuestion(
+        in thread: AgentThreadRecord?
+    ) -> (requestID: String, title: String, detail: String?, questions: [UserInputQuestion])? {
+        thread?.activePendingInteractiveQuestion
+    }
+
+    nonisolated static func resolvedLayout(
+        containerHeight: CGFloat,
+        composerDockHeight: CGFloat,
+        intrinsicCardHeight: CGFloat
+    ) -> (maxHeight: CGFloat, needsScroll: Bool, bottomPadding: CGFloat) {
+        let safeContainer = max(200, containerHeight)
+        let maxHeight = max(140, floor(safeContainer * 0.80))
+        let needsScroll = intrinsicCardHeight > maxHeight + 0.5
+        let effectiveCardHeight = intrinsicCardHeight > 0 ? min(intrinsicCardHeight, maxHeight) : maxHeight
+        let preferredBottom = max(12, composerDockHeight + 10)
+        let maxSafeBottom = max(8, safeContainer - effectiveCardHeight - 14)
+        let bottomPadding = min(preferredBottom, maxSafeBottom)
+        return (maxHeight: maxHeight, needsScroll: needsScroll, bottomPadding: bottomPadding)
+    }
+
+    var body: some View {
+        if let thread,
+           let pending = Self.latestPendingInteractiveQuestion(in: thread) {
+            let layout = Self.resolvedLayout(
+                containerHeight: containerSize.height,
+                composerDockHeight: composerDockHeight,
+                intrinsicCardHeight: intrinsicCardHeight
+            )
+            let maxCardWidth: CGFloat = {
+                let modeMax = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) } ?? 740
+                return min(modeMax, max(280, containerSize.width - 28))
+            }()
+            let cardBody = AlmaRuntimeRequestCard(
+                requestID: pending.requestID,
+                title: pending.title,
+                detail: pending.detail,
+                questions: pending.questions,
+                resolution: nil,
+                repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+                isFloatingOverlay: true,
+                initialDraft: thread.questionDraftsByRequestID[pending.requestID],
+                onDraftChange: { draft in
+                    viewModel.onUpdateQuestionDraft?(thread.id, pending.requestID, draft)
+                },
+                onResolve: { resolution in
+                    viewModel.onResolveRuntimeRequest?(thread.id, pending.requestID, resolution)
+                }
+            )
+            .id("\(thread.id.uuidString)-\(pending.requestID)")
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if abs(newHeight - intrinsicCardHeight) > 0.5 {
+                    intrinsicCardHeight = newHeight
+                }
+            }
+
+            Group {
+                if layout.needsScroll {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        cardBody
+                    }
+                    .frame(height: layout.maxHeight)
+                } else {
+                    cardBody
+                }
+            }
+            .frame(maxWidth: maxCardWidth)
+            .padding(.horizontal, 14)
+            .padding(.bottom, layout.bottomPadding)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .animation(.almaEaseOut(duration: 0.20), value: pending.requestID)
+        }
+    }
+}
+
+// MARK: - Floating Liquid Glass Side Chat & Corner Orb (Item 10)
+
+/// Visual activity state displayed by the floating Side Chat orb and header indicator.
+enum AgentSideChatOrbStatus: Equatable, Sendable {
+    case working
+    case waitingInput(AgentThreadPendingInputKind)
+    case completed
+    case failed
+    case idle
+
+    nonisolated static func resolve(for thread: AgentThreadRecord) -> AgentSideChatOrbStatus {
+        if let pending = thread.pendingInputKind {
+            return .waitingInput(pending)
+        }
+        if thread.isRunning || (thread.turns.last?.status.isActive ?? false) {
+            return .working
+        }
+        guard let lastTurn = thread.turns.last else {
+            return .idle
+        }
+        switch lastTurn.status {
+        case .completed:
+            return .completed
+        case .failed:
+            return .failed
+        case .running, .waitingApproval:
+            return .working
+        case .cancelled:
+            return .idle
+        }
+    }
+}
+
+/// Geometry helper keeping the draggable Side Chat floating window and corner orb inside viewport bounds.
+enum AgentSideChatFloatingLayout {
+    static let orbSize: CGSize = CGSize(width: 48, height: 48)
+    static let edgeMargin: CGFloat = 14
+
+    nonisolated static func floatingPanelSize(for containerSize: CGSize) -> CGSize {
+        let safeW = max(240, containerSize.width - edgeMargin * 2)
+        let safeH = max(260, containerSize.height - edgeMargin * 2)
+        let width = min(400, max(280, min(safeW, containerSize.width * 0.42)))
+        let height = min(540, max(300, min(safeH, containerSize.height * 0.66)))
+        return CGSize(width: min(width, safeW), height: min(height, safeH))
+    }
+
+    nonisolated static func defaultPanelOrigin(for panelSize: CGSize, in containerSize: CGSize) -> CGPoint {
+        let raw = CGPoint(
+            x: containerSize.width - panelSize.width - 18,
+            y: max(18, containerSize.height - panelSize.height - 92)
+        )
+        return clampedOrigin(raw, itemSize: panelSize, in: containerSize)
+    }
+
+    nonisolated static func defaultOrbOrigin(in containerSize: CGSize) -> CGPoint {
+        let raw = CGPoint(
+            x: containerSize.width - orbSize.width - 18,
+            y: containerSize.height - orbSize.height - 96
+        )
+        return clampedOrigin(raw, itemSize: orbSize, in: containerSize)
+    }
+
+    nonisolated static func clampedOrigin(
+        _ origin: CGPoint,
+        itemSize: CGSize,
+        in containerSize: CGSize,
+        margin: CGFloat = edgeMargin
+    ) -> CGPoint {
+        let maxX = max(margin, containerSize.width - itemSize.width - margin)
+        let maxY = max(margin, containerSize.height - itemSize.height - margin)
+        return CGPoint(
+            x: min(maxX, max(margin, origin.x)),
+            y: min(maxY, max(margin, origin.y))
+        )
+    }
+}
+
+/// Draggable Liquid Glass overlay hosting either the expanded Side Chat floating panel or a corner status orb.
+struct AgentFloatingSideChatOverlay: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let sideThread: AgentThreadRecord
-    let isCompact: Bool
-    @Binding var isCollapsed: Bool
-    var isStandaloneIsland: Bool = false
+    let containerSize: CGSize
+
+    @State private var isMinimizedToOrb = false
+    @State private var hasUnseenCompletion = false
+    @State private var customPanelOrigin: CGPoint?
+    @State private var panelDragTranslation: CGSize = .zero
+    @State private var customOrbOrigin: CGPoint?
+    @State private var orbDragTranslation: CGSize = .zero
+
+    private var orbStatus: AgentSideChatOrbStatus {
+        AgentSideChatOrbStatus.resolve(for: sideThread)
+    }
+
+    var body: some View {
+        let safeContainer = CGSize(
+            width: max(320, containerSize.width),
+            height: max(320, containerSize.height)
+        )
+
+        ZStack(alignment: .topLeading) {
+            if isMinimizedToOrb {
+                let orbSize = AgentSideChatFloatingLayout.orbSize
+                let baseOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                    customOrbOrigin ?? AgentSideChatFloatingLayout.defaultOrbOrigin(in: safeContainer),
+                    itemSize: orbSize,
+                    in: safeContainer
+                )
+                let liveOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                    CGPoint(
+                        x: baseOrigin.x + orbDragTranslation.width,
+                        y: baseOrigin.y + orbDragTranslation.height
+                    ),
+                    itemSize: orbSize,
+                    in: safeContainer
+                )
+
+                AgentSideChatFloatingOrb(
+                    sideThread: sideThread,
+                    status: orbStatus,
+                    hasUnseenCompletion: hasUnseenCompletion,
+                    onExpand: {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+                            hasUnseenCompletion = false
+                            isMinimizedToOrb = false
+                        }
+                    }
+                )
+                .frame(width: orbSize.width, height: orbSize.height)
+                .position(
+                    x: liveOrigin.x + orbSize.width / 2,
+                    y: liveOrigin.y + orbSize.height / 2
+                )
+                .gesture(
+                    DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                        .onChanged { value in
+                            orbDragTranslation = value.translation
+                        }
+                        .onEnded { value in
+                            let current = customOrbOrigin ?? AgentSideChatFloatingLayout.defaultOrbOrigin(in: safeContainer)
+                            customOrbOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                                CGPoint(
+                                    x: current.x + value.translation.width,
+                                    y: current.y + value.translation.height
+                                ),
+                                itemSize: orbSize,
+                                in: safeContainer
+                            )
+                            orbDragTranslation = .zero
+                        }
+                )
+                .transition(.scale(scale: 0.65).combined(with: .opacity))
+            } else {
+                let panelSize = AgentSideChatFloatingLayout.floatingPanelSize(for: safeContainer)
+                let baseOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                    customPanelOrigin ?? AgentSideChatFloatingLayout.defaultPanelOrigin(for: panelSize, in: safeContainer),
+                    itemSize: panelSize,
+                    in: safeContainer
+                )
+                let liveOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                    CGPoint(
+                        x: baseOrigin.x + panelDragTranslation.width,
+                        y: baseOrigin.y + panelDragTranslation.height
+                    ),
+                    itemSize: panelSize,
+                    in: safeContainer
+                )
+
+                AgentSideChatDrawer(
+                    viewModel: viewModel,
+                    sideThread: sideThread,
+                    status: orbStatus,
+                    onMinimizeToOrb: {
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                            isMinimizedToOrb = true
+                        }
+                    },
+                    onDragChanged: { translation in
+                        panelDragTranslation = translation
+                    },
+                    onDragEnded: { translation in
+                        let current = customPanelOrigin ?? AgentSideChatFloatingLayout.defaultPanelOrigin(for: panelSize, in: safeContainer)
+                        customPanelOrigin = AgentSideChatFloatingLayout.clampedOrigin(
+                            CGPoint(
+                                x: current.x + translation.width,
+                                y: current.y + translation.height
+                            ),
+                            itemSize: panelSize,
+                            in: safeContainer
+                        )
+                        panelDragTranslation = .zero
+                    }
+                )
+                .frame(width: panelSize.width, height: panelSize.height)
+                .position(
+                    x: liveOrigin.x + panelSize.width / 2,
+                    y: liveOrigin.y + panelSize.height / 2
+                )
+                .transition(.scale(scale: 0.92).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: sideThread.id) { _, _ in
+            hasUnseenCompletion = false
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                isMinimizedToOrb = false
+            }
+        }
+        .onChange(of: orbStatus) { oldStatus, newStatus in
+            if oldStatus == .working && (newStatus == .completed || newStatus == .failed) && isMinimizedToOrb {
+                hasUnseenCompletion = true
+            }
+        }
+    }
+}
+
+/// Translucent Liquid Glass corner orb displaying live Side Chat activity state (`working` / `completed` / `failed` / `idle`).
+private struct AgentSideChatFloatingOrb: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let sideThread: AgentThreadRecord
+    let status: AgentSideChatOrbStatus
+    let hasUnseenCompletion: Bool
+    let onExpand: () -> Void
+
+    @State private var isHovered = false
+    @State private var spinDegrees: Double = 0
+    @State private var pulseActive = false
+
+    private var dark: Bool { colorScheme == .dark }
+
+    private var statusAccent: Color {
+        switch status {
+        case .working: return Color.difAccent
+        case .waitingInput: return Color.orange
+        case .completed: return Color.difAdded
+        case .failed: return Color.difRemoved
+        case .idle: return Color.difAccent.opacity(0.85)
+        }
+    }
+
+    private var statusTint: Color {
+        switch status {
+        case .working:
+            return Color.difAccent.opacity(dark ? 0.24 : 0.16)
+        case .waitingInput:
+            return Color.orange.opacity(dark ? 0.26 : 0.18)
+        case .completed:
+            return Color.difAdded.opacity(dark ? 0.22 : 0.15)
+        case .failed:
+            return Color.difRemoved.opacity(dark ? 0.22 : 0.16)
+        case .idle:
+            return dark ? Color.white.opacity(0.08) : Color.white.opacity(0.45)
+        }
+    }
+
+    private var tooltipText: String {
+        let excerpt = (sideThread.sideChatSourceQuote ?? sideThread.title)
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stateLabel: String
+        switch status {
+        case .working: stateLabel = L("Working…", "处理中…")
+        case .waitingInput(let kind):
+            stateLabel = kind == .question ? L("Needs Answer", "等待回答") : L("Needs Approval", "等待确认")
+        case .completed: stateLabel = L("Completed", "已完成")
+        case .failed: stateLabel = L("Failed", "失败")
+        case .idle: stateLabel = L("Ready", "待命")
+        }
+        return L(
+            "Side Chat (\(stateLabel)) · \(excerpt) — Click to expand, drag to move",
+            "旁聊（\(stateLabel)）· \(excerpt) — 点击展开，拖拽可移动到任意位置"
+        )
+    }
+
+    var body: some View {
+        Button {
+            onExpand()
+        } label: {
+            ZStack {
+                if status == .working {
+                    Circle()
+                        .stroke(statusAccent.opacity(pulseActive ? 0.22 : 0.08), lineWidth: 5)
+                        .scaleEffect(pulseActive ? 1.18 : 1.0)
+                        .animation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true), value: pulseActive)
+                }
+
+                glassSphereBase
+
+                if status == .working {
+                    Circle()
+                        .trim(from: 0.04, to: 0.36)
+                        .stroke(
+                            AngularGradient(
+                                colors: [statusAccent.opacity(0.15), statusAccent],
+                                center: .center
+                            ),
+                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
+                        )
+                        .padding(3.5)
+                        .rotationEffect(.degrees(spinDegrees))
+                }
+
+                Group {
+                    switch status {
+                    case .working:
+                        AlmaWorkingDotGrid()
+                            .scaleEffect(1.18)
+                    case .waitingInput(let kind):
+                        AlmaPendingInputStatusIcon(kind: kind, size: 15)
+                    case .completed:
+                        Image(systemName: "checkmark")
+                            .font(.ui(size: 15, weight: .bold))
+                            .foregroundStyle(Color.difAdded)
+                    case .failed:
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.ui(size: 14, weight: .bold))
+                            .foregroundStyle(Color.difRemoved)
+                    case .idle:
+                        Image(systemName: "bubble.left.and.bubble.right.fill")
+                            .font(.ui(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                    }
+                }
+
+                if hasUnseenCompletion {
+                    Circle()
+                        .fill(status == .failed ? Color.difRemoved : Color.difAdded)
+                        .frame(width: 9, height: 9)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(Color.white.opacity(0.85), lineWidth: 1.2)
+                        )
+                        .offset(x: 16, y: -16)
+                }
+            }
+            .scaleEffect(isHovered ? 1.06 : 1.0)
+            .animation(.easeOut(duration: 0.16), value: isHovered)
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .difHelp(tooltipText)
+        .task(id: status == .working) {
+            if status == .working {
+                pulseActive = true
+                spinDegrees = 0
+                withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
+                    spinDegrees = 360
+                }
+            } else {
+                pulseActive = false
+                spinDegrees = 0
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var glassSphereBase: some View {
+        let rim = LinearGradient(
+            colors: [
+                Color.white.opacity(dark ? 0.36 : 0.78),
+                statusAccent.opacity(status == .idle ? 0.22 : 0.55),
+                Color.white.opacity(dark ? 0.10 : 0.25)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+        if #available(macOS 26.0, *) {
+            Circle()
+                .fill(Color.clear)
+                .glassEffect(.regular.tint(statusTint).interactive(), in: Circle())
+                .overlay(Circle().strokeBorder(rim, lineWidth: 1.1))
+                .shadow(color: statusAccent.opacity(status == .working ? 0.30 : 0.16), radius: 10, y: 4)
+        } else {
+            Circle()
+                .fill(.ultraThinMaterial)
+                .overlay(Circle().fill(statusTint))
+                .overlay(Circle().strokeBorder(rim, lineWidth: 1.1))
+                .shadow(color: Color.black.opacity(dark ? 0.34 : 0.14), radius: 10, y: 4)
+        }
+    }
+}
+
+/// Floating Liquid Glass Side Chat panel matching the main Agent UI with drag-anywhere header, orb minimize, and Bring Back.
+struct AgentSideChatDrawer: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let sideThread: AgentThreadRecord
+    var status: AgentSideChatOrbStatus = .idle
+    var onMinimizeToOrb: (() -> Void)? = nil
+    var onDragChanged: ((CGSize) -> Void)? = nil
+    var onDragEnded: ((CGSize) -> Void)? = nil
 
     @State private var sideDraftText = ""
     @State private var sidePendingAttachments: [ChatAttachment] = []
     @State private var sideFocusToken = 0
     @State private var sideComposerFocused = false
     @State private var isSideDropTargeted = false
+    @State private var sideEditorHeight: CGFloat = UI.s(34)
+
+    private var dark: Bool { colorScheme == .dark }
 
     var body: some View {
         let excerpt = (sideThread.sideChatSourceQuote ?? sideThread.title)
@@ -3264,30 +6881,108 @@ struct AgentSideChatDrawer: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                if isCompact {
-                    Button {
-                        withAnimation(.snappy(duration: 0.16)) {
-                            isCollapsed.toggle()
-                        }
-                    } label: {
-                        Image(systemName: isCollapsed ? "chevron.up" : "chevron.down")
-                            .font(.ui(size: 9.5, weight: .bold))
-                            .foregroundStyle(Color.difText2)
-                    }
-                    .buttonStyle(.plain)
-                }
+            floatingHeader(excerpt: excerpt)
 
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.ui(size: 11, weight: .semibold))
-                    .foregroundStyle(Color.difAccent)
+            Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1)
+
+            AgentTimelineScrollView(
+                viewModel: viewModel,
+                thread: sideThread,
+                horizontalPadding: 12,
+                verticalPadding: 10,
+                emptyTitle: L("Focused Side Chat", "专注旁聊"),
+                emptyDetail: L(
+                    "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
+                    "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
+                ),
+                onAskSelectionOverride: { quote in
+                    let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
+                    guard !formatted.isEmpty else { return }
+                    if sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        sideDraftText = formatted
+                    } else {
+                        sideDraftText += "\n\n" + formatted
+                    }
+                    sideFocusToken += 1
+                }
+            )
+
+            Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1)
+
+            sideComposerBar
+        }
+        .background(floatingGlassBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(dark ? 0.24 : 0.72),
+                            Color.white.opacity(dark ? 0.08 : 0.24)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1
+                )
+        )
+        .shadow(color: Color.black.opacity(dark ? 0.42 : 0.16), radius: 22, y: 10)
+    }
+
+    @ViewBuilder
+    private var floatingGlassBackground: some View {
+        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
+        let tint = dark
+            ? Color(NSColor(hex: 0x161922, alpha: 0.42))
+            : Color(NSColor(hex: 0xF8FAFE, alpha: 0.68))
+        if #available(macOS 26.0, *) {
+            shape
+                .fill(Color.clear)
+                .glassEffect(.regular.tint(tint), in: shape)
+        } else {
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay(shape.fill(tint))
+        }
+    }
+
+    private func floatingHeader(excerpt: String) -> some View {
+        VStack(spacing: 4) {
+            Capsule()
+                .fill(Color.difText3.opacity(0.45))
+                .frame(width: 30, height: 3)
+                .padding(.top, 5)
+
+            HStack(spacing: 6) {
+                Group {
+                    switch status {
+                    case .working:
+                        AlmaWorkingDotGrid()
+                    case .waitingInput(let kind):
+                        AlmaPendingInputStatusIcon(kind: kind, size: 11)
+                    case .completed:
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.difAdded)
+                    case .failed:
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.difRemoved)
+                    case .idle:
+                        Image(systemName: "bubble.left.and.bubble.right")
+                            .font(.ui(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                    }
+                }
+                .frame(width: 14, height: 14)
 
                 Text(L("Side Chat · \(excerpt)", "旁聊 · \(excerpt)"))
                     .font(.ui(size: 11.5, weight: .semibold))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .help(sideThread.sideChatSourceQuote ?? sideThread.title)
+                    .difHelp(sideThread.sideChatSourceQuote ?? sideThread.title)
 
                 Spacer(minLength: 4)
 
@@ -3302,13 +6997,27 @@ struct AgentSideChatDrawer: View {
                     }
                     .foregroundStyle(Color.difAccent)
                     .padding(.horizontal, 8)
-                    .frame(height: UI.s(21))
+                    .frame(height: UI.s(22))
                     .liquidGlassControl(.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(sideThread.turns.isEmpty || sideThread.isRunning)
                 .opacity((sideThread.turns.isEmpty || sideThread.isRunning) ? 0.5 : 1)
-                .help(L("Package side-chat Q&A summary back into the main thread", "将旁聊问答结论打包带回主对话"))
+                .difHelp(L("Package side-chat Q&A summary back into the main thread", "将旁聊问答结论打包带回主对话"))
+
+                if let onMinimizeToOrb {
+                    Button {
+                        onMinimizeToOrb()
+                    } label: {
+                        Image(systemName: "minus")
+                            .font(.ui(size: 9.5, weight: .bold))
+                            .foregroundStyle(Color.difText2)
+                            .frame(width: UI.s(21), height: UI.s(21))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Minimize to floating glass orb", "缩小为角落透明玻璃小球"))
+                }
 
                 Button {
                     viewModel.activeSideChatThreadID = nil
@@ -3316,47 +7025,25 @@ struct AgentSideChatDrawer: View {
                     Image(systemName: "xmark")
                         .font(.ui(size: 9.5, weight: .bold))
                         .foregroundStyle(Color.difText2)
-                        .frame(width: UI.s(20), height: UI.s(20))
+                        .frame(width: UI.s(21), height: UI.s(21))
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(L("Close Side Chat", "关闭旁聊"))
+                .difHelp(L("Close Side Chat", "关闭旁聊"))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(isStandaloneIsland ? Color.clear : Color.difPanel)
-
-            if !isCompact || !isCollapsed {
-                Rectangle().fill(Color.difHairline).frame(height: 1)
-
-                AgentTimelineScrollView(
-                    viewModel: viewModel,
-                    thread: sideThread,
-                    horizontalPadding: 11,
-                    verticalPadding: 10,
-                    emptyTitle: L("Focused Side Chat", "专注旁聊"),
-                    emptyDetail: L(
-                        "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
-                        "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
-                    ),
-                    onAskSelectionOverride: { quote in
-                        let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
-                        guard !formatted.isEmpty else { return }
-                        if sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            sideDraftText = formatted
-                        } else {
-                            sideDraftText += "\n\n" + formatted
-                        }
-                        sideFocusToken += 1
-                    }
-                )
-
-                Rectangle().fill(Color.difHairline).frame(height: 1)
-
-                sideComposerBar
-            }
+            .padding(.horizontal, 11)
+            .padding(.bottom, 7)
         }
-        .background(isStandaloneIsland ? Color.clear : Color.difWindow)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                .onChanged { value in
+                    onDragChanged?(value.translation)
+                }
+                .onEnded { value in
+                    onDragEnded?(value.translation)
+                }
+        )
     }
 
     private var sideComposerBar: some View {
@@ -3377,17 +7064,28 @@ struct AgentSideChatDrawer: View {
                 )
             }
 
-            HStack(alignment: .bottom, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 7) {
                 AlmaComposerEditor(
                     text: $sideDraftText,
                     placeholder: L("Ask in side chat…", "在旁聊中追问…"),
                     focusToken: sideFocusToken,
+                    minHeight: UI.s(34),
+                    maxHeight: UI.s(96),
+                    onIdealHeightChange: { newHeight in
+                        sideEditorHeight = newHeight
+                    },
                     onSubmit: {
                         guard canSend else { return }
                         sendSideMessage()
                     },
                     onCancel: {},
-                    onFocusChange: { sideComposerFocused = $0 },
+                    onFocusChange: { focused in
+                        sideComposerFocused = focused
+                        viewModel.isSideChatComposerFocused = focused
+                        if focused {
+                            viewModel.onUserInteraction?()
+                        }
+                    },
                     onPasteAttachments: { outcome in
                         let items = outcome.attachments
                         guard !items.isEmpty else { return false }
@@ -3395,16 +7093,17 @@ struct AgentSideChatDrawer: View {
                         return outcome.shouldConsumePaste
                     }
                 )
-                .frame(minHeight: UI.s(32), maxHeight: UI.s(76))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                .frame(height: sideEditorHeight)
+                .animation(.almaEaseOut(duration: 0.18), value: sideEditorHeight)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .glassRecessed(cornerRadius: 11)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .strokeBorder(
                             isSideDropTargeted
                                 ? Color.difAccent
-                                : (sideComposerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline),
+                                : (sideComposerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline.opacity(0.7)),
                             lineWidth: isSideDropTargeted ? 1.5 : 1
                         )
                 )
@@ -3416,10 +7115,11 @@ struct AgentSideChatDrawer: View {
                         Image(systemName: "stop.fill")
                             .font(.ui(size: 10))
                             .foregroundStyle(Color.difRemoved)
-                            .frame(width: UI.s(26), height: UI.s(26))
+                            .frame(width: UI.s(28), height: UI.s(28))
                             .liquidGlassControl(.destructive, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Stop side chat turn", "停止旁聊当前输出"))
                 } else {
                     Button {
                         sendSideMessage()
@@ -3427,17 +7127,18 @@ struct AgentSideChatDrawer: View {
                         Image(systemName: "paperplane.fill")
                             .font(.ui(size: 10))
                             .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
-                            .frame(width: UI.s(26), height: UI.s(26))
+                            .frame(width: UI.s(28), height: UI.s(28))
                             .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
                     .opacity(canSend ? 1 : 0.55)
+                    .difHelp(L("Send message in side chat", "发送旁聊消息"))
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isSideDropTargeted) { providers in
             AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
                 sidePendingAttachments.append(contentsOf: dropped)
@@ -3460,62 +7161,6 @@ struct AgentSideChatDrawer: View {
     }
 }
 
-// MARK: - Quick Insert Popover
-
-private struct QuickInsertPopover: View {
-    let title: String
-    @Binding var query: String
-    let items: [(id: String, display: String)]
-    let onSelect: (String) -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(.ui(size: 11.5, weight: .semibold))
-                .foregroundStyle(Color.difText)
-
-            TextField(L("Filter…", "筛选…"), text: $query)
-                .textFieldStyle(.plain)
-                .font(.ui(size: 11.5))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.difChip))
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 3) {
-                    if items.isEmpty {
-                        Text(L("No matches", "无匹配项"))
-                            .font(.ui(size: 11))
-                            .foregroundStyle(Color.difText3)
-                            .padding(.vertical, 12)
-                            .frame(maxWidth: .infinity)
-                    } else {
-                        ForEach(items, id: \.id) { item in
-                            Button {
-                                onSelect(item.id)
-                            } label: {
-                                Text(item.display)
-                                    .font(.code(11))
-                                    .foregroundStyle(Color.difText)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(RoundedRectangle(cornerRadius: 5).fill(Color.difPanel))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .frame(maxHeight: 220)
-        }
-        .padding(12)
-        .frame(width: 300)
-    }
-}
-
 // MARK: - IME-Safe NSTextView Composer
 
 /// Multi-line composer matching `AgentFollowUpEditor` so `AppDelegate` responder and `hasMarkedText()` guards work natively.
@@ -3523,17 +7168,64 @@ struct AlmaComposerEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String
     var focusToken: Int
+    var minHeight: CGFloat = UI.s(42)
+    var maxHeight: CGFloat = UI.s(144)
+    var onIdealHeightChange: ((CGFloat) -> Void)? = nil
     var onSubmit: () -> Void
     var onCancel: () -> Void
     var onFocusChange: (Bool) -> Void
     var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome) -> Bool)? = nil
+    var onKeyCommand: ((UInt16) -> Bool)? = nil
 
     final class TextView: NSTextView {
         var placeholder = "" { didSet { needsDisplay = true } }
+        var minEditorHeight: CGFloat = UI.s(42)
+        var maxEditorHeight: CGFloat = UI.s(144)
+        var onIdealHeightChange: ((CGFloat) -> Void)?
         var onSubmit: (() -> Void)?
         var onCancel: (() -> Void)?
         var onFocusChange: ((Bool) -> Void)?
         var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome) -> Bool)?
+        var onKeyCommand: ((UInt16) -> Bool)?
+
+        private var lastMeasuredWidth: CGFloat = -1
+        private var lastMeasuredText: String?
+        private var lastReportedHeight: CGFloat = -1
+
+        override func layout() {
+            super.layout()
+            recomputeIdealHeight(force: false)
+        }
+
+        func measuredIdealHeight() -> CGFloat? {
+            guard bounds.width > 8,
+                  let layoutManager,
+                  let textContainer else { return nil }
+            textContainer.containerSize = NSSize(
+                width: max(1, bounds.width - textContainerInset.width * 2),
+                height: .greatestFiniteMagnitude
+            )
+            layoutManager.ensureLayout(for: textContainer)
+            let usedHeight = layoutManager.usedRect(for: textContainer).height + textContainerInset.height * 2
+            return min(maxEditorHeight, max(minEditorHeight, ceil(usedHeight)))
+        }
+
+        func recomputeIdealHeight(force: Bool = false) {
+            guard bounds.width > 8 else { return }
+            let width = bounds.width
+            if !force, abs(width - lastMeasuredWidth) < 0.5, lastMeasuredText == string {
+                return
+            }
+            lastMeasuredWidth = width
+            lastMeasuredText = string
+            guard let clamped = measuredIdealHeight() else { return }
+            if abs(clamped - lastReportedHeight) > 0.5 {
+                lastReportedHeight = clamped
+                DispatchQueue.main.async { [weak self] in
+                    self?.onIdealHeightChange?(clamped)
+                }
+            }
+        }
 
         override func paste(_ sender: Any?) {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
@@ -3562,6 +7254,10 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let activeModifiers = flags.intersection([.command, .control, .option, .shift])
+            if !hasMarkedText(), activeModifiers.isEmpty, onKeyCommand?(event.keyCode) == true {
+                return
+            }
             if (event.keyCode == 36 || event.keyCode == 76) && !hasMarkedText() {
                 if flags.contains(.shift) {
                     super.keyDown(with: event)
@@ -3617,6 +7313,8 @@ struct AlmaComposerEditor: NSViewRepresentable {
             if !view.hasMarkedText(), parent.text != view.string {
                 parent.text = view.string
             }
+            (view as? TextView)?.recomputeIdealHeight(force: true)
+            view.scrollRangeToVisible(view.selectedRange())
             view.needsDisplay = true
         }
     }
@@ -3645,7 +7343,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.isHorizontallyResizable = false
         view.autoresizingMask = [.width]
         view.textContainer?.widthTracksTextView = true
-        view.minSize = .zero
+        view.minSize = NSSize(width: 0, height: minHeight)
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.registerForDraggedTypes([.fileURL, .png, .tiff])
         scroll.documentView = view
@@ -3659,7 +7357,10 @@ struct AlmaComposerEditor: NSViewRepresentable {
         context.coordinator.parent = self
         if !view.hasMarkedText() {
             configure(view)
-            if view.string != text { view.string = text }
+            if view.string != text {
+                view.string = text
+                view.recomputeIdealHeight(force: true)
+            }
         }
         if context.coordinator.lastToken != focusToken {
             context.coordinator.lastToken = focusToken
@@ -3676,10 +7377,23 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.insertionPointColor = Palette.accent
         view.typingAttributes = [.font: font, .foregroundColor: Palette.textPrimary]
         view.placeholder = placeholder
+        view.minEditorHeight = minHeight
+        view.maxEditorHeight = maxHeight
+        view.onIdealHeightChange = onIdealHeightChange
         view.onSubmit = onSubmit
         view.onCancel = onCancel
         view.onFocusChange = onFocusChange
         view.onPasteAttachments = onPasteAttachments
+        view.onKeyCommand = onKeyCommand
+        view.recomputeIdealHeight(force: false)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        let proposedWidth = proposal.width.flatMap { $0.isFinite ? max(60, $0) : nil }
+            ?? (nsView.bounds.width > 1 ? nsView.bounds.width : 240)
+        let proposedHeight = proposal.height.flatMap { $0.isFinite ? max(minHeight, min(maxHeight, $0)) : nil }
+            ?? minHeight
+        return CGSize(width: proposedWidth, height: proposedHeight)
     }
 }
 
@@ -3718,6 +7432,7 @@ struct ConnectPairingSheet: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Close", "关闭"))
             }
             .padding(14)
 
@@ -3779,6 +7494,7 @@ struct ConnectPairingSheet: View {
                                 .foregroundStyle(Color.difText2)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Copy pairing code", "复制配对码"))
                     }
                     Text(L("Expires \(qr.expiresAt.formatted(date: .omitted, time: .shortened))",
                            "有效期至 \(qr.expiresAt.formatted(date: .omitted, time: .shortened))"))
@@ -3802,6 +7518,7 @@ struct ConnectPairingSheet: View {
                         .liquidGlassControl(.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Generate a new pairing QR code", "生成新的一次性配对二维码"))
             }
             Spacer()
         }
@@ -3847,6 +7564,7 @@ struct ConnectPairingSheet: View {
                                 .foregroundStyle(Color.difText2)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Copy endpoint WebSocket URL", "复制该端点 WebSocket URL"))
                     }
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 7).fill(Color.difPanel))
@@ -3896,6 +7614,7 @@ struct ConnectPairingSheet: View {
                                     .liquidGlassControl(.accent, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Approve pairing request for this device", "批准该设备接入"))
                         } else {
                             Text(L("Approved", "已批准"))
                                 .font(.ui(size: 10.5, weight: .medium))
@@ -3913,6 +7632,7 @@ struct ConnectPairingSheet: View {
                                 .liquidGlassControl(.destructive, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Revoke device access", "撤销该设备的配对授权"))
                     }
                     .padding(9)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.difPanel))
@@ -3953,6 +7673,7 @@ struct ConnectPairingSheet: View {
                             .liquidGlassControl(.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Apply and save relay configuration", "保存并应用 Relay 中继配置"))
                 }
                 .font(.ui(size: 11))
             }
@@ -4023,6 +7744,7 @@ struct ConnectPairingSheet: View {
                                 .liquidGlassControl(.neutral, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Send a test push notification", "发送一条测试推送消息"))
 
                         Button {
                             viewModel.onSaveDirectNotifyConfig?(viewModel.directNotifyConfigs[index])
@@ -4035,6 +7757,7 @@ struct ConnectPairingSheet: View {
                                 .liquidGlassControl(.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Save notification channel settings", "保存当前推送渠道配置"))
                     }
                     .font(.ui(size: 11))
                 }
@@ -4122,7 +7845,13 @@ struct SchedulesAndSkillsSheet: View {
                     equalWidth: false,
                     fontSize: 11,
                     horizontalPadding: 9,
-                    verticalPadding: 4
+                    verticalPadding: 4,
+                    helps: [
+                        .schedules: L("Manage scheduled tasks and heartbeats", "管理定时任务与 Heartbeat"),
+                        .skills: L("Browse and enable local Agent Skills", "浏览并开关本地 Agent Skills"),
+                        .personas: L("Browse and switch Agent personas", "浏览并切换 Agent 人设"),
+                        .permissions: L("Inspect macOS TCC system permissions", "查看与配置 macOS 系统权限"),
+                    ]
                 )
 
                 Button { dismiss() } label: {
@@ -4133,6 +7862,7 @@ struct SchedulesAndSkillsSheet: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Close", "关闭"))
             }
             .padding(14)
 
@@ -4235,6 +7965,7 @@ struct SchedulesAndSkillsSheet: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty || newPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .difHelp(L("Create scheduled task or heartbeat", "添加新的定时任务或 Heartbeat"))
                 }
             }
             .padding(10)
@@ -4305,6 +8036,7 @@ struct SchedulesAndSkillsSheet: View {
                                 .liquidGlassControl(.accent, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Trigger this scheduled task immediately", "立即执行一次该定时任务"))
 
                         Button {
                             viewModel.onDeleteScheduledTask?(task.id)
@@ -4314,6 +8046,7 @@ struct SchedulesAndSkillsSheet: View {
                                 .foregroundStyle(Color.difRemoved)
                         }
                         .buttonStyle(.plain)
+                        .difHelp(L("Delete scheduled task", "删除此定时任务"))
                     }
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.difPanel))
@@ -4373,6 +8106,7 @@ struct SchedulesAndSkillsSheet: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Rescan Skills & Personas on disk", "重新扫描本地 Skills 与人设文件"))
             }
 
             if filtered.isEmpty {
@@ -4418,6 +8152,7 @@ struct SchedulesAndSkillsSheet: View {
                                     .foregroundStyle(Color.difText3)
                             }
                             .buttonStyle(.plain)
+                            .difHelp(expandedSkillID == skill.id ? L("Collapse skill details", "收起 Skill 详情") : L("Expand skill prompt", "展开查看 Skill 详情"))
                         }
 
                         if expandedSkillID == skill.id, let body = skill.bodyMarkdown, !body.isEmpty {
@@ -4461,6 +8196,7 @@ struct SchedulesAndSkillsSheet: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Rescan Skills & Personas on disk", "重新扫描本地 Skills 与人设文件"))
             }
 
             if filtered.isEmpty {
@@ -4528,6 +8264,7 @@ struct SchedulesAndSkillsSheet: View {
                                     .liquidGlassControl(isActive ? .neutral : .accent, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .difHelp(L("Apply this persona to the current thread", "将此人设应用到当前会话"))
 
                             Button {
                                 expandedPersonaID = expandedPersonaID == persona.id ? nil : persona.id
@@ -4538,6 +8275,7 @@ struct SchedulesAndSkillsSheet: View {
                                     .frame(width: 20, height: 20)
                             }
                             .buttonStyle(.plain)
+                            .difHelp(isExpanded ? L("Collapse persona prompt", "收起人设提示词") : L("Expand persona prompt preview", "展开预览人设提示词"))
                         }
 
                         if isExpanded && !persona.promptMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -4574,6 +8312,7 @@ struct SchedulesAndSkillsSheet: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Re-check macOS TCC permission states", "重新检测 macOS 系统权限状态"))
             }
 
             tccRow(
@@ -4651,9 +8390,648 @@ struct SchedulesAndSkillsSheet: View {
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
+            .difHelp(L("Open macOS Privacy & Security settings for \(title)", "打开 macOS 系统设置中的\(title)权限页"))
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.difPanel))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+}
+
+// MARK: - New Thread Project / Worktree Picker (⌘⇧N)
+
+/// Pure hierarchical ordering, fuzzy matching, and ranking logic for `AgentNewThreadProjectPickerView`.
+enum NewThreadProjectPickerLogic {
+    struct Entry: Identifiable, Equatable {
+        let item: WorkspaceProjectItem
+        let parentName: String?
+        let isIndented: Bool
+        let matchedPositions: [Int]
+
+        var id: UUID { item.id }
+    }
+
+    /// Returns projects and their nested worktrees ordered for display, or filtered/ranked by `query`.
+    static func entries(from projects: [WorkspaceProjectItem], query: String) -> [Entry] {
+        let byID = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        var childrenByParent: [UUID: [WorkspaceProjectItem]] = [:]
+        var roots: [WorkspaceProjectItem] = []
+
+        for item in projects {
+            if let parentID = item.parentID, byID[parentID] != nil {
+                childrenByParent[parentID, default: []].append(item)
+            } else {
+                roots.append(item)
+            }
+        }
+
+        var ordered: [(item: WorkspaceProjectItem, parentName: String?, isIndented: Bool)] = []
+        var seen = Set<UUID>()
+
+        func appendSubtree(_ item: WorkspaceProjectItem, parentName: String?, indented: Bool) {
+            guard seen.insert(item.id).inserted else { return }
+            ordered.append((item: item, parentName: parentName, isIndented: indented))
+            for child in childrenByParent[item.id] ?? [] {
+                appendSubtree(child, parentName: item.name, indented: true)
+            }
+        }
+
+        for root in roots {
+            let orphanParent = root.parentID.flatMap { byID[$0]?.name }
+            appendSubtree(root, parentName: orphanParent, indented: false)
+        }
+        for item in projects where !seen.contains(item.id) {
+            appendSubtree(item, parentName: item.parentID.flatMap { byID[$0]?.name }, indented: item.isWorktree)
+        }
+
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else {
+            return ordered.map {
+                Entry(item: $0.item, parentName: $0.parentName, isIndented: $0.isIndented, matchedPositions: [])
+            }
+        }
+
+        let lowerQuery = trimmedQuery.lowercased()
+        let queryBytes = Array(lowerQuery.utf8)
+
+        var scored: [(score: Int, order: Int, entry: Entry)] = []
+        for (idx, row) in ordered.enumerated() {
+            let item = row.item
+            let parentName = row.parentName
+            let nameMatch = Fuzzy.match(query: queryBytes, candidate: item.name, wantPositions: true)
+            let branchMatch = item.branch.isEmpty
+                ? nil
+                : Fuzzy.match(query: queryBytes, candidate: item.branch, wantPositions: false)
+            let parentMatch = parentName.flatMap {
+                Fuzzy.match(query: queryBytes, candidate: $0, wantPositions: false)
+            }
+            let pathMatch = Fuzzy.match(query: queryBytes, candidate: item.path, wantPositions: false)
+
+            let substringMatched = item.name.localizedCaseInsensitiveContains(trimmedQuery)
+                || item.branch.localizedCaseInsensitiveContains(trimmedQuery)
+                || (parentName?.localizedCaseInsensitiveContains(trimmedQuery) ?? false)
+                || item.path.localizedCaseInsensitiveContains(trimmedQuery)
+
+            var totalScore: Int?
+            if let nameMatch {
+                totalScore = 10_000 + nameMatch.score
+            } else if let branchMatch {
+                totalScore = 7_000 + branchMatch.score
+            } else if let parentMatch {
+                totalScore = 5_000 + parentMatch.score
+            } else if let pathMatch {
+                totalScore = 2_000 + pathMatch.score
+            } else if substringMatched {
+                totalScore = 1_000
+            }
+
+            guard var resolvedScore = totalScore else { continue }
+            if item.name.lowercased().hasPrefix(lowerQuery) {
+                resolvedScore += 2_000
+            } else if item.name.localizedCaseInsensitiveContains(trimmedQuery) {
+                resolvedScore += 1_000
+            }
+
+            let entry = Entry(
+                item: item,
+                parentName: parentName,
+                isIndented: false,
+                matchedPositions: nameMatch?.positions ?? []
+            )
+            scored.append((score: resolvedScore, order: idx, entry: entry))
+        }
+
+        scored.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.order < $1.order
+        }
+        return scored.map(\.entry)
+    }
+
+    static func abbreviatedPath(_ path: String) -> String {
+        let home = Sandbox.realHome
+        if path == home { return "~" }
+        if path.hasPrefix(home + "/") {
+            return "~" + String(path.dropFirst(home.count))
+        }
+        return path
+    }
+}
+
+/// Spotlight-style searchable Project & Worktree picker for starting a new Agent thread (`⌘⇧N`).
+struct AgentNewThreadProjectPickerView: View {
+    let projects: [WorkspaceProjectItem]
+    let activeProjectID: UUID?
+    let focusToken: Int
+    let onSelectProject: (UUID) -> Void
+    var onAddProject: (() -> Void)? = nil
+    let onDismiss: () -> Void
+
+    @State private var query: String = ""
+    @State private var selectedIndex: Int = 0
+
+    private var entries: [NewThreadProjectPickerLogic.Entry] {
+        NewThreadProjectPickerLogic.entries(from: projects, query: query)
+    }
+
+    var body: some View {
+        let items = entries
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.ui(size: 15, weight: .medium))
+                    .foregroundStyle(Color.difAccent)
+                SearchField(
+                    text: $query,
+                    placeholder: L("New thread in project or worktree…", "搜索项目或 Worktree 以新建会话…"),
+                    font: .systemFont(ofSize: 16 * UI.scale),
+                    focusToken: focusToken,
+                    onMove: { delta in
+                        guard !items.isEmpty else { return }
+                        selectedIndex = (selectedIndex + delta + items.count) % items.count
+                    },
+                    onSubmit: {
+                        activateSelection(in: items)
+                    },
+                    onCancel: onDismiss
+                )
+                .frame(height: UI.s(24))
+
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.ui(size: 12))
+                            .foregroundStyle(Color.difText3)
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Clear filter", "清空筛选"))
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: UI.s(52))
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            if items.isEmpty {
+                VStack(spacing: 10) {
+                    Text(projects.isEmpty
+                         ? L("No open projects or worktrees", "暂无已打开的项目或 Worktree")
+                         : L("No matching project or worktree", "未找到匹配的项目或 Worktree"))
+                        .font(.ui(size: 12.5))
+                        .foregroundStyle(Color.difText3)
+                    if projects.isEmpty, let onAddProject {
+                        Button {
+                            onAddProject()
+                        } label: {
+                            Label(L("Add Project…", "添加项目…"), systemImage: "plus.rectangle.on.folder")
+                                .font(.ui(size: 12, weight: .medium))
+                                .padding(.horizontal, 12)
+                                .frame(height: UI.s(28))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Add a Git repository or workspace folder", "添加本地 Git 仓库或工作区目录"))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
+                                pickerRow(entry: entry, isSelected: index == min(selectedIndex, items.count - 1))
+                                    .id(entry.id)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        onSelectProject(entry.item.id)
+                                    }
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .onChange(of: selectedIndex) { _, nextIdx in
+                        if items.indices.contains(nextIdx) {
+                            proxy.scrollTo(items[nextIdx].id)
+                        }
+                    }
+                }
+            }
+
+            Rectangle().fill(Color.difHairline).frame(height: 1)
+
+            HStack(spacing: 14) {
+                HStack(spacing: 4) {
+                    KeyCaps(shortcut: "↑↓", size: 10)
+                    Text(L("Navigate", "选择")).font(.ui(size: 11)).foregroundStyle(Color.difText3)
+                }
+                HStack(spacing: 4) {
+                    KeyCaps(shortcut: "↩", size: 10)
+                    Text(L("New Thread", "新建会话")).font(.ui(size: 11)).foregroundStyle(Color.difText3)
+                }
+                HStack(spacing: 4) {
+                    KeyCaps(shortcut: "Esc", size: 10)
+                    Text(L("Close", "关闭")).font(.ui(size: 11)).foregroundStyle(Color.difText3)
+                }
+                Spacer()
+                Text(items.count == 1 ? L("1 target", "1 个工作区") : L("\(items.count) targets", "\(items.count) 个工作区"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: UI.s(30))
+        }
+        .onChange(of: query) { _, _ in
+            selectedIndex = 0
+        }
+        .onChange(of: focusToken) { _, _ in
+            query = ""
+            selectedIndex = 0
+        }
+    }
+
+    private func activateSelection(in items: [NewThreadProjectPickerLogic.Entry]) {
+        guard !items.isEmpty else {
+            if projects.isEmpty { onAddProject?() }
+            return
+        }
+        let clamped = min(max(0, selectedIndex), items.count - 1)
+        onSelectProject(items[clamped].item.id)
+    }
+
+    private func pickerRow(entry: NewThreadProjectPickerLogic.Entry, isSelected: Bool) -> some View {
+        let item = entry.item
+        let isCurrent = item.id == activeProjectID
+        return HStack(spacing: 8) {
+            if entry.isIndented {
+                Spacer().frame(width: 14)
+            }
+
+            Image(systemName: item.isWorktree ? "arrow.triangle.branch" : "folder.fill")
+                .font(.ui(size: 12, weight: item.isWorktree ? .semibold : .medium))
+                .foregroundStyle(item.isWorktree ? Color.difAccent : Color.difText2)
+                .frame(width: UI.s(18))
+
+            Text(FuzzyHighlight.text(
+                item.name,
+                positions: entry.matchedPositions,
+                offset: 0,
+                base: Color.difText,
+                size: 13,
+                weight: item.isWorktree ? .regular : .medium
+            ))
+            .lineLimit(1)
+            .layoutPriority(1)
+
+            if item.isWorktree, let parentName = entry.parentName {
+                Text(parentName)
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difChip))
+                    .lineLimit(1)
+            }
+
+            if !item.branch.isEmpty {
+                Text(item.branch)
+                    .font(.code(10.5))
+                    .foregroundStyle(Color.difText2)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difText.opacity(0.06)))
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if isCurrent {
+                Text(L("Current", "当前"))
+                    .font(.ui(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+            }
+
+            Text(NewThreadProjectPickerLogic.abbreviatedPath(item.path))
+                .font(.code(10.5))
+                .foregroundStyle(Color.difText3)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .frame(maxWidth: UI.s(220), alignment: .trailing)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: UI.s(34))
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isSelected ? Color.difSelection : Color.clear)
+        )
+        .padding(.horizontal, 6)
+    }
+}
+
+// MARK: - Subagent Session Banner, Parent Strip & Inspector Footer
+
+/// Top Liquid Glass strip inside a `.subagent` detail view linking back to the parent thread and siblings.
+struct AgentSubagentHeaderBanner: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let subagentThread: AgentThreadRecord
+
+    private var parentThread: AgentThreadRecord? {
+        guard let pid = subagentThread.parentThreadID else { return nil }
+        return viewModel.threads.first(where: { $0.id == pid })
+    }
+
+    private var siblings: [AgentThreadRecord.SubagentEntry] {
+        parentThread?.subagentEntries ?? []
+    }
+
+    var body: some View {
+        let meta = subagentThread.subagentMetadata
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                if let parentID = subagentThread.parentThreadID {
+                    Button {
+                        viewModel.onSelectThread?(parentID)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.left")
+                                .font(.ui(size: 10, weight: .bold))
+                            Text(parentThread?.title ?? L("Parent Thread", "主会话"))
+                                .font(.ui(size: 11, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 8)
+                        .frame(height: UI.s(22))
+                        .liquidGlassControl(.accent, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(L("Return to parent conversation (⌘W)", "返回父会话 (⌘W)"))
+                }
+
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.ui(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.indigo)
+
+                Text(subagentThread.title)
+                    .font(.ui(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let role = meta?.role, !role.isEmpty, role != subagentThread.title {
+                    Text(role)
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.indigo)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.indigo.opacity(0.14)))
+                }
+
+                if let model = meta?.modelID ?? subagentThread.modelSelection.modelID, !model.isEmpty {
+                    Text(model)
+                        .font(.code(9.5))
+                        .foregroundStyle(Color.difText2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.difChip))
+                }
+
+                Spacer(minLength: 4)
+            }
+
+            if siblings.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(siblings) { sibling in
+                            let isCurrent = sibling.childThreadID == subagentThread.id
+                            Button {
+                                if let cid = sibling.childThreadID {
+                                    viewModel.onOpenSubagentThread?(cid)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if sibling.status.isActive {
+                                        AlmaWorkingDotGrid()
+                                    } else {
+                                        Image(systemName: sibling.status == .completed
+                                            ? "checkmark.circle.fill"
+                                            : (sibling.status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
+                                            .font(.ui(size: 9))
+                                            .foregroundStyle(sibling.status == .completed ? Color.difAdded : (sibling.status == .failed ? Color.difRemoved : Color.difText3))
+                                    }
+                                    Text(sibling.title)
+                                        .font(.ui(size: 10.5, weight: isCurrent ? .semibold : .medium))
+                                        .foregroundStyle(isCurrent ? Color.difText : Color.difText2)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(20))
+                                .liquidGlassControl(isCurrent ? .accent : .neutral, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sibling.childThreadID == nil)
+                            .difHelp(sibling.role.map { "\($0) · \(sibling.title)" } ?? sibling.title)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+    }
+}
+
+/// Compact Liquid Glass pill bar shown below header on parent threads that spawned native subagents.
+struct AgentParentSubagentsStrip: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let entries: [AgentThreadRecord.SubagentEntry]
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.ui(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.indigo)
+                    Text(L("Subagents (\(entries.count))", "Subagent (\(entries.count))"))
+                        .font(.ui(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+                }
+
+                ForEach(entries) { entry in
+                    Button {
+                        if let cid = entry.childThreadID {
+                            viewModel.onOpenSubagentThread?(cid)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if entry.status.isActive {
+                                AlmaWorkingDotGrid()
+                            } else {
+                                Image(systemName: entry.status == .completed
+                                    ? "checkmark.circle.fill"
+                                    : (entry.status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
+                                    .font(.ui(size: 9.5))
+                                    .foregroundStyle(entry.status == .completed ? Color.difAdded : (entry.status == .failed ? Color.difRemoved : Color.difText3))
+                            }
+                            Text(entry.title)
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: UI.s(21))
+                        .liquidGlassControl(entry.status.isActive ? .accent : .neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(entry.childThreadID == nil)
+                    .help(entry.role ?? entry.title)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+        }
+    }
+}
+
+/// Read-only Liquid Glass footer replacing the composer when inspecting an autonomous `.subagent` thread.
+struct AgentSubagentFooterBar: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let subagentThread: AgentThreadRecord
+
+    var body: some View {
+        let meta = subagentThread.subagentMetadata
+        let status = meta?.status ?? (subagentThread.isRunning ? .running : .completed)
+        let modelName = meta?.modelID
+            ?? subagentThread.modelSelection.modelID
+            ?? subagentThread.modelSelection.provider.displayName
+        return HStack(spacing: 8) {
+            if status.isActive {
+                AlmaWorkingDotGrid()
+            } else {
+                Image(systemName: status == .completed
+                    ? "checkmark.circle.fill"
+                    : (status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
+                    .font(.ui(size: 12))
+                    .foregroundStyle(status == .completed ? Color.difAdded : (status == .failed ? Color.difRemoved : Color.difText3))
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(subagentThread.title)
+                        .font(.ui(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                    if let role = meta?.role, !role.isEmpty, role != subagentThread.title {
+                        Text(role)
+                            .font(.code(10))
+                            .foregroundStyle(Color.indigo)
+                    }
+                    Text(modelName)
+                        .font(.code(10))
+                        .foregroundStyle(Color.difText3)
+                }
+                Text(status.isActive
+                    ? L("Subagent runs autonomously under the parent conversation", "Subagent 正在父会话调度下独立运行")
+                    : L("Subagent session archive · Read-only inspector", "Subagent 会话详情（只读）"))
+                    .font(.ui(size: 10.5))
+                    .foregroundStyle(Color.difText3)
+            }
+
+            Spacer(minLength: 6)
+
+            if let parentID = subagentThread.parentThreadID {
+                Button {
+                    viewModel.onSelectThread?(parentID)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.left")
+                            .font(.ui(size: 10.5, weight: .bold))
+                        Text(L("Back to Parent", "返回主会话"))
+                            .font(.ui(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 10)
+                    .frame(height: UI.s(26))
+                    .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Return to parent conversation", "返回父会话"))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .almaGlassPanel(status.isActive ? .subagentRunning : .subagent, cornerRadius: 12)
+    }
+}
+
+/// Passive AppKit local click observer firing on any mouseDown inside the attached conversation surface bounds,
+/// including clicks handled directly by AppKit `NSTextView`s or SwiftUI `Button`s.
+struct AgentSurfaceClickMonitorBridge: NSViewRepresentable {
+    var onMouseDown: @MainActor () -> Void
+
+    func makeNSView(context: Context) -> AgentSurfaceClickMonitorNSView {
+        let view = AgentSurfaceClickMonitorNSView()
+        view.onMouseDown = onMouseDown
+        return view
+    }
+
+    func updateNSView(_ nsView: AgentSurfaceClickMonitorNSView, context: Context) {
+        nsView.onMouseDown = onMouseDown
+    }
+}
+
+final class AgentSurfaceClickMonitorNSView: NSView {
+    var onMouseDown: (@MainActor () -> Void)?
+    nonisolated(unsafe) private var monitor: Any?
+
+    static func shouldTrigger(
+        locationInView: CGPoint,
+        bounds: CGRect,
+        sameWindow: Bool,
+        isHidden: Bool
+    ) -> Bool {
+        guard sameWindow, !isHidden, !bounds.isEmpty else { return false }
+        return bounds.contains(locationInView)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil, monitor == nil {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                guard let self, let win = self.window else { return event }
+                let localPoint = self.convert(event.locationInWindow, from: nil)
+                if Self.shouldTrigger(
+                    locationInView: localPoint,
+                    bounds: self.bounds,
+                    sameWindow: event.window === win,
+                    isHidden: self.isHiddenOrHasHiddenAncestor
+                ) {
+                    Task { @MainActor [weak self] in
+                        self?.onMouseDown?()
+                    }
+                }
+                return event
+            }
+        } else if window == nil, let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    deinit {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+        }
     }
 }

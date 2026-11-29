@@ -536,14 +536,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let fullScreen = windowMenu.addItem(withTitle: L("Enter Full Screen", "进入全屏"), action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         fullScreen.keyEquivalentModifierMask = [.command, .control]
         windowMenu.addItem(.separator())
-        // ⌘W closes the terminal that has the keyboard, or the merge overlay, and the window otherwise.
+        // ⌘W closes only the active popup / focused terminal / merge overlay / open file or diff / agent session,
+        // and never closes the main or detached workspace window itself.
         windowMenu.addItem(ClosureMenuItem(L("Close", "关闭"), key: "w", modifiers: .command) { [store] in
-            if store.terminals.closeFocused() { return }
-            if store.popup == nil, store.mergeSession != nil {
-                store.requestCloseMergeSession()
-                return
-            }
-            NSApp.keyWindow?.performClose(nil)
+            store.closeActiveTargetWithCommandW()
         })
         add(windowMenu, title: L("Window", "窗口"), to: main)
         NSApp.windowsMenu = windowMenu

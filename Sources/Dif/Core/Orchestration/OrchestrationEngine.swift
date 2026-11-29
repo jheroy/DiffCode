@@ -95,6 +95,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var requestID: String
     }
 
+    private struct SubagentChildKey: Hashable, Sendable {
+        var parentThreadID: UUID
+        var subagentID: String
+    }
+
     private struct PendingRuntimeRequest {
         var turnID: UUID
         var kind: PendingRequestKind
@@ -110,6 +115,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     private var activeSessions: [UUID: any T3ProviderSession] = [:]
     private var activeRuns: [UUID: ActiveRun] = [:]
+    private var subagentChildThreadIDs: [SubagentChildKey: UUID] = [:]
     private var pendingRequests: [RequestKey: PendingRuntimeRequest] = [:]
     private var resolvedRequests: [RequestKey: RuntimeRequestResolution] = [:]
     private var subscribers: [UUID: Subscriber] = [:]
@@ -153,6 +159,129 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     // MARK: - OrchestrationServiceProtocol
+
+    struct AutoResumeCandidate: Sendable, Equatable {
+        var threadID: UUID
+        var continuationText: String
+        var interactionMode: InteractionMode
+        var modelSelection: ModelSelection
+    }
+
+    struct InterruptedRecoveryResult: Sendable {
+        var recovered: [AgentThreadRecord]
+        var autoResumeCandidates: [AutoResumeCandidate]
+    }
+
+    /// Recovers threads left with `isRunning == true` or active turns/items after an app crash or unclean exit,
+    /// while preserving unresolved interactive question prompts across restarts.
+    @discardableResult
+    func recoverInterruptedRuns() async -> [AgentThreadRecord] {
+        await recoverInterruptedRuns(prepareAutoResume: false).recovered
+    }
+
+    /// Recovers interrupted threads and optionally prepares eligible actively-running threads for auto-continuation.
+    func recoverInterruptedRuns(prepareAutoResume: Bool) async -> InterruptedRecoveryResult {
+        let all = await threadStore.listThreads(includeArchived: true)
+        var recovered: [AgentThreadRecord] = []
+        var candidates: [AutoResumeCandidate] = []
+        for thread in all where activeRuns[thread.id] == nil && activeSessions[thread.id] == nil {
+            guard Self.needsOrphanedRunRecovery(thread) else { continue }
+            let candidate = prepareAutoResume ? Self.makeAutoResumeCandidate(from: thread) : nil
+            if let updated = await recoverOrphanedThreadIfNeeded(
+                id: thread.id,
+                willAutoResume: candidate != nil
+            ) {
+                recovered.append(updated)
+                if let candidate {
+                    candidates.append(candidate)
+                }
+            }
+        }
+        return InterruptedRecoveryResult(recovered: recovered, autoResumeCandidates: candidates)
+    }
+
+    /// Launches automatic continuation turns for previously interrupted active runs after provider configs are ready.
+    @discardableResult
+    func resumeInterruptedThreads(_ candidates: [AutoResumeCandidate]) async -> [UUID] {
+        guard !candidates.isEmpty, !AppEnvironment.isAppStore else { return [] }
+        var resumed: [UUID] = []
+        for candidate in candidates {
+            guard activeRuns[candidate.threadID] == nil,
+                  let fresh = await threadStore.thread(id: candidate.threadID),
+                  !fresh.isArchived,
+                  !fresh.isRunning,
+                  !Self.isAwaitingInteractiveQuestion(fresh) else {
+                continue
+            }
+            if (try? await startTurn(
+                on: fresh,
+                text: candidate.continuationText,
+                attachments: [],
+                interactionMode: candidate.interactionMode,
+                modelSelection: candidate.modelSelection,
+                isAutoResumeContinuation: true
+            )) != nil {
+                resumed.append(candidate.threadID)
+            }
+        }
+        return resumed
+    }
+
+    /// Convenience helper for headless recovery + immediate continuation (used by startup / tests).
+    @discardableResult
+    func recoverAndResumeInterruptedRuns() async -> InterruptedRecoveryResult {
+        let result = await recoverInterruptedRuns(prepareAutoResume: true)
+        _ = await resumeInterruptedThreads(result.autoResumeCandidates)
+        return result
+    }
+
+    /// Persists in-progress user selections/text for an unresolved interactive question request.
+    func updateQuestionDraft(threadID: UUID, requestID: String, draft: RuntimeRequestDraft) async {
+        _ = try? await threadStore.mutate(id: threadID, persistPolicy: .debounced) { record in
+            guard Self.hasUnresolvedRuntimeRequest(requestID, in: record) else { return }
+            if draft.isEmpty {
+                record.questionDraftsByRequestID.removeValue(forKey: requestID)
+            } else {
+                record.questionDraftsByRequestID[requestID] = draft
+            }
+        }
+    }
+
+    /// Syncs any pending MainActor question drafts and flushes persisted thread files before app termination.
+    func syncAndFlushBeforeTermination(draftsByThreadID: [UUID: [String: RuntimeRequestDraft]]) async {
+        for (threadID, drafts) in draftsByThreadID {
+            _ = try? await threadStore.mutate(id: threadID, persistPolicy: .immediate) { record in
+                for (requestID, draft) in drafts {
+                    guard Self.hasUnresolvedRuntimeRequest(requestID, in: record) else { continue }
+                    if draft.isEmpty {
+                        record.questionDraftsByRequestID.removeValue(forKey: requestID)
+                    } else {
+                        record.questionDraftsByRequestID[requestID] = draft
+                    }
+                }
+            }
+        }
+        try? await threadStore.flush()
+    }
+
+    private func recoverOrphanedThreadIfNeeded(
+        id threadID: UUID,
+        willAutoResume: Bool = false
+    ) async -> AgentThreadRecord? {
+        guard activeRuns[threadID] == nil, activeSessions[threadID] == nil else {
+            return nil
+        }
+        let note = willAutoResume
+            ? L("Previous run was interrupted when DiffCode closed; resuming automatically.", "上次运行因应用退出或崩溃而中断，正在自动继续。")
+            : L("Previous run was interrupted when DiffCode closed.", "上次运行因应用退出或崩溃而中断。")
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> Bool in
+            Self.settleOrphanedRunningState(in: &record, interruptionNote: note)
+        }), mutation.result else {
+            return nil
+        }
+        broadcast(.threadUpdated(mutation.record))
+        return mutation.record
+    }
 
     func listThreads(includeArchived: Bool = false) async -> [AgentThreadRecord] {
         await threadStore.listThreads(includeArchived: includeArchived)
@@ -228,7 +357,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         case .renameThread(let threadID, let title, let isManual):
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            return try await updateThread(id: threadID) { record in
+            let updated = try await updateThread(id: threadID) { record in
                 if !trimmed.isEmpty {
                     record.title = trimmed
                 }
@@ -236,6 +365,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.titleNeedsRefinement = false
                 record.updatedAt = Date()
             }
+            await propagateChildSubagentTitleIfNeeded(childThread: updated)
+            return updated
 
         case .deleteThread(let threadID):
             try await handleDeleteThread(threadID: threadID)
@@ -267,6 +398,21 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.updatedAt = Date()
             }
 
+        case .setThreadWorktree(let threadID, let projectID, let repoRootPath, let worktreePath):
+            if activeRuns[threadID] != nil {
+                throw OrchestrationError.threadBusy(threadID)
+            }
+            if let existing = activeSessions.removeValue(forKey: threadID) {
+                await existing.close()
+            }
+            return try await updateThread(id: threadID) { record in
+                record.projectID = projectID
+                record.repoRootPath = repoRootPath
+                record.worktreePath = worktreePath
+                record.providerSessionID = nil
+                record.updatedAt = Date()
+            }
+
         case .switchProvider(let threadID, let modelSelection):
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
 
@@ -275,7 +421,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 threadID: threadID,
                 text: text,
                 attachments: attachments,
-                mode: mode
+                mode: mode,
+                turnID: nil
             )
 
         case .interruptRun(let threadID, let clearQueue):
@@ -361,7 +508,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         needsRefinement: Bool
     ) async throws -> AgentThreadRecord {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return try await updateThread(id: id) { record in
+        let updated = try await updateThread(id: id) { record in
             if !trimmed.isEmpty {
                 record.title = trimmed
             }
@@ -369,6 +516,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.titleNeedsRefinement = isManual ? false : needsRefinement
             record.updatedAt = Date()
         }
+        await propagateChildSubagentTitleIfNeeded(childThread: updated)
+        return updated
     }
 
     /// Marks a thread as read and emits a `.threadUpdated` event when its unread state changes.
@@ -570,11 +719,30 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    /// Direct dispatch entrypoint supporting caller-assigned `turnID` for zero-latency optimistic UI turns.
+    @discardableResult
+    func dispatchMessage(
+        threadID: UUID,
+        text: String,
+        attachments: [ChatAttachment],
+        mode: MessageDispatchMode,
+        turnID: UUID? = nil
+    ) async throws -> AgentThreadRecord {
+        try await handleDispatchMessage(
+            threadID: threadID,
+            text: text,
+            attachments: attachments,
+            mode: mode,
+            turnID: turnID
+        )
+    }
+
     private func handleDispatchMessage(
         threadID: UUID,
         text: String,
         attachments: [ChatAttachment],
-        mode: MessageDispatchMode
+        mode: MessageDispatchMode,
+        turnID explicitTurnID: UUID? = nil
     ) async throws -> AgentThreadRecord {
         guard !AppEnvironment.isAppStore else {
             throw OrchestrationError.unsupportedInAppStore
@@ -589,7 +757,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.emptyMessage
         }
 
-        let isBusy = activeRuns[threadID] != nil || initial.isRunning
+        if activeRuns[threadID] == nil && activeSessions[threadID] == nil && Self.needsOrphanedRunRecovery(initial) {
+            _ = await recoverOrphanedThreadIfNeeded(id: threadID)
+        }
+
+        let currentSnapshot = await threadStore.thread(id: threadID) ?? initial
+        let isBusy = activeRuns[threadID] != nil || currentSnapshot.isRunning
 
         if isBusy {
             switch mode {
@@ -607,25 +780,58 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
             case .steerActive:
                 if let session = activeSessions[threadID] {
-                    try await session.steer(extracted.fullPrompt ?? extracted.userMessage)
-                    let activeTurnID = activeRuns[threadID]?.turnID
-                    return try await updateThread(id: threadID) { record in
-                        if let activeTurnID,
-                           let idx = record.turns.firstIndex(where: { $0.id == activeTurnID }) {
-                            record.turns[idx].items.append(AgentTurnItem(kind: .statusNote(text: "Steered: \(cleanTrimmed)", isError: false)))
-                            record.updatedAt = Date()
+                    do {
+                        try await session.steer(extracted.fullPrompt ?? extracted.userMessage)
+                        let activeTurnID = activeRuns[threadID]?.turnID
+                        let displayText = cleanTrimmed.isEmpty ? trimmed : cleanTrimmed
+                        let now = Date()
+                        return try await updateThread(id: threadID) { record in
+                            if let activeTurnID,
+                               let idx = record.turns.firstIndex(where: { $0.id == activeTurnID }) {
+                                record.turns[idx].items.append(AgentTurnItem(
+                                    id: explicitTurnID ?? UUID(),
+                                    createdAt: now,
+                                    kind: .userSteerMessage(
+                                        text: displayText,
+                                        fullPrompt: extracted.fullPrompt,
+                                        attachments: attachments,
+                                        timestamp: now
+                                    )
+                                ))
+                                record.updatedAt = now
+                            }
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Mirror t3code: if the active turn finished concurrently during steer delivery, fall through
+                        // and start a fresh turn immediately; if still active (steer declined), queue gracefully.
+                        let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
+                        let stillBusy = activeRuns[threadID] != nil || storedRunning
+                        if stillBusy {
+                            return try await updateThread(id: threadID) { record in
+                                let queued = QueuedThreadMessage(
+                                    text: text,
+                                    attachments: attachments,
+                                    interactionMode: record.interactionMode,
+                                    modelSelection: record.modelSelection
+                                )
+                                record.queuedMessages.append(queued)
+                                record.updatedAt = Date()
+                            }
                         }
                     }
-                }
-                return try await updateThread(id: threadID) { record in
-                    let queued = QueuedThreadMessage(
-                        text: text,
-                        attachments: attachments,
-                        interactionMode: record.interactionMode,
-                        modelSelection: record.modelSelection
-                    )
-                    record.queuedMessages.append(queued)
-                    record.updatedAt = Date()
+                } else {
+                    return try await updateThread(id: threadID) { record in
+                        let queued = QueuedThreadMessage(
+                            text: text,
+                            attachments: attachments,
+                            interactionMode: record.interactionMode,
+                            modelSelection: record.modelSelection
+                        )
+                        record.queuedMessages.append(queued)
+                        record.updatedAt = Date()
+                    }
                 }
 
             case .restartActive:
@@ -639,6 +845,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
         }
 
+        if !isBusy, Self.isAwaitingInteractiveQuestion(currentSnapshot), mode != .queueAfterActive {
+            _ = try? await updateThread(id: threadID) { record in
+                let now = Date()
+                record.questionDraftsByRequestID.removeAll()
+                for idx in record.turns.indices where record.turns[idx].status.isActive || Self.hasActiveItem(in: record.turns[idx]) {
+                    Self.cancelActiveItems(in: &record.turns[idx], at: now)
+                    if record.turns[idx].status.isActive {
+                        record.turns[idx].status = .cancelled
+                        record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
+                    }
+                }
+                if record.latestTurnStatus?.isActive == true {
+                    record.latestTurnStatus = .cancelled
+                }
+                record.updatedAt = now
+            }
+        }
+
         guard let fresh = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
@@ -647,7 +871,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             text: text,
             attachments: attachments,
             interactionMode: fresh.interactionMode,
-            modelSelection: fresh.modelSelection
+            modelSelection: fresh.modelSelection,
+            turnID: explicitTurnID
         )
     }
 
@@ -670,11 +895,18 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         return try await updateThread(id: threadID) { record in
             let now = Date()
-            if record.isRunning {
+            record.questionDraftsByRequestID.removeAll()
+            let hasActiveWork = record.isRunning
+                || record.latestTurnStatus?.isActive == true
+                || record.turns.contains { $0.status.isActive || Self.hasActiveItem(in: $0) }
+            if hasActiveWork {
                 record.isRunning = false
-                for idx in record.turns.indices where record.turns[idx].status.isActive {
-                    record.turns[idx].status = .cancelled
-                    record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
+                for idx in record.turns.indices where record.turns[idx].status.isActive || Self.hasActiveItem(in: record.turns[idx]) {
+                    Self.cancelActiveItems(in: &record.turns[idx], at: now)
+                    if record.turns[idx].status.isActive {
+                        record.turns[idx].status = .cancelled
+                        record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
+                    }
                 }
                 if record.latestTurnStatus?.isActive == true {
                     record.latestTurnStatus = .cancelled
@@ -729,6 +961,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    private struct PostRestartResolutionContinuation: Sendable {
+        var title: String
+        var questions: [UserInputQuestion]
+        var resolution: RuntimeRequestResolution
+    }
+
     private func handleResolveRuntimeRequest(
         threadID: UUID,
         requestID: String,
@@ -737,9 +975,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let key = RequestKey(threadID: threadID, requestID: requestID)
         let pending = pendingRequests.removeValue(forKey: key)
         let hasPending = pending != nil
+        let isLiveSession = hasPending || activeRuns[threadID] != nil || activeSessions[threadID] != nil
 
-        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record in
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> PostRestartResolutionContinuation? in
             var foundInTurns = false
+            var continuation: PostRestartResolutionContinuation?
+            record.questionDraftsByRequestID.removeValue(forKey: requestID)
+
             for turnIdx in record.turns.indices.reversed() {
                 for itemIdx in record.turns[turnIdx].items.indices {
                     if case .runtimeRequest(let id, let title, let detail, let questions, _) = record.turns[turnIdx].items[itemIdx].kind,
@@ -751,9 +993,55 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                             questions: questions,
                             resolution: resolution
                         )
+                        let isCancelled = resolution.decision == .cancel || resolution.decision == .denyOnce || resolution.decision == .denyAlways
+                        if !questions.isEmpty {
+                            let summaryOutput: String = {
+                                if isCancelled { return "Cancelled" }
+                                let lines = questions.compactMap { q -> String? in
+                                    guard let vals = resolution.answers[q.id], !vals.isEmpty else { return nil }
+                                    let display = vals.map { raw in q.options.first(where: { $0.id == raw })?.label ?? raw }
+                                    return "\(q.header ?? q.question): \(display.joined(separator: ", "))"
+                                }
+                                return lines.isEmpty ? "Submitted" : lines.joined(separator: "\n")
+                            }()
+                            for tcIdx in record.turns[turnIdx].items.indices {
+                                if case let .toolCall(tcID, tcTitle, tcKind, tcInput, tcOutput, tcStatus, tcSeg, tcDur) = record.turns[turnIdx].items[tcIdx].kind,
+                                   (tcStatus == .inputStreaming || tcStatus == .inputAvailable || tcStatus == .permissionRequested || tcStatus == .approvalRequested),
+                                   Self.isQuestionToolCall(title: tcTitle, kind: tcKind) {
+                                    record.turns[turnIdx].items[tcIdx].kind = .toolCall(
+                                        id: tcID,
+                                        title: tcTitle,
+                                        kind: tcKind,
+                                        input: tcInput,
+                                        output: tcOutput ?? summaryOutput,
+                                        status: isCancelled ? .outputDenied : .outputAvailable,
+                                        segmentKey: tcSeg,
+                                        durationMs: tcDur
+                                    )
+                                }
+                            }
+                        }
                         if record.turns[turnIdx].status == .waitingApproval {
-                            record.turns[turnIdx].status = .running
-                            record.latestTurnStatus = .running
+                            if isLiveSession {
+                                record.turns[turnIdx].status = .running
+                                record.latestTurnStatus = .running
+                            } else {
+                                let now = Date()
+                                record.isRunning = false
+                                record.turns[turnIdx].finishedAt = record.turns[turnIdx].finishedAt ?? now
+                                if isCancelled {
+                                    record.turns[turnIdx].status = .cancelled
+                                    record.latestTurnStatus = .cancelled
+                                } else {
+                                    record.turns[turnIdx].status = .completed
+                                    record.latestTurnStatus = .completed
+                                    continuation = PostRestartResolutionContinuation(
+                                        title: title,
+                                        questions: questions,
+                                        resolution: resolution
+                                    )
+                                }
+                            }
                         }
                         foundInTurns = true
                         break
@@ -766,16 +1054,18 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 throw OrchestrationError.runtimeRequestNotFound(requestID)
             }
             record.updatedAt = Date()
+            return continuation
         }) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
         let record = mutation.record
+        let postRestartContinuation = mutation.result
 
         if let pending {
             for continuation in pending.continuations {
                 continuation.resume(returning: resolution)
             }
-        } else {
+        } else if isLiveSession {
             resolvedRequests[key] = resolution
         }
 
@@ -791,7 +1081,73 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         broadcast(.runtimeRequestResolved(threadID: threadID, requestID: requestID, resolution: resolution))
         broadcast(.threadUpdated(record))
+
+        if let postRestartContinuation, !AppEnvironment.isAppStore {
+            let promptText = Self.composePostRestartResolutionPrompt(
+                title: postRestartContinuation.title,
+                questions: postRestartContinuation.questions,
+                resolution: postRestartContinuation.resolution
+            )
+            if let started = try? await startTurn(
+                on: record,
+                text: promptText,
+                attachments: [],
+                interactionMode: record.interactionMode,
+                modelSelection: record.modelSelection
+            ) {
+                return started
+            }
+        }
         return record
+    }
+
+    private static func composePostRestartResolutionPrompt(
+        title: String,
+        questions: [UserInputQuestion],
+        resolution: RuntimeRequestResolution
+    ) -> String {
+        if questions.isEmpty {
+            let display = L("Confirmed pending request: \(title)", "已确认待处理请求：\(title)")
+            return AgentPromptContextEnvelope.wrap(
+                context: "The user confirmed the previously pending permission request (\(title)) after reopening DiffCode. Continue completing the task from where it stopped.",
+                userMessage: display
+            )
+        }
+
+        var displayLines: [String] = []
+        var providerLines: [String] = []
+        for question in questions {
+            guard let values = resolution.answers[question.id], !values.isEmpty else { continue }
+            let labels = values.map { raw in
+                question.options.first(where: { $0.id == raw })?.label ?? raw
+            }
+            let displayVal = question.isSecret ? "••••••" : labels.joined(separator: ", ")
+            let providerVal = labels.joined(separator: ", ")
+            displayLines.append("- \(question.header ?? question.question): \(displayVal)")
+            providerLines.append("- \(question.question): \(providerVal)")
+        }
+        let header = L("Answered previous questions:", "已提交先前问题的回答：")
+        let displayMessage = displayLines.isEmpty ? header : "\(header)\n" + displayLines.joined(separator: "\n")
+        let providerBody = providerLines.isEmpty ? "User submitted the question form." : providerLines.joined(separator: "\n")
+        return AgentPromptContextEnvelope.wrap(
+            context: "DiffCode reopened while waiting on the interactive prompt \"\(title)\". The user has now answered:\n\(providerBody)\n\nContinue completing the previous task using these answers.",
+            userMessage: displayMessage
+        )
+    }
+
+    private static func isQuestionToolCall(title: String, kind: String?) -> Bool {
+        let normKind = (kind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normKind == "ask_question" || normKind == "question" || normKind == "elicitation" {
+            return true
+        }
+        let normTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normTitle == "ask_question"
+            || normTitle == "run ask_question"
+            || normTitle == "askuserquestion"
+            || normTitle == "run askuserquestion"
+            || normTitle == "request_user_input"
+            || normTitle == "requestuserinput"
+            || normTitle == "question"
     }
 
     private func handleRollbackCheckpoint(
@@ -899,7 +1255,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         text: String,
         attachments: [ChatAttachment],
         interactionMode: InteractionMode,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        turnID explicitTurnID: UUID? = nil,
+        isAutoResumeContinuation: Bool = false
     ) async throws -> AgentThreadRecord {
         guard activeRuns[existingRecord.id] == nil else {
             throw OrchestrationError.threadBusy(existingRecord.id)
@@ -907,46 +1265,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let threadID = existingRecord.id
         let effectiveModelSelection = modelSelection ?? existingRecord.modelSelection
         let workingDirectory = try resolveWorkingDirectory(for: existingRecord)
-        let turnID = UUID()
-
-        var checkpointID: UUID?
-        var capturedSnapshot: CheckpointSnapshot?
-        if let repoRoot = await Git.repositoryRoot(for: workingDirectory),
-           let snapshot = try? await checkpointService.capture(threadID: threadID, turnID: turnID, repoRoot: repoRoot) {
-            checkpointID = snapshot.id
-            capturedSnapshot = snapshot
-        }
-
-        guard activeRuns[threadID] == nil else {
-            if checkpointID != nil {
-                await checkpointService.deleteCheckpoint(threadID: threadID, turnID: turnID)
-            }
-            throw OrchestrationError.threadBusy(threadID)
-        }
-
-        var frozenPrevTurnID: UUID?
-        var frozenPrevFiles: [TurnChangedFile] = []
-        if let prevTurn = existingRecord.turns.last,
-           let capturedSnapshot,
-           let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurn.id) {
-            frozenPrevTurnID = prevTurn.id
-            frozenPrevFiles = await checkpointService.changedFiles(from: prevSnapshot, to: capturedSnapshot)
-        }
+        let turnID = explicitTurnID ?? UUID()
+        let prevTurnID = existingRecord.turns.last?.id
 
         let extracted = AgentPromptContextEnvelope.extract(from: text)
         let providerPrompt = extracted.fullPrompt ?? extracted.userMessage
-        let capturedCheckpointID = checkpointID
-        let capturedFrozenPrevTurnID = frozenPrevTurnID
-        let capturedFrozenPrevFiles = frozenPrevFiles
         guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, String?) in
             guard !record.isRunning else {
                 throw OrchestrationError.threadBusy(threadID)
             }
             let now = Date()
-            if let frozenID = capturedFrozenPrevTurnID,
-               let prevIdx = record.turns.lastIndex(where: { $0.id == frozenID }) {
-                record.turns[prevIdx].changedFiles = capturedFrozenPrevFiles
-            }
             let turn = AgentTurnRecord(
                 id: turnID,
                 userMessage: extracted.userMessage,
@@ -955,9 +1283,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 interactionMode: interactionMode,
                 runtimeMode: record.runtimeMode,
                 modelSelection: effectiveModelSelection,
-                checkpointID: capturedCheckpointID,
+                checkpointID: nil,
                 status: .running,
-                startedAt: now
+                startedAt: now,
+                isAutoResumeContinuation: isAutoResumeContinuation
             )
             record.turns.append(turn)
             record.isRunning = true
@@ -983,6 +1312,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             await self.executeTurnTask(
                 threadID: threadID,
                 turnID: turnID,
+                prevTurnID: prevTurnID,
                 prompt: providerPrompt,
                 attachments: attachments,
                 interactionMode: interactionMode,
@@ -996,9 +1326,44 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return record
     }
 
+    private func captureTurnCheckpointIfGitRepo(
+        threadID: UUID,
+        turnID: UUID,
+        prevTurnID: UUID?,
+        cwd: URL
+    ) async {
+        guard let repoRoot = await Git.repositoryRoot(for: cwd),
+              let snapshot = try? await checkpointService.capture(threadID: threadID, turnID: turnID, repoRoot: repoRoot) else {
+            return
+        }
+        guard !Task.isCancelled else {
+            await checkpointService.deleteCheckpoint(threadID: threadID, turnID: turnID)
+            return
+        }
+        let frozenPrevFiles: [TurnChangedFile]
+        if let prevTurnID,
+           let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurnID) {
+            frozenPrevFiles = await checkpointService.changedFiles(from: prevSnapshot, to: snapshot)
+        } else {
+            frozenPrevFiles = []
+        }
+        if let updated = try? await threadStore.mutate(id: threadID, { record in
+            if let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) {
+                record.turns[turnIdx].checkpointID = snapshot.id
+            }
+            if let prevTurnID,
+               let prevIdx = record.turns.firstIndex(where: { $0.id == prevTurnID }) {
+                record.turns[prevIdx].changedFiles = frozenPrevFiles
+            }
+        }) {
+            broadcast(.threadUpdated(updated))
+        }
+    }
+
     private func executeTurnTask(
         threadID: UUID,
         turnID: UUID,
+        prevTurnID: UUID?,
         prompt: String,
         attachments: [ChatAttachment],
         interactionMode: InteractionMode,
@@ -1019,6 +1384,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var thrownFailureMessage: String?
 
         do {
+            // Capture the pre-turn Git checkpoint concurrently with session startup so neither blocks user bubble display
+            // and the workspace tree is snapshotted before `sendPrompt` executes any edits.
+            async let checkpointReady: Void = captureTurnCheckpointIfGitRepo(
+                threadID: threadID,
+                turnID: turnID,
+                prevTurnID: prevTurnID,
+                cwd: cwd
+            )
             let session = try await obtainSession(
                 threadID: threadID,
                 cwd: cwd,
@@ -1026,6 +1399,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
             )
+            _ = await checkpointReady
 
             try Task.checkCancellation()
 
@@ -1113,12 +1487,27 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     private func applyDelta(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID) async {
+        if case .subagentUpdated(let payload) = delta {
+            await handleSubagentUpdated(payload, parentThreadID: threadID, parentTurnID: turnID)
+            return
+        }
+        if case .subagentChildEvent(let subagentID, let childSessionID, let event) = delta {
+            await handleSubagentChildEvent(
+                subagentID: subagentID,
+                childSessionID: childSessionID,
+                event: event,
+                parentThreadID: threadID,
+                parentTurnID: turnID
+            )
+            return
+        }
+
         let initialThinkingStartedAt = activeRuns[threadID]?.thinkingStartedAt
         let initialFirstTokenAt = activeRuns[threadID]?.firstTokenAt
         let toolStartTimes = activeRuns[threadID]?.toolCallStartTimes ?? [:]
         let existingStopReason = activeRuns[threadID]?.reportedStopReason
 
-        guard let mutation = try? await threadStore.mutateReturning(id: threadID, { record -> DeltaMutationResult? in
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .debounced, { record -> DeltaMutationResult? in
             guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
                 return nil
             }
@@ -1307,6 +1696,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     fallbackStopReason: existingStopReason
                 )
 
+            case .slashCommandsUpdated, .subagentUpdated, .subagentChildEvent:
+                break
+
             case .statusNote(let note):
                 let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
@@ -1357,6 +1749,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let updatedRecord = mutation.record
         broadcast(.turnDelta(threadID: threadID, turnID: turnID, delta: delta))
         if let requestID = effect.openedRequestID, let title = effect.openedRequestTitle {
+            try? await threadStore.flush(id: threadID)
             broadcast(.runtimeRequestOpened(
                 threadID: threadID,
                 turnID: turnID,
@@ -1445,10 +1838,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 )
             }
 
+            Self.cancelActiveItems(in: &turn, at: finishedAt)
             record.turns[turnIdx] = turn
             record.isRunning = false
             record.latestTurnStatus = resolvedStatus
             record.hasUnread = true
+            record.questionDraftsByRequestID.removeAll()
             if resolvedStatus.isFailed {
                 record.settledOverride = .active
                 record.unsettledAt = finishedAt
@@ -1469,6 +1864,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let turn = result.0
         let resolvedStatus = result.1
         let nextQueued = result.2
+
+        if resolvedStatus == .cancelled {
+            await cancelStillActiveSubagents(in: turn, parentThreadID: threadID)
+        }
 
         broadcast(.turnFinished(threadID: threadID, turn: turn))
         broadcast(.threadUpdated(record))
@@ -1663,6 +2062,242 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    private static func hasActiveItem(in turn: AgentTurnRecord) -> Bool {
+        for item in turn.items {
+            switch item.kind {
+            case .thinking(_, true, _):
+                return true
+            case .toolCall(_, _, _, _, _, let status, _, _) where !isTerminalToolStatus(status):
+                return true
+            case .subagent(_, _, _, _, _, .running, _, _, _, _, _, _, _):
+                return true
+            case .runtimeRequest(_, _, _, _, nil):
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    private static func hasUnresolvedRuntimeRequest(_ requestID: String, in record: AgentThreadRecord) -> Bool {
+        record.turns.contains { turn in
+            turn.status.isActive && turn.items.contains {
+                if case .runtimeRequest(let id, _, _, _, nil) = $0.kind, id == requestID {
+                    return true
+                }
+                return false
+            }
+        }
+    }
+
+    private static func isAwaitingInteractiveQuestion(_ record: AgentThreadRecord) -> Bool {
+        guard record.activePendingInteractiveQuestion != nil else { return false }
+        return record.latestTurnStatus == .waitingApproval || record.turns.last?.status == .waitingApproval
+    }
+
+    private static func hasActiveNonQuestionWork(in turn: AgentTurnRecord) -> Bool {
+        for item in turn.items {
+            switch item.kind {
+            case .thinking(_, true, _):
+                return true
+            case .subagent(_, _, _, _, _, .running, _, _, _, _, _, _, _):
+                return true
+            case .toolCall(_, let title, let kind, _, _, let status, _, _)
+                where !isTerminalToolStatus(status) && !isQuestionToolCall(title: title, kind: kind):
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    private static func needsOrphanedRunRecovery(_ record: AgentThreadRecord) -> Bool {
+        if isAwaitingInteractiveQuestion(record) {
+            if record.isRunning {
+                return true
+            }
+            let lastIdx = record.turns.indices.last
+            for idx in record.turns.indices {
+                if idx == lastIdx {
+                    if hasActiveNonQuestionWork(in: record.turns[idx]) {
+                        return true
+                    }
+                } else if record.turns[idx].status.isActive || hasActiveItem(in: record.turns[idx]) {
+                    return true
+                }
+            }
+            return false
+        }
+        return record.isRunning
+            || record.latestTurnStatus?.isActive == true
+            || record.turns.contains { $0.status.isActive || hasActiveItem(in: $0) }
+    }
+
+    private static func makeAutoResumeCandidate(from record: AgentThreadRecord) -> AutoResumeCandidate? {
+        guard record.origin != .subagent,
+              !record.isArchived,
+              !isAwaitingInteractiveQuestion(record),
+              record.isRunning || record.turns.last?.status == .running,
+              let lastTurn = record.turns.last else {
+            return nil
+        }
+
+        let madeProgress = !lastTurn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !lastTurn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || lastTurn.items.contains { item in
+                switch item.kind {
+                case .toolCall, .subagent, .runtimeRequest, .markdown:
+                    return true
+                case .thinking, .statusNote, .error, .userSteerMessage:
+                    return false
+                }
+            }
+        // Guard against crash loops if a previous auto-resumed attempt exited before making any progress.
+        if lastTurn.isAutoResumeContinuation && !madeProgress {
+            return nil
+        }
+
+        let sourceTurn = record.turns.reversed().first(where: { !$0.isAutoResumeContinuation }) ?? lastTurn
+        let rawOriginalPrompt = (sourceTurn.fullPrompt ?? sourceTurn.userMessage)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawOriginalPrompt.isEmpty else {
+            return nil
+        }
+
+        var contextSections: [String] = [
+            "The previous run was interrupted when DiffCode closed or crashed. Resume and complete the user's task from where it stopped without repeating already finished steps.",
+            "Original user request:\n\(rawOriginalPrompt)"
+        ]
+        let partialOutput = lastTurn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !partialOutput.isEmpty {
+            let tail = partialOutput.count > 1200 ? String(partialOutput.suffix(1200)) : partialOutput
+            contextSections.append("Partial response already produced before interruption:\n\(tail)")
+        }
+
+        let displayMessage = L(
+            "Automatically continuing interrupted task",
+            "应用重启后自动继续未完成任务"
+        )
+        let continuationText = AgentPromptContextEnvelope.wrap(
+            context: contextSections.joined(separator: "\n\n"),
+            userMessage: displayMessage
+        )
+
+        return AutoResumeCandidate(
+            threadID: record.id,
+            continuationText: continuationText,
+            interactionMode: lastTurn.interactionMode,
+            modelSelection: lastTurn.modelSelection ?? record.modelSelection
+        )
+    }
+
+    private static func cancelActiveItems(in turn: inout AgentTurnRecord, at now: Date) {
+        finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+        for itemIdx in turn.items.indices {
+            switch turn.items[itemIdx].kind {
+            case .toolCall(let id, let title, let kind, let input, let output, let status, let seg, let dur)
+                where !isTerminalToolStatus(status):
+                turn.items[itemIdx].kind = .toolCall(
+                    id: id,
+                    title: title,
+                    kind: kind,
+                    input: input,
+                    output: output,
+                    status: .cancelled,
+                    segmentKey: seg,
+                    durationMs: dur
+                )
+            case .subagent(
+                let id, let title, let role, let agentType, let modelID,
+                .running, let prompt, let resultText, let errorMessage,
+                let childThreadID, let childSessionID, let usage, let durationMs
+            ):
+                turn.items[itemIdx].kind = .subagent(
+                    id: id,
+                    title: title,
+                    role: role,
+                    agentType: agentType,
+                    modelID: modelID,
+                    status: .cancelled,
+                    prompt: prompt,
+                    resultText: resultText,
+                    errorMessage: errorMessage,
+                    childThreadID: childThreadID,
+                    childSessionID: childSessionID,
+                    usage: usage,
+                    durationMs: durationMs
+                )
+            case .runtimeRequest(let requestID, let title, let detail, let questions, nil):
+                turn.items[itemIdx].kind = .runtimeRequest(
+                    requestID: requestID,
+                    title: title,
+                    detail: detail,
+                    questions: questions,
+                    resolution: RuntimeRequestResolution(decision: .cancel, resolvedAt: now)
+                )
+            default:
+                break
+            }
+        }
+    }
+
+    @discardableResult
+    private static func settleOrphanedRunningState(
+        in record: inout AgentThreadRecord,
+        interruptionNote: String?,
+        at now: Date = Date()
+    ) -> Bool {
+        guard needsOrphanedRunRecovery(record) else { return false }
+        record.isRunning = false
+
+        if isAwaitingInteractiveQuestion(record), let lastIdx = record.turns.indices.last {
+            // Preserve the waiting interactive question stage and any saved user draft answers across restarts.
+            for idx in record.turns.indices where idx < lastIdx {
+                let wasTurnActive = record.turns[idx].status.isActive
+                guard wasTurnActive || hasActiveItem(in: record.turns[idx]) else { continue }
+                cancelActiveItems(in: &record.turns[idx], at: now)
+                if wasTurnActive {
+                    record.turns[idx].status = .cancelled
+                    record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
+                }
+            }
+            finalizeOpenThinkingItem(in: &record.turns[lastIdx], durationSeconds: nil)
+            record.latestTurnStatus = record.turns[lastIdx].status
+            record.updatedAt = now
+            return true
+        }
+
+        record.questionDraftsByRequestID.removeAll()
+        for idx in record.turns.indices {
+            let wasTurnActive = record.turns[idx].status.isActive
+            guard wasTurnActive || hasActiveItem(in: record.turns[idx]) else { continue }
+            cancelActiveItems(in: &record.turns[idx], at: now)
+            if wasTurnActive {
+                record.turns[idx].status = .cancelled
+                record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
+                if let interruptionNote, !interruptionNote.isEmpty {
+                    let alreadyNoted = record.turns[idx].items.last.map {
+                        if case .statusNote(let text, _) = $0.kind {
+                            return text == interruptionNote
+                        }
+                        return false
+                    } ?? false
+                    if !alreadyNoted {
+                        record.turns[idx].items.append(AgentTurnItem(
+                            createdAt: now,
+                            kind: .statusNote(text: interruptionNote, isError: false)
+                        ))
+                    }
+                }
+            }
+        }
+        record.latestTurnStatus = record.turns.last?.status
+        record.updatedAt = now
+        return true
+    }
+
     private static func composePermissionDetail(
         kind: String?,
         detail: String?,
@@ -1675,5 +2310,615 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if let rawCommand, !rawCommand.isEmpty { parts.append("Command: \(rawCommand)") }
         if !targetPaths.isEmpty { parts.append("Paths: \(targetPaths.joined(separator: ", "))") }
         return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    // MARK: - Subagent Child Thread Orchestration
+
+    private func resolveOrCreateSubagentChildThread(
+        payload: SubagentUpdatePayload,
+        parentThreadID: UUID
+    ) async -> AgentThreadRecord? {
+        let key = SubagentChildKey(parentThreadID: parentThreadID, subagentID: payload.subagentID)
+        var existingID = subagentChildThreadIDs[key]
+
+        if existingID == nil {
+            let allThreads = await threadStore.listThreads(includeArchived: true)
+            if let matched = allThreads.first(where: { thread in
+                guard thread.origin == .subagent, thread.parentThreadID == parentThreadID else { return false }
+                if thread.subagentMetadata?.providerSubagentID == payload.subagentID { return true }
+                if let childSID = payload.childSessionID, !childSID.isEmpty,
+                   thread.subagentMetadata?.childSessionID == childSID {
+                    return true
+                }
+                return false
+            }) {
+                existingID = matched.id
+                subagentChildThreadIDs[key] = matched.id
+            }
+        }
+
+        if let existingID {
+            let updated = try? await threadStore.mutate(id: existingID) { child in
+                let now = Date()
+                var meta = child.subagentMetadata ?? AgentSubagentMetadata(
+                    providerSubagentID: payload.subagentID,
+                    startedAt: child.createdAt
+                )
+                if let pTool = payload.parentToolCallID, !pTool.isEmpty {
+                    meta.parentToolCallID = pTool
+                }
+                if let childSID = payload.childSessionID, !childSID.isEmpty {
+                    meta.childSessionID = childSID
+                    child.providerSessionID = childSID
+                }
+                if let role = payload.role, !role.isEmpty {
+                    meta.role = role
+                }
+                if let type = payload.agentType, !type.isEmpty {
+                    meta.agentType = type
+                }
+                if let modelID = payload.modelID, !modelID.isEmpty {
+                    meta.modelID = modelID
+                    child.modelSelection = Self.derivedSubagentModelSelection(
+                        base: child.modelSelection,
+                        modelID: modelID
+                    )
+                }
+                if let prompt = payload.prompt, !prompt.isEmpty {
+                    meta.prompt = prompt
+                }
+                if let resultText = payload.resultText, !resultText.isEmpty {
+                    meta.resultText = resultText
+                }
+                if let err = payload.errorMessage, !err.isEmpty {
+                    meta.errorMessage = err
+                }
+                meta.status = payload.status
+                if payload.status.isTerminal {
+                    meta.finishedAt = meta.finishedAt ?? now
+                }
+                child.subagentMetadata = meta
+
+                if !child.hasCustomTitle,
+                   let incomingTitle = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !incomingTitle.isEmpty,
+                   (AgentThreadRecord.isPlaceholderTitle(child.title) || child.title.hasPrefix("Subagent #")) {
+                    child.title = incomingTitle
+                }
+
+                if child.turns.isEmpty {
+                    child.turns = [AgentTurnRecord(
+                        userMessage: meta.prompt ?? meta.role ?? child.title,
+                        modelSelection: child.modelSelection,
+                        status: Self.mapSubagentStatusToTurnStatus(payload.status, error: meta.errorMessage),
+                        startedAt: meta.startedAt ?? child.createdAt
+                    )]
+                } else {
+                    var turn = child.turns[0]
+                    if let prompt = meta.prompt, !prompt.isEmpty,
+                       (turn.userMessage.isEmpty || turn.userMessage.hasPrefix("Subagent #") || turn.userMessage == meta.role) {
+                        turn.userMessage = prompt
+                    }
+                    if let usage = payload.usage {
+                        turn.trace = (turn.trace ?? MessageTraceUsage()).merging(usage, fallbackToolCallsCount: Self.countToolCalls(in: turn.items))
+                    }
+                    if let durationMs = payload.durationMs {
+                        var trace = turn.trace ?? MessageTraceUsage()
+                        if trace.durationMs == nil { trace.durationMs = durationMs }
+                        turn.trace = trace
+                    }
+                    if let err = meta.errorMessage, payload.status == .failed {
+                        if !turn.items.contains(where: { if case .error = $0.kind { return true }; return false }) {
+                            turn.items.append(AgentTurnItem(kind: .error(err)))
+                        }
+                    } else if let result = meta.resultText,
+                              !result.isEmpty,
+                              turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        turn.assistantMarkdown = result
+                        if !turn.items.contains(where: { if case .markdown = $0.kind { return true }; return false }) {
+                            turn.items.append(AgentTurnItem(kind: .markdown(text: result)))
+                        }
+                    }
+                    turn.status = Self.mapSubagentStatusToTurnStatus(payload.status, error: meta.errorMessage)
+                    if payload.status.isTerminal {
+                        turn.finishedAt = turn.finishedAt ?? meta.finishedAt ?? now
+                    }
+                    child.turns[0] = turn
+                }
+
+                child.isRunning = payload.status.isActive
+                child.latestTurnStatus = child.turns.first?.status
+                child.updatedAt = now
+            }
+            if let updated {
+                broadcast(.threadUpdated(updated))
+            }
+            return updated
+        }
+
+        guard let parent = await threadStore.thread(id: parentThreadID) else {
+            return nil
+        }
+        let allExisting = await threadStore.listThreads(includeArchived: true)
+        let ordinal = allExisting.filter { $0.origin == .subagent && $0.parentThreadID == parentThreadID }.count + 1
+        let fallback = AgentThreadRecord.resolvedSubagentFallbackTitle(
+            title: payload.title,
+            role: payload.role,
+            prompt: payload.prompt,
+            agentType: payload.agentType,
+            ordinal: ordinal
+        )
+        let childModel = Self.derivedSubagentModelSelection(base: parent.modelSelection, modelID: payload.modelID)
+        let now = Date()
+        let initialStatus = Self.mapSubagentStatusToTurnStatus(payload.status, error: payload.errorMessage)
+        var initialItems: [AgentTurnItem] = []
+        var initialMarkdown = ""
+        if let err = payload.errorMessage, payload.status == .failed, !err.isEmpty {
+            initialItems.append(AgentTurnItem(kind: .error(err)))
+        } else if let result = payload.resultText, !result.isEmpty {
+            initialMarkdown = result
+            initialItems.append(AgentTurnItem(kind: .markdown(text: result)))
+        }
+        let promptText = payload.prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let turn1 = AgentTurnRecord(
+            userMessage: !promptText.isEmpty ? promptText : (payload.role ?? fallback.title),
+            modelSelection: childModel,
+            items: initialItems,
+            assistantMarkdown: initialMarkdown,
+            trace: payload.usage,
+            status: initialStatus,
+            startedAt: now,
+            finishedAt: payload.status.isTerminal ? now : nil
+        )
+        let childRecord = AgentThreadRecord(
+            id: UUID(),
+            title: fallback.title,
+            origin: .subagent,
+            projectID: parent.projectID,
+            repoRootPath: parent.repoRootPath,
+            worktreePath: parent.worktreePath,
+            providerSessionID: payload.childSessionID,
+            providerInstanceID: parent.providerInstanceID,
+            modelSelection: childModel,
+            runtimeMode: parent.runtimeMode,
+            interactionMode: .default,
+            turns: [turn1],
+            isRunning: payload.status.isActive,
+            latestTurnStatus: initialStatus,
+            createdAt: now,
+            updatedAt: now,
+            parentThreadID: parentThreadID,
+            subagentMetadata: AgentSubagentMetadata(
+                providerSubagentID: payload.subagentID,
+                parentToolCallID: payload.parentToolCallID,
+                childSessionID: payload.childSessionID,
+                agentType: payload.agentType,
+                role: payload.role,
+                modelID: payload.modelID ?? childModel.modelID,
+                status: payload.status,
+                prompt: promptText.isEmpty ? nil : promptText,
+                resultText: payload.resultText,
+                errorMessage: payload.errorMessage,
+                startedAt: now,
+                finishedAt: payload.status.isTerminal ? now : nil
+            ),
+            personaID: parent.personaID,
+            hasCustomTitle: false,
+            titleNeedsRefinement: fallback.needsRefinement
+        )
+        do {
+            try await threadStore.save(childRecord)
+        } catch {
+            return nil
+        }
+        subagentChildThreadIDs[key] = childRecord.id
+        broadcast(.threadCreated(childRecord))
+        return childRecord
+    }
+
+    private func handleSubagentUpdated(
+        _ payload: SubagentUpdatePayload,
+        parentThreadID: UUID,
+        parentTurnID: UUID
+    ) async {
+        let childRecord = await resolveOrCreateSubagentChildThread(
+            payload: payload,
+            parentThreadID: parentThreadID
+        )
+        guard let updatedParent = try? await threadStore.mutate(id: parentThreadID, persistPolicy: .debounced, { parent in
+            guard let tIdx = parent.turns.firstIndex(where: { $0.id == parentTurnID }) else { return }
+            var turn = parent.turns[tIdx]
+
+            if let toolCallID = payload.parentToolCallID, !toolCallID.isEmpty {
+                turn.items.removeAll { item in
+                    if case .toolCall(let existingID, _, _, _, _, _, _, _) = item.kind {
+                        return existingID == toolCallID
+                    }
+                    return false
+                }
+            }
+
+            let resolvedTitle = childRecord?.title
+                ?? payload.title
+                ?? payload.role
+                ?? "Subagent"
+            let resolvedChildThreadID = childRecord?.id
+            let resolvedChildSessionID = payload.childSessionID ?? childRecord?.subagentMetadata?.childSessionID
+            let resolvedRole = payload.role ?? childRecord?.subagentMetadata?.role
+            let resolvedType = payload.agentType ?? childRecord?.subagentMetadata?.agentType
+            let resolvedModel = payload.modelID ?? childRecord?.subagentMetadata?.modelID
+            let resolvedPrompt = payload.prompt ?? childRecord?.subagentMetadata?.prompt
+            let resolvedResult = payload.resultText ?? childRecord?.subagentMetadata?.resultText
+            let resolvedError = payload.errorMessage ?? childRecord?.subagentMetadata?.errorMessage
+            let resolvedUsage = payload.usage ?? childRecord?.turns.first?.trace
+            let resolvedDuration = payload.durationMs ?? resolvedUsage?.durationMs
+
+            let newKind: AgentTurnItem.Kind = .subagent(
+                id: payload.subagentID,
+                title: resolvedTitle,
+                role: resolvedRole,
+                agentType: resolvedType,
+                modelID: resolvedModel,
+                status: payload.status,
+                prompt: resolvedPrompt,
+                resultText: resolvedResult,
+                errorMessage: resolvedError,
+                childThreadID: resolvedChildThreadID,
+                childSessionID: resolvedChildSessionID,
+                usage: resolvedUsage,
+                durationMs: resolvedDuration
+            )
+
+            if let existingIdx = turn.items.firstIndex(where: {
+                if case .subagent(let existingID, _, _, _, _, _, _, _, _, _, _, _, _) = $0.kind {
+                    return existingID == payload.subagentID
+                }
+                return false
+            }) {
+                turn.items[existingIdx].kind = newKind
+            } else {
+                Self.finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+                turn.items.append(AgentTurnItem(kind: newKind))
+            }
+
+            parent.turns[tIdx] = turn
+            parent.updatedAt = Date()
+        }) else {
+            return
+        }
+        broadcast(.threadUpdated(updatedParent))
+    }
+
+    private func handleSubagentChildEvent(
+        subagentID: String,
+        childSessionID: String?,
+        event: SubagentChildEventPayload,
+        parentThreadID: UUID,
+        parentTurnID: UUID
+    ) async {
+        let seedStatus: AgentSubagentStatus = {
+            if case .snapshot(let snap) = event, let override = snap.statusOverride {
+                return override
+            }
+            if case .turnCompleted = event { return .completed }
+            if case .turnFailed = event { return .failed }
+            return .running
+        }()
+        guard let existingChild = await resolveOrCreateSubagentChildThread(
+            payload: SubagentUpdatePayload(
+                subagentID: subagentID,
+                childSessionID: childSessionID,
+                status: seedStatus
+            ),
+            parentThreadID: parentThreadID
+        ) else {
+            return
+        }
+
+        let isTerminalEvent: Bool = {
+            switch event {
+            case .turnCompleted, .turnFailed: return true
+            case .snapshot(let s): return s.statusOverride?.isTerminal ?? false
+            default: return false
+            }
+        }()
+        let policy: ThreadStore.PersistencePolicy = isTerminalEvent ? .immediate : .debounced
+        guard let updatedChild = try? await threadStore.mutate(id: existingChild.id, persistPolicy: policy, { child in
+            Self.applySubagentChildEvent(event, childSessionID: childSessionID, to: &child)
+        }) else {
+            return
+        }
+        broadcast(.threadUpdated(updatedChild))
+
+        // Mirror updated child metadata (status, model, usage, result, error) back onto the parent's `.subagent` card.
+        if let meta = updatedChild.subagentMetadata,
+           let updatedParent = try? await threadStore.mutate(id: parentThreadID, persistPolicy: .debounced, { parent in
+            guard let tIdx = parent.turns.firstIndex(where: { $0.id == parentTurnID }) else { return }
+            if let iIdx = parent.turns[tIdx].items.firstIndex(where: {
+                if case .subagent(let existingID, _, _, _, _, _, _, _, _, _, _, _, _) = $0.kind {
+                    return existingID == subagentID
+                }
+                return false
+            }) {
+                let usage = updatedChild.turns.first?.trace
+                parent.turns[tIdx].items[iIdx].kind = .subagent(
+                    id: subagentID,
+                    title: updatedChild.title,
+                    role: meta.role,
+                    agentType: meta.agentType,
+                    modelID: meta.modelID,
+                    status: meta.status,
+                    prompt: meta.prompt,
+                    resultText: meta.resultText,
+                    errorMessage: meta.errorMessage,
+                    childThreadID: updatedChild.id,
+                    childSessionID: meta.childSessionID,
+                    usage: usage,
+                    durationMs: usage?.durationMs
+                )
+                parent.updatedAt = Date()
+            }
+        }) {
+            broadcast(.threadUpdated(updatedParent))
+        }
+    }
+
+    private func propagateChildSubagentTitleIfNeeded(childThread: AgentThreadRecord) async {
+        guard childThread.origin == .subagent,
+              let parentThreadID = childThread.parentThreadID else {
+            return
+        }
+        guard let updatedParent = try? await threadStore.mutate(id: parentThreadID, { parent in
+            for tIdx in parent.turns.indices {
+                for iIdx in parent.turns[tIdx].items.indices {
+                    if case let .subagent(
+                        id, _, role, agentType, modelID, status, prompt, resultText, errorMessage,
+                        childTID, childSID, usage, durationMs
+                    ) = parent.turns[tIdx].items[iIdx].kind,
+                       childTID == childThread.id || id == childThread.subagentMetadata?.providerSubagentID {
+                        parent.turns[tIdx].items[iIdx].kind = .subagent(
+                            id: id,
+                            title: childThread.title,
+                            role: role,
+                            agentType: agentType,
+                            modelID: modelID,
+                            status: status,
+                            prompt: prompt,
+                            resultText: resultText,
+                            errorMessage: errorMessage,
+                            childThreadID: childThread.id,
+                            childSessionID: childSID,
+                            usage: usage,
+                            durationMs: durationMs
+                        )
+                        parent.updatedAt = Date()
+                    }
+                }
+            }
+        }) else {
+            return
+        }
+        broadcast(.threadUpdated(updatedParent))
+    }
+
+    private func cancelStillActiveSubagents(in turn: AgentTurnRecord, parentThreadID: UUID) async {
+        for item in turn.items {
+            if case let .subagent(id, _, _, _, _, status, _, _, _, _, _, _, _) = item.kind, status.isActive {
+                await handleSubagentUpdated(
+                    SubagentUpdatePayload(subagentID: id, status: .cancelled),
+                    parentThreadID: parentThreadID,
+                    parentTurnID: turn.id
+                )
+            }
+        }
+    }
+
+    private static func applySubagentChildEvent(
+        _ event: SubagentChildEventPayload,
+        childSessionID: String?,
+        to child: inout AgentThreadRecord
+    ) {
+        let now = Date()
+        if let childSessionID, !childSessionID.isEmpty {
+            child.providerSessionID = childSessionID
+            if var meta = child.subagentMetadata {
+                meta.childSessionID = childSessionID
+                child.subagentMetadata = meta
+            }
+        }
+        if child.turns.isEmpty {
+            child.turns = [AgentTurnRecord(
+                userMessage: child.subagentMetadata?.prompt ?? child.title,
+                modelSelection: child.modelSelection,
+                status: .running,
+                startedAt: child.createdAt
+            )]
+        }
+        var turn = child.turns[0]
+        var meta = child.subagentMetadata ?? AgentSubagentMetadata(
+            providerSubagentID: child.id.uuidString,
+            startedAt: turn.startedAt
+        )
+
+        switch event {
+        case .sessionStarted(let sid):
+            let trimmed = sid.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                child.providerSessionID = trimmed
+                meta.childSessionID = trimmed
+            }
+
+        case .thinkingDelta(let chunk):
+            turn.thinkingText.append(chunk)
+            if let lastIdx = turn.items.indices.last,
+               case .thinking(let existing, true, _) = turn.items[lastIdx].kind {
+                turn.items[lastIdx].kind = .thinking(text: existing + chunk, isStreaming: true, durationSeconds: nil)
+            } else {
+                turn.items.append(AgentTurnItem(kind: .thinking(text: chunk, isStreaming: true, durationSeconds: nil)))
+            }
+
+        case .thinkingFinished(let duration):
+            finalizeOpenThinkingItem(in: &turn, durationSeconds: duration > 0 ? duration : nil)
+
+        case .messageDelta(let chunk):
+            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+            turn.assistantMarkdown.append(chunk)
+            if let lastIdx = turn.items.indices.last,
+               case .markdown(let existing) = turn.items[lastIdx].kind {
+                turn.items[lastIdx].kind = .markdown(text: existing + chunk)
+            } else {
+                turn.items.append(AgentTurnItem(kind: .markdown(text: chunk)))
+            }
+
+        case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
+            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+            let normalizedTitle = title.isEmpty ? (kind ?? "Tool") : title
+            if findToolCallIndex(id: id, in: turn.items) == nil {
+                turn.items.append(AgentTurnItem(kind: .toolCall(
+                    id: id,
+                    title: normalizedTitle,
+                    kind: kind,
+                    input: input,
+                    output: nil,
+                    status: .inputStreaming,
+                    segmentKey: segmentKey,
+                    durationMs: nil
+                )))
+            }
+
+        case .toolCallUpdated(let id, let title, let status, let input, let output):
+            if let existingIdx = findToolCallIndex(id: id, in: turn.items),
+               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDur) = turn.items[existingIdx].kind {
+                turn.items[existingIdx].kind = .toolCall(
+                    id: id,
+                    title: (title?.isEmpty == false) ? title! : prevTitle,
+                    kind: prevKind,
+                    input: input ?? prevInput,
+                    output: output ?? prevOutput,
+                    status: status,
+                    segmentKey: prevSegment,
+                    durationMs: prevDur
+                )
+            } else {
+                turn.items.append(AgentTurnItem(kind: .toolCall(
+                    id: id,
+                    title: (title?.isEmpty == false) ? title! : id,
+                    kind: nil,
+                    input: input,
+                    output: output,
+                    status: status,
+                    segmentKey: nil,
+                    durationMs: nil
+                )))
+            }
+
+        case .usageUpdated(let usage):
+            turn.trace = (turn.trace ?? MessageTraceUsage()).merging(
+                usage,
+                fallbackToolCallsCount: countToolCalls(in: turn.items)
+            )
+
+        case .statusNote(let note):
+            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                turn.items.append(AgentTurnItem(kind: .statusNote(text: trimmed, isError: false)))
+            }
+
+        case .turnCompleted(let stopReason):
+            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+            meta.status = .completed
+            meta.finishedAt = now
+            turn.status = .completed
+            turn.finishedAt = now
+            var trace = turn.trace ?? MessageTraceUsage()
+            if trace.stopReason == nil { trace.stopReason = stopReason }
+            if trace.toolCallsCount == 0 { trace.toolCallsCount = countToolCalls(in: turn.items) }
+            turn.trace = trace
+
+        case .turnFailed(let err):
+            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+            meta.status = .failed
+            meta.errorMessage = err
+            meta.finishedAt = now
+            turn.status = .failed(err)
+            turn.finishedAt = now
+            turn.items.append(AgentTurnItem(kind: .error(err)))
+
+        case .snapshot(let snap):
+            if let prompt = snap.prompt, !prompt.isEmpty {
+                meta.prompt = prompt
+                turn.userMessage = prompt
+            }
+            if !snap.items.isEmpty {
+                turn.items = snap.items
+            }
+            if !snap.assistantMarkdown.isEmpty {
+                turn.assistantMarkdown = snap.assistantMarkdown
+            }
+            if !snap.thinkingText.isEmpty {
+                turn.thinkingText = snap.thinkingText
+            }
+            if let modelID = snap.modelID, !modelID.isEmpty {
+                meta.modelID = modelID
+                child.modelSelection = derivedSubagentModelSelection(base: child.modelSelection, modelID: modelID)
+                turn.modelSelection = child.modelSelection
+            }
+            if let usage = snap.usage {
+                turn.trace = usage
+            }
+            if let resultText = snap.resultText, !resultText.isEmpty {
+                meta.resultText = resultText
+            }
+            if let errorMsg = snap.errorMessage, !errorMsg.isEmpty {
+                meta.errorMessage = errorMsg
+            }
+            if let start = snap.startedAt {
+                meta.startedAt = start
+                turn.startedAt = start
+            }
+            if let overrideStatus = snap.statusOverride {
+                meta.status = overrideStatus
+                turn.status = mapSubagentStatusToTurnStatus(overrideStatus, error: snap.errorMessage)
+                if overrideStatus.isTerminal {
+                    let end = snap.finishedAt ?? now
+                    meta.finishedAt = end
+                    turn.finishedAt = end
+                }
+            }
+        }
+
+        child.turns[0] = turn
+        child.subagentMetadata = meta
+        child.isRunning = meta.status.isActive
+        child.latestTurnStatus = turn.status
+        child.updatedAt = now
+    }
+
+    private static func mapSubagentStatusToTurnStatus(
+        _ status: AgentSubagentStatus,
+        error: String?
+    ) -> AgentTurnStatus {
+        switch status {
+        case .pending, .running: return .running
+        case .waiting: return .waitingApproval
+        case .completed: return .completed
+        case .failed: return .failed(error ?? "Subagent execution failed")
+        case .cancelled: return .cancelled
+        }
+    }
+
+    private static func derivedSubagentModelSelection(
+        base: ModelSelection,
+        modelID: String?
+    ) -> ModelSelection {
+        guard let trimmed = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return base
+        }
+        return ModelSelection(
+            provider: base.provider,
+            instanceID: base.instanceID,
+            modelID: trimmed,
+            options: base.options
+        )
     }
 }

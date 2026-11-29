@@ -36,6 +36,15 @@ extension AppStore {
         project.refresh()
         if project.tab == .log { project.loadLog(reset: true) }
         if popup == .gitGraph, gitGraph.projectID == project.id { gitGraph.reload() }
+        if !AppEnvironment.isAppStore {
+            if let branch = project.status.branch, !branch.isEmpty {
+                let key = Self.canonicalWorktreeKey(for: project.url.path)
+                agentWorkspace.branchCacheByWorktreePath[key] = branch
+            }
+            syncAgentWorkspaceContext()
+            refreshBranchesForAgent(at: project.url.path)
+            refreshAgentWorkspaceFiles(force: true)
+        }
     }
 
     /// What to try when git could not reach or sign in to a remote.

@@ -759,8 +759,8 @@ final class Project: Identifiable {
 
             if let activeGroup {
                 let matchedFile = session.selectedGroupFilePath.flatMap { path in
-                    activeGroup.files.first { $0.path == path }
-                } ?? activeGroup.files.first
+                    activeGroup.files.first { $0.path == path } ?? activeGroup.files.first
+                }
                 if let file = matchedFile {
                     session.selectedGroupFilePath = file.path
                     if let savedHunk = session.selectedGroupHunkIndex, file.hunkIndices.contains(savedHunk) {
@@ -1591,8 +1591,9 @@ final class Project: Identifiable {
                         self.hasLoadedCommitSelection = false
                     }
                 } else if self.selectedCommit == nil {
-                    let firstID = self.commits.first?.id
-                    self.setCommitSelection(primary: firstID, ids: firstID.map { [$0] } ?? [])
+                    self.setCommitSelection(primary: nil, ids: [])
+                    self.commitFiles = []
+                    self.selectedCommitFileID = nil
                     self.hasLoadedCommitSelection = false
                 } else {
                     let known = Set(self.commits.map(\.id))
@@ -1601,8 +1602,9 @@ final class Project: Identifiable {
                         surviving = [id]
                     }
                     if surviving.isEmpty {
-                        let firstID = self.commits.first?.id
-                        self.setCommitSelection(primary: firstID, ids: firstID.map { [$0] } ?? [])
+                        self.setCommitSelection(primary: nil, ids: [])
+                        self.commitFiles = []
+                        self.selectedCommitFileID = nil
                     } else {
                         let resolvedPrimary = (self.selectedCommitID.flatMap { surviving.contains($0) ? $0 : nil })
                             ?? self.commits.first(where: { surviving.contains($0.id) })?.id

@@ -1,5 +1,31 @@
 import Foundation
 
+/// Thread-safe memoized canonical path resolver avoiding repeated `realpath()` syscalls in UI and sidebar lookups.
+enum CanonicalPathCache {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: String] = [:]
+
+    static func resolve(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        lock.lock()
+        if let cached = cache[trimmed] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved = URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
+        lock.lock()
+        if cache.count >= 2048 {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[trimmed] = resolved
+        lock.unlock()
+        return resolved
+    }
+}
+
 // MARK: - Providers & Runtime Policies
 
 /// Supported local AI agent provider backends in DiffCode's Direct edition.
@@ -13,6 +39,8 @@ enum T3ProviderKind: String, CaseIterable, Codable, Hashable, Sendable, Identifi
     case kiro
     case fx
     case acpCustom
+    case openAIAPI
+    case anthropicAPI
 
     var id: String { rawValue }
 
@@ -27,6 +55,8 @@ enum T3ProviderKind: String, CaseIterable, Codable, Hashable, Sendable, Identifi
         case .kiro: return "Kiro"
         case .fx: return "fx"
         case .acpCustom: return "Custom ACP"
+        case .openAIAPI: return "OpenAI / ChatGPT API"
+        case .anthropicAPI: return "Anthropic API"
         }
     }
 
@@ -56,6 +86,25 @@ enum ProviderTransportKind: String, Codable, Hashable, Sendable {
     case cliStreamJson
     case httpSse
     case jsonlRpc
+}
+
+/// Wire request/response schema used by HTTP API providers (`.openAIAPI`, `.anthropicAPI`).
+enum ProviderAPIWireProtocol: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case auto
+    case openAIChat
+    case openAIResponses
+    case anthropicMessages
+
+    var id: String { rawValue }
+
+    func resolved(for kind: T3ProviderKind) -> ProviderAPIWireProtocol {
+        switch self {
+        case .auto:
+            return kind == .anthropicAPI ? .anthropicMessages : .openAIResponses
+        case .openAIChat, .openAIResponses, .anthropicMessages:
+            return self
+        }
+    }
 }
 
 /// Authentication mechanism configured for a provider instance.
@@ -94,6 +143,13 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
     var acpRegistryAgentID: String?
     var acpAuthMethodID: String?
     var customModelIDs: [String]
+    var apiProtocol: ProviderAPIWireProtocol?
+    var disabledModelIDs: [String]
+    var customIconData: Data?
+    var modelDisplayNames: [String: String]
+    var websiteURL: URL?
+    var usageScript: String?
+    var hiddenQuotaItemIDs: [String]
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -117,6 +173,13 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
         case acpRegistryAgentID
         case acpAuthMethodID
         case customModelIDs
+        case apiProtocol
+        case disabledModelIDs
+        case customIconData
+        case modelDisplayNames
+        case websiteURL
+        case usageScript
+        case hiddenQuotaItemIDs
     }
 
     init(
@@ -140,7 +203,14 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
         acpSource: String? = nil,
         acpRegistryAgentID: String? = nil,
         acpAuthMethodID: String? = nil,
-        customModelIDs: [String] = []
+        customModelIDs: [String] = [],
+        apiProtocol: ProviderAPIWireProtocol? = nil,
+        disabledModelIDs: [String] = [],
+        customIconData: Data? = nil,
+        modelDisplayNames: [String: String] = [:],
+        websiteURL: URL? = nil,
+        usageScript: String? = nil,
+        hiddenQuotaItemIDs: [String] = []
     ) {
         self.id = id
         self.kind = kind
@@ -163,6 +233,13 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
         self.acpRegistryAgentID = acpRegistryAgentID
         self.acpAuthMethodID = acpAuthMethodID
         self.customModelIDs = customModelIDs
+        self.apiProtocol = apiProtocol
+        self.disabledModelIDs = disabledModelIDs
+        self.customIconData = customIconData
+        self.modelDisplayNames = modelDisplayNames
+        self.websiteURL = websiteURL
+        self.usageScript = usageScript
+        self.hiddenQuotaItemIDs = hiddenQuotaItemIDs
     }
 
     init(from decoder: Decoder) throws {
@@ -189,6 +266,58 @@ struct ProviderInstanceConfig: Identifiable, Codable, Equatable, Hashable, Senda
         acpRegistryAgentID = try container.decodeIfPresent(String.self, forKey: .acpRegistryAgentID)
         acpAuthMethodID = try container.decodeIfPresent(String.self, forKey: .acpAuthMethodID)
         customModelIDs = try container.decodeIfPresent([String].self, forKey: .customModelIDs) ?? []
+        apiProtocol = try container.decodeIfPresent(ProviderAPIWireProtocol.self, forKey: .apiProtocol)
+        disabledModelIDs = try container.decodeIfPresent([String].self, forKey: .disabledModelIDs) ?? []
+        customIconData = try container.decodeIfPresent(Data.self, forKey: .customIconData)
+        modelDisplayNames = try container.decodeIfPresent([String: String].self, forKey: .modelDisplayNames) ?? [:]
+        websiteURL = try container.decodeIfPresent(URL.self, forKey: .websiteURL)
+        usageScript = try container.decodeIfPresent(String.self, forKey: .usageScript)
+        hiddenQuotaItemIDs = try container.decodeIfPresent([String].self, forKey: .hiddenQuotaItemIDs) ?? []
+    }
+
+    var resolvedAPIProtocol: ProviderAPIWireProtocol {
+        (apiProtocol ?? .auto).resolved(for: kind)
+    }
+
+    /// Preferred domain URL used when fetching a custom provider's website icon (`websiteURL` takes precedence over `endpointURL`).
+    var resolvedFaviconSourceURL: URL? {
+        websiteURL ?? endpointURL
+    }
+
+    func isModelEnabled(_ modelID: String) -> Bool {
+        !disabledModelIDs.contains(modelID)
+    }
+
+    /// Returns user-configured custom display alias for `modelID` (or its effort-stripped base ID), or `defaultName` when unset.
+    func displayName(forModelID modelID: String, defaultName: String) -> String {
+        if let alias = Self.nonEmpty(modelDisplayNames[modelID]) {
+            return alias
+        }
+        let strippedID = ProviderRegistry.stripEffortSuffix(id: modelID, name: modelID).baseID
+        if strippedID != modelID, let baseAlias = Self.nonEmpty(modelDisplayNames[strippedID]) {
+            return baseAlias
+        }
+        return defaultName
+    }
+
+    /// True when this instance points at a custom HTTP/ACP endpoint or explicit website URL whose domain should attempt favicon lookup before monogram fallback.
+    var isCustomEndpointInstance: Bool {
+        if websiteURL != nil {
+            return true
+        }
+        let host = endpointURL?.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch kind {
+        case .acpCustom:
+            return true
+        case .openAIAPI:
+            guard let host, !host.isEmpty else { return false }
+            return host != "api.openai.com" && host != "openai.com"
+        case .anthropicAPI:
+            guard let host, !host.isEmpty else { return false }
+            return host != "api.anthropic.com" && host != "anthropic.com"
+        case .agy, .codex, .claude, .opencode, .pi, .grok, .kiro, .fx:
+            return false
+        }
     }
 
     /// Trims a configured path and expands a leading `~` against `homeDirectory` (defaults to `Sandbox.realHome`).
@@ -420,6 +549,174 @@ struct ProviderHealthStatus: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Execution lifecycle state of a native provider subagent or swarm worker.
+enum AgentSubagentStatus: String, Codable, Equatable, Hashable, Sendable {
+    case pending
+    case running
+    case waiting
+    case completed
+    case failed
+    case cancelled
+
+    var isActive: Bool {
+        switch self {
+        case .pending, .running, .waiting:
+            return true
+        case .completed, .failed, .cancelled:
+            return false
+        }
+    }
+
+    var isTerminal: Bool { !isActive }
+}
+
+/// Persisted lineage and status metadata stored on `.subagent` child `AgentThreadRecord`s.
+struct AgentSubagentMetadata: Codable, Equatable, Hashable, Sendable {
+    var providerSubagentID: String
+    var parentToolCallID: String?
+    var childSessionID: String?
+    var agentType: String?
+    var role: String?
+    var modelID: String?
+    var status: AgentSubagentStatus
+    var prompt: String?
+    var resultText: String?
+    var errorMessage: String?
+    var startedAt: Date?
+    var finishedAt: Date?
+
+    init(
+        providerSubagentID: String,
+        parentToolCallID: String? = nil,
+        childSessionID: String? = nil,
+        agentType: String? = nil,
+        role: String? = nil,
+        modelID: String? = nil,
+        status: AgentSubagentStatus = .running,
+        prompt: String? = nil,
+        resultText: String? = nil,
+        errorMessage: String? = nil,
+        startedAt: Date? = nil,
+        finishedAt: Date? = nil
+    ) {
+        self.providerSubagentID = providerSubagentID
+        self.parentToolCallID = parentToolCallID
+        self.childSessionID = childSessionID
+        self.agentType = agentType
+        self.role = role
+        self.modelID = modelID
+        self.status = status
+        self.prompt = prompt
+        self.resultText = resultText
+        self.errorMessage = errorMessage
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+    }
+}
+
+/// Lifecycle update payload emitted by providers when a native subagent is created, updated, or settled.
+struct SubagentUpdatePayload: Codable, Equatable, Hashable, Sendable {
+    var subagentID: String
+    var parentToolCallID: String?
+    var childSessionID: String?
+    var title: String?
+    var role: String?
+    var agentType: String?
+    var modelID: String?
+    var status: AgentSubagentStatus
+    var prompt: String?
+    var resultText: String?
+    var errorMessage: String?
+    var usage: MessageTraceUsage?
+    var durationMs: Int?
+
+    init(
+        subagentID: String,
+        parentToolCallID: String? = nil,
+        childSessionID: String? = nil,
+        title: String? = nil,
+        role: String? = nil,
+        agentType: String? = nil,
+        modelID: String? = nil,
+        status: AgentSubagentStatus = .running,
+        prompt: String? = nil,
+        resultText: String? = nil,
+        errorMessage: String? = nil,
+        usage: MessageTraceUsage? = nil,
+        durationMs: Int? = nil
+    ) {
+        self.subagentID = subagentID
+        self.parentToolCallID = parentToolCallID
+        self.childSessionID = childSessionID
+        self.title = title
+        self.role = role
+        self.agentType = agentType
+        self.modelID = modelID
+        self.status = status
+        self.prompt = prompt
+        self.resultText = resultText
+        self.errorMessage = errorMessage
+        self.usage = usage
+        self.durationMs = durationMs
+    }
+}
+
+/// Idempotent timeline snapshot read from a subagent's native on-disk transcript (e.g. Antigravity `transcript.jsonl`).
+struct SubagentChildSnapshot: Codable, Equatable, Hashable, Sendable {
+    var items: [AgentTurnItem]
+    var assistantMarkdown: String
+    var thinkingText: String
+    var prompt: String?
+    var modelID: String?
+    var usage: MessageTraceUsage?
+    var statusOverride: AgentSubagentStatus?
+    var resultText: String?
+    var errorMessage: String?
+    var startedAt: Date?
+    var finishedAt: Date?
+
+    init(
+        items: [AgentTurnItem] = [],
+        assistantMarkdown: String = "",
+        thinkingText: String = "",
+        prompt: String? = nil,
+        modelID: String? = nil,
+        usage: MessageTraceUsage? = nil,
+        statusOverride: AgentSubagentStatus? = nil,
+        resultText: String? = nil,
+        errorMessage: String? = nil,
+        startedAt: Date? = nil,
+        finishedAt: Date? = nil
+    ) {
+        self.items = items
+        self.assistantMarkdown = assistantMarkdown
+        self.thinkingText = thinkingText
+        self.prompt = prompt
+        self.modelID = modelID
+        self.usage = usage
+        self.statusOverride = statusOverride
+        self.resultText = resultText
+        self.errorMessage = errorMessage
+        self.startedAt = startedAt
+        self.finishedAt = finishedAt
+    }
+}
+
+/// Non-recursive stream/snapshot event targeting a child subagent thread.
+enum SubagentChildEventPayload: Codable, Equatable, Hashable, Sendable {
+    case sessionStarted(sessionID: String)
+    case thinkingDelta(String)
+    case thinkingFinished(durationSeconds: TimeInterval)
+    case messageDelta(String)
+    case toolCallStarted(id: String, title: String, kind: String?, input: String?, segmentKey: String?)
+    case toolCallUpdated(id: String, title: String?, status: ToolCallStatus, input: String?, output: String?)
+    case usageUpdated(MessageTraceUsage)
+    case statusNote(String)
+    case turnCompleted(stopReason: String?)
+    case turnFailed(String)
+    case snapshot(SubagentChildSnapshot)
+}
+
 /// Incremental runtime events emitted by a `T3ProviderSession`.
 enum ProviderStreamDelta: Codable, Equatable, Hashable, Sendable {
     case sessionStarted(sessionID: String, metadata: [String: String])
@@ -431,9 +728,57 @@ enum ProviderStreamDelta: Codable, Equatable, Hashable, Sendable {
     case permissionRequested(id: String, title: String, kind: String?, detail: String?, rawCommand: String?, targetPaths: [String])
     case userInputRequested(id: String, title: String?, questions: [UserInputQuestion])
     case usageUpdated(MessageTraceUsage)
+    case slashCommandsUpdated([ProviderSlashCommandDescriptor])
+    case subagentUpdated(SubagentUpdatePayload)
+    case subagentChildEvent(subagentID: String, childSessionID: String?, event: SubagentChildEventPayload)
     case statusNote(String)
     case turnCompleted(stopReason: String?)
     case turnFailed(String)
+
+    /// Maps streamable deltas into their child subagent event counterpart, or `nil` for root-only control deltas.
+    var subagentChildEvent: SubagentChildEventPayload? {
+        switch self {
+        case .thinkingDelta(let text): return .thinkingDelta(text)
+        case .thinkingFinished(let dur): return .thinkingFinished(durationSeconds: dur)
+        case .messageDelta(let text): return .messageDelta(text)
+        case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
+            return .toolCallStarted(id: id, title: title, kind: kind, input: input, segmentKey: segmentKey)
+        case .toolCallUpdated(let id, let title, let status, let input, let output):
+            return .toolCallUpdated(id: id, title: title, status: status, input: input, output: output)
+        case .usageUpdated(let usage): return .usageUpdated(usage)
+        case .statusNote(let note): return .statusNote(note)
+        case .turnCompleted(let reason): return .turnCompleted(stopReason: reason)
+        case .turnFailed(let err): return .turnFailed(err)
+        default: return nil
+        }
+    }
+}
+
+/// Slash command or skill advertised by a provider runtime (e.g. ACP `available_commands_update`).
+struct ProviderSlashCommandDescriptor: Identifiable, Codable, Equatable, Hashable, Sendable {
+    enum Source: String, Codable, Hashable, Sendable {
+        case providerCommand
+        case skill
+    }
+
+    var name: String
+    var description: String
+    var inputHint: String?
+    var source: Source
+
+    var id: String { "\(source.rawValue):\(name.lowercased())" }
+
+    init(
+        name: String,
+        description: String = "",
+        inputHint: String? = nil,
+        source: Source = .providerCommand
+    ) {
+        self.name = name
+        self.description = description
+        self.inputHint = inputHint
+        self.source = source
+    }
 }
 
 /// Long-lived, interactive provider session supporting streaming, steering, interrupt, and approval callbacks.
@@ -472,6 +817,13 @@ protocol T3ProviderDriver: Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> any T3ProviderSession
+    func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor]
+}
+
+extension T3ProviderDriver {
+    func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
+        []
+    }
 }
 
 // MARK: - Threads, Turns & Alma Conversation UX
@@ -552,6 +904,13 @@ struct UserInputQuestion: Identifiable, Codable, Equatable, Hashable, Sendable {
     var isMultiSelect: Bool
     var isSecret: Bool
     var options: [Option]
+    var allowCustomAnswer: Bool
+    var isRequired: Bool
+    var companionOtherFieldID: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, header, question, isMultiSelect, isSecret, options, allowCustomAnswer, isRequired, companionOtherFieldID
+    }
 
     init(
         id: String,
@@ -559,7 +918,10 @@ struct UserInputQuestion: Identifiable, Codable, Equatable, Hashable, Sendable {
         question: String,
         isMultiSelect: Bool = false,
         isSecret: Bool = false,
-        options: [Option] = []
+        options: [Option] = [],
+        allowCustomAnswer: Bool = true,
+        isRequired: Bool = true,
+        companionOtherFieldID: String? = nil
     ) {
         self.id = id
         self.header = header
@@ -567,6 +929,22 @@ struct UserInputQuestion: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.isMultiSelect = isMultiSelect
         self.isSecret = isSecret
         self.options = options
+        self.allowCustomAnswer = allowCustomAnswer
+        self.isRequired = isRequired
+        self.companionOtherFieldID = companionOtherFieldID
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        header = try container.decodeIfPresent(String.self, forKey: .header)
+        question = try container.decode(String.self, forKey: .question)
+        isMultiSelect = try container.decodeIfPresent(Bool.self, forKey: .isMultiSelect) ?? false
+        isSecret = try container.decodeIfPresent(Bool.self, forKey: .isSecret) ?? false
+        options = try container.decodeIfPresent([Option].self, forKey: .options) ?? []
+        allowCustomAnswer = try container.decodeIfPresent(Bool.self, forKey: .allowCustomAnswer) ?? true
+        isRequired = try container.decodeIfPresent(Bool.self, forKey: .isRequired) ?? true
+        companionOtherFieldID = try container.decodeIfPresent(String.self, forKey: .companionOtherFieldID)
     }
 }
 
@@ -585,6 +963,12 @@ struct AgentTurnItem: Identifiable, Codable, Equatable, Hashable, Sendable {
             durationMs: Int?
         )
         case markdown(text: String)
+        case userSteerMessage(
+            text: String,
+            fullPrompt: String?,
+            attachments: [ChatAttachment],
+            timestamp: Date
+        )
         case statusNote(text: String, isError: Bool)
         case runtimeRequest(
             requestID: String,
@@ -592,6 +976,21 @@ struct AgentTurnItem: Identifiable, Codable, Equatable, Hashable, Sendable {
             detail: String?,
             questions: [UserInputQuestion],
             resolution: RuntimeRequestResolution?
+        )
+        case subagent(
+            id: String,
+            title: String,
+            role: String?,
+            agentType: String?,
+            modelID: String?,
+            status: AgentSubagentStatus,
+            prompt: String?,
+            resultText: String?,
+            errorMessage: String?,
+            childThreadID: UUID?,
+            childSessionID: String?,
+            usage: MessageTraceUsage?,
+            durationMs: Int?
         )
         case error(String)
     }
@@ -622,10 +1021,54 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
     var stopReason: String?
     var firstTokenLatencyMs: Int?
     var usedContextTokens: Int?
+    var inputIncludesCachedTokens: Bool?
+
+    /// Resolves whether `inputTokens` already includes `cachedInputTokens` (OpenAI/Codex) vs excludes them (Anthropic/Claude/Antigravity).
+    var resolvedInputIncludesCachedTokens: Bool {
+        if let inputIncludesCachedTokens {
+            return inputIncludesCachedTokens
+        }
+        guard let cached = cachedInputTokens, let input = inputTokens else {
+            return false
+        }
+        if cached > input {
+            return false
+        }
+        if (cacheWriteInputTokens ?? 0) > 0 {
+            return false
+        }
+        if let total = totalTokens, let out = outputTokens {
+            let inclusiveDiff = abs((input + out) - total)
+            let disjointDiff = abs((input + cached + out) - total)
+            if disjointDiff < inclusiveDiff {
+                return false
+            }
+            if inclusiveDiff < disjointDiff {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Total prompt input tokens used as denominator when computing cache hit rate.
+    var totalInputTokensForCacheRate: Int? {
+        guard let cached = cachedInputTokens else { return nil }
+        let rawInput = inputTokens ?? 0
+        if resolvedInputIncludesCachedTokens {
+            let total = max(rawInput, cached)
+            return total > 0 ? total : nil
+        }
+        let total = rawInput + cached + (cacheWriteInputTokens ?? 0)
+        return total > 0 ? total : nil
+    }
 
     var cacheHitRate: Double? {
-        guard let input = inputTokens, input > 0, let cached = cachedInputTokens else { return nil }
-        return min(1.0, max(0.0, Double(cached) / Double(input)))
+        guard let cached = cachedInputTokens,
+              let totalInput = totalInputTokensForCacheRate,
+              totalInput > 0 else {
+            return nil
+        }
+        return min(1.0, max(0.0, Double(cached) / Double(totalInput)))
     }
 
     /// Best available count of tokens occupying the context window.
@@ -633,6 +1076,9 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         if let usedContextTokens { return usedContextTokens }
         if let totalTokens { return totalTokens }
         if inputTokens != nil || cachedInputTokens != nil || outputTokens != nil {
+            if resolvedInputIncludesCachedTokens {
+                return max(inputTokens ?? 0, cachedInputTokens ?? 0) + (outputTokens ?? 0)
+            }
             return (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (outputTokens ?? 0)
         }
         return nil
@@ -641,9 +1087,7 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
     /// Fraction of `contextWindowTokens` currently consumed (`0...1`), or `nil` when context window is unknown.
     var contextUsageFraction: Double? {
         guard let limit = contextWindowTokens, limit > 0 else { return nil }
-        let used = usedContextTokens
-            ?? totalTokens
-            ?? ((inputTokens ?? 0) + (cachedInputTokens ?? 0) + (outputTokens ?? 0))
+        guard let used = effectiveUsedContextTokens else { return nil }
         return min(1.0, max(0.0, Double(used) / Double(limit)))
     }
 
@@ -660,7 +1104,8 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         durationMs: Int? = nil,
         stopReason: String? = nil,
         firstTokenLatencyMs: Int? = nil,
-        usedContextTokens: Int? = nil
+        usedContextTokens: Int? = nil,
+        inputIncludesCachedTokens: Bool? = nil
     ) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
@@ -675,6 +1120,7 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         self.stopReason = stopReason
         self.firstTokenLatencyMs = firstTokenLatencyMs
         self.usedContextTokens = usedContextTokens
+        self.inputIncludesCachedTokens = inputIncludesCachedTokens
     }
 
     /// Merges non-nil usage fields from an incoming partial update without clobbering earlier metrics.
@@ -692,6 +1138,7 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         if let v = incoming.totalTokens { merged.totalTokens = v }
         if let v = incoming.contextWindowTokens { merged.contextWindowTokens = v }
         if let v = incoming.usedContextTokens { merged.usedContextTokens = v }
+        if let v = incoming.inputIncludesCachedTokens { merged.inputIncludesCachedTokens = v }
         if let v = incoming.durationMs { merged.durationMs = v }
         if let v = incoming.firstTokenLatencyMs { merged.firstTokenLatencyMs = v }
         if incoming.toolCallsCount > 0 {
@@ -848,6 +1295,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var startedAt: Date
     var finishedAt: Date?
     var changedFiles: [TurnChangedFile]
+    var isAutoResumeContinuation: Bool
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -867,6 +1315,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case startedAt
         case finishedAt
         case changedFiles
+        case isAutoResumeContinuation
     }
 
     init(
@@ -886,7 +1335,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         status: AgentTurnStatus = .running,
         startedAt: Date = Date(),
         finishedAt: Date? = nil,
-        changedFiles: [TurnChangedFile] = []
+        changedFiles: [TurnChangedFile] = [],
+        isAutoResumeContinuation: Bool = false
     ) {
         self.id = id
         self.userMessage = userMessage
@@ -905,6 +1355,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.startedAt = startedAt
         self.finishedAt = finishedAt
         self.changedFiles = changedFiles
+        self.isAutoResumeContinuation = isAutoResumeContinuation
     }
 
     init(from decoder: Decoder) throws {
@@ -926,6 +1377,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         startedAt = try container.decode(Date.self, forKey: .startedAt)
         finishedAt = try container.decodeIfPresent(Date.self, forKey: .finishedAt)
         changedFiles = try container.decodeIfPresent([TurnChangedFile].self, forKey: .changedFiles) ?? []
+        isAutoResumeContinuation = try container.decodeIfPresent(Bool.self, forKey: .isAutoResumeContinuation) ?? false
     }
 }
 
@@ -967,6 +1419,18 @@ enum AgentThreadOrigin: String, Codable, Hashable, Sendable {
     case t3Connect
     case planWeave
     case sideChat
+    case subagent
+
+    /// True when the thread is scoped inside a parent thread rather than top-level project chat history.
+    var isChildThread: Bool {
+        self == .sideChat || self == .subagent
+    }
+}
+
+/// Interactive input blocking state on an active thread turn (`questionmark.bubble.fill` / `hand.raised.fill`).
+enum AgentThreadPendingInputKind: Equatable, Sendable {
+    case question
+    case approval
 }
 
 /// Explicit manual override for whether an agent thread is considered settled or active.
@@ -982,6 +1446,61 @@ enum AgentWorkspaceLayoutMode: String, CaseIterable, Codable, Hashable, Sendable
     case detachedWindow
 
     var id: String { rawValue }
+}
+
+/// Content width presets for Agent chat timeline and composer, modeled after t3code (`narrow` / `comfortable` / `full`).
+enum AgentChatWidthMode: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case narrow
+    case comfortable
+    case full
+
+    var id: String { rawValue }
+
+    /// Maximum content column width in points, or `nil` for edge-to-edge / inset full width.
+    var maxContentWidthPoints: Double? {
+        switch self {
+        case .narrow: return 880
+        case .comfortable: return nil
+        case .full: return nil
+        }
+    }
+
+    /// Leading margin inside the thread/composer column.
+    var leadingInsetPoints: Double {
+        switch self {
+        case .narrow: return 14
+        case .comfortable: return 96
+        case .full: return 32
+        }
+    }
+
+    /// Trailing margin matched to `leadingInsetPoints` across timeline, queued strip, and composer so left/right gaps stay symmetrical while the minimap floats on top.
+    var trailingInsetPoints: Double {
+        switch self {
+        case .narrow: return 14
+        case .comfortable: return 96
+        case .full: return 32
+        }
+    }
+
+    /// Horizontal side margin alias preserved for legacy callers.
+    var horizontalInsetPoints: Double {
+        leadingInsetPoints
+    }
+
+    /// Scales side margins smoothly on narrower panes so timeline cards and composer bars always keep usable width.
+    func resolvedHorizontalInsets(for availableWidth: Double) -> (leading: Double, trailing: Double) {
+        let baseLeading = leadingInsetPoints
+        let baseTrailing = trailingInsetPoints
+        guard availableWidth > 1, availableWidth < 860 else {
+            return (baseLeading, baseTrailing)
+        }
+        let ratio = max(0.0, min(1.0, (availableWidth - 420.0) / (860.0 - 420.0)))
+        let floorInset = 14.0
+        let scaledLeading = floorInset + max(0.0, baseLeading - floorInset) * ratio
+        let scaledTrailing = floorInset + max(0.0, baseTrailing - floorInset) * ratio
+        return (min(baseLeading, scaledLeading.rounded()), min(baseTrailing, scaledTrailing.rounded()))
+    }
 }
 
 /// Encodes and extracts hidden injected persona/skill/side-chat context from dispatched user prompts.
@@ -1049,15 +1568,100 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var unsettledAt: Date?
     var parentThreadID: UUID?
     var sideChatSourceQuote: String?
+    var subagentMetadata: AgentSubagentMetadata?
     var personaID: String?
     var hasCustomTitle: Bool
     var titleNeedsRefinement: Bool
+    var questionDraftsByRequestID: [String: RuntimeRequestDraft]
+
+    var isChildThread: Bool { origin.isChildThread }
+
+    /// Deduplicated subagent summary item across all turns in this thread (preserving first-seen order).
+    struct SubagentEntry: Identifiable, Equatable, Hashable, Sendable {
+        var id: String
+        var title: String
+        var role: String?
+        var agentType: String?
+        var modelID: String?
+        var status: AgentSubagentStatus
+        var prompt: String?
+        var resultText: String?
+        var errorMessage: String?
+        var childThreadID: UUID?
+        var childSessionID: String?
+        var usage: MessageTraceUsage?
+        var durationMs: Int?
+        var turnID: UUID
+    }
+
+    var subagentEntries: [SubagentEntry] {
+        var orderedIDs: [String] = []
+        var byID: [String: SubagentEntry] = [:]
+        for turn in turns {
+            for item in turn.items {
+                if case let .subagent(
+                    id, title, role, agentType, modelID, status, prompt, resultText, errorMessage,
+                    childThreadID, childSessionID, usage, durationMs
+                ) = item.kind {
+                    if byID[id] == nil {
+                        orderedIDs.append(id)
+                    }
+                    byID[id] = SubagentEntry(
+                        id: id,
+                        title: title,
+                        role: role,
+                        agentType: agentType,
+                        modelID: modelID,
+                        status: status,
+                        prompt: prompt,
+                        resultText: resultText,
+                        errorMessage: errorMessage,
+                        childThreadID: childThreadID,
+                        childSessionID: childSessionID,
+                        usage: usage,
+                        durationMs: durationMs,
+                        turnID: turn.id
+                    )
+                }
+            }
+        }
+        return orderedIDs.compactMap { byID[$0] }
+    }
 
     var isSettled: Bool {
         if isRunning || hasUnread || latestTurnStatus == .waitingApproval || latestTurnStatus?.isFailed == true || !queuedMessages.isEmpty {
             return false
         }
         return settledOverride == .settled
+    }
+
+    var activePendingInteractiveQuestion: (requestID: String, title: String, detail: String?, questions: [UserInputQuestion])? {
+        for turn in turns.reversed() where turn.status.isActive {
+            for item in turn.items.reversed() {
+                if case let .runtimeRequest(reqID, title, detail, questions, resolution) = item.kind,
+                   resolution == nil,
+                   !questions.isEmpty {
+                    return (reqID, title, detail, questions)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Distinguishes an active turn blocked on user answers or approvals from actively streaming work.
+    var pendingInputKind: AgentThreadPendingInputKind? {
+        for turn in turns.reversed() where turn.status.isActive {
+            for item in turn.items.reversed() {
+                if case let .runtimeRequest(_, _, _, questions, resolution) = item.kind,
+                   resolution == nil {
+                    return questions.isEmpty ? .approval : .question
+                }
+            }
+        }
+        if latestTurnStatus == .waitingApproval || turns.last?.status == .waitingApproval {
+            return .approval
+        }
+        return nil
     }
 
     var latestContextUsage: (used: Int, limit: Int, fraction: Double)? {
@@ -1078,11 +1682,51 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return true }
         switch trimmed.lowercased() {
-        case "new thread", "new agent thread", "新建会话", "新建 agent 会话", "side chat":
+        case "new thread", "new agent thread", "新建会话", "新建 agent 会话", "side chat", "subagent":
             return true
         default:
             return false
         }
+    }
+
+    /// Resolves an immediate display title for a `.subagent` thread and indicates whether AI/heuristic refinement should still run.
+    static func resolvedSubagentFallbackTitle(
+        title: String?,
+        role: String?,
+        prompt: String?,
+        agentType: String?,
+        ordinal: Int = 1
+    ) -> (title: String, needsRefinement: Bool) {
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanRole = role?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanType = agentType?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if !cleanTitle.isEmpty, !isPlaceholderTitle(cleanTitle) {
+            let singleLine = cleanTitle.replacingOccurrences(of: "\n", with: " ")
+            let clipped = singleLine.count > 60 ? String(singleLine.prefix(57)) + "..." : singleLine
+            return (clipped, false)
+        }
+        if !cleanRole.isEmpty, cleanRole.lowercased() != "subagent" {
+            let singleLine = cleanRole.replacingOccurrences(of: "\n", with: " ")
+            let clipped = singleLine.count > 60 ? String(singleLine.prefix(57)) + "..." : singleLine
+            // Keep explicit short role visible right away, while allowing prompt-based refinement if prompt is richer.
+            return (clipped, !cleanPrompt.isEmpty)
+        }
+        if !cleanPrompt.isEmpty {
+            let singleLine = cleanPrompt
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !singleLine.isEmpty {
+                let clipped = singleLine.count > 44 ? String(singleLine.prefix(41)) + "..." : singleLine
+                return (clipped, true)
+            }
+        }
+        if !cleanType.isEmpty {
+            return ("Subagent (\(cleanType)) #\(max(1, ordinal))", true)
+        }
+        return ("Subagent #\(max(1, ordinal))", true)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1112,9 +1756,11 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case unsettledAt
         case parentThreadID
         case sideChatSourceQuote
+        case subagentMetadata
         case personaID
         case hasCustomTitle
         case titleNeedsRefinement
+        case questionDraftsByRequestID
     }
 
     init(
@@ -1144,9 +1790,11 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         unsettledAt: Date? = nil,
         parentThreadID: UUID? = nil,
         sideChatSourceQuote: String? = nil,
+        subagentMetadata: AgentSubagentMetadata? = nil,
         personaID: String? = nil,
         hasCustomTitle: Bool = false,
-        titleNeedsRefinement: Bool = false
+        titleNeedsRefinement: Bool = false,
+        questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:]
     ) {
         self.id = id
         self.title = title
@@ -1174,9 +1822,11 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.unsettledAt = unsettledAt
         self.parentThreadID = parentThreadID
         self.sideChatSourceQuote = sideChatSourceQuote
+        self.subagentMetadata = subagentMetadata
         self.personaID = personaID
         self.hasCustomTitle = hasCustomTitle
         self.titleNeedsRefinement = titleNeedsRefinement
+        self.questionDraftsByRequestID = questionDraftsByRequestID
     }
 
     init(from decoder: Decoder) throws {
@@ -1207,9 +1857,37 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         unsettledAt = try container.decodeIfPresent(Date.self, forKey: .unsettledAt)
         parentThreadID = try container.decodeIfPresent(UUID.self, forKey: .parentThreadID)
         sideChatSourceQuote = try container.decodeIfPresent(String.self, forKey: .sideChatSourceQuote)
+        subagentMetadata = try container.decodeIfPresent(AgentSubagentMetadata.self, forKey: .subagentMetadata)
         personaID = try container.decodeIfPresent(String.self, forKey: .personaID)
         hasCustomTitle = try container.decodeIfPresent(Bool.self, forKey: .hasCustomTitle) ?? false
         titleNeedsRefinement = try container.decodeIfPresent(Bool.self, forKey: .titleNeedsRefinement) ?? false
+        questionDraftsByRequestID = try container.decodeIfPresent([String: RuntimeRequestDraft].self, forKey: .questionDraftsByRequestID) ?? [:]
+    }
+}
+
+/// Persisted in-progress user selections and custom text for an unresolved interactive question prompt.
+struct RuntimeRequestDraft: Codable, Equatable, Hashable, Sendable {
+    var selectedOptions: [String: [String]]
+    var freeTextAnswers: [String: String]
+    var activeCustomOtherIDs: [String]
+    var currentQuestionIndex: Int
+
+    init(
+        selectedOptions: [String: [String]] = [:],
+        freeTextAnswers: [String: String] = [:],
+        activeCustomOtherIDs: [String] = [],
+        currentQuestionIndex: Int = 0
+    ) {
+        self.selectedOptions = selectedOptions
+        self.freeTextAnswers = freeTextAnswers
+        self.activeCustomOtherIDs = activeCustomOtherIDs
+        self.currentQuestionIndex = max(0, currentQuestionIndex)
+    }
+
+    var isEmpty: Bool {
+        let hasSelections = selectedOptions.values.contains { !$0.isEmpty }
+        let hasText = freeTextAnswers.values.contains { !$0.isEmpty }
+        return !hasSelections && !hasText && activeCustomOtherIDs.isEmpty && currentQuestionIndex == 0
     }
 }
 
@@ -1251,6 +1929,80 @@ enum MessageDispatchMode: String, Codable, Hashable, Sendable {
     case queueAfterActive
 }
 
+/// Persisted composer mid-turn send toggle (`Steer` vs `Queue`).
+enum ActiveTurnSendPreference: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case steer
+    case queue
+
+    var id: String { rawValue }
+
+    var dispatchMode: MessageDispatchMode {
+        switch self {
+        case .steer: return .steerActive
+        case .queue: return .queueAfterActive
+        }
+    }
+}
+
+/// Visual icon badge family for provider quota windows (for icon-only Gemini/Claude tags).
+enum ProviderQuotaIconBrand: String, Codable, Hashable, Sendable {
+    case gemini
+    case claude
+    case openai
+    case grok
+    case opencode
+    case custom
+}
+
+/// Normalized quota or balance metric fetched for a provider instance.
+struct ProviderQuotaItem: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var shortLabel: String?
+    var brandIcon: ProviderQuotaIconBrand?
+    var remainingPercent: Double?
+    var usedPercent: Double?
+    var valueText: String?
+    var resetAt: Date?
+    var detail: String?
+
+    var effectiveRemainingPercent: Double? {
+        if let remainingPercent, remainingPercent.isFinite {
+            return min(100, max(0, remainingPercent))
+        }
+        if let usedPercent, usedPercent.isFinite {
+            return min(100, max(0, 100 - usedPercent))
+        }
+        return nil
+    }
+}
+
+/// Snapshot of a provider instance's fetched quota limits or custom script metrics.
+struct ProviderQuotaSnapshot: Equatable, Sendable {
+    var instanceID: String
+    var provider: T3ProviderKind
+    var items: [ProviderQuotaItem]
+    var fetchedAt: Date
+    var sourceDescription: String?
+    var errorMessage: String?
+
+    init(
+        instanceID: String,
+        provider: T3ProviderKind,
+        items: [ProviderQuotaItem],
+        fetchedAt: Date = Date(),
+        sourceDescription: String? = nil,
+        errorMessage: String? = nil
+    ) {
+        self.instanceID = instanceID
+        self.provider = provider
+        self.items = items
+        self.fetchedAt = fetchedAt
+        self.sourceDescription = sourceDescription
+        self.errorMessage = errorMessage
+    }
+}
+
 /// Unified command envelope shared between DiffCode desktop UI, Scheduler, and `t3-connect` RPC.
 enum OrchestrationCommand: Codable, Equatable, Sendable {
     case createThread(
@@ -1272,6 +2024,7 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case settleThread(threadID: UUID)
     case setThreadSettled(threadID: UUID, settled: Bool)
     case setThreadPersona(threadID: UUID, personaID: String?)
+    case setThreadWorktree(threadID: UUID, projectID: UUID?, repoRootPath: String?, worktreePath: String?)
     case switchProvider(threadID: UUID, modelSelection: ModelSelection)
     case dispatchMessage(threadID: UUID, text: String, attachments: [ChatAttachment], mode: MessageDispatchMode)
     case interruptRun(threadID: UUID, clearQueue: Bool)

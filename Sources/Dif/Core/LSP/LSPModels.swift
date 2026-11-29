@@ -440,6 +440,7 @@ struct LSPSemanticTokenModifiers: OptionSet, Sendable, Equatable, Hashable {
     static let interface      = LSPSemanticTokenModifiers(rawValue: 1 << 4)
     static let `struct`       = LSPSemanticTokenModifiers(rawValue: 1 << 5)
     static let pointer        = LSPSemanticTokenModifiers(rawValue: 1 << 6)
+    static let signature      = LSPSemanticTokenModifiers(rawValue: 1 << 7)
 
     init(rawValue: UInt16) {
         self.rawValue = rawValue
@@ -456,6 +457,7 @@ struct LSPSemanticTokenModifiers: OptionSet, Sendable, Equatable, Hashable {
             case "interface": bits.insert(.interface)
             case "struct": bits.insert(.struct)
             case "pointer": bits.insert(.pointer)
+            case "signature": bits.insert(.signature)
             default: break
             }
         }

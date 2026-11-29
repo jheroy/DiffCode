@@ -414,5 +414,63 @@ final class GoLandSyntaxTests: XCTestCase {
         XCTAssertEqual(kind(of: "lock", in: methodLines[1], spans: buf.spans(at: 1)), .property)
         XCTAssertEqual(kind(of: "Lock", in: methodLines[1], spans: buf.spans(at: 1)), .exportedFunction)
         XCTAssertEqual(kind(of: "m", in: methodLines[3], spans: buf.spans(at: 3)), .variable)
+
+        // 7. Go function variables and map[K]func(...) values highlight as functions in both static & LSP paths
+        let funcMapLines = [
+            "var ALL_GS = map[message.MsgType]func(pkt *packet.Packet, fromRid int64) {",
+            "    message.MSG_L_GS_LEAGUE_CHECK_NAME_RESULT: ProcessLeagueCheckNameResult,",
+            "    message.MSG_L_GS_LOCAL:                  processLocal,",
+            "    message.MSG_L_GS_QUALIFIED:              handlers.HandleQualified,",
+            "}",
+            "var DirectHandler = func(id int64) {}",
+            "var localHandler = func(id int64) {}",
+        ]
+        let funcMapSpans = Highlighter.highlight(funcMapLines, language: .go)
+        XCTAssertEqual(kind(of: "ALL_GS", in: funcMapLines[0], spans: funcMapSpans[0]), .exportedVariable)
+        XCTAssertEqual(kind(of: "MSG_L_GS_LEAGUE_CHECK_NAME_RESULT", in: funcMapLines[1], spans: funcMapSpans[1]), .exportedConstant)
+        XCTAssertEqual(kind(of: "ProcessLeagueCheckNameResult", in: funcMapLines[1], spans: funcMapSpans[1]), .exportedFunction)
+        XCTAssertEqual(kind(of: "processLocal", in: funcMapLines[2], spans: funcMapSpans[2]), .function)
+        XCTAssertEqual(kind(of: "handlers", in: funcMapLines[3], spans: funcMapSpans[3]), .namespace)
+        XCTAssertEqual(kind(of: "HandleQualified", in: funcMapLines[3], spans: funcMapSpans[3]), .exportedFunction)
+        XCTAssertEqual(kind(of: "DirectHandler", in: funcMapLines[5], spans: funcMapSpans[5]), .exportedFunction)
+        XCTAssertEqual(kind(of: "localHandler", in: funcMapLines[6], spans: funcMapSpans[6]), .function)
+
+        let sigMapLine = "    message.MSG_TEST: ProcessFuncVar, localFn: localFuncVar,"
+        let sigMods = LSPSemanticTokenModifiers(names: ["signature"])
+        let sigDeclMods = LSPSemanticTokenModifiers(names: ["definition", "signature"])
+        let sigOverlayMerged = SyntaxOverlay.merge(
+            base: [],
+            semantic: [
+                span("message", in: sigMapLine, kind: .namespace),
+                span("MSG_TEST", in: sigMapLine, kind: .variable, mods: [.readonly]),
+                span("ProcessFuncVar", in: sigMapLine, kind: .variable, mods: sigMods),
+                span("localFn", in: sigMapLine, kind: .variable, mods: sigMods),
+                span("localFuncVar", in: sigMapLine, kind: .variable, mods: sigMods),
+            ],
+            lineText: sigMapLine
+        )
+        XCTAssertEqual(kind(of: "MSG_TEST", in: sigMapLine, spans: sigOverlayMerged), .exportedConstant)
+        XCTAssertEqual(kind(of: "ProcessFuncVar", in: sigMapLine, spans: sigOverlayMerged), .exportedFunction)
+        XCTAssertEqual(kind(of: "localFuncVar", in: sigMapLine, spans: sigOverlayMerged), .function)
+
+        let structKeyLine = "    OnMsg: NamedHandler,"
+        let structKeyMerged = SyntaxOverlay.merge(
+            base: [],
+            semantic: [
+                span("OnMsg", in: structKeyLine, kind: .variable, mods: sigMods),
+                span("NamedHandler", in: structKeyLine, kind: .variable, mods: sigMods),
+            ],
+            lineText: structKeyLine
+        )
+        XCTAssertEqual(kind(of: "OnMsg", in: structKeyLine, spans: structKeyMerged), .exportedProperty)
+        XCTAssertEqual(kind(of: "NamedHandler", in: structKeyLine, spans: structKeyMerged), .exportedFunction)
+
+        let structFieldDeclLine = "    OnMsg func(int)"
+        let structFieldDeclMerged = SyntaxOverlay.merge(
+            base: [],
+            semantic: [span("OnMsg", in: structFieldDeclLine, kind: .variable, mods: sigDeclMods)],
+            lineText: structFieldDeclLine
+        )
+        XCTAssertEqual(kind(of: "OnMsg", in: structFieldDeclLine, spans: structFieldDeclMerged), .exportedProperty)
     }
 }

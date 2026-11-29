@@ -1385,7 +1385,7 @@ enum AIHunkGrouper {
 
     // MARK: - End-to-End Generation
 
-    /// Collects hunks for `source` and asks the selected local AI agent to group them.
+    /// Collects hunks for `source` and asks the selected local AI agent or unified provider instance to group them.
     static func generateGroups(
         repoRoot: URL,
         source: AIHunkGroupingSource = .workingTree,
@@ -1393,6 +1393,7 @@ enum AIHunkGrouper {
         filter: AIHunkGroupingFilter = AIHunkGroupingFilter(),
         provider: AgentProvider = .agy,
         model: String? = nil,
+        modelSelection: ModelSelection? = nil,
         persistSession: Bool = false,
         timeout: TimeInterval = defaultTimeout,
         service: LocalAgentService = .shared,
@@ -1438,25 +1439,38 @@ enum AIHunkGrouper {
 
         let prompt = buildPrompt(hunks: hunks, source: source)
         onPromptReady?(prompt)
-        let generated = try await service.generateWithSession(
-            provider: provider,
-            model: model,
-            cwd: repoRoot,
-            prompt: prompt,
-            jsonSchema: responseJSONSchema,
-            toolAccess: .disabled,
-            resumeSessionID: nil,
-            persistSession: persistSession,
-            timeout: timeout,
-            onEvent: onEvent
-        )
+        let generated: AgentGenerateResult
+        if let modelSelection, service === LocalAgentService.shared {
+            generated = try await ProviderRegistry.shared.generateTextWithStream(
+                prompt: prompt,
+                modelSelection: modelSelection,
+                cwd: repoRoot,
+                runtimeMode: .disabled,
+                resumeSessionID: nil,
+                timeoutSeconds: timeout,
+                onEvent: onEvent
+            )
+        } else {
+            generated = try await service.generateWithSession(
+                provider: provider,
+                model: model,
+                cwd: repoRoot,
+                prompt: prompt,
+                jsonSchema: responseJSONSchema,
+                toolAccess: .disabled,
+                resumeSessionID: nil,
+                persistSession: persistSession,
+                timeout: timeout,
+                onEvent: onEvent
+            )
+        }
 
         var parsed = try parseGroupingResponse(
             generated.text,
             validHunks: hunks,
             source: source,
-            provider: provider,
-            model: model
+            provider: modelSelection?.provider.legacyAgentProvider ?? provider,
+            model: modelSelection?.modelID ?? model
         )
         parsed.sessionID = generated.sessionID
         return parsed

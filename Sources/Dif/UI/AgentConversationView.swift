@@ -20,6 +20,7 @@ struct AgentConversationPopupView: View {
                             .padding(6)
                     }
                     .buttonStyle(.plain)
+                    .difHelp(L("Close (Esc)", "关闭 (Esc)"))
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
@@ -101,8 +102,8 @@ private struct AgentConversationBody: View {
     }
 
     private func handleURL(_ url: URL) -> OpenURLAction.Result {
-        if url.scheme?.lowercased() == "diffcode",
-           let target = ExternalOpenParser.parseURL(url) {
+        let rootURL = store.projects.first(where: { $0.id == conversation.projectID })?.url ?? store.currentProject?.url
+        if let target = ExternalOpenParser.parseChatLink(url, rootURL: rootURL) {
             store.openExternalTargets([target])
             store.dismissPopup(restoreFocus: false)
             return .handled
@@ -120,15 +121,13 @@ private struct AgentConversationBody: View {
 
             Menu {
                 ForEach(projectConversations) { item in
-                    Button {
+                    AlignedMenuChoiceRow(
+                        title: "\(item.kind.localizedTitle) · \(item.title)",
+                        isSelected: item.id == conversation.id
+                    ) {
                         store.activeAgentConversationID = item.id
-                    } label: {
-                        HStack {
-                            Text("\(item.kind.localizedTitle) · \(item.title)")
-                            if item.id == conversation.id {
-                                Image(systemName: "checkmark")
-                            }
-                        }
+                    } icon: {
+                        Image(systemName: item.kind.symbolName)
                     }
                 }
             } label: {
@@ -147,7 +146,7 @@ private struct AgentConversationBody: View {
             }
             .menuStyle(.borderlessButton)
             .fixedSize(horizontal: false, vertical: true)
-            .help(L("Switch recent AI conversation", "切换最近的 AI 对话"))
+            .difHelp(L("Switch recent AI conversation", "切换最近的 AI 对话"))
 
             statusPill
 
@@ -177,6 +176,7 @@ private struct AgentConversationBody: View {
                     .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difSelection))
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Open generated report file", "打开 AI 生成的完整分析报告"))
             }
 
             if conversation.isRunning {
@@ -195,6 +195,7 @@ private struct AgentConversationBody: View {
                     .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difRemoved.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
+                .difHelp(L("Stop current generation", "停止当前生成任务"))
             }
 
             Button {
@@ -215,10 +216,13 @@ private struct AgentConversationBody: View {
     }
 
     private var modelBadgeText: String {
-        if let model = conversation.model, !model.isEmpty {
-            return "\(conversation.provider.executableName) · \(model)"
+        if let selection = conversation.modelSelection {
+            return store.agentWorkspace.displayTitle(for: selection)
         }
-        return conversation.provider.executableName
+        if let model = conversation.model, !model.isEmpty {
+            return "\(conversation.providerDisplayName ?? conversation.provider.executableName) · \(model)"
+        }
+        return conversation.providerDisplayName ?? conversation.provider.executableName
     }
 
     @ViewBuilder
@@ -308,21 +312,17 @@ private struct AgentConversationBody: View {
                 Button {
                     store.sendAgentConversationFollowUp(conversation, message: conversation.draftMessage)
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "paperplane.fill")
-                            .font(.ui(size: 11))
-                        Text(L("Send", "发送"))
-                            .font(.ui(size: 11.5, weight: .semibold))
-                    }
-                    .foregroundStyle(canSend ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : Color.difText3)
-                    .padding(.horizontal, 12)
-                    .frame(height: UI.s(30))
-                    .liquidGlassControl(.neutral, in: Capsule(), interactive: canSend)
-                    .contentShape(Capsule())
+                    Image(systemName: "paperplane.fill")
+                        .font(.ui(size: 11))
+                        .foregroundStyle(canSend ? Color(NSColor.dyn(0x2563EB, 0x82B6FF)) : Color.difText3)
+                        .frame(width: UI.s(30), height: UI.s(30))
+                        .liquidGlassControl(.neutral, in: Capsule(), interactive: canSend)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
                 .opacity(canSend ? 1 : 0.55)
+                .help(L("Send", "发送"))
             }
 
             HStack(spacing: 8) {
@@ -387,6 +387,7 @@ private struct AgentTurnCard: View {
                                 .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.difElevated))
                         }
                         .buttonStyle(.plain)
+                        .difHelp(showFullPrompt ? L("Hide full prompt context", "收起完整 Prompt 上下文") : L("Show full sent prompt", "查看发送的完整 Prompt"))
                     }
                 }
 
@@ -400,11 +401,11 @@ private struct AgentTurnCard: View {
                     }
                     .frame(maxHeight: 220)
                     .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difPanel))
+                    .almaGlassWell(.codeWell, cornerRadius: 7)
                 }
             }
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difSelection.opacity(0.65)))
+            .almaGlassPanel(.userBubble, cornerRadius: 10)
 
             // Thinking section
             if !trimmedThinking.isEmpty {
@@ -428,6 +429,7 @@ private struct AgentTurnCard: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .difHelp(showThinking ? L("Collapse thought process", "收起思考过程") : L("Expand thought process", "展开查看思考过程"))
 
                     if showThinking {
                         Text(trimmedThinking)
@@ -436,7 +438,7 @@ private struct AgentTurnCard: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(8)
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip.opacity(0.75)))
+                            .almaGlassWell(.thinkingBody, cornerRadius: 8)
                     }
                 }
             }
@@ -568,8 +570,9 @@ private struct AgentToolCallRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .difHelp(hasDetails ? (expanded ? L("Collapse tool details", "收起工具输入输出") : L("Expand tool details", "展开查看工具输入输出")) : nil)
 
-            if expanded {
+            AlmaCollapsibleContent(isExpanded: expanded && hasDetails) {
                 VStack(alignment: .leading, spacing: 6) {
                     if let input = call.input, !input.isEmpty {
                         Text(input)
@@ -577,6 +580,8 @@ private struct AgentToolCallRow: View {
                             .foregroundStyle(Color.difText2)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                            .almaGlassWell(.toolInput, cornerRadius: 6)
                     }
                     if let output = call.output, !output.isEmpty {
                         Text(output)
@@ -585,18 +590,26 @@ private struct AgentToolCallRow: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(6)
-                            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(Color.difPanel))
+                            .almaGlassWell(isFailed ? .toolErrorOutput : .toolOutput, cornerRadius: 6)
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.bottom, 7)
             }
         }
-        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip.opacity(0.75)))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .strokeBorder(Color.difHairline, lineWidth: 0.75)
-        )
+        .almaGlassPanel(panelRole, cornerRadius: 9)
+    }
+
+    private var isFailed: Bool {
+        let lower = call.status.lowercased()
+        return lower == "failed" || lower == "error" || lower == "rejected"
+    }
+
+    private var panelRole: AlmaGlassPanelRole {
+        let lower = call.status.lowercased()
+        if lower == "completed" { return .toolCall }
+        if isFailed { return .toolError }
+        return .toolRunning
     }
 
     @ViewBuilder

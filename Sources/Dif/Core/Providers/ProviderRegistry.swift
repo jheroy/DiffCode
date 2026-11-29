@@ -37,16 +37,28 @@ actor ProviderRegistry {
         ]
     }
 
+    private struct ModelCacheEnvelope: Codable {
+        var version: Int = 1
+        var modelsByInstanceKey: [String: [ProviderModelDescriptor]]
+        var slashCommandsByInstanceKey: [String: [ProviderSlashCommandDescriptor]]?
+    }
+
     private let fileURL: URL
+    private let modelCacheFileURL: URL
     private let drivers: [T3ProviderKind: any T3ProviderDriver]
     private var cachedConfigs: [ProviderInstanceConfig]?
+    private var hasLoadedModelCache = false
     private var modelCache: [String: [ProviderModelDescriptor]] = [:]
+    private var slashCommandCache: [String: [ProviderSlashCommandDescriptor]] = [:]
 
     init(
         fileURL: URL = ProviderRegistry.defaultFileURL,
         drivers: [T3ProviderKind: any T3ProviderDriver]? = nil
     ) {
         self.fileURL = fileURL
+        self.modelCacheFileURL = fileURL
+            .deletingLastPathComponent()
+            .appendingPathComponent("provider-models-cache.json", isDirectory: false)
         if let drivers {
             self.drivers = drivers
         } else {
@@ -60,6 +72,8 @@ actor ProviderRegistry {
                 .kiro: GenericACPDriver(kind: .kiro),
                 .fx: GenericACPDriver(kind: .fx),
                 .acpCustom: GenericACPDriver(kind: .acpCustom),
+                .openAIAPI: OpenAICompatibleAPIDriver(),
+                .anthropicAPI: AnthropicAPIDriver(),
             ]
         }
     }
@@ -118,6 +132,110 @@ actor ProviderRegistry {
         var current = loadConfigs()
         current.removeAll { $0.id == id }
         try saveConfigs(current)
+        clearModelCache(for: id)
+    }
+
+    private func loadModelCacheIfNeeded() {
+        guard !hasLoadedModelCache else { return }
+        hasLoadedModelCache = true
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: modelCacheFileURL.path),
+              let data = try? Data(contentsOf: modelCacheFileURL) else {
+            return
+        }
+        if let envelope = try? JSONDecoder().decode(ModelCacheEnvelope.self, from: data) {
+            modelCache = envelope.modelsByInstanceKey.filter { !$0.value.isEmpty }
+            slashCommandCache = (envelope.slashCommandsByInstanceKey ?? [:]).filter { !$0.value.isEmpty }
+        } else if let direct = try? JSONDecoder().decode([String: [ProviderModelDescriptor]].self, from: data) {
+            modelCache = direct.filter { !$0.value.isEmpty }
+        }
+    }
+
+    private func persistModelCache() {
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: modelCacheFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(ModelCacheEnvelope(
+                version: 1,
+                modelsByInstanceKey: modelCache,
+                slashCommandsByInstanceKey: slashCommandCache
+            ))
+            try data.write(to: modelCacheFileURL, options: .atomic)
+        } catch {
+            // Best-effort disk cache write; ignore transient I/O errors.
+        }
+    }
+
+    nonisolated static func canonicalSlashWorkspaceKey(for cwd: URL?) -> String {
+        guard let cwd else { return "" }
+        return cwd.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    nonisolated static func slashCommandCacheKey(
+        kind: T3ProviderKind,
+        instanceID: String,
+        cwd: URL? = nil
+    ) -> String {
+        let base = "\(kind.rawValue):\(instanceID)"
+        let workspace = canonicalSlashWorkspaceKey(for: cwd)
+        return workspace.isEmpty ? base : "\(base)@\(workspace)"
+    }
+
+    /// Returns persisted slash commands & skills across enabled instances strictly scoped to `cwd` so `/` never leaks across projects.
+    func cachedSlashCommands(
+        for configs: [ProviderInstanceConfig]? = nil,
+        cwd: URL? = nil
+    ) -> [T3ProviderKind: [ProviderSlashCommandDescriptor]] {
+        loadModelCacheIfNeeded()
+        let enabled = (configs ?? loadConfigs()).filter(\.isEnabled)
+        var byKind: [T3ProviderKind: [[ProviderSlashCommandDescriptor]]] = [:]
+        for cfg in enabled {
+            let cacheKey = Self.slashCommandCacheKey(kind: cfg.kind, instanceID: cfg.id, cwd: cwd)
+            if let cached = slashCommandCache[cacheKey], !cached.isEmpty {
+                byKind[cfg.kind, default: []].append(cached)
+            }
+        }
+        var merged: [T3ProviderKind: [ProviderSlashCommandDescriptor]] = [:]
+        for (kind, groups) in byKind {
+            let flattened = ProviderCommandDiscovery.merge(groups)
+            if !flattened.isEmpty {
+                merged[kind] = flattened
+            }
+        }
+        return merged
+    }
+
+    /// Returns cached + custom models across all enabled instances so pickers populate immediately across launches.
+    func cachedModels(for configs: [ProviderInstanceConfig]? = nil) -> [ProviderModelDescriptor] {
+        loadModelCacheIfNeeded()
+        let enabled = (configs ?? loadConfigs()).filter(\.isEnabled)
+        var result: [ProviderModelDescriptor] = []
+        var seenByKindAndID: [T3ProviderKind: Set<String>] = [:]
+
+        for cfg in enabled {
+            let cacheKey = "\(cfg.kind.rawValue):\(cfg.id)"
+            let cached = modelCache[cacheKey] ?? []
+            var existing = seenByKindAndID[cfg.kind] ?? []
+            for model in cached {
+                if existing.insert(model.id).inserted {
+                    result.append(model)
+                }
+            }
+            for rawCustomID in cfg.customModelIDs {
+                let id = rawCustomID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !id.isEmpty, existing.insert(id).inserted else { continue }
+                result.append(ProviderModelDescriptor(
+                    id: id,
+                    name: id,
+                    provider: cfg.kind,
+                    contextWindow: Self.defaultContextWindow(for: cfg.kind, modelID: id)
+                ))
+            }
+            seenByKindAndID[cfg.kind] = existing
+        }
+        return result
     }
 
     func config(for kind: T3ProviderKind, instanceID: String? = nil) -> ProviderInstanceConfig {
@@ -187,31 +305,107 @@ actor ProviderRegistry {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
         }
+        loadModelCacheIfNeeded()
         let cfg = overrideConfig ?? config(for: kind)
         let cacheKey = "\(cfg.kind.rawValue):\(cfg.id)"
-        if overrideConfig == nil, !forceRefresh, let cached = modelCache[cacheKey], !cached.isEmpty {
-            return cached
+        let shouldPersistForKey = overrideConfig == nil || loadConfigs().contains(where: { $0.id == cfg.id })
+        if !forceRefresh, let cached = modelCache[cacheKey], !cached.isEmpty {
+            return Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: cached)
         }
         guard let drv = drivers[cfg.kind] else {
             throw ProviderDriverError.notInstalled(cfg.kind, detail: "Driver not registered")
         }
-        let rawModels = try await drv.listModels(config: cfg, cwd: cwd)
-        var models = Self.normalizeBaseModels(rawModels)
+        do {
+            let rawModels = try await drv.listModels(config: cfg, cwd: cwd)
+            let baseModels = Self.normalizeBaseModels(rawModels)
+            let models = Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: baseModels)
+            if shouldPersistForKey, !baseModels.isEmpty {
+                modelCache[cacheKey] = baseModels
+                persistModelCache()
+            }
+            let slashKey = Self.slashCommandCacheKey(kind: cfg.kind, instanceID: cfg.id, cwd: cwd)
+            if let cachedCmds = (drv as? AntigravityDriver)?.cachedSlashCommands(for: cfg.id, cwd: cwd),
+               !cachedCmds.isEmpty {
+                slashCommandCache[slashKey] = cachedCmds
+                if shouldPersistForKey {
+                    persistModelCache()
+                }
+            }
+            return models
+        } catch {
+            if shouldPersistForKey, let cached = modelCache[cacheKey], !cached.isEmpty {
+                return Self.mergingCustomModels(cfg.customModelIDs, kind: cfg.kind, into: cached)
+            }
+            throw error
+        }
+    }
+
+    private static func mergingCustomModels(
+        _ customModelIDs: [String],
+        kind: T3ProviderKind,
+        into baseModels: [ProviderModelDescriptor]
+    ) -> [ProviderModelDescriptor] {
+        var models = baseModels
         var seenIDs = Set(models.map(\.id))
-        for rawCustomID in cfg.customModelIDs {
+        for rawCustomID in customModelIDs {
             let id = rawCustomID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty, seenIDs.insert(id).inserted else { continue }
             models.append(ProviderModelDescriptor(
                 id: id,
                 name: id,
-                provider: cfg.kind,
-                contextWindow: Self.defaultContextWindow(for: cfg.kind, modelID: id)
+                provider: kind,
+                contextWindow: Self.defaultContextWindow(for: kind, modelID: id)
             ))
         }
-        if overrideConfig == nil, !models.isEmpty {
-            modelCache[cacheKey] = models
-        }
         return models
+    }
+
+    func listSlashCommands(
+        for kind: T3ProviderKind,
+        config overrideConfig: ProviderInstanceConfig? = nil,
+        cwd: URL? = nil,
+        forceRefresh: Bool = false
+    ) async -> [ProviderSlashCommandDescriptor] {
+        guard !AppEnvironment.isAppStore else { return [] }
+        loadModelCacheIfNeeded()
+        let cfg = overrideConfig ?? config(for: kind)
+        let cacheKey = Self.slashCommandCacheKey(kind: cfg.kind, instanceID: cfg.id, cwd: cwd)
+        let shouldPersistForKey = overrideConfig == nil || loadConfigs().contains(where: { $0.id == cfg.id })
+        let requiresLiveWorkspaceSync = (drivers[cfg.kind] is AntigravityDriver) && cwd != nil
+        if !forceRefresh, !requiresLiveWorkspaceSync, let cached = slashCommandCache[cacheKey], !cached.isEmpty {
+            return cached
+        }
+        guard let drv = drivers[cfg.kind] else {
+            return slashCommandCache[cacheKey] ?? []
+        }
+        let commands = await drv.listSlashCommands(config: cfg, cwd: cwd)
+        if !commands.isEmpty {
+            if shouldPersistForKey {
+                slashCommandCache[cacheKey] = commands
+                persistModelCache()
+            }
+            return commands
+        }
+        return slashCommandCache[cacheKey] ?? []
+    }
+
+    /// Runtime helper to persist freshly emitted session slash commands scoped to `(providerKind, instanceID, cwd)`.
+    func recordRuntimeSlashCommands(
+        _ commands: [ProviderSlashCommandDescriptor],
+        for kind: T3ProviderKind,
+        instanceID: String?,
+        cwd: URL? = nil
+    ) {
+        guard !AppEnvironment.isAppStore, !commands.isEmpty else { return }
+        loadModelCacheIfNeeded()
+        let configs = loadConfigs()
+        let cfg = (instanceID.flatMap { id in configs.first(where: { $0.id == id }) }) ?? config(for: kind)
+        (drivers[cfg.kind] as? AntigravityDriver)?.recordRuntimeSlashCommands(commands, for: cfg.id, cwd: cwd)
+        let cacheKey = Self.slashCommandCacheKey(kind: cfg.kind, instanceID: cfg.id, cwd: cwd)
+        let merged = ProviderCommandDiscovery.merge([commands, slashCommandCache[cacheKey] ?? []])
+        guard merged != slashCommandCache[cacheKey] else { return }
+        slashCommandCache[cacheKey] = merged
+        persistModelCache()
     }
 
     // MARK: Model Normalization & Context Window Defaults
@@ -326,20 +520,32 @@ actor ProviderRegistry {
         let lower = (modelID ?? "").lowercased()
         if lower.contains("claude") { return 200_000 }
         if lower.contains("gemini") { return 1_048_576 }
+        if lower.contains("gpt-5") { return 400_000 }
+        if lower.contains("gpt-4.1") { return 1_048_576 }
+        if lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4") || lower.contains("gpt-4") {
+            return 200_000
+        }
         switch provider {
         case .agy: return 1_048_576
-        case .claude: return 200_000
-        case .codex: return 200_000
+        case .claude, .anthropicAPI: return 200_000
+        case .codex, .openAIAPI: return 200_000
         default: return nil
         }
     }
 
     func clearModelCache(for instanceID: String? = nil) {
+        loadModelCacheIfNeeded()
         if let instanceID {
-            modelCache = modelCache.filter { !$0.key.hasSuffix(":\(instanceID)") }
+            let token = ":\(instanceID)"
+            modelCache = modelCache.filter { !$0.key.hasSuffix(token) }
+            slashCommandCache = slashCommandCache.filter { key, _ in
+                !(key.hasSuffix(token) || key.contains("\(token)@"))
+            }
         } else {
             modelCache.removeAll()
+            slashCommandCache.removeAll()
         }
+        persistModelCache()
     }
 
     func startSession(
@@ -370,13 +576,16 @@ actor ProviderRegistry {
         )
     }
 
-    /// Runs an ephemeral disabled-tools one-shot session to collect streamed `.messageDelta` text chunks.
-    func generateOneShotText(
+    /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s and returning trimmed text + optional session ID.
+    func generateTextWithStream(
         prompt: String,
         modelSelection: ModelSelection,
         cwd: URL? = nil,
-        timeoutSeconds: TimeInterval = 25
-    ) async throws -> String {
+        runtimeMode: RuntimeMode = .disabled,
+        resumeSessionID: String? = nil,
+        timeoutSeconds: TimeInterval = 120,
+        onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil
+    ) async throws -> AgentGenerateResult {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
         }
@@ -384,8 +593,8 @@ actor ProviderRegistry {
         let session = try await startSession(
             kind: modelSelection.provider,
             cwd: workDir,
-            resumeSessionID: nil,
-            runtimeMode: .disabled,
+            resumeSessionID: resumeSessionID,
+            runtimeMode: runtimeMode,
             modelSelection: modelSelection
         )
         let holder = OneShotSessionHolder(session: session)
@@ -397,24 +606,66 @@ actor ProviderRegistry {
         let effectiveTimeout = max(0.01, timeoutSeconds)
 
         do {
-            let generated = try await withTaskCancellationHandler {
-                try await withThrowingTaskGroup(of: String.self) { group in
+            let generated: AgentGenerateResult = try await withTaskCancellationHandler {
+                try await withThrowingTaskGroup(of: AgentGenerateResult.self) { group in
                     group.addTask {
                         try await session.sendPrompt(
                             prompt,
                             attachments: [],
                             interactionMode: .default,
-                            runtimeMode: .disabled,
+                            runtimeMode: runtimeMode,
                             modelSelection: modelSelection
                         ) { delta in
                             collector.append(delta)
+                            if let onEvent {
+                                switch delta {
+                                case .sessionStarted(let sid, _):
+                                    onEvent(.sessionStarted(sid))
+                                case .thinkingDelta(let chunk):
+                                    onEvent(.thinkingDelta(chunk))
+                                case .messageDelta(let chunk):
+                                    onEvent(.messageDelta(chunk))
+                                case .toolCallStarted(let id, let title, let kind, let input, _):
+                                    onEvent(.toolActivity(
+                                        id: id,
+                                        title: title,
+                                        kind: kind,
+                                        input: input,
+                                        status: "running",
+                                        output: nil
+                                    ))
+                                case .toolCallUpdated(let id, let title, let status, let input, let output):
+                                    onEvent(.toolActivity(
+                                        id: id,
+                                        title: title ?? id,
+                                        kind: nil,
+                                        input: input,
+                                        status: status.rawValue,
+                                        output: output
+                                    ))
+                                case .statusNote(let note):
+                                    onEvent(.statusNote(note))
+                                case .thinkingFinished,
+                                     .permissionRequested,
+                                     .userInputRequested,
+                                     .usageUpdated,
+                                     .slashCommandsUpdated,
+                                     .subagentUpdated,
+                                     .subagentChildEvent,
+                                     .turnCompleted,
+                                     .turnFailed:
+                                    break
+                                }
+                            }
                         }
                         let summary = collector.summary()
                         let trimmed = summary.text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if trimmed.isEmpty, let failure = summary.failure {
                             throw ProviderDriverError.protocolError(modelSelection.provider, detail: failure)
                         }
-                        return trimmed
+                        let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let sid = summary.sessionID ?? (rawSID.isEmpty ? nil : rawSID)
+                        return AgentGenerateResult(text: trimmed, sessionID: sid)
                     }
                     group.addTask {
                         try await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
@@ -437,17 +688,159 @@ actor ProviderRegistry {
             throw error
         }
     }
+
+    /// Runs an ephemeral disabled-tools one-shot session to collect streamed `.messageDelta` text chunks.
+    func generateOneShotText(
+        prompt: String,
+        modelSelection: ModelSelection,
+        cwd: URL? = nil,
+        timeoutSeconds: TimeInterval = 25
+    ) async throws -> String {
+        try await generateTextWithStream(
+            prompt: prompt,
+            modelSelection: modelSelection,
+            cwd: cwd,
+            runtimeMode: .disabled,
+            resumeSessionID: nil,
+            timeoutSeconds: timeoutSeconds,
+            onEvent: nil
+        ).text
+    }
+
+    // MARK: - Provider Command & Skill Discovery
+
+    enum ProviderCommandDiscovery {
+        /// Scans skill root directories (containing `<skill>/SKILL.md`) for slash-triggerable agent skills.
+        static func scanSkillDirectories(
+            _ directories: [URL],
+            source: ProviderSlashCommandDescriptor.Source = .providerCommand
+        ) -> [ProviderSlashCommandDescriptor] {
+            let fm = FileManager.default
+            var found: [ProviderSlashCommandDescriptor] = []
+            for root in directories {
+                let resolvedRoot = root.resolvingSymlinksInPath()
+                guard let children = try? fm.contentsOfDirectory(
+                    at: resolvedRoot,
+                    includingPropertiesForKeys: nil,
+                    options: [.skipsHiddenFiles]
+                ) else { continue }
+                for child in children.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                    let resolvedChild = child.resolvingSymlinksInPath()
+                    var isDir: ObjCBool = false
+                    guard fm.fileExists(atPath: resolvedChild.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                    let upperURL = resolvedChild.appendingPathComponent("SKILL.md")
+                    let lowerURL = resolvedChild.appendingPathComponent("skill.md")
+                    let skillURL = fm.fileExists(atPath: upperURL.path) ? upperURL : lowerURL
+                    guard let content = try? String(contentsOf: skillURL, encoding: .utf8) else { continue }
+                    let parsed = SkillRegistry.parseFrontmatter(from: content)
+                    let rawName = parsed.name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let name = (rawName?.isEmpty == false ? rawName! : child.lastPathComponent)
+                    let desc = (parsed.description ?? parsed.summary ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    found.append(ProviderSlashCommandDescriptor(
+                        name: name,
+                        description: desc,
+                        inputHint: nil,
+                        source: source
+                    ))
+                }
+            }
+            return found
+        }
+
+        /// Scans markdown command/workflow directories (`*.md`), turning nested folders into `sub:name` commands.
+        static func scanMarkdownCommands(
+            in directories: [URL],
+            source: ProviderSlashCommandDescriptor.Source = .providerCommand
+        ) -> [ProviderSlashCommandDescriptor] {
+            let fm = FileManager.default
+            var found: [ProviderSlashCommandDescriptor] = []
+            for root in directories {
+                let resolvedRoot = root.resolvingSymlinksInPath()
+                guard fm.fileExists(atPath: resolvedRoot.path),
+                      let enumerator = fm.enumerator(
+                          at: resolvedRoot,
+                          includingPropertiesForKeys: [.isRegularFileKey],
+                          options: [.skipsHiddenFiles]
+                      ) else { continue }
+                var entries: [(url: URL, depth: Int)] = []
+                while let next = enumerator.nextObject() as? URL {
+                    guard next.pathExtension.lowercased() == "md" else { continue }
+                    entries.append((url: next, depth: max(1, enumerator.level)))
+                }
+                entries.sort { $0.url.path.localizedStandardCompare($1.url.path) == .orderedAscending }
+                for entry in entries {
+                    let fileName = entry.url.lastPathComponent.lowercased()
+                    if fileName == "skill.md" || fileName == "readme.md" { continue }
+                    let relativeComponents = entry.url.deletingPathExtension().pathComponents.suffix(entry.depth)
+                    let cmdName = relativeComponents.joined(separator: ":")
+                    let content = (try? String(contentsOf: entry.url.resolvingSymlinksInPath(), encoding: .utf8)) ?? ""
+                    let parsed = SkillRegistry.parseFrontmatter(from: content)
+                    let desc = (parsed.description ?? parsed.summary ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    found.append(ProviderSlashCommandDescriptor(
+                        name: cmdName,
+                        description: desc,
+                        inputHint: nil,
+                        source: source
+                    ))
+                }
+            }
+            return found
+        }
+
+        /// Deduplicates slash command groups case-insensitively while filling missing descriptions from later groups.
+        static func merge(_ groups: [[ProviderSlashCommandDescriptor]]) -> [ProviderSlashCommandDescriptor] {
+            var result: [ProviderSlashCommandDescriptor] = []
+            var indexByKey: [String: Int] = [:]
+            for group in groups {
+                for raw in group {
+                    var name = raw.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if name.hasPrefix("/") {
+                        name.removeFirst()
+                        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    guard !name.isEmpty, !name.contains(where: \.isWhitespace) else { continue }
+                    let normalized = ProviderSlashCommandDescriptor(
+                        name: name,
+                        description: raw.description.trimmingCharacters(in: .whitespacesAndNewlines),
+                        inputHint: raw.inputHint?.trimmingCharacters(in: .whitespacesAndNewlines),
+                        source: raw.source
+                    )
+                    let key = name.lowercased()
+                    if let idx = indexByKey[key] {
+                        if result[idx].description.isEmpty, !normalized.description.isEmpty {
+                            result[idx].description = normalized.description
+                        }
+                        if (result[idx].inputHint ?? "").isEmpty, let hint = normalized.inputHint, !hint.isEmpty {
+                            result[idx].inputHint = hint
+                        }
+                    } else {
+                        indexByKey[key] = result.count
+                        result.append(normalized)
+                    }
+                }
+            }
+            return result
+        }
+    }
 }
 
 private final class OneShotDeltaCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var chunks: [String] = []
     private var failureDetail: String?
+    private var sessionID: String?
 
     func append(_ delta: ProviderStreamDelta) {
         lock.lock()
         defer { lock.unlock() }
         switch delta {
+        case .sessionStarted(let sid, _):
+            let trimmed = sid.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                sessionID = trimmed
+            }
         case .messageDelta(let text):
             chunks.append(text)
         case .turnFailed(let detail):
@@ -457,10 +850,10 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
         }
     }
 
-    func summary() -> (text: String, failure: String?) {
+    func summary() -> (text: String, failure: String?, sessionID: String?) {
         lock.lock()
         defer { lock.unlock() }
-        return (chunks.joined(), failureDetail)
+        return (chunks.joined(), failureDetail, sessionID)
     }
 }
 

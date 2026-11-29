@@ -144,6 +144,45 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
+    func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
+        guard !AppEnvironment.isAppStore else { return [] }
+        let realHome = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
+        let claudeHome: URL = {
+            if let custom = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["CLAUDE_CONFIG_DIR"]),
+               let expanded = ProviderInstanceConfig.expandTildePath(custom) {
+                return URL(fileURLWithPath: expanded, isDirectory: true)
+            }
+            return realHome.appendingPathComponent(".claude", isDirectory: true)
+        }()
+
+        var commandDirs: [URL] = [claudeHome.appendingPathComponent("commands", isDirectory: true)]
+        var skillDirs: [URL] = [
+            claudeHome.appendingPathComponent("skills", isDirectory: true),
+            realHome.appendingPathComponent(".agents/skills", isDirectory: true),
+        ]
+        if let cwd {
+            commandDirs.append(cwd.appendingPathComponent(".claude/commands", isDirectory: true))
+            skillDirs.append(cwd.appendingPathComponent(".claude/skills", isDirectory: true))
+            skillDirs.append(cwd.appendingPathComponent(".agents/skills", isDirectory: true))
+        }
+
+        let dirCommands = ProviderRegistry.ProviderCommandDiscovery.scanMarkdownCommands(in: commandDirs)
+        let dirSkills = ProviderRegistry.ProviderCommandDiscovery.scanSkillDirectories(skillDirs)
+        let builtins: [ProviderSlashCommandDescriptor] = [
+            ProviderSlashCommandDescriptor(name: "compact", description: "Compact conversation context with optional focus instructions"),
+            ProviderSlashCommandDescriptor(name: "clear", description: "Clear conversation history and free up context"),
+            ProviderSlashCommandDescriptor(name: "plan", description: "Enter planning mode before making edits"),
+            ProviderSlashCommandDescriptor(name: "review", description: "Review pending code changes"),
+            ProviderSlashCommandDescriptor(name: "cost", description: "Show token usage and session cost"),
+            ProviderSlashCommandDescriptor(name: "context", description: "Inspect current context window usage"),
+            ProviderSlashCommandDescriptor(name: "init", description: "Initialize CLAUDE.md project instructions"),
+            ProviderSlashCommandDescriptor(name: "memory", description: "Edit project or user CLAUDE.md memory"),
+            ProviderSlashCommandDescriptor(name: "doctor", description: "Check Claude Code health and configuration"),
+            ProviderSlashCommandDescriptor(name: "mcp", description: "Check MCP server connections"),
+        ]
+        return ProviderRegistry.ProviderCommandDiscovery.merge([builtins, dirCommands, dirSkills])
+    }
+
     func startSession(
         config: ProviderInstanceConfig,
         cwd: URL,
@@ -367,31 +406,108 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         sawPartialText: inout Bool,
         sawPartialThinking: inout Bool
     ) -> (sessionID: String?, deltas: [ProviderStreamDelta]) {
+        var textMap: [String: Bool] = ["": sawPartialText]
+        var thinkingMap: [String: Bool] = ["": sawPartialThinking]
+        var subagentMap: [String: SubagentUpdatePayload] = [:]
+        let result = parseStreamFrame(
+            frame,
+            sawPartialTextByStream: &textMap,
+            sawPartialThinkingByStream: &thinkingMap,
+            trackedSubagentsByID: &subagentMap
+        )
+        sawPartialText = textMap[""] ?? false
+        sawPartialThinking = thinkingMap[""] ?? false
+        return result
+    }
+
+    static func parseStreamFrame(
+        _ frame: JSONValue,
+        sawPartialTextByStream: inout [String: Bool],
+        sawPartialThinkingByStream: inout [String: Bool],
+        trackedSubagentsByID: inout [String: SubagentUpdatePayload]
+    ) -> (sessionID: String?, deltas: [ProviderStreamDelta]) {
         let sid = frame["session_id"]?.stringValue
         var deltas: [ProviderStreamDelta] = []
         guard let frameType = frame["type"]?.stringValue else {
             return (sid, deltas)
         }
 
+        let parentToolUseID = frame["parent_tool_use_id"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let streamKey = (parentToolUseID?.isEmpty == false) ? parentToolUseID! : ""
+        var sawPartialText = sawPartialTextByStream[streamKey] ?? false
+        var sawPartialThinking = sawPartialThinkingByStream[streamKey] ?? false
+        defer {
+            sawPartialTextByStream[streamKey] = sawPartialText
+            sawPartialThinkingByStream[streamKey] = sawPartialThinking
+        }
+
+        func emit(_ delta: ProviderStreamDelta) {
+            if let parentID = parentToolUseID, !parentID.isEmpty {
+                if let childEvent = delta.subagentChildEvent {
+                    deltas.append(.subagentChildEvent(subagentID: parentID, childSessionID: nil, event: childEvent))
+                }
+            } else {
+                deltas.append(delta)
+            }
+        }
+
         switch frameType {
+        case "system":
+            if frame["subtype"]?.stringValue == "init" {
+                var discovered: [ProviderSlashCommandDescriptor] = []
+                for entry in frame["slash_commands"]?.arrayValue ?? [] {
+                    if let name = entry.stringValue {
+                        discovered.append(ProviderSlashCommandDescriptor(name: name, source: .providerCommand))
+                    } else if let name = entry["name"]?.stringValue {
+                        discovered.append(ProviderSlashCommandDescriptor(
+                            name: name,
+                            description: entry["description"]?.stringValue ?? "",
+                            source: .providerCommand
+                        ))
+                    }
+                }
+                for entry in frame["skills"]?.arrayValue ?? [] {
+                    if let name = entry.stringValue {
+                        discovered.append(ProviderSlashCommandDescriptor(name: name, source: .providerCommand))
+                    } else if let name = entry["name"]?.stringValue {
+                        discovered.append(ProviderSlashCommandDescriptor(
+                            name: name,
+                            description: entry["description"]?.stringValue ?? "",
+                            source: .providerCommand
+                        ))
+                    }
+                }
+                let merged = ProviderRegistry.ProviderCommandDiscovery.merge([discovered])
+                if !merged.isEmpty {
+                    deltas.append(.slashCommandsUpdated(merged))
+                }
+            }
+
         case "stream_event":
             if let event = frame["event"], let eventType = event["type"]?.stringValue {
                 if eventType == "content_block_delta", let delta = event["delta"] {
                     let deltaType = delta["type"]?.stringValue
                     if deltaType == "text_delta", let text = delta["text"]?.stringValue {
                         sawPartialText = true
-                        deltas.append(.messageDelta(text))
+                        emit(.messageDelta(text))
                     } else if deltaType == "thinking_delta", let thinking = delta["thinking"]?.stringValue {
                         sawPartialThinking = true
-                        deltas.append(.thinkingDelta(thinking))
+                        emit(.thinkingDelta(thinking))
                     }
                 } else if eventType == "content_block_start",
                           let block = event["content_block"],
                           block["type"]?.stringValue == "tool_use" {
                     let id = block["id"]?.stringValue ?? "claude-tool-\(UUID().uuidString)"
                     let name = block["name"]?.stringValue ?? "tool"
-                    let input = block["input"]?.compactText()
-                    deltas.append(.toolCallStarted(id: id, title: name, kind: nil, input: input, segmentKey: nil))
+                    let inputJSON = block["input"]
+                    if (parentToolUseID ?? "").isEmpty, isSubagentToolName(name) {
+                        let payload = makeSubagentLaunchPayload(id: id, input: inputJSON, existing: trackedSubagentsByID[id])
+                        trackedSubagentsByID[id] = payload
+                        deltas.append(.subagentUpdated(payload))
+                    } else {
+                        emit(.toolCallStarted(id: id, title: name, kind: nil, input: inputJSON?.compactText(), segmentKey: nil))
+                    }
                 }
             }
 
@@ -405,17 +521,23 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                     switch part["type"]?.stringValue {
                     case "thinking":
                         if !sawPartialThinking, let thinking = part["thinking"]?.stringValue, !thinking.isEmpty {
-                            deltas.append(.thinkingDelta(thinking))
+                            emit(.thinkingDelta(thinking))
                         }
                     case "text":
                         if !sawPartialText, let text = part["text"]?.stringValue, !text.isEmpty {
-                            deltas.append(.messageDelta(text))
+                            emit(.messageDelta(text))
                         }
                     case "tool_use":
                         let id = part["id"]?.stringValue ?? "claude-tool-\(UUID().uuidString)"
                         let name = part["name"]?.stringValue ?? "tool"
-                        let input = part["input"]?.compactText()
-                        deltas.append(.toolCallStarted(id: id, title: name, kind: nil, input: input, segmentKey: nil))
+                        let inputJSON = part["input"]
+                        if (parentToolUseID ?? "").isEmpty, isSubagentToolName(name) {
+                            let payload = makeSubagentLaunchPayload(id: id, input: inputJSON, existing: trackedSubagentsByID[id])
+                            trackedSubagentsByID[id] = payload
+                            deltas.append(.subagentUpdated(payload))
+                        } else {
+                            emit(.toolCallStarted(id: id, title: name, kind: nil, input: inputJSON?.compactText(), segmentKey: nil))
+                        }
                     default:
                         break
                     }
@@ -428,13 +550,40 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                     guard let id = part["tool_use_id"]?.stringValue, !id.isEmpty else { continue }
                     let isError = part["is_error"]?.boolValue ?? false
                     let output = part["content"]?.compactText()
-                    deltas.append(.toolCallUpdated(
-                        id: id,
-                        title: nil,
-                        status: isError ? .outputError : .outputAvailable,
-                        input: nil,
-                        output: output
-                    ))
+                    if (parentToolUseID ?? "").isEmpty, var existing = trackedSubagentsByID[id] {
+                        let toolResultMeta = frame["tool_use_result"]
+                        let agentID = toolResultMeta?["agentId"]?.stringValue
+                        let totalTokens = toolResultMeta?["totalTokens"]?.intValue
+                        let totalDuration = toolResultMeta?["totalDurationMs"]?.intValue
+                        let toolUses = toolResultMeta?["totalToolUseCount"]?.intValue
+                        if let agentID, !agentID.isEmpty {
+                            existing.childSessionID = agentID
+                        }
+                        existing.status = isError ? .failed : .completed
+                        if isError {
+                            existing.errorMessage = output ?? "Subagent failed"
+                        } else if let output, !output.isEmpty {
+                            existing.resultText = output
+                        }
+                        if totalTokens != nil || totalDuration != nil || toolUses != nil {
+                            existing.usage = MessageTraceUsage(
+                                totalTokens: totalTokens,
+                                toolCallsCount: toolUses ?? 0,
+                                durationMs: totalDuration
+                            )
+                        }
+                        existing.durationMs = totalDuration
+                        trackedSubagentsByID[id] = existing
+                        deltas.append(.subagentUpdated(existing))
+                    } else {
+                        emit(.toolCallUpdated(
+                            id: id,
+                            title: nil,
+                            status: isError ? .outputError : .outputAvailable,
+                            input: nil,
+                            output: output
+                        ))
+                    }
                 }
             }
 
@@ -457,21 +606,61 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                     contextWindowTokens: ctxWindow,
                     durationMs: frame["duration_ms"]?.intValue,
                     stopReason: frame["subtype"]?.stringValue,
-                    usedContextTokens: usageObj["used"]?.intValue ?? frame["used"]?.intValue
+                    usedContextTokens: usageObj["used"]?.intValue ?? frame["used"]?.intValue,
+                    inputIncludesCachedTokens: false
                 )
-                deltas.append(.usageUpdated(usage))
+                emit(.usageUpdated(usage))
             }
             if frame["is_error"]?.boolValue == true {
                 let detail = frame["result"]?.stringValue ?? frame["error"]?.stringValue ?? "Claude error"
-                deltas.append(.turnFailed(detail))
+                emit(.turnFailed(detail))
             } else {
-                deltas.append(.turnCompleted(stopReason: frame["subtype"]?.stringValue ?? "end_turn"))
+                emit(.turnCompleted(stopReason: frame["subtype"]?.stringValue ?? "end_turn"))
             }
 
         default:
             break
         }
         return (sid, deltas)
+    }
+
+    private static func isSubagentToolName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower == "agent" || lower == "task"
+    }
+
+    private static func makeSubagentLaunchPayload(
+        id: String,
+        input: JSONValue?,
+        existing: SubagentUpdatePayload?
+    ) -> SubagentUpdatePayload {
+        let desc = input?["description"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitName = input?["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let role = input?["subagent_type"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? existing?.role
+        let prompt = input?["prompt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? existing?.prompt
+        let model = input?["model"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? existing?.modelID
+        let rawTitle = (desc?.isEmpty == false ? desc : nil) ?? (explicitName?.isEmpty == false ? explicitName : nil) ?? existing?.title
+        let title = AgentThreadRecord.resolvedSubagentFallbackTitle(
+            title: rawTitle,
+            role: role,
+            prompt: prompt,
+            agentType: role
+        ).title
+        return SubagentUpdatePayload(
+            subagentID: id,
+            parentToolCallID: id,
+            childSessionID: existing?.childSessionID,
+            title: title,
+            role: role,
+            agentType: role,
+            modelID: model,
+            status: existing?.status ?? .running,
+            prompt: prompt,
+            resultText: existing?.resultText,
+            errorMessage: existing?.errorMessage,
+            usage: existing?.usage,
+            durationMs: existing?.durationMs
+        )
     }
 }
 
@@ -656,8 +845,9 @@ private actor ClaudeSessionActor {
                     activeProcess = nil
                 }
             }
-            var sawPartialText = false
-            var sawPartialThinking = false
+            var sawPartialTextByStream: [String: Bool] = [:]
+            var sawPartialThinkingByStream: [String: Bool] = [:]
+            var trackedSubagentsByID: [String: SubagentUpdatePayload] = [:]
             var isThinking = false
             var thinkingStart: Date?
             var completed = false
@@ -677,8 +867,9 @@ private actor ClaudeSessionActor {
 
                 let parsed = ClaudeDriver.parseStreamFrame(
                     frame,
-                    sawPartialText: &sawPartialText,
-                    sawPartialThinking: &sawPartialThinking
+                    sawPartialTextByStream: &sawPartialTextByStream,
+                    sawPartialThinkingByStream: &sawPartialThinkingByStream,
+                    trackedSubagentsByID: &trackedSubagentsByID
                 )
                 if let sid = parsed.sessionID, !sid.isEmpty, sid != currentSessionID {
                     updateSessionID(sid)
@@ -803,19 +994,27 @@ private actor ClaudeSessionActor {
 
         if toolName == "AskUserQuestion",
            let rawQuestions = input?["questions"]?.arrayValue, !rawQuestions.isEmpty {
+            var questionKeyByID: [String: String] = [:]
             let questions: [UserInputQuestion] = rawQuestions.enumerated().compactMap { idx, q in
-                guard let qText = q["question"]?.stringValue else { return nil }
-                let qID = q["id"]?.stringValue ?? "q-\(idx)"
+                guard let qText = ProviderInstanceConfig.nonEmpty(q["question"]?.stringValue) else { return nil }
+                let qID = ProviderInstanceConfig.nonEmpty(q["id"]?.stringValue) ?? qText
+                questionKeyByID[qID] = qText
                 let opts = (q["options"]?.arrayValue ?? []).compactMap { o -> UserInputQuestion.Option? in
-                    guard let label = o["label"]?.stringValue else { return nil }
-                    return UserInputQuestion.Option(id: label, label: label, description: o["description"]?.stringValue)
+                    guard let label = ProviderInstanceConfig.nonEmpty(o["label"]?.stringValue) else { return nil }
+                    return UserInputQuestion.Option(
+                        id: label,
+                        label: label,
+                        description: ProviderInstanceConfig.nonEmpty(o["description"]?.stringValue)
+                    )
                 }
                 return UserInputQuestion(
                     id: qID,
                     header: q["header"]?.stringValue,
                     question: qText,
                     isMultiSelect: q["multiSelect"]?.boolValue ?? false,
-                    options: opts
+                    options: opts,
+                    allowCustomAnswer: true,
+                    isRequired: true
                 )
             }
             onDelta(.userInputRequested(id: requestID, title: "Question", questions: questions))
@@ -825,8 +1024,16 @@ private actor ClaudeSessionActor {
             if answers.isEmpty {
                 try? process.sendJSON(ClaudeDriver.makePermissionControlResponse(requestID: requestID, allow: false, denyMessage: "Cancelled"))
             } else {
+                var mapped: [String: JSONValue] = [:]
+                for (ansID, vals) in answers {
+                    let wireKey = questionKeyByID[ansID] ?? ansID
+                    let cleaned = vals.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    if !cleaned.isEmpty {
+                        mapped[wireKey] = .string(cleaned.joined(separator: ", "))
+                    }
+                }
                 var merged = input?.objectValue ?? [:]
-                merged["answers"] = .object(answers.mapValues { .string($0.joined(separator: ", ")) })
+                merged["answers"] = .object(mapped)
                 try? process.sendJSON(ClaudeDriver.makePermissionControlResponse(requestID: requestID, allow: true, updatedInput: .object(merged)))
             }
             return
