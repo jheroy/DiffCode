@@ -23,6 +23,23 @@ struct AgentImageLightboxTarget: Identifiable, Equatable, Sendable {
 /// Handles macOS pasteboard / drag-and-drop image extraction, lossless normalization,
 /// and durable local persistence so pasted images display inline and survive restarts.
 enum AgentAttachmentImageStore {
+    static let userMessagePayloadPasteboardType = NSPasteboard.PasteboardType(
+        "com.nanshanbei.DiffCode.user-message-payload.v1"
+    )
+
+    struct CopiedUserMessagePayload: Codable, Equatable, Sendable {
+        var version: Int = 1
+        var text: String
+        var attachments: [ChatAttachment]
+    }
+
+    static func decodeUserMessagePayload(from pasteboard: NSPasteboard) -> CopiedUserMessagePayload? {
+        guard let data = pasteboard.data(forType: userMessagePayloadPasteboardType), !data.isEmpty else {
+            return nil
+        }
+        return try? JSONDecoder().decode(CopiedUserMessagePayload.self, from: data)
+    }
+
     enum ClipboardPasteOutcome: Sendable, Equatable {
         /// Clipboard was purely image(s)/media; attach and suppress default text paste.
         case attachOnly([ChatAttachment])
@@ -153,6 +170,9 @@ enum AgentAttachmentImageStore {
 
     /// Non-mutating check used during drag-hover so we never write files to disk before an actual drop.
     static func canExtractAttachments(from pasteboard: NSPasteboard) -> Bool {
+        if let payload = decodeUserMessagePayload(from: pasteboard), !payload.attachments.isEmpty {
+            return true
+        }
         if let fileURLs = pasteboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
@@ -185,12 +205,26 @@ enum AgentAttachmentImageStore {
         ) != .skip
     }
 
-    /// Reads copied file URLs or raw bitmap image data from an `NSPasteboard`, persisting a durable copy.
+    /// Reads copied DiffCode user messages, file URLs, or raw bitmap image data from an `NSPasteboard`, persisting a durable copy.
     static func extractPasteboardAttachments(
         from pasteboard: NSPasteboard,
         destinationDirectory: URL? = nil
     ) -> ClipboardPasteOutcome {
         let storageDir = destinationDirectory ?? defaultStorageDirectory()
+
+        // First check structured user-message payload copied from a DiffCode bubble so all images
+        // (including multi-image messages) and accompanying text are restored together into any session.
+        if let payload = decodeUserMessagePayload(from: pasteboard) {
+            let restored = restoreCopiedAttachments(payload.attachments, storageDirectory: storageDir)
+            if !restored.isEmpty {
+                let hasText = !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !(pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                return hasText ? .attachAlongWithText(restored) : .attachOnly(restored)
+            }
+            if !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .none
+            }
+        }
 
         // Check file URLs first: Finder copies place an `.tiff` file icon onto the pasteboard
         // alongside the actual URL, so handling URLs first prevents turning icons into fake images.
@@ -267,6 +301,42 @@ enum AgentAttachmentImageStore {
         return disposition == .attachWithText
             ? .attachAlongWithText([extractedAttachment])
             : .attachOnly([extractedAttachment])
+    }
+
+    private static func restoreCopiedAttachments(
+        _ attachments: [ChatAttachment],
+        storageDirectory: URL
+    ) -> [ChatAttachment] {
+        let fm = FileManager.default
+        var restored: [ChatAttachment] = []
+        for attachment in attachments {
+            switch attachment.kind {
+            case .image:
+                guard let path = attachment.path, fm.fileExists(atPath: path) else { continue }
+                let sourceURL = URL(fileURLWithPath: path)
+                let rawExt = sourceURL.pathExtension.lowercased()
+                let ext = rawExt.isEmpty ? "png" : rawExt
+                if let data = try? Data(contentsOf: sourceURL), !data.isEmpty,
+                   let persisted = persistRawImageBytes(
+                       data,
+                       ext: ext,
+                       displayName: attachment.name,
+                       storageDirectory: storageDirectory
+                   ) {
+                    restored.append(persisted)
+                }
+            case .file:
+                guard let path = attachment.path, fm.fileExists(atPath: path) else { continue }
+                var copy = attachment
+                copy.id = UUID()
+                restored.append(copy)
+            case .pastedText, .repoPath:
+                var copy = attachment
+                copy.id = UUID()
+                restored.append(copy)
+            }
+        }
+        return restored
     }
 
     static func persistFileURLAttachments(

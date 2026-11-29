@@ -3,6 +3,55 @@ import CoreImage
 import CryptoKit
 import Foundation
 import Network
+import OSLog
+
+private let connectLogger = Logger(subsystem: "com.nanshanbei.DiffCode", category: "Connect")
+
+enum ConnectDiagLog {
+    private static let queue = DispatchQueue(label: "app.dif.connect.diag-log")
+    private static let maxBytes: UInt64 = 512 * 1024
+
+    static var logFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        return appSupport
+            .appendingPathComponent("DiffCode/Connect", isDirectory: true)
+            .appendingPathComponent("connect.log")
+    }
+
+    static func info(_ message: String) {
+        connectLogger.info("\(message, privacy: .public)")
+        appendLine("INFO", message)
+    }
+
+    static func error(_ message: String) {
+        connectLogger.error("\(message, privacy: .public)")
+        appendLine("ERROR", message)
+    }
+
+    private static func appendLine(_ level: String, _ message: String) {
+        let line = "[\(ConnectAuthService.isoString(Date()))] [\(level)] \(message)\n"
+        queue.async {
+            let url = logFileURL
+            let dir = url.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? UInt64,
+               size > maxBytes {
+                try? FileManager.default.removeItem(at: url)
+            }
+            let data = Data(line.utf8)
+            if FileManager.default.fileExists(atPath: url.path),
+               let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+}
 
 // MARK: - RFC 6455 WebSocket Frame Codec
 
@@ -179,6 +228,9 @@ enum WebSocketFrameCodec {
         }
 
         buffer.removeSubrange(buffer.startIndex..<(buffer.startIndex + offset + payloadLength))
+        if buffer.isEmpty {
+            buffer = Data()
+        }
         return WebSocketFrame(
             fin: fin,
             opcode: opcode,
@@ -288,12 +340,14 @@ enum HTTPRequestParser {
             }
         }
 
-        let contentLength = Int(headers["content-length"] ?? "0") ?? 0
+        let contentLength = max(0, Int(headers["content-length"] ?? "0") ?? 0)
         let bodyStart = headerEndRange.upperBound
-        let bodyEnd = bodyStart + max(0, contentLength)
-        guard buffer.count >= bodyEnd else {
+        // Compare against `endIndex` (or remaining distance from `bodyStart`) instead of `buffer.count`,
+        // because `Data` slices retained across HTTP keep-alive requests can have a non-zero `startIndex`.
+        guard buffer.endIndex - bodyStart >= contentLength else {
             return nil
         }
+        let bodyEnd = bodyStart + contentLength
         let body = buffer.subdata(in: bodyStart..<bodyEnd)
 
         let urlCandidate = target.hasPrefix("http://") || target.hasPrefix("https://")
@@ -478,10 +532,14 @@ actor ConnectHTTPServer {
         self.listener = newListener
         self.boundPort = readyPort
         await rpcRouter.setListenPort(readyPort)
+        ConnectDiagLog.info("ConnectHTTPServer started on port \(readyPort)")
         return readyPort
     }
 
     func stop() async {
+        if let port = boundPort {
+            ConnectDiagLog.info("ConnectHTTPServer stopping on port \(port)")
+        }
         listener?.cancel()
         listener = nil
         boundPort = nil
@@ -524,14 +582,16 @@ actor ConnectHTTPServer {
         var buffer = Data()
         while true {
             while let parsed = HTTPRequestParser.parse(from: buffer) {
-                buffer.removeFirst(parsed.consumedBytes)
+                buffer = Data(buffer.dropFirst(parsed.consumedBytes))
                 let req = parsed.request
                 if HTTPRequestParser.isWebSocketUpgradeRequest(req) {
+                    ConnectDiagLog.info("WS upgrade request: \(req.path) frameParts=\(req.queryItems["frameParts"] ?? "-") proto=\(req.queryItems["orchestrationProtocol"] ?? "-")")
                     await handleWebSocketUpgrade(req: req, initialBuffer: buffer, connection: connection)
                     return
                 }
                 let keepAlive = HTTPRequestParser.shouldKeepAlive(req)
                 let response = await routeHTTPRequest(req)
+                ConnectDiagLog.info("HTTP \(req.method) \(req.path) -> \(response.status) (keepAlive=\(keepAlive))")
                 let bytes = HTTPRequestParser.serializeResponse(response, keepAlive: keepAlive)
                 await sendData(bytes, isComplete: !keepAlive, on: connection)
                 if !keepAlive {
@@ -662,13 +722,16 @@ actor ConnectHTTPServer {
                 )
             }
         } catch let authError as ConnectAuthError {
+            let payload = authError.errorPayload
+            ConnectDiagLog.error("HTTP auth error on \(req.method) \(req.path): status=\(authError.httpStatus) code=\(payload.code) reason=\(payload.reason ?? "-") dpop=\(payload.dpopFailureReason ?? "-")")
             var headers = ["Content-Type": "application/json"]
             if authError.httpStatus == 401 {
                 headers["WWW-Authenticate"] = "DPoP"
             }
-            let body = (try? JSONEncoder().encode(authError.errorPayload)) ?? Data()
+            let body = (try? JSONEncoder().encode(payload)) ?? Data()
             return ConnectHTTPResponsePayload(status: authError.httpStatus, headers: headers, body: body)
         } catch {
+            ConnectDiagLog.error("HTTP internal error on \(req.method) \(req.path): \(error.localizedDescription)")
             let payload = ConnectAuthError.internalError(reason: "internal_error").errorPayload
             let body = (try? JSONEncoder().encode(payload)) ?? Data()
             return ConnectHTTPResponsePayload(status: 500, headers: ["Content-Type": "application/json"], body: body)
@@ -708,15 +771,18 @@ actor ConnectHTTPServer {
                 use: .rpc
             )
         } catch let authError as ConnectAuthError {
+            let payload = authError.errorPayload
+            ConnectDiagLog.error("WS upgrade auth error: status=\(authError.httpStatus) code=\(payload.code) reason=\(payload.reason ?? "-") dpop=\(payload.dpopFailureReason ?? "-")")
             var headers = ["Content-Type": "application/json"]
             if authError.httpStatus == 401 {
                 headers["WWW-Authenticate"] = "DPoP"
             }
-            let body = (try? JSONEncoder().encode(authError.errorPayload)) ?? Data()
+            let body = (try? JSONEncoder().encode(payload)) ?? Data()
             let resp = ConnectHTTPResponsePayload(status: authError.httpStatus, headers: headers, body: body)
             await sendData(HTTPRequestParser.serializeResponse(resp, keepAlive: false), isComplete: true, on: connection)
             return
         } catch {
+            ConnectDiagLog.error("WS upgrade error: \(error.localizedDescription)")
             let resp = ConnectHTTPResponsePayload(status: 500, headers: [:], body: Data())
             await sendData(HTTPRequestParser.serializeResponse(resp, keepAlive: false), isComplete: true, on: connection)
             return
@@ -926,10 +992,16 @@ actor ConnectHTTPServer {
         cancel: @escaping @Sendable (EffectRPCRequestID) async -> Void
     ) async {
         guard let messages = try? EffectRPCCodec.decodeMessages(from: payload) else {
+            let preview = String(data: payload.prefix(300), encoding: .utf8) ?? "<binary:\(payload.count)B>"
+            ConnectDiagLog.error("Invalid Effect RPC frame JSON: \(preview)")
             await send(.defect(defect: .object(["message": .string("Invalid Effect RPC frame JSON")])))
             return
         }
         for message in messages {
+            if case let .request(id, tag, reqPayload, _, _, _, _, _, _) = message {
+                let keys = reqPayload.objectValue.map { $0.keys.sorted().joined(separator: ",") } ?? "-"
+                ConnectDiagLog.info("WS RPC Request id=\(id) tag=\(tag) payloadKeys=[\(keys)]")
+            }
             await rpcRouter.handleRPCMessage(
                 message,
                 principal: principal,

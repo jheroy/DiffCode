@@ -203,17 +203,27 @@ final class CommandToolCardTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let initial = Settings(defaults: defaults)
+        XCTAssertEqual(initial.agentToolDisclosureMode, .collapsed)
         XCTAssertFalse(initial.commandToolOutputDefaultExpanded)
+
+        initial.agentToolDisclosureMode = .minimal
+        initial.save()
+        let reloadedMinimal = Settings(defaults: defaults)
+        XCTAssertEqual(reloadedMinimal.agentToolDisclosureMode, .minimal)
+        XCTAssertFalse(reloadedMinimal.commandToolOutputDefaultExpanded)
 
         initial.commandToolOutputDefaultExpanded = true
         initial.save()
 
         let reloadedExpanded = Settings(defaults: defaults)
+        XCTAssertEqual(reloadedExpanded.agentToolDisclosureMode, .expanded)
         XCTAssertTrue(reloadedExpanded.commandToolOutputDefaultExpanded)
 
         reloadedExpanded.commandToolOutputDefaultExpanded = false
         reloadedExpanded.save()
-        XCTAssertFalse(Settings(defaults: defaults).commandToolOutputDefaultExpanded)
+        let reloadedCollapsed = Settings(defaults: defaults)
+        XCTAssertEqual(reloadedCollapsed.agentToolDisclosureMode, .collapsed)
+        XCTAssertFalse(reloadedCollapsed.commandToolOutputDefaultExpanded)
 
         let completedCommand = AlmaTimelineSegment.ToolCallEntry(
             itemID: UUID(),
@@ -224,6 +234,8 @@ final class CommandToolCardTests: XCTestCase {
             output: "Test Suite passed",
             status: .outputAvailable
         )
+        XCTAssertFalse(completedCommand.initialDetailExpanded(disclosureMode: .minimal))
+        XCTAssertFalse(completedCommand.initialOutputExpanded(disclosureMode: .minimal))
         XCTAssertFalse(completedCommand.initialDetailExpanded(defaultCommandOutputExpanded: false))
         XCTAssertFalse(completedCommand.initialOutputExpanded(defaultCommandOutputExpanded: false))
         XCTAssertTrue(completedCommand.initialDetailExpanded(defaultCommandOutputExpanded: true))
@@ -238,9 +250,23 @@ final class CommandToolCardTests: XCTestCase {
             output: "Compiling...",
             status: .inputAvailable
         )
+        XCTAssertFalse(runningCommand.initialDetailExpanded(disclosureMode: .minimal))
+        XCTAssertFalse(runningCommand.initialOutputExpanded(disclosureMode: .minimal))
         XCTAssertTrue(runningCommand.initialDetailExpanded(defaultCommandOutputExpanded: false))
         XCTAssertFalse(runningCommand.initialOutputExpanded(defaultCommandOutputExpanded: false))
         XCTAssertTrue(runningCommand.initialOutputExpanded(defaultCommandOutputExpanded: true))
+
+        let runningWrite = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "write-running",
+            title: "write_file",
+            kind: "edit",
+            input: #"{"Path":"foo.swift","Content":"let x = 1"}"#,
+            output: nil,
+            status: .inputAvailable
+        )
+        XCTAssertFalse(runningWrite.initialDetailExpanded(disclosureMode: .minimal))
+        XCTAssertTrue(runningWrite.initialDetailExpanded(disclosureMode: .collapsed))
 
         let nonCollapsibleEdit = AlmaTimelineSegment.ToolCallEntry(
             itemID: UUID(),
@@ -384,9 +410,75 @@ final class CommandToolCardTests: XCTestCase {
         )
         XCTAssertEqual(readEntry.displayTitle, "Settings.swift:1-80")
         XCTAssertNil(readEntry.displayInput)
+        XCTAssertFalse(readEntry.initialDetailExpanded(disclosureMode: .minimal))
         XCTAssertFalse(readEntry.initialDetailExpanded(defaultCommandOutputExpanded: false))
         XCTAssertTrue(readEntry.initialOutputExpanded(defaultCommandOutputExpanded: false))
         XCTAssertTrue(readEntry.initialDetailExpanded(defaultCommandOutputExpanded: true))
         XCTAssertTrue(readEntry.initialOutputExpanded(defaultCommandOutputExpanded: true))
+    }
+
+    @MainActor
+    func testMinimalModeKeepsThinkingAndToolCallsUngroupedAndTracksToolDuration() {
+        let thinkingItem = AgentTurnItem(kind: .thinking(text: "Checking build", isStreaming: false, durationSeconds: 2.0))
+        let cmdItem = AgentTurnItem(
+            createdAt: Date().addingTimeInterval(-3.5),
+            kind: .toolCall(
+                id: "cmd-1",
+                title: "Build project",
+                kind: "execute",
+                input: "swift build",
+                output: "Done",
+                status: .outputAvailable,
+                segmentKey: "execute",
+                durationMs: nil
+            )
+        )
+        let writeItem = AgentTurnItem(kind: .toolCall(
+            id: "write-1",
+            title: "write_file",
+            kind: "edit",
+            input: #"{"Path":"a.swift"}"#,
+            output: "ok",
+            status: .outputAvailable,
+            segmentKey: "edit",
+            durationMs: 120
+        ))
+        let replyItem = AgentTurnItem(kind: .markdown(text: "All done."))
+
+        let collapsedSegments = AlmaTimelineSegment.group(
+            [thinkingItem, cmdItem, writeItem, replyItem],
+            isTurnActive: false,
+            toolDisclosureMode: .collapsed
+        )
+        XCTAssertEqual(collapsedSegments.count, 2)
+        if case .activityGroup = collapsedSegments[0] {} else {
+            XCTFail("Expected .activityGroup in collapsed mode")
+        }
+
+        let minimalSegments = AlmaTimelineSegment.group(
+            [thinkingItem, cmdItem, writeItem, replyItem],
+            isTurnActive: false,
+            toolDisclosureMode: .minimal
+        )
+        XCTAssertEqual(minimalSegments.count, 4)
+        for seg in minimalSegments {
+            if case .item = seg {} else {
+                XCTFail("Expected individual .item segments in minimal mode, got \(seg)")
+            }
+        }
+
+        var turn = AgentTurnRecord(
+            userMessage: "Run build",
+            items: [cmdItem]
+        )
+        AgentWorkspaceActions.applyDelta(
+            .toolCallUpdated(id: "cmd-1", title: nil, status: .outputAvailable, input: nil, output: "Done"),
+            to: &turn
+        )
+        guard case .toolCall(_, _, _, _, _, .outputAvailable, _, let computedDurationMs)? = turn.items.first?.kind else {
+            return XCTFail("Expected updated .toolCall item")
+        }
+        XCTAssertNotNil(computedDurationMs)
+        XCTAssertGreaterThanOrEqual(computedDurationMs ?? 0, 3000)
     }
 }

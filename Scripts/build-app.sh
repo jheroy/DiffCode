@@ -1,12 +1,16 @@
 #!/bin/bash
 # Builds DiffCode.app.
 #
-#   Scripts/build-app.sh                     the direct download, ad-hoc signed, into ./dist
-#   Scripts/build-app.sh --install           …and copy it to /Applications, linking the `dif` command
+#   Scripts/build-app.sh                     the direct download, ad-hoc signed, into ./dist (release)
+#   Scripts/build-app.sh --dev               fast incremental debug build + in-place .app update (seconds instead of minutes)
+#   Scripts/build-app.sh --dev --install     …and install/update /Applications/DiffCode.app incrementally
+#   Scripts/build-app.sh --install           release build and copy to /Applications, linking the `dif` command
+#   CONFIG=debug Scripts/build-app.sh        same incremental debug build via env var (INCREMENTAL=1, STRIP=0 by default)
 #   EDITION=appstore Scripts/build-app.sh    the sandboxed Mac App Store edition (no Sparkle, no terminal), into ./dist/appstore
 #   ARCH=x86_64 Scripts/build-app.sh         for Intel Macs only (ARCH=arm64: Apple Silicon only; unset: this Mac's)
 #   UNIVERSAL=1 Scripts/build-app.sh         an arm64 + x86_64 binary
 #   STRIP=0 Scripts/build-app.sh             keep the symbols in the binary (otherwise they go to DiffCode.app.dSYM)
+#   INCREMENTAL=1 Scripts/build-app.sh       reuse existing .app skeleton/Sparkle/icon when updating binary in-place
 #
 # The release scripts (release/macos, release/appstore) call it with:
 #   SIGN_IDENTITY="Developer ID Application: …"   sign with that certificate, inside out, never with --deep
@@ -35,6 +39,29 @@ load_defaults() {
         fi
     done < "$1"
 }
+
+INSTALL=0
+DEV_MODE=0
+for arg in "$@"; do
+    case "$arg" in
+        --install) INSTALL=1 ;;
+        --dev) DEV_MODE=1 ;;
+        *) echo "error: unknown argument: $arg" >&2; exit 1 ;;
+    esac
+done
+
+CONFIG="${CONFIG:-$([ "$DEV_MODE" = "1" ] && echo debug || echo release)}"
+case "$CONFIG" in
+    debug|release) ;;
+    *) echo "error: CONFIG must be debug or release" >&2; exit 1 ;;
+esac
+if [ "$CONFIG" = "debug" ]; then
+    STRIP="${STRIP:-0}"
+    INCREMENTAL="${INCREMENTAL:-1}"
+else
+    STRIP="${STRIP:-1}"
+    INCREMENTAL="${INCREMENTAL:-0}"
+fi
 
 EDITION="${EDITION:-direct}"
 case "$EDITION" in
@@ -66,22 +93,45 @@ if [ "$EDITION" = direct ]; then
     PUBLIC_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
 fi
 
+# CommandLineTools on macOS 27 Beta ships MacOSX27.0.sdk whose SwiftUI @State macro needs
+# SwiftUIMacros (absent from CLT plugins). When SDKROOT is unset under CLT, fall back to the
+# newest sibling MacOSX26*.sdk if present so local builds succeed out of the box.
+if [ -z "${SDKROOT:-}" ] && [ "$(xcode-select -p 2>/dev/null || true)" = "/Library/Developer/CommandLineTools" ]; then
+    DEFAULT_SDK="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)"
+    if [ -n "$DEFAULT_SDK" ] \
+       && [ ! -e "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] \
+       && grep -q 'type: "StateMacro"' "$DEFAULT_SDK/System/Library/Frameworks/SwiftUICore.framework/Versions/A/Modules/SwiftUICore.swiftmodule/arm64e-apple-macos.swiftinterface" 2>/dev/null; then
+        for candidate in /Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX15.*.sdk; do
+            if [ -d "$candidate" ]; then
+                export SDKROOT="$candidate"
+                break
+            fi
+        done
+    fi
+fi
+
 if [ "${UNIVERSAL:-0}" = "1" ]; then
-    swift build -c release --product "$PRODUCT" --arch arm64 --arch x86_64
-    BIN_DIR="$(swift build -c release --product "$PRODUCT" --arch arm64 --arch x86_64 --show-bin-path)"
+    swift build -c "$CONFIG" --product "$PRODUCT" --arch arm64 --arch x86_64
+    BIN_DIR="$(swift build -c "$CONFIG" --product "$PRODUCT" --arch arm64 --arch x86_64 --show-bin-path)"
 elif [ -n "${ARCH:-}" ]; then
     case "$ARCH" in
         arm64|x86_64) ;;
         *) echo "error: ARCH must be arm64 or x86_64" >&2; exit 1 ;;
     esac
-    swift build -c release --product "$PRODUCT" --arch "$ARCH"
-    BIN_DIR="$(swift build -c release --product "$PRODUCT" --arch "$ARCH" --show-bin-path)"
+    swift build -c "$CONFIG" --product "$PRODUCT" --arch "$ARCH"
+    BIN_DIR="$(swift build -c "$CONFIG" --product "$PRODUCT" --arch "$ARCH" --show-bin-path)"
 else
-    swift build -c release --product "$PRODUCT"
-    BIN_DIR="$(swift build -c release --show-bin-path)"
+    swift build -c "$CONFIG" --product "$PRODUCT"
+    BIN_DIR="$(swift build -c "$CONFIG" --show-bin-path)"
 fi
 
-rm -rf "$APP"
+REUSE_BUNDLE=0
+if [ "$INCREMENTAL" = "1" ] && [ -d "$APP/Contents/MacOS" ] && [ -f "$APP/Contents/Info.plist" ]; then
+    REUSE_BUNDLE=1
+fi
+if [ "$REUSE_BUNDLE" = "0" ]; then
+    rm -rf "$APP"
+fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/$PRODUCT" "$APP/Contents/MacOS/$NAME"
 # Back-deployment libraries come from the system; the toolchain's own folder means nothing on another Mac.
@@ -95,27 +145,36 @@ done < <(otool -l "$APP/Contents/MacOS/$NAME" | awk '/LC_RPATH/ { getline; getli
 # Symbols stay beside the app, not in it: the dSYM turns crash reports back into function names, and the stripped
 # binary is about half the size (7.3 → 3.4 MB on arm64). STRIP=0 keeps them in, e.g. to profile a local build.
 DSYM="$OUTPUT_DIR/$NAME.app.dSYM"
-rm -rf "$DSYM"
-if [ "${STRIP:-1}" = "1" ]; then
+if [ "$STRIP" = "1" ]; then
+    rm -rf "$DSYM"
     dsymutil "$APP/Contents/MacOS/$NAME" -o "$DSYM" >/dev/null || echo "warning: no dSYM for $PRODUCT; crash reports will show addresses only" >&2
     strip -rSTx "$APP/Contents/MacOS/$NAME"
+elif [ "$REUSE_BUNDLE" = "0" ]; then
+    rm -rf "$DSYM"
 fi
+SPARKLE_COPIED=0
 if [ "$EDITION" = direct ]; then
-    mkdir -p "$APP/Contents/Frameworks"
-    ditto "$BIN_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+    if [ "$REUSE_BUNDLE" = "0" ] || [ ! -d "$APP/Contents/Frameworks/Sparkle.framework" ]; then
+        mkdir -p "$APP/Contents/Frameworks"
+        rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
+        ditto "$BIN_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+        SPARKLE_COPIED=1
+    fi
 fi
 # Third-party notices: the MIT licenses of SwiftTerm and Sparkle ask for their text to go with every copy. Taken from
 # the resolved packages, so they always match the versions linked in; the About panel shows them (Acknowledgements).
 # No license, no build: an app without them must not ship.
 LICENSES="$APP/Contents/Resources/Licenses"
-mkdir -p "$LICENSES"
-copy_license() {
-    [ -s "$2" ] || { echo "error: the license of $1 is missing ($2); run 'swift package resolve'" >&2; exit 1; }
-    cp "$2" "$LICENSES/$1.txt"
-}
-copy_license SwiftTerm "$ROOT/.build/checkouts/SwiftTerm/LICENSE"
-if [ "$EDITION" = direct ]; then
-    copy_license Sparkle "$ROOT/.build/artifacts/sparkle/Sparkle/LICENSE"
+if [ "$REUSE_BUNDLE" = "0" ] || [ ! -s "$LICENSES/SwiftTerm.txt" ] || { [ "$EDITION" = direct ] && [ ! -s "$LICENSES/Sparkle.txt" ]; }; then
+    mkdir -p "$LICENSES"
+    copy_license() {
+        [ -s "$2" ] || { echo "error: the license of $1 is missing ($2); run 'swift package resolve'" >&2; exit 1; }
+        cp "$2" "$LICENSES/$1.txt"
+    }
+    copy_license SwiftTerm "$ROOT/.build/checkouts/SwiftTerm/LICENSE"
+    if [ "$EDITION" = direct ]; then
+        copy_license Sparkle "$ROOT/.build/artifacts/sparkle/Sparkle/LICENSE"
+    fi
 fi
 # The `dif` command links into /usr/local/bin, which the App Store edition can neither do nor offer.
 if [ "$EDITION" = direct ]; then
@@ -123,10 +182,17 @@ if [ "$EDITION" = direct ]; then
     chmod +x "$APP/Contents/Resources/dif"
 fi
 
-ICONSET="$(mktemp -d)/AppIcon.iconset"
-swift "$ROOT/Scripts/make-icon.swift" "$ICONSET"
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
-rm -rf "$(dirname "$ICONSET")"
+CACHED_ICON="$ROOT/.build/AppIcon.icns"
+if [ ! -s "$CACHED_ICON" ] || [ "$ROOT/Scripts/make-icon.swift" -nt "$CACHED_ICON" ]; then
+    mkdir -p "$ROOT/.build"
+    ICONSET="$(mktemp -d)/AppIcon.iconset"
+    swift "$ROOT/Scripts/make-icon.swift" "$ICONSET"
+    iconutil -c icns "$ICONSET" -o "$CACHED_ICON"
+    rm -rf "$(dirname "$ICONSET")"
+fi
+if [ "$REUSE_BUNDLE" = "0" ] || [ ! -s "$APP/Contents/Resources/AppIcon.icns" ] || [ "$CACHED_ICON" -nt "$APP/Contents/Resources/AppIcon.icns" ]; then
+    cp "$CACHED_ICON" "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 # A smaller heap for the app's own process (see AppEnvironment.ownProcessOnlyKeys; git and the terminal do not get
 # it): measured on a 4,800-file repository, 30 instead of 38 MB at launch and 49 instead of 74 MB after browsing the
@@ -222,7 +288,7 @@ SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
 if [ "$HARDENED_RUNTIME" = "1" ]; then
     SIGN_ARGS+=(--options runtime --timestamp)
 fi
-if [ "$EDITION" = direct ]; then
+if [ "$EDITION" = direct ] && { [ "$REUSE_BUNDLE" = "0" ] || [ "$SPARKLE_COPIED" = "1" ]; }; then
     SPARKLE="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
     codesign "${SIGN_ARGS[@]}" "$SPARKLE/XPCServices/Installer.xpc"
     codesign "${SIGN_ARGS[@]}" --preserve-metadata=entitlements "$SPARKLE/XPCServices/Downloader.xpc"
@@ -238,14 +304,20 @@ if [ -n "$ENTITLEMENTS" ]; then
 fi
 codesign "${APP_SIGN_ARGS[@]}" "$APP"
 [ -n "$ENTITLEMENTS" ] && rm -f "$EXPANDED"
-codesign --verify --deep --strict "$APP"
+if [ "$REUSE_BUNDLE" = "0" ] || [ "$CONFIG" = "release" ]; then
+    codesign --verify --deep --strict "$APP"
+fi
 
-echo "Built $APP ($EDITION, $VERSION ($BUILD), $(du -sh "$APP" | cut -f1))"
+echo "Built $APP ($EDITION/$CONFIG, $VERSION ($BUILD), $(du -sh "$APP" | cut -f1))"
 
-if [ "${1:-}" = "--install" ]; then
+if [ "$INSTALL" = "1" ]; then
     [ "$EDITION" = direct ] || { echo "error: --install is for the direct download" >&2; exit 1; }
-    rm -rf "/Applications/$NAME.app"
-    cp -R "$APP" "/Applications/$NAME.app"
+    if [ "$INCREMENTAL" = "1" ] && [ -d "/Applications/$NAME.app" ]; then
+        rsync -a --delete "$APP/" "/Applications/$NAME.app/"
+    else
+        rm -rf "/Applications/$NAME.app"
+        cp -R "$APP" "/Applications/$NAME.app"
+    fi
     echo "Installed /Applications/$NAME.app"
     # The app was called Dif before; a copy under the old name has the same identifier and would compete with this one.
     [ -d "/Applications/Dif.app" ] && echo "note: /Applications/Dif.app is the same app under its old name; delete it."

@@ -2678,6 +2678,7 @@ struct SettingsView: View {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .strokeBorder(Color.difHairline, lineWidth: 1)
                     )
+                    .clearSharedWindowUndoOnDisappear()
             }
         }
     }

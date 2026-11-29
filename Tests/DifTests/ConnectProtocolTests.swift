@@ -646,6 +646,13 @@ final class ConnectProtocolTests: XCTestCase {
                 isAuthenticated: false,
                 transportKind: .jsonRpcStdio
             ),
+            ProviderHealthStatus(
+                provider: .openAIAPI,
+                instanceID: "openAIAPI-default",
+                isInstalled: true,
+                isAuthenticated: true,
+                transportKind: .httpAPI
+            ),
         ]
         let router = EffectRPCRouter(
             authService: auth,
@@ -722,6 +729,8 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(config["environment"]?["capabilities"]?["environmentThemes"]?.boolValue, true)
         XCTAssertEqual(config["environment"]?["capabilities"]?["usageLimitSources"]?.boolValue, true)
         XCTAssertEqual(config["environment"]?["capabilities"]?["sideChats"]?.boolValue, true)
+        XCTAssertEqual(config["environment"]?["capabilities"]?["threadSettlement"]?.boolValue, true)
+        XCTAssertEqual(config["environment"]?["capabilities"]?["threadPinning"]?.boolValue, true)
         XCTAssertNotNil(config["auth"])
         XCTAssertEqual(config["cwd"]?.stringValue, "/tmp/dif-workspace")
         XCTAssertFalse((config["hostname"]?.stringValue ?? "").isEmpty)
@@ -730,6 +739,10 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertNotNil(config["issues"]?.arrayValue)
         XCTAssertNotNil(config["availableEditors"]?.arrayValue)
         XCTAssertNotNil(config["settings"])
+        XCTAssertEqual(config["settings"]?["providerInstances"]?["antigravity"]?["driver"]?.stringValue, "antigravity")
+        XCTAssertEqual(config["settings"]?["providerInstances"]?["antigravity"]?["enabled"]?.boolValue, true)
+        XCTAssertEqual(config["settings"]?["providerInstances"]?["claude-main"]?["driver"]?.stringValue, "claudeAgent")
+        XCTAssertNil(config["settings"]?["providerInstances"]?["openAIAPI-default"])
         XCTAssertEqual(config["shellThreadFamilies"]?.boolValue, true)
         XCTAssertEqual(config["threadLinkMetadata"]?.boolValue, true)
         XCTAssertEqual(config["shellOlderSettled"]?.boolValue, true)
@@ -1032,6 +1045,98 @@ final class ConnectProtocolTests: XCTestCase {
             ConnectDPoPVerifier.normalizeHTU("http://[fd7a:115c:a1e0::1]:9999/ws?ticket=abc"),
             "http://[fd7a:115c:a1e0::1]:9999/ws"
         )
+
+        // 6. Keep-alive Data slice with non-zero startIndex must still parse subsequent requests with bodies
+        let req1 = Data("GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n".utf8)
+        let body2 = "grant_type=test&subject_token=ABC"
+        let req2 = Data(("POST /oauth/token HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: \(body2.utf8.count)\r\n\r\n" + body2).utf8)
+        var streamBuffer = Data()
+        streamBuffer.append(req1)
+        let firstParsed = try XCTUnwrap(HTTPRequestParser.parse(from: streamBuffer))
+        XCTAssertEqual(firstParsed.request.path, "/.well-known/t3/environment")
+        streamBuffer.removeFirst(firstParsed.consumedBytes)
+        XCTAssertGreaterThan(streamBuffer.startIndex, 0)
+        streamBuffer.append(req2)
+        let secondParsed = try XCTUnwrap(HTTPRequestParser.parse(from: streamBuffer))
+        XCTAssertEqual(secondParsed.request.method, "POST")
+        XCTAssertEqual(secondParsed.request.path, "/oauth/token")
+        XCTAssertEqual(String(data: secondParsed.request.body, encoding: .utf8), body2)
+    }
+
+    func testConnectHTTPServerKeepAliveSequentialRequests() async throws {
+        let auth = ConnectAuthService(environmentID: "env-keepalive", persistToDisk: false)
+        let router = EffectRPCRouter(authService: auth)
+        let server = ConnectHTTPServer(authService: auth, rpcRouter: router)
+        let port = try await server.start(port: 0)
+        defer { Task { await server.stop() } }
+
+        let issued = await auth.issuePairingCredential(label: "Mobile", requiresConnectApproval: false)
+        let clientKey = P256.Signing.PrivateKey()
+        let tokenURL = "http://127.0.0.1:\(port)/oauth/token"
+        let tokenProof = try makeES256DPoPProof(privateKey: clientKey, method: "POST", url: tokenURL)
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        let envURL = URL(string: "http://127.0.0.1:\(port)/.well-known/t3/environment")!
+        let (envData, envResp) = try await session.data(from: envURL)
+        XCTAssertEqual((envResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertFalse(envData.isEmpty)
+
+        let sessionURL = URL(string: "http://127.0.0.1:\(port)/api/auth/session")!
+        let (_, sessionResp) = try await session.data(from: sessionURL)
+        XCTAssertEqual((sessionResp as? HTTPURLResponse)?.statusCode, 200)
+
+        var tokenReq = URLRequest(url: URL(string: tokenURL)!)
+        tokenReq.httpMethod = "POST"
+        tokenReq.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        tokenReq.setValue(tokenProof, forHTTPHeaderField: "DPoP")
+        tokenReq.httpBody = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(issued.credential)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)".utf8
+        )
+        let (tokenData, tokenResp) = try await session.data(for: tokenReq)
+        XCTAssertEqual((tokenResp as? HTTPURLResponse)?.statusCode, 200)
+        let tokenResult = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: tokenData)
+        XCTAssertEqual(tokenResult.token_type, "DPoP")
+    }
+
+    func testPersistedSessionSurvivesAuthServiceRestart() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-connect-persist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clientKey = P256.Signing.PrivateKey()
+        let tokenURL = "http://127.0.0.1:61178/oauth/token"
+        let ticketURL = "http://127.0.0.1:61178/api/auth/websocket-ticket/rpc"
+
+        let auth1 = ConnectAuthService(environmentID: "env-persist", storageDirectory: tempDir, persistToDisk: true)
+        let issued = await auth1.issuePairingCredential(label: "Mobile", requiresConnectApproval: false)
+        let tokenProof = try makeES256DPoPProof(privateKey: clientKey, method: "POST", url: tokenURL)
+        let exchangeBody = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(issued.credential)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)".utf8
+        )
+        let tokenResp = try await auth1.handleOAuthToken(body: exchangeBody, headers: ["DPoP": tokenProof], requestURL: tokenURL)
+        let accessResult = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: tokenResp.body)
+
+        // Simulate app restart with a fresh ConnectAuthService reading the same storageDirectory
+        let auth2 = ConnectAuthService(storageDirectory: tempDir, persistToDisk: true)
+        let ticketProof = try makeES256DPoPProof(
+            privateKey: clientKey,
+            method: "POST",
+            url: ticketURL,
+            accessToken: accessResult.access_token
+        )
+        let principal = try await auth2.authenticateHTTPRequest(
+            headers: [
+                "Authorization": "DPoP \(accessResult.access_token)",
+                "DPoP": ticketProof,
+            ],
+            method: "POST",
+            url: ticketURL
+        )
+        XCTAssertTrue(principal.scopes.contains("orchestration:read"))
     }
 
     func testDirectEndpointDiscoverySortsLANBeforeBridgeAndTailscaleCGNAT() {
@@ -1055,5 +1160,289 @@ final class ConnectProtocolTests: XCTestCase {
                 "utun8:100.100.1.5",
             ]
         )
+    }
+
+    // MARK: - 10. launchThread, Reasoning Capabilities & Empty Side Chat Filtering
+
+    func testWireModelCapabilitiesAndModelSelectionCommandParsing() async throws {
+        let auth = ConnectAuthService(environmentID: "env-caps", persistToDisk: false)
+        let agyStatus = ProviderHealthStatus(
+            provider: .agy,
+            instanceID: "antigravity",
+            isInstalled: true,
+            isAuthenticated: true,
+            transportKind: .acp
+        )
+        let agyModels = [
+            ProviderModelDescriptor(
+                id: "gemini-4-hydrogen",
+                name: "Gemini 4 Hydrogen",
+                provider: .agy,
+                isDefault: true,
+                supportedReasoningEfforts: ["low", "medium", "high"],
+                defaultReasoningEffort: "high",
+                options: [
+                    ProviderOptionDescriptor(
+                        id: "thought_level",
+                        category: "thought_level",
+                        label: "Thinking",
+                        choices: [
+                            ProviderOptionChoice(value: "low", label: "Low"),
+                            ProviderOptionChoice(value: "medium", label: "Medium"),
+                            ProviderOptionChoice(value: "high", label: "High", isDefault: true),
+                        ],
+                        currentValue: "high"
+                    ),
+                ]
+            ),
+        ]
+        let agyJSON = EffectRPCRouter.wireServerProviderJSON(agyStatus, models: agyModels)
+        let agyCaps = agyJSON["models"]?.arrayValue?.first?["capabilities"]
+        let agyDescriptors = agyCaps?["optionDescriptors"]?.arrayValue ?? []
+        XCTAssertEqual(agyDescriptors.count, 1)
+        XCTAssertEqual(agyDescriptors.first?["id"]?.stringValue, "thought_level")
+        XCTAssertEqual(agyDescriptors.first?["type"]?.stringValue, "select")
+        XCTAssertEqual(agyDescriptors.first?["role"]?.stringValue, "reasoning")
+        XCTAssertEqual(agyDescriptors.first?["currentValue"]?.stringValue, "high")
+        XCTAssertEqual(agyDescriptors.first?["options"]?.arrayValue?.count, 3)
+
+        let codexStatus = ProviderHealthStatus(
+            provider: .codex,
+            instanceID: "codex",
+            isInstalled: true,
+            isAuthenticated: true,
+            transportKind: .jsonRpcStdio
+        )
+        let codexModels = [
+            ProviderModelDescriptor(
+                id: "gpt-5.4",
+                name: "GPT-5.4",
+                provider: .codex,
+                isDefault: true,
+                supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+                defaultReasoningEffort: "medium"
+            ),
+        ]
+        let codexJSON = EffectRPCRouter.wireServerProviderJSON(codexStatus, models: codexModels)
+        let codexDesc = codexJSON["models"]?.arrayValue?.first?["capabilities"]?["optionDescriptors"]?.arrayValue?.first
+        XCTAssertEqual(codexDesc?["id"]?.stringValue, "reasoningEffort")
+        XCTAssertEqual(codexDesc?["role"]?.stringValue, "reasoning")
+        XCTAssertEqual(codexDesc?["currentValue"]?.stringValue, "medium")
+        let codexOpts = codexDesc?["options"]?.arrayValue ?? []
+        XCTAssertEqual(codexOpts.map { $0["id"]?.stringValue }, ["low", "medium", "high", "xhigh"])
+        XCTAssertEqual(codexOpts.last?["label"]?.stringValue, "Extra High")
+        XCTAssertEqual(codexOpts[1]["isDefault"]?.boolValue, true)
+
+        let router = EffectRPCRouter(authService: auth)
+        let threadID = UUID()
+        let cmd = try await router.parseOrchestrationCommand(.object([
+            "type": .string("thread.model-selection.set"),
+            "threadId": .string(threadID.uuidString.lowercased()),
+            "modelSelection": .object([
+                "instanceId": .string("codex"),
+                "model": .string("gpt-5.4"),
+                "options": .array([
+                    .object(["id": .string("reasoningEffort"), "value": .string("xhigh")]),
+                ]),
+            ]),
+        ]))
+        if case .setModelSelection(let parsedThreadID, let selection) = cmd {
+            XCTAssertEqual(parsedThreadID, threadID)
+            XCTAssertEqual(selection.provider, .codex)
+            XCTAssertEqual(selection.modelID, "gpt-5.4")
+            XCTAssertEqual(selection.reasoningEffort, "xhigh")
+        } else {
+            XCTFail("Expected .setModelSelection for thread.model-selection.set")
+        }
+    }
+
+    @MainActor
+    func testPendingSideChatDraftDeferredUntilSendAndEmptySideChatHiddenFromShell() async throws {
+        // 1. ViewModel pending side-chat draft stays out of persisted threads until consumed on Send.
+        let vm = AgentWorkspaceViewModel()
+        let parentID = UUID()
+        let parent = AgentThreadRecord(
+            id: parentID,
+            title: "Main Thread",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex, instanceID: "codex", modelID: "gpt-5.4", reasoningEffort: "high")
+        )
+        vm.threads = [parent]
+        let draftID = UUID()
+        vm.pendingSideChatDraft = PendingSideChatDraft(id: draftID, parentThreadID: parentID, quote: "Selected reply")
+        XCTAssertTrue(vm.hasActiveSideChat)
+        XCTAssertEqual(vm.activeSideChatThread?.id, draftID)
+        XCTAssertEqual(vm.threads.count, 1)
+
+        vm.closeSideChat()
+        XCTAssertFalse(vm.hasActiveSideChat)
+        XCTAssertNil(vm.activeSideChatThread)
+        XCTAssertEqual(vm.threads.count, 1)
+
+        vm.pendingSideChatDraft = PendingSideChatDraft(id: draftID, parentThreadID: parentID, quote: "Follow up")
+        let consumed = vm.consumeSideChatDraftForSend(id: draftID)
+        XCTAssertEqual(consumed?.id, draftID)
+        XCTAssertNil(vm.pendingSideChatDraft)
+        XCTAssertEqual(vm.activeSideChatThreadID, draftID)
+
+        // 2. Empty persisted .sideChat threads are excluded from shell snapshot while launchThread creates real threads.
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-connect-launch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let store = ThreadStore(directoryURL: tempRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let orchestration = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+
+        let seededParent = try XCTUnwrap(try await orchestration.execute(
+            .createThread(
+                id: nil,
+                title: "Parent",
+                origin: .chat,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: nil,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .approvalRequired,
+                interactionMode: .default
+            )
+        ))
+        _ = try await orchestration.createSideChatThread(parentThreadID: seededParent.id, quote: "Unused click")
+
+        let auth = ConnectAuthService(environmentID: "env-launch", persistToDisk: false)
+        let projectID = UUID()
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                orchestration: orchestration,
+                listProjects: {
+                    [ConnectProjectSummary(id: projectID.uuidString.lowercased(), title: "MyDiffCode", workspaceRoot: tempRoot.path)]
+                }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-1",
+            subject: "mobile-1",
+            method: .bearerAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // Empty sideChat must not surface in orchestration.subscribeShell
+        let shellCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(1), tag: "orchestration.subscribeShell", payload: .object([:]), headers: []),
+            principal: principal,
+            send: { msg in await shellCollector.append(msg) },
+            registerStreamTask: { id, task in await shellCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await shellCollector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await shellCollector.cancel(id: .int(1))
+        let shellMessages = await shellCollector.snapshotMessages()
+        guard case .chunk(_, let shellChunks)? = shellMessages.first else {
+            XCTFail("Expected shell snapshot chunk")
+            return
+        }
+        let shellThreads = shellChunks.first?["snapshot"]?["threads"]?.arrayValue ?? []
+        XCTAssertEqual(shellThreads.count, 1)
+        XCTAssertEqual(shellThreads.first?["id"]?.stringValue, seededParent.id.uuidString.lowercased())
+
+        // orchestration.launchThread creates thread with reasoning option and supports idempotent commandId replay
+        let launchThreadID = UUID()
+        let launchPayload: JSONValue = .object([
+            "commandId": .string("cmd-launch-1"),
+            "creationSource": .string("mobile"),
+            "threadId": .string(launchThreadID.uuidString.lowercased()),
+            "projectId": .string(projectID.uuidString.lowercased()),
+            "title": .string("New thread"),
+            "generateTitle": .bool(true),
+            "modelSelection": .object([
+                "instanceId": .string("codex"),
+                "model": .string("gpt-5.4"),
+                "options": .array([
+                    .object(["id": .string("reasoningEffort"), "value": .string("high")]),
+                ]),
+            ]),
+            "runtimeMode": .string("approval-required"),
+            "interactionMode": .string("default"),
+            "workspaceStrategy": .object(["type": .string("root")]),
+        ])
+        let launchCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(2), tag: "orchestration.launchThread", payload: launchPayload, headers: []),
+            principal: principal,
+            send: { msg in await launchCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let launchMsgs = await launchCollector.snapshotMessages()
+        guard case .exit(_, .success(let launchResult))? = launchMsgs.first else {
+            XCTFail("Expected launchThread success exit, got: \(launchMsgs)")
+            return
+        }
+        XCTAssertEqual(launchResult["threadId"]?.stringValue, launchThreadID.uuidString.lowercased())
+        XCTAssertEqual(launchResult["resumed"]?.boolValue, false)
+        let projOptions = launchResult["projection"]?["thread"]?["modelSelection"]?["options"]?.arrayValue ?? []
+        XCTAssertEqual(projOptions.first?["id"]?.stringValue, "reasoningEffort")
+        XCTAssertEqual(projOptions.first?["value"]?.stringValue, "high")
+
+        // Replay with same commandId returns resumed: true
+        let replayCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(3), tag: "orchestration.launchThread", payload: launchPayload, headers: []),
+            principal: principal,
+            send: { msg in await replayCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let replayMsgs = await replayCollector.snapshotMessages()
+        guard case .exit(_, .success(let replayResult))? = replayMsgs.first else {
+            XCTFail("Expected replay launchThread success exit")
+            return
+        }
+        XCTAssertEqual(replayResult["resumed"]?.boolValue, true)
+
+        // Launching with initialMessage preserves client messageId and populates schema-valid runs[] so mobile clears Pending/Starting...
+        let mobileThreadID = UUID()
+        let clientMessageID = "mobile-msg-hi-001"
+        let launchWithMessagePayload: JSONValue = .object([
+            "commandId": .string("cmd-launch-with-msg"),
+            "creationSource": .string("mobile"),
+            "threadId": .string(mobileThreadID.uuidString.lowercased()),
+            "projectId": .string(projectID.uuidString.lowercased()),
+            "title": .string("hi"),
+            "generateTitle": .bool(true),
+            "modelSelection": .object([
+                "instanceId": .string("codex"),
+                "model": .string("gpt-5.4"),
+            ]),
+            "runtimeMode": .string("approval-required"),
+            "interactionMode": .string("default"),
+            "workspaceStrategy": .object(["type": .string("root")]),
+            "initialMessage": .object([
+                "messageId": .string(clientMessageID),
+                "text": .string("hi"),
+                "attachments": .array([]),
+            ]),
+        ])
+        let mobileLaunchCollector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(4), tag: "orchestration.launchThread", payload: launchWithMessagePayload, headers: []),
+            principal: principal,
+            send: { msg in await mobileLaunchCollector.append(msg) },
+            registerStreamTask: { _, _ in },
+            cancelStreamTask: { _ in }
+        )
+        let mobileLaunchMsgs = await mobileLaunchCollector.snapshotMessages()
+        guard case .exit(_, .success(let mobileLaunchResult))? = mobileLaunchMsgs.first else {
+            XCTFail("Expected launchThread with initialMessage success exit, got: \(mobileLaunchMsgs)")
+            return
+        }
+        let runs = mobileLaunchResult["projection"]?["runs"]?.arrayValue ?? []
+        XCTAssertEqual(runs.count, 1)
+        XCTAssertEqual(runs.first?["ordinal"]?.intValue, 1)
+        XCTAssertEqual(runs.first?["userMessageId"]?.stringValue, clientMessageID)
+        let messages = mobileLaunchResult["projection"]?["messages"]?.arrayValue ?? []
+        XCTAssertEqual(messages.first?["id"]?.stringValue, clientMessageID)
     }
 }

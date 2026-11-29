@@ -22,6 +22,47 @@ enum AgentSnapshotClipboard {
         pasteboard.setString(text, forType: .string)
     }
 
+    /// Copies a user message together with its image/file attachments using a structured pasteboard flavor
+    /// (modeled after t3code's multi-flavor clipboard pattern) alongside plain text and image fallbacks
+    /// so pasting into any DiffCode session restores both text and all attachments.
+    static func copyUserMessage(
+        text: String,
+        attachments: [ChatAttachment],
+        pasteboard: NSPasteboard = .general
+    ) {
+        guard !attachments.isEmpty else {
+            copyText(text, pasteboard: pasteboard)
+            return
+        }
+
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = AgentAttachmentImageStore.CopiedUserMessagePayload(
+            text: text,
+            attachments: attachments
+        )
+        let item = NSPasteboardItem()
+        if let payloadData = try? JSONEncoder().encode(payload) {
+            item.setData(payloadData, forType: AgentAttachmentImageStore.userMessagePayloadPasteboardType)
+        }
+        if !trimmed.isEmpty {
+            item.setString(text, forType: .string)
+        } else if let firstImage = attachments.first(where: { $0.kind == .image }),
+                  let path = firstImage.path,
+                  let image = NSImage(contentsOfFile: path),
+                  let tiff = image.tiffRepresentation {
+            if let rep = NSBitmapImageRep(data: tiff),
+               let pngData = rep.representation(using: .png, properties: [:]) {
+                item.setData(pngData, forType: .png)
+            }
+            item.setData(tiff, forType: .tiff)
+        }
+
+        pasteboard.clearContents()
+        if !pasteboard.writeObjects([item]), !trimmed.isEmpty {
+            pasteboard.setString(text, forType: .string)
+        }
+    }
+
     @discardableResult
     static func writeNSImage(_ image: NSImage, to pasteboard: NSPasteboard = .general) -> Bool {
         pasteboard.clearContents()

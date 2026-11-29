@@ -291,10 +291,43 @@ struct WindowDragArea: NSViewRepresentable {
     func updateNSView(_ view: DragView, context: Context) {}
 }
 
+/// `NSTextView` base class with a private `UndoManager` so text undo history never leaks into
+/// `NSWindow.undoManager` (where deallocated text storages leave dangling `_undoRedoTextOperation:` targets).
+class UndoIsolatedTextView: NSTextView {
+    private let privateUndoManager = UndoManager()
+
+    override var undoManager: UndoManager? {
+        allowsUndo ? privateUndoManager : nil
+    }
+
+    func clearUndoHistory() {
+        privateUndoManager.removeAllActions()
+    }
+
+    /// Replaces `string` programmatically and clears stale character-range undo entries.
+    func setProgrammaticString(_ newValue: String) {
+        guard string != newValue else { return }
+        privateUndoManager.removeAllActions()
+        string = newValue
+    }
+}
+
+extension View {
+    /// Clears AppKit's shared window `UndoManager` when SwiftUI tears down a `TextEditor`,
+    /// preventing deallocated `NSTextStorage` instances from leaving dangling undo targets.
+    func clearSharedWindowUndoOnDisappear() -> some View {
+        onDisappear {
+            for window in NSApp.windows {
+                window.undoManager?.removeAllActions()
+            }
+        }
+    }
+}
+
 /// Field editor for `SearchField` that notifies immediately when IME composition
 /// marks, unmarks, or inserts text — including `unmarkText()` commits that do not
 /// trigger `controlTextDidChange`.
-final class SearchFieldEditor: NSTextView {
+final class SearchFieldEditor: UndoIsolatedTextView {
     var onMarkedTextChanged: (() -> Void)?
 
     override func unmarkText() {
@@ -522,6 +555,7 @@ struct SearchField: NSViewRepresentable {
         let isEditing = field.currentEditor() != nil
         let programmaticChange = coordinator.lastSyncedText != text
         if (!isEditing || programmaticChange) && liveText(field) != text {
+            (field as? SearchTextField)?.customEditor.clearUndoHistory()
             field.stringValue = text
             coordinator.lastSyncedText = text
         } else if coordinator.lastSyncedText == nil {
@@ -554,7 +588,7 @@ struct SearchField: NSViewRepresentable {
 }
 
 /// Field editor for `VimCommandField`: supports IME composition, sanitized paste, and `<C-[>`/`<C-c>`/`<C-u>`.
-final class VimCommandFieldEditor: NSTextView {
+final class VimCommandFieldEditor: UndoIsolatedTextView {
     var pasteboard: NSPasteboard = .general
     var onMarkedTextChanged: (() -> Void)?
     var onVimCancel: (() -> Void)?
@@ -816,12 +850,19 @@ struct VimCommandField: NSViewRepresentable {
         let isEditing = field.currentEditor() != nil
         let programmaticChange = coordinator.lastSyncedText != text
         if (!isEditing || programmaticChange) && liveText(field) != text {
-            if let editor = field.currentEditor() as? NSTextView {
-                editor.string = text
+            if let editor = field.currentEditor() as? UndoIsolatedTextView {
+                editor.setProgrammaticString(text)
                 let end = (text as NSString).length
                 editor.setSelectedRange(NSRange(location: end, length: 0))
             } else {
-                field.stringValue = text
+                (field as? VimCommandTextField)?.customEditor.clearUndoHistory()
+                if let editor = field.currentEditor() as? NSTextView {
+                    editor.string = text
+                    let end = (text as NSString).length
+                    editor.setSelectedRange(NSRange(location: end, length: 0))
+                } else {
+                    field.stringValue = text
+                }
             }
             coordinator.lastSyncedText = text
         } else if coordinator.lastSyncedText == nil {

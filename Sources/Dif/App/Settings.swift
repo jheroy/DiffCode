@@ -237,6 +237,16 @@ final class Settings {
     /// Customizable commit message format specification used for AI commit generation.
     var commitMessageFormat: String
 
+    /// Controls default disclosure behavior for agent tool cards and thinking blocks.
+    enum AgentToolDisclosureMode: String, CaseIterable, Codable, Sendable {
+        /// Hides tool inputs/outputs behind a single status row by default (manually expandable), while keeping thinking blocks expanded.
+        case minimal
+        /// Shows active tool inputs while collapsing command outputs and file reads by default.
+        case collapsed
+        /// Expands command outputs and file reads by default.
+        case expanded
+    }
+
     // MARK: Agent Workspace, Connect & Skills (Direct edition only)
     var listVisible: Bool
     var agentPaneVisible: Bool
@@ -244,8 +254,13 @@ final class Settings {
     var agentLayoutMode: AgentWorkspaceLayoutMode
     var agentChatWidthMode: AgentChatWidthMode
     var agentActiveTurnSendPreference: ActiveTurnSendPreference
-    /// Whether command tool cards (`run_command`, `Bash`, `shell`, etc.) expand their output section by default.
-    var commandToolOutputDefaultExpanded: Bool
+    /// Default disclosure mode for agent tool cards and thinking blocks.
+    var agentToolDisclosureMode: AgentToolDisclosureMode
+    /// Legacy boolean view of `agentToolDisclosureMode` (`true` iff `.expanded`), kept for compatibility.
+    var commandToolOutputDefaultExpanded: Bool {
+        get { agentToolDisclosureMode == .expanded }
+        set { agentToolDisclosureMode = newValue ? .expanded : .collapsed }
+    }
     var connectAutoStart: Bool
     var connectPort: Int
     var relayConfigJSON: String
@@ -690,7 +705,13 @@ final class Settings {
         agentChatWidthMode = AgentChatWidthMode(rawValue: rawChatWidth) ?? .comfortable
         let rawSendPref = defaults.string(forKey: "agentActiveTurnSendPreference") ?? ""
         agentActiveTurnSendPreference = ActiveTurnSendPreference(rawValue: rawSendPref) ?? .steer
-        commandToolOutputDefaultExpanded = defaults.object(forKey: "commandToolOutputDefaultExpanded") as? Bool ?? false
+        let rawToolDisclosure = defaults.string(forKey: "agentToolDisclosureMode") ?? ""
+        if let parsedDisclosure = AgentToolDisclosureMode(rawValue: rawToolDisclosure) {
+            agentToolDisclosureMode = parsedDisclosure
+        } else {
+            let legacyExpanded = defaults.object(forKey: "commandToolOutputDefaultExpanded") as? Bool ?? false
+            agentToolDisclosureMode = legacyExpanded ? .expanded : .collapsed
+        }
         connectAutoStart = defaults.bool(forKey: "connectAutoStart")
         let savedPort = defaults.object(forKey: "connectPort") as? Int ?? 0
         connectPort = min(65535, max(0, savedPort))
@@ -770,6 +791,7 @@ final class Settings {
         defaults.set(agentLayoutMode.rawValue, forKey: "agentLayoutMode")
         defaults.set(agentChatWidthMode.rawValue, forKey: "agentChatWidthMode")
         defaults.set(agentActiveTurnSendPreference.rawValue, forKey: "agentActiveTurnSendPreference")
+        defaults.set(agentToolDisclosureMode.rawValue, forKey: "agentToolDisclosureMode")
         defaults.set(commandToolOutputDefaultExpanded, forKey: "commandToolOutputDefaultExpanded")
         defaults.set(connectAutoStart, forKey: "connectAutoStart")
         defaults.set(min(65535, max(0, connectPort)), forKey: "connectPort")

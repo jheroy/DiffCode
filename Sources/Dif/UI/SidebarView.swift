@@ -467,13 +467,14 @@ struct SidebarView: View {
             let inReplaceMode = store.settings.agentLayoutMode == .replaceViewer
             store.select(project, reconcileAgentPane: false, syncViewerImmediately: !inReplaceMode)
         }
-        store.agentWorkspace.selectRealThread(threadID)
-        store.agentWorkspace.onSelectThread?(threadID)
+        if let onSelect = store.agentWorkspace.onSelectThread {
+            onSelect(threadID)
+        } else {
+            store.agentWorkspace.selectRealThread(threadID)
+        }
         store.lastFocusedContentSurface = .agent
         if !store.agentPaneVisible || store.settings.agentLayoutMode == .detachedWindow {
             store.openAgentWorkspace()
-        } else {
-            store.markAgentThreadRead(threadID)
         }
     }
 }

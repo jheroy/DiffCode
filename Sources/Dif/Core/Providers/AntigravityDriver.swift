@@ -2390,8 +2390,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                         case .outputDenied, .permissionDenied, .cancelled:
                             return .cancelled
                         case .outputAvailable:
-                            // `agy 1.5` returns a creation ACK while the child continues running asynchronously.
-                            if launch.childSessionID != nil && launch.resultText == nil {
+                            // `agy 1.5` returns a creation ACK while single, batch, or swarm subagents continue asynchronously.
+                            if launch.isSwarm || launches.count > 1 || launch.childSessionID != nil || launch.resultText == nil {
                                 return .running
                             }
                             return .completed
@@ -2729,6 +2729,7 @@ private actor AntigravitySessionActor {
     private var turnCancelled = false
     private var trackedSubagentLaunches: [String: AntigravitySubagentSupport.LaunchDescriptor] = [:]
     private var emittedSubagentSnapshots: [String: AntigravitySubagentSupport.ScannedSubagentSnapshot] = [:]
+    private var preExistingChildTranscriptSizes: [String: Int64] = [:]
     private var subagentPollTask: Task<Void, Never>?
     private var suppressedTaskStepToolCallIDs: Set<String> = []
 
@@ -2822,6 +2823,16 @@ private actor AntigravitySessionActor {
             resolvedSessionID = sid
         }
         self.sessionID = resolvedSessionID
+        if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !resume.isEmpty,
+           let profileDirectory {
+            self.preExistingChildTranscriptSizes = AntigravitySubagentSupport.captureExistingChildTranscriptSizes(
+                profileDirectory: profileDirectory,
+                rootSessionID: resolvedSessionID
+            )
+        } else {
+            self.preExistingChildTranscriptSizes = [:]
+        }
         recordSessionCatalogMetadata(from: sessionResult)
 
         if let modelSelection {
@@ -3228,7 +3239,8 @@ private actor AntigravitySessionActor {
             profileDirectory: profileDirectory,
             rootSessionID: rootSessionID,
             knownLaunchesBySubagentID: trackedSubagentLaunches,
-            finalize: finalize
+            finalize: finalize,
+            preExistingChildTranscriptSizes: preExistingChildTranscriptSizes
         )
         for snap in snapshots {
             let subID = snap.update.subagentID

@@ -2071,7 +2071,7 @@ final class AppStore {
             && agentPaneVisible
             && settings.agentLayoutMode == .rightPane
         let hasOpenAgentSession = isRightPaneAgentVisible && (
-            agentWorkspace.activeSideChatThreadID != nil
+            agentWorkspace.hasActiveSideChat
                 || agentWorkspace.activeDraft != nil
                 || agentWorkspace.selectedThread != nil
         )
@@ -2214,6 +2214,7 @@ final class AppStore {
         if popup == .selectionHistory { selectionHistory.release() }
         dialog = nil
         popup = nil
+        window?.undoManager?.removeAllActions()
         if restoreFocus {
             if let responder = responderBeforePopup as? NSView, responder.window != nil {
                 window?.makeFirstResponder(responder)

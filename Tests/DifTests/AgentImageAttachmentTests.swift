@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import XCTest
 @testable import DifKit
 
@@ -248,5 +249,181 @@ final class AgentImageAttachmentTests: XCTestCase {
             ),
             .attachOnly
         )
+    }
+
+    @MainActor
+    func testCopyUserMessageWithImagesRestoresTextAndAllImagesIntoNewSession() throws {
+        let sourceDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-copy-src-\(UUID().uuidString)", isDirectory: true)
+        let destDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-copy-dst-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: destDir)
+        }
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let img1URL = sourceDir.appendingPathComponent("shot-1.png")
+        let img2URL = sourceDir.appendingPathComponent("shot-2.png")
+        try makeSamplePNGData(width: 24, height: 16).write(to: img1URL)
+        try makeSamplePNGData(width: 32, height: 20).write(to: img2URL)
+
+        let origAttachments = AgentAttachmentImageStore.persistFileURLAttachments([img1URL, img2URL], storageDirectory: sourceDir)
+        XCTAssertEqual(origAttachments.count, 2)
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        // 1. Text + multi-image copy -> restores both attachments AND leaves text for paste
+        AgentSnapshotClipboard.copyUserMessage(
+            text: "请对比这两张截图",
+            attachments: origAttachments,
+            pasteboard: pb
+        )
+        XCTAssertTrue(AgentAttachmentImageStore.canExtractAttachments(from: pb))
+        XCTAssertEqual(pb.string(forType: .string), "请对比这两张截图")
+
+        let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: pb, destinationDirectory: destDir)
+        guard case .attachAlongWithText(let restored) = outcome else {
+            return XCTFail("Expected .attachAlongWithText, got \(outcome)")
+        }
+        XCTAssertEqual(restored.count, 2)
+        XCTAssertEqual(restored.map(\.name), ["shot-1.png", "shot-2.png"])
+        XCTAssertNotEqual(restored[0].id, origAttachments[0].id)
+        XCTAssertNotEqual(restored[1].id, origAttachments[1].id)
+        for att in restored {
+            XCTAssertNotNil(att.path)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: att.path!))
+            XCTAssertTrue(att.path!.hasPrefix(destDir.path))
+        }
+
+        // 2. Pure image-only user message -> .attachOnly restoring all images
+        AgentSnapshotClipboard.copyUserMessage(
+            text: "",
+            attachments: origAttachments,
+            pasteboard: pb
+        )
+        let imageOnlyOutcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: pb, destinationDirectory: destDir)
+        guard case .attachOnly(let restoredOnly) = imageOnlyOutcome else {
+            return XCTFail("Expected .attachOnly for image-only user message, got \(imageOnlyOutcome)")
+        }
+        XCTAssertEqual(restoredOnly.count, 2)
+    }
+
+    @MainActor
+    func testUndoIsolatedTextViewDoesNotLeakIntoWindowUndoManager() {
+        _ = NSApplication.shared
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 180),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let other = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 160, height: 80))
+        other.allowsUndo = true
+        window.contentView?.addSubview(other)
+
+        autoreleasepool {
+            let transient = SearchFieldEditor(frame: NSRect(x: 0, y: 0, width: 160, height: 40))
+            transient.allowsUndo = true
+            window.contentView?.addSubview(transient)
+            window.makeFirstResponder(transient)
+            if transient.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "query") {
+                transient.replaceCharacters(in: NSRange(location: 0, length: 0), with: "query")
+                transient.didChangeText()
+            }
+            transient.breakUndoCoalescing()
+            XCTAssertTrue(transient.undoManager !== window.undoManager)
+            XCTAssertTrue(transient.undoManager?.canUndo ?? false)
+
+            window.makeFirstResponder(other)
+            transient.removeFromSuperview()
+        }
+
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+        XCTAssertFalse(window.undoManager?.canUndo ?? false)
+        XCTAssertFalse(other.undoManager?.canUndo ?? false)
+
+        if other.shouldChangeText(in: NSRange(location: 0, length: 0), replacementString: "draft") {
+            other.replaceCharacters(in: NSRange(location: 0, length: 0), with: "draft")
+            other.didChangeText()
+        }
+        XCTAssertTrue(other.undoManager?.canUndo ?? false)
+        other.setProgrammaticString("")
+        XCTAssertFalse(other.undoManager?.canUndo ?? false)
+    }
+
+    @MainActor
+    func testComposerImageOnlyPasteUndoAndRedo() {
+        _ = NSApplication.shared
+        let textView = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 240, height: 80))
+        textView.allowsUndo = true
+        var attachments: [ChatAttachment] = []
+        let binding = Binding(get: { attachments }, set: { attachments = $0 })
+        textView.onPasteAttachments = { outcome, tv in
+            AlmaComposerAttachmentUndo.applyPasteOutcome(outcome, textView: tv, attachments: binding)
+        }
+
+        let shot = ChatAttachment(kind: .image, name: "shot.png", path: "/tmp/shot.png", mimeType: "image/png", byteSize: 128)
+        let consumed = textView.handleAttachmentOutcome(.attachOnly([shot]))
+        XCTAssertTrue(consumed)
+        XCTAssertEqual(attachments.map(\.id), [shot.id])
+        XCTAssertTrue(textView.undoManager?.canUndo ?? false)
+
+        textView.undoManager?.undo()
+        XCTAssertTrue(attachments.isEmpty)
+        XCTAssertTrue(textView.undoManager?.canRedo ?? false)
+
+        textView.undoManager?.redo()
+        XCTAssertEqual(attachments.map(\.id), [shot.id])
+    }
+
+    @MainActor
+    func testComposerMixedImageAndTextPasteUndoAndRedoTogether() {
+        _ = NSApplication.shared
+        let textView = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 240, height: 80))
+        textView.allowsUndo = true
+        var attachments: [ChatAttachment] = []
+        let binding = Binding(get: { attachments }, set: { attachments = $0 })
+        textView.onPasteAttachments = { outcome, tv in
+            AlmaComposerAttachmentUndo.applyPasteOutcome(outcome, textView: tv, attachments: binding)
+        }
+
+        // Event 1: type initial prose
+        textView.insertText("前缀 ", replacementRange: NSRange(location: 0, length: 0))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        // Event 2: paste mixed image + text
+        let img1 = ChatAttachment(kind: .image, name: "a.png", path: "/tmp/a.png", mimeType: "image/png", byteSize: 64)
+        let img2 = ChatAttachment(kind: .image, name: "b.png", path: "/tmp/b.png", mimeType: "image/png", byteSize: 64)
+        textView.handleAttachmentOutcome(.attachAlongWithText([img1, img2])) {
+            let end = (textView.string as NSString).length
+            let range = NSRange(location: end, length: 0)
+            if textView.shouldChangeText(in: range, replacementString: "请看截图") {
+                textView.replaceCharacters(in: range, with: "请看截图")
+                textView.didChangeText()
+            }
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        XCTAssertEqual(textView.string, "前缀 请看截图")
+        XCTAssertEqual(attachments.map(\.id), [img1.id, img2.id])
+
+        // Single Undo removes BOTH the pasted text and pasted images while keeping prior typed prose
+        textView.undoManager?.undo()
+        XCTAssertEqual(textView.string, "前缀 ")
+        XCTAssertTrue(attachments.isEmpty)
+
+        // Single Redo restores BOTH together
+        textView.undoManager?.redo()
+        XCTAssertEqual(textView.string, "前缀 请看截图")
+        XCTAssertEqual(attachments.map(\.id), [img1.id, img2.id])
+
+        // Manual removal before Undo remains safe and idempotent
+        attachments.removeAll { $0.id == img1.id }
+        textView.undoManager?.undo()
+        XCTAssertEqual(textView.string, "前缀 ")
+        XCTAssertTrue(attachments.isEmpty)
     }
 }

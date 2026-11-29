@@ -529,7 +529,7 @@ actor ConnectAuthService {
         var consumed: Bool
     }
 
-    private struct StoredSession: Sendable {
+    private struct StoredSession: Codable, Sendable {
         var sessionId: String
         var token: String
         var subject: String
@@ -554,6 +554,7 @@ actor ConnectAuthService {
         var environmentID: String
         var privateKeyBase64: String
         var approvedDevices: [ConnectedClientDevice]
+        var sessions: [StoredSession]?
     }
 
     let environmentID: String
@@ -584,13 +585,21 @@ actor ConnectAuthService {
                 for device in persisted.approvedDevices {
                     self.approvedDevicesByThumbprint[device.proofKeyThumbprint] = device
                 }
+                let now = Date()
+                for session in persisted.sessions ?? [] {
+                    let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
+                    if keepUntil > now {
+                        self.sessionsByToken[session.token] = session
+                    }
+                }
             } else {
                 self.environmentID = environmentID ?? UUID().uuidString.lowercased()
                 self.hostSigningKey = Curve25519.Signing.PrivateKey()
                 let initial = PersistedKeyState(
                     environmentID: self.environmentID,
                     privateKeyBase64: self.hostSigningKey.rawRepresentation.base64EncodedString(),
-                    approvedDevices: []
+                    approvedDevices: [],
+                    sessions: []
                 )
                 try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 if let encoded = try? JSONEncoder().encode(initial) {
@@ -610,12 +619,17 @@ actor ConnectAuthService {
         return appSupport.appendingPathComponent("DiffCode/Connect", isDirectory: true)
     }
 
-    private func persistState() {
+    private func persistState(now: Date = Date()) {
         guard let stateFileURL else { return }
+        let activeSessions = sessionsByToken.values.filter { session in
+            let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
+            return keepUntil > now
+        }
         let snapshot = PersistedKeyState(
             environmentID: environmentID,
             privateKeyBase64: hostSigningKey.rawRepresentation.base64EncodedString(),
-            approvedDevices: Array(approvedDevicesByThumbprint.values)
+            approvedDevices: Array(approvedDevicesByThumbprint.values),
+            sessions: Array(activeSessions)
         )
         try? FileManager.default.createDirectory(at: stateFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(snapshot) {
@@ -783,7 +797,7 @@ actor ConnectAuthService {
             sessionsByToken.removeValue(forKey: token)
             removedSessions = true
         }
-        if removedDevice {
+        if removedDevice || removedSessions {
             persistState()
         }
         return removedDevice || removedSessions
@@ -893,6 +907,7 @@ actor ConnectAuthService {
             lastConnectedAt: now
         )
         sessionsByToken[token] = session
+        persistState(now: now)
 
         let result = ConnectBrowserSessionResult(
             authenticated: true,
@@ -1056,8 +1071,8 @@ actor ConnectAuthService {
                 pairedAt: now,
                 lastSeenAt: now
             )
-            persistState()
         }
+        persistState(now: now)
 
         return try makeAccessTokenHTTPResponse(session: session, now: now)
     }
@@ -1109,6 +1124,7 @@ actor ConnectAuthService {
             device.lastSeenAt = now
             approvedDevicesByThumbprint[thumbprint] = device
         }
+        persistState(now: now)
         return try makeAccessTokenHTTPResponse(session: renewedSession, now: now)
     }
 
@@ -1177,7 +1193,7 @@ actor ConnectAuthService {
                       var session = sessionsByToken[token],
                       session.expiresAt > now,
                       let thumbprint = session.proofKeyThumbprint else {
-                    throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "invalid_proof")
+                    throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
                 }
                 let proofHeader = Self.headerValue("dpop", in: headers)
                 let proof = try ConnectDPoPVerifier.verify(

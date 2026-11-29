@@ -1007,6 +1007,28 @@ final class ProviderAPIAndUXTests: XCTestCase {
                 isFlipped: true
             )
         )
+        // Non-flipped AppKit coordinate system uses bottomInset at minY and topInset at maxY.
+        XCTAssertNil(
+            AgentTimelineScrollView.clampedOriginYIfOvershot(
+                currentOriginY: -24,
+                documentBounds: CGRect(x: 0, y: 0, width: 640, height: 1200),
+                viewportHeight: 600,
+                isFlipped: false,
+                topInset: 8,
+                bottomInset: 24
+            )
+        )
+        XCTAssertEqual(
+            AgentTimelineScrollView.clampedOriginYIfOvershot(
+                currentOriginY: 640,
+                documentBounds: CGRect(x: 0, y: 0, width: 640, height: 1200),
+                viewportHeight: 600,
+                isFlipped: false,
+                topInset: 8,
+                bottomInset: 24
+            ),
+            608
+        )
     }
 
     func testCodexReasoningCompletedFallbackAndDebouncedThreadStorePersistence() async throws {

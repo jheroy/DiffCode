@@ -1208,6 +1208,112 @@ server.serve_forever()
         XCTAssertTrue(scan.transcript.items.contains { if case .toolCall = $0.kind { return true }; return false })
     }
 
+    func testAntigravitySubagentStaysRunningBetweenToolResultAndNextPlannerResponse() throws {
+        let profileDir = try makeTempDir("dif-agy-subagent-noflicker")
+        let rootID = "aaaaaaaa-1111-2222-3333-444444444444"
+        let childID = "bbbbbbbb-1111-2222-3333-444444444444"
+        let fm = FileManager.default
+        let brainBase = profileDir.appendingPathComponent("antigravity-acp/brain", isDirectory: true)
+        let rootSubDir = brainBase.appendingPathComponent("\(rootID)/.system_generated/subagents", isDirectory: true)
+        let childLogDir = brainBase.appendingPathComponent("\(childID)/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: rootSubDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: childLogDir, withIntermediateDirectories: true)
+
+        try """
+        {"conversationId":"\(childID)","subagentDescriptor":{"typeName":"research","role":"排查员"},"state":"SUBAGENT_STATE_ALIVE"}
+        """.write(to: rootSubDir.appendingPathComponent("\(childID).json"), atomically: true, encoding: .utf8)
+
+        // Tool step just finished with status=DONE, model is still thinking before next PLANNER_RESPONSE
+        let midTurnTranscript = """
+        {"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-28T10:00:00Z","content":"Investigate issue"}
+        {"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T10:00:01Z","model":"gemini-4-hydrogen-high","tool_calls":[{"name":"read_file","args":{"Path":"\\"/tmp/foo.swift\\""}}]}
+        {"step_index":2,"source":"TOOL","type":"READ_FILE","status":"DONE","created_at":"2026-11-28T10:00:02Z","content":"file contents"}
+        """
+        try midTurnTranscript.write(to: childLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+
+        let midScans = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: rootID,
+            knownLaunchesBySubagentID: [:],
+            finalize: false
+        )
+        XCTAssertEqual(midScans.count, 1)
+        XCTAssertEqual(midScans[0].update.status, .running, "Subagent must NOT flicker to .completed while waiting for next PLANNER_RESPONSE after tool result DONE")
+        XCTAssertEqual(midScans[0].transcript.statusOverride, .running)
+
+        // After a crash/restart resume, pre-existing stalled children on disk whose transcript has not grown
+        // must be skipped so they are never revived as `.running` into the resumed turn.
+        let baselineSizes = AntigravitySubagentSupport.captureExistingChildTranscriptSizes(
+            profileDirectory: profileDir,
+            rootSessionID: rootID
+        )
+        XCTAssertGreaterThan(baselineSizes[childID] ?? 0, 0)
+        let skippedAfterResume = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: rootID,
+            knownLaunchesBySubagentID: [:],
+            finalize: false,
+            preExistingChildTranscriptSizes: baselineSizes
+        )
+        XCTAssertTrue(skippedAfterResume.isEmpty, "Pre-existing stalled subagent must not be revived after session resume")
+
+        // If that historical child later receives new transcript output, it is picked up again.
+        let grownTranscript = midTurnTranscript + "\n" + """
+        {"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-28T10:00:05Z","model":"gemini-4-hydrogen-high","content":"All done"}
+        """
+        try grownTranscript.write(to: childLogDir.appendingPathComponent("transcript.jsonl"), atomically: true, encoding: .utf8)
+        let resumedWithGrowth = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDir,
+            rootSessionID: rootID,
+            knownLaunchesBySubagentID: [:],
+            finalize: false,
+            preExistingChildTranscriptSizes: baselineSizes
+        )
+        XCTAssertEqual(resumedWithGrowth.count, 1)
+        XCTAssertEqual(resumedWithGrowth[0].update.status, .completed)
+
+        // Batch invoke_subagent ACK with status=completed must stay .running
+        let batchAck: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("call_batch_1"),
+                "title": .string("Running invoke_subagent"),
+                "kind": .string("other"),
+                "status": .string("completed"),
+                "rawInput": .object([
+                    "Subagents": .array([
+                        .object(["Role": .string("Worker A"), "Prompt": .string("Task A")]),
+                        .object(["Role": .string("Worker B"), "Prompt": .string("Task B")]),
+                    ]),
+                ]),
+                "rawOutput": .string("Launched 2 subagents asynchronously."),
+            ]),
+        ])
+        let batchDeltas = AntigravityDriver.parseSessionUpdate(batchAck)
+        XCTAssertEqual(batchDeltas.count, 2)
+        for delta in batchDeltas {
+            guard case let .subagentUpdated(payload) = delta else {
+                return XCTFail("Expected .subagentUpdated")
+            }
+            XCTAssertEqual(payload.status, .running)
+        }
+
+        // Long-thread deferred hydration & tail-first windowing helpers
+        let shortThread = AgentThreadRecord(
+            title: "Short",
+            turns: [AgentTurnRecord(userMessage: "hi", assistantMarkdown: "hello", status: .completed)]
+        )
+        XCTAssertFalse(AgentTimelineScrollView.needsDeferredHydration(for: shortThread))
+        let longThread = AgentThreadRecord(
+            title: "Long",
+            turns: (0..<20).map { i in
+                AgentTurnRecord(userMessage: "q\(i)", assistantMarkdown: "answer \(i)", status: .completed)
+            }
+        )
+        XCTAssertTrue(AgentTimelineScrollView.needsDeferredHydration(for: longThread))
+        XCTAssertEqual(AgentTimelineScrollView.visibleWindowRange(totalTurns: 20, windowCount: 6), 14..<20)
+    }
+
     func testClaudeCodexOpenCodeSubagentDeltaParsing() {
         // 1. Claude Agent tool_use + parent_tool_use_id child event + tool_result completion
         var txtMap: [String: Bool] = [:]

@@ -269,6 +269,7 @@ struct ThreadTitleSettingsSection: View {
                         .font(.ui(size: 11.5))
                         .scrollContentBackground(.hidden)
                         .padding(6)
+                        .clearSharedWindowUndoOnDisappear()
 
                         if settings.threadTitleInstructions.isEmpty {
                             Text(L("Optional: override the default 3–8 word rules (e.g. \"Always write in Chinese, max 15 chars, focus on technical domain\").",
@@ -1097,25 +1098,40 @@ struct AgentSettingsPanel: View {
             AgentSettingsRow(title: L("Command & file read output", "命令与文件读取输出")) {
                 GlassTextSegmentedPicker(
                     options: [
-                        (false, L("Collapsed", "默认折叠")),
-                        (true, L("Expanded", "默认展开")),
+                        (Settings.AgentToolDisclosureMode.minimal, L("Status Only", "仅状态行")),
+                        (.collapsed, L("Collapsed", "默认折叠")),
+                        (.expanded, L("Expanded", "默认展开")),
                     ],
                     selection: Binding(
-                        get: { settings.commandToolOutputDefaultExpanded },
-                        set: { expanded in
-                            settings.commandToolOutputDefaultExpanded = expanded
+                        get: { settings.agentToolDisclosureMode },
+                        set: { mode in
+                            settings.agentToolDisclosureMode = mode
                             settings.save()
                         }
                     ),
                     fontSize: 11,
                     horizontalPadding: 8,
-                    verticalPadding: 4
+                    verticalPadding: 4,
+                    helps: [
+                        .minimal: L(
+                            "Show commands and file writes as a single status row with inputs hidden by default (click to expand), while keeping thinking blocks expanded.",
+                            "隐藏输入参数，执行命令和写文件均默认显示为单行状态（可手动点开），同时思考内容保持默认展开。"
+                        ),
+                        .collapsed: L(
+                            "Show active tool inputs while keeping command outputs and file reads collapsed by default.",
+                            "执行中展示工具输入，命令输出与文件读取结果默认折叠。"
+                        ),
+                        .expanded: L(
+                            "Expand command outputs and file reads by default.",
+                            "默认展开命令输出与文件读取结果。"
+                        ),
+                    ]
                 )
                 .frame(width: UI.s(236))
             }
 
-            Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width. Command and file-read outputs can still be toggled per card.",
-                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务（右侧栏模式固定使用全宽）。命令与文件读取输出仍可在单个卡片内手动切换展开或折叠。"))
+            Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width. \"Status Only\" hides tool inputs behind a single expandable line while keeping thinking expanded.",
+                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务（右侧栏模式固定使用全宽）。「仅状态行」会默认隐藏工具入参并将命令和写文件折叠为单行（可手动点开），同时保持思考内容默认展开。"))
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -3531,6 +3547,7 @@ struct ProvidersSettingsPanel: View {
                 .padding(6)
                 .frame(minHeight: UI.s(68), maxHeight: UI.s(120))
                 .glassRecessed(cornerRadius: 7)
+                .clearSharedWindowUndoOnDisappear()
 
                 if let err = usageScriptError ?? snapshot?.errorMessage, !err.isEmpty {
                     Text(err)

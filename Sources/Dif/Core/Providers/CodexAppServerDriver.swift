@@ -577,8 +577,9 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
             case "errored", "failed", "error": return .failed
             case "shutdown", "notfound", "not_found", "cancelled", "canceled": return .cancelled
             default:
-                if isCompleted || rawCallStatus == "completed" { return .completed }
                 if rawCallStatus == "failed" { return .failed }
+                if toolName == "spawnAgent" { return .running }
+                if isCompleted || rawCallStatus == "completed" { return .completed }
                 return .running
             }
         }

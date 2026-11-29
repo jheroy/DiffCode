@@ -194,6 +194,7 @@ enum AlmaTimelineSegment: Identifiable {
         var status: ToolCallStatus
         var segmentKey: String?
         var durationMs: Int?
+        var createdAt: Date = Date()
 
         var id: String { "\(itemID.uuidString)-\(callID)" }
 
@@ -239,21 +240,36 @@ enum AlmaTimelineSegment: Identifiable {
             !(output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
 
-        /// Returns initial row expansion state for `AlmaToolEntryRow`, honoring the tool-output default setting.
+        /// Returns initial row expansion state for `AlmaToolEntryRow`, honoring the disclosure setting.
+        func initialDetailExpanded(disclosureMode: Settings.AgentToolDisclosureMode) -> Bool {
+            switch disclosureMode {
+            case .minimal:
+                return false
+            case .collapsed:
+                if isReadFileTool { return false }
+                if isRunning { return true }
+                return false
+            case .expanded:
+                if isReadFileTool { return hasOutput }
+                if isRunning { return true }
+                if isCommandTool && hasOutput { return true }
+                return false
+            }
+        }
+
+        /// Legacy compatibility wrapper for boolean command output default.
         func initialDetailExpanded(defaultCommandOutputExpanded: Bool) -> Bool {
-            if isReadFileTool {
-                return defaultCommandOutputExpanded && hasOutput
-            }
-            if isRunning { return true }
-            if isCommandTool && defaultCommandOutputExpanded && hasOutput {
-                return true
-            }
-            return false
+            initialDetailExpanded(disclosureMode: defaultCommandOutputExpanded ? .expanded : .collapsed)
         }
 
         /// Returns initial inner output disclosure state (`true` for read-file and non-command tools since read-file rows collapse directly at the card level).
+        func initialOutputExpanded(disclosureMode: Settings.AgentToolDisclosureMode) -> Bool {
+            isCommandTool ? (disclosureMode == .expanded) : true
+        }
+
+        /// Legacy compatibility wrapper for boolean command output default.
         func initialOutputExpanded(defaultCommandOutputExpanded: Bool) -> Bool {
-            isCommandTool ? defaultCommandOutputExpanded : true
+            initialOutputExpanded(disclosureMode: defaultCommandOutputExpanded ? .expanded : .collapsed)
         }
     }
 
@@ -287,7 +303,8 @@ enum AlmaTimelineSegment: Identifiable {
     static func group(
         _ items: [AgentTurnItem],
         isTurnActive: Bool = false,
-        hasAssistantMarkdownFallback: Bool = false
+        hasAssistantMarkdownFallback: Bool = false,
+        toolDisclosureMode: Settings.AgentToolDisclosureMode = .collapsed
     ) -> [AlmaTimelineSegment] {
         // Collect pending runtimeRequest IDs & normalized titles so we avoid redundant double-nested approval/question cards.
         var pendingRequestIDs = Set<String>()
@@ -368,7 +385,7 @@ enum AlmaTimelineSegment: Identifiable {
         }
 
         for (index, item) in items.enumerated() {
-            let canFoldStep = !isTurnActive || hasReplyAfter[index]
+            let canFoldStep = toolDisclosureMode != .minimal && (!isTurnActive || hasReplyAfter[index])
 
             if case let .subagent(
                 subID, title, role, agentType, modelID, status, prompt, resultText, errorMessage,
@@ -426,7 +443,8 @@ enum AlmaTimelineSegment: Identifiable {
                     output: output,
                     status: status,
                     segmentKey: segmentKey,
-                    durationMs: durationMs
+                    durationMs: durationMs,
+                    createdAt: item.createdAt
                 )
                 if entry.isWaitingApproval {
                     let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -518,6 +536,7 @@ struct AlmaThreadTurnView: View, Equatable {
             && lhs.hidePendingInteractiveQuestions == rhs.hidePendingInteractiveQuestions
             && lhs.questionDraftsByRequestID == rhs.questionDraftsByRequestID
             && lhs.availableContentWidth == rhs.availableContentWidth
+            && lhs.toolDisclosureMode == rhs.toolDisclosureMode
     }
 
     let turn: AgentTurnRecord
@@ -528,6 +547,7 @@ struct AlmaThreadTurnView: View, Equatable {
     var hidePendingInteractiveQuestions: Bool = false
     var questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:]
     var availableContentWidth: CGFloat? = nil
+    var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
     var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
@@ -564,7 +584,8 @@ struct AlmaThreadTurnView: View, Equatable {
         AlmaTimelineSegment.group(
             turn.items,
             isTurnActive: turn.status.isActive,
-            hasAssistantMarkdownFallback: hasFallbackAssistantMarkdown
+            hasAssistantMarkdownFallback: hasFallbackAssistantMarkdown,
+            toolDisclosureMode: toolDisclosureMode
         )
     }
 
@@ -810,7 +831,8 @@ struct AlmaThreadTurnView: View, Equatable {
                 output: output,
                 status: status,
                 segmentKey: segmentKey,
-                durationMs: durationMs
+                durationMs: durationMs,
+                createdAt: item.createdAt
             )
             AlmaActiveOperationCard(
                 entry: entry,
@@ -1302,9 +1324,9 @@ private struct AlmaUserBubbleBlock: View {
                         .help(contextHelp)
                     }
 
-                    if hasText {
+                    if hasText || !attachments.isEmpty {
                         Button {
-                            AgentSnapshotClipboard.copyText(text)
+                            AgentSnapshotClipboard.copyUserMessage(text: text, attachments: attachments)
                             flashCopied()
                         } label: {
                             Image(systemName: copiedPrompt ? "checkmark" : "doc.on.doc")
@@ -1314,7 +1336,13 @@ private struct AlmaUserBubbleBlock: View {
                                 .almaGlassChip(tint: copiedPrompt ? .difAdded : nil)
                         }
                         .buttonStyle(.plain)
-                        .help(copiedPrompt ? L("Copied", "已复制") : L("Copy message", "复制"))
+                        .help(
+                            copiedPrompt
+                                ? L("Copied", "已复制")
+                                : (imageAttachments.isEmpty
+                                    ? L("Copy message", "复制")
+                                    : L("Copy message with images", "复制消息及图片"))
+                        )
                     }
 
                     if let onRewind {
@@ -1703,11 +1731,31 @@ struct AlmaThinkingBlockView: View {
     var turnIsActive: Bool = false
     var hasSubsequentOperation: Bool = false
 
-    @State private var expanded = false
-    @State private var userPinnedOpen = false
+    @State private var expanded: Bool
+    @State private var userToggled = false
     @State private var autoCollapseTask: Task<Void, Never>?
     @State private var revealTask: Task<Void, Never>?
     @State private var revealedCount: Int = 0
+
+    @MainActor
+    init(
+        itemID: UUID? = nil,
+        text: String,
+        isStreaming: Bool,
+        durationSeconds: TimeInterval?,
+        keepExpandedWhileActive: Bool = false,
+        turnIsActive: Bool = false,
+        hasSubsequentOperation: Bool = false
+    ) {
+        self.itemID = itemID
+        self.text = text
+        self.isStreaming = isStreaming
+        self.durationSeconds = durationSeconds
+        self.keepExpandedWhileActive = keepExpandedWhileActive
+        self.turnIsActive = turnIsActive
+        self.hasSubsequentOperation = hasSubsequentOperation
+        _expanded = State(initialValue: Settings.shared.agentToolDisclosureMode == .minimal)
+    }
 
     /// Any subsequent tool call, thinking block, reply text, or turn completion immediately completes progressive reveal.
     private var shouldFinishImmediately: Bool {
@@ -1757,7 +1805,7 @@ struct AlmaThinkingBlockView: View {
                 withAnimation(.almaDisclosureSpring) {
                     expanded.toggle()
                 }
-                userPinnedOpen = expanded
+                userToggled = true
             } label: {
                 HStack(spacing: 6) {
                     if visuallyStreaming {
@@ -1792,7 +1840,9 @@ struct AlmaThinkingBlockView: View {
                 initializeRevealState()
                 if shouldStayOpen {
                     expanded = true
-                    userPinnedOpen = false
+                    userToggled = false
+                } else if !userToggled {
+                    expanded = Settings.shared.agentToolDisclosureMode == .minimal
                 }
                 if visuallyStreaming {
                     scheduleRevealIfNeeded()
@@ -1828,17 +1878,28 @@ struct AlmaThinkingBlockView: View {
             .onChange(of: shouldStayOpen) { _, keepOpen in
                 autoCollapseTask?.cancel()
                 if keepOpen {
-                    userPinnedOpen = false
+                    userToggled = false
                     withAnimation(.almaDisclosureSpring) {
                         expanded = true
                     }
-                } else if !userPinnedOpen && expanded {
+                } else if !userToggled && expanded && Settings.shared.agentToolDisclosureMode != .minimal {
                     autoCollapseTask = Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(700))
-                        guard !Task.isCancelled, !shouldStayOpen, !userPinnedOpen else { return }
+                        guard !Task.isCancelled, !shouldStayOpen, !userToggled,
+                              Settings.shared.agentToolDisclosureMode != .minimal else { return }
                         withAnimation(.almaDisclosureSpring) {
                             expanded = false
                         }
+                    }
+                }
+            }
+            .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
+                autoCollapseTask?.cancel()
+                guard !userToggled else { return }
+                let target = (newMode == .minimal) || shouldStayOpen
+                if expanded != target {
+                    withAnimation(.almaDisclosureSpring) {
+                        expanded = target
                     }
                 }
             }
@@ -1972,13 +2033,27 @@ struct AlmaActiveOperationCard: View {
         self.entry = entry
         self.repoRootPath = repoRootPath
         self.keepExpandedWhileActive = keepExpandedWhileActive
-        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
-        _expanded = State(initialValue: entry.isReadFileTool ? (defaultExpanded && entry.hasOutput) : true)
-        _showOutput = State(initialValue: entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded))
+        let mode = Settings.shared.agentToolDisclosureMode
+        _expanded = State(initialValue: Self.defaultExpandedState(for: entry, mode: mode))
+        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: mode))
+    }
+
+    private static func defaultExpandedState(
+        for entry: AlmaTimelineSegment.ToolCallEntry,
+        mode: Settings.AgentToolDisclosureMode
+    ) -> Bool {
+        switch mode {
+        case .minimal:
+            return false
+        case .collapsed:
+            return entry.isReadFileTool ? false : true
+        case .expanded:
+            return entry.isReadFileTool ? entry.hasOutput : true
+        }
     }
 
     private var shouldStayOpen: Bool {
-        if entry.isReadFileTool {
+        if Settings.shared.agentToolDisclosureMode == .minimal || entry.isReadFileTool {
             return false
         }
         return entry.isRunning || keepExpandedWhileActive
@@ -2040,11 +2115,12 @@ struct AlmaActiveOperationCard: View {
 
                     Spacer(minLength: 6)
 
-                    if let ms = entry.durationMs {
-                        Text(formatDurationMs(ms))
-                            .font(.code(10))
-                            .foregroundStyle(Color.difText3)
-                    }
+                    AlmaToolDurationView(
+                        durationMs: entry.durationMs,
+                        createdAt: entry.createdAt,
+                        isRunning: entry.isRunning,
+                        fontSize: 10
+                    )
 
                     AlmaToolStatusBadge(status: entry.status)
 
@@ -2107,10 +2183,14 @@ struct AlmaActiveOperationCard: View {
         }
         .almaGlassPanel(activeOperationPanelRole, cornerRadius: 10)
         .onAppear {
-            let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
-            if entry.isReadFileTool {
+            let mode = Settings.shared.agentToolDisclosureMode
+            if mode == .minimal {
                 if !userPinnedOpen {
-                    expanded = defaultExpanded && entry.hasOutput
+                    expanded = false
+                }
+            } else if entry.isReadFileTool {
+                if !userPinnedOpen {
+                    expanded = (mode == .expanded) && entry.hasOutput
                 }
             } else {
                 expanded = shouldStayOpen
@@ -2119,12 +2199,12 @@ struct AlmaActiveOperationCard: View {
                 }
             }
             if !userToggledOutput {
-                showOutput = entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded)
+                showOutput = entry.initialOutputExpanded(disclosureMode: mode)
             }
         }
         .onChange(of: entry.hasOutput) { _, hasOutput in
             guard entry.isReadFileTool, !userPinnedOpen else { return }
-            let target = Settings.shared.commandToolOutputDefaultExpanded && hasOutput
+            let target = (Settings.shared.agentToolDisclosureMode == .expanded) && hasOutput
             if expanded != target {
                 withAnimation(.almaEaseOut(duration: 0.18)) {
                     expanded = target
@@ -2132,7 +2212,7 @@ struct AlmaActiveOperationCard: View {
             }
         }
         .onChange(of: shouldStayOpen) { _, keepOpen in
-            guard !entry.isReadFileTool else { return }
+            guard !entry.isReadFileTool, Settings.shared.agentToolDisclosureMode != .minimal else { return }
             if keepOpen {
                 userPinnedOpen = false
                 withAnimation(.almaEaseOut(duration: 0.22)) {
@@ -2144,15 +2224,27 @@ struct AlmaActiveOperationCard: View {
                 }
             }
         }
-        .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
-            if entry.isReadFileTool && !userPinnedOpen {
-                withAnimation(.almaEaseOut(duration: 0.18)) {
-                    expanded = newDefault && entry.hasOutput
+        .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
+            if !userPinnedOpen {
+                let target: Bool = switch newMode {
+                case .minimal: false
+                case .collapsed, .expanded:
+                    entry.isReadFileTool
+                        ? (newMode == .expanded && entry.hasOutput)
+                        : (entry.isRunning || keepExpandedWhileActive)
+                }
+                if expanded != target {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        expanded = target
+                    }
                 }
             }
             guard entry.isCommandTool, !userToggledOutput else { return }
-            withAnimation(.almaEaseOut(duration: 0.18)) {
-                showOutput = newDefault
+            let targetOutput = (newMode == .expanded)
+            if showOutput != targetOutput {
+                withAnimation(.almaEaseOut(duration: 0.18)) {
+                    showOutput = targetOutput
+                }
             }
         }
     }
@@ -2171,8 +2263,8 @@ struct AlmaToolGroupView: View {
     init(entries: [AlmaTimelineSegment.ToolCallEntry], repoRootPath: String? = nil) {
         self.entries = entries
         self.repoRootPath = repoRootPath
-        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
-        let autoExpandSingleCommand = entries.count == 1 && entries[0].initialDetailExpanded(defaultCommandOutputExpanded: defaultExpanded)
+        let mode = Settings.shared.agentToolDisclosureMode
+        let autoExpandSingleCommand = entries.count == 1 && entries[0].initialDetailExpanded(disclosureMode: mode)
         _expanded = State(initialValue: autoExpandSingleCommand)
     }
 
@@ -2376,9 +2468,9 @@ private struct AlmaToolEntryRow: View {
     init(entry: AlmaTimelineSegment.ToolCallEntry, repoRootPath: String?) {
         self.entry = entry
         self.repoRootPath = repoRootPath
-        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
-        _showDetail = State(initialValue: entry.initialDetailExpanded(defaultCommandOutputExpanded: defaultExpanded))
-        _showOutput = State(initialValue: entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded))
+        let mode = Settings.shared.agentToolDisclosureMode
+        _showDetail = State(initialValue: entry.initialDetailExpanded(disclosureMode: mode))
+        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: mode))
     }
 
     private var shortenedTitle: String {
@@ -2434,11 +2526,12 @@ private struct AlmaToolEntryRow: View {
 
                     Spacer(minLength: 4)
 
-                    if let ms = entry.durationMs {
-                        Text(formatDurationMs(ms))
-                            .font(.code(9.5))
-                            .foregroundStyle(Color.difText3)
-                    }
+                    AlmaToolDurationView(
+                        durationMs: entry.durationMs,
+                        createdAt: entry.createdAt,
+                        isRunning: entry.isRunning,
+                        fontSize: 9.5
+                    )
 
                     AlmaToolStatusBadge(status: entry.status)
 
@@ -2489,41 +2582,92 @@ private struct AlmaToolEntryRow: View {
         }
         .almaGlassWell(isFailedOutput ? .toolErrorOutput : .toolRow, cornerRadius: 8)
         .onAppear {
-            let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+            let mode = Settings.shared.agentToolDisclosureMode
             if !userPinnedOpen {
-                showDetail = entry.initialDetailExpanded(defaultCommandOutputExpanded: defaultExpanded)
+                showDetail = entry.initialDetailExpanded(disclosureMode: mode)
             }
             if !userToggledOutput {
-                showOutput = entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded)
+                showOutput = entry.initialOutputExpanded(disclosureMode: mode)
             }
         }
         .onChange(of: entry.isRunning) { _, running in
-            if running {
+            let mode = Settings.shared.agentToolDisclosureMode
+            if running && mode != .minimal {
                 userPinnedOpen = false
                 withAnimation(.almaEaseOut(duration: 0.22)) {
                     showDetail = true
                 }
             } else if !userPinnedOpen {
-                let keepOpenForOutput = entry.initialDetailExpanded(
-                    defaultCommandOutputExpanded: Settings.shared.commandToolOutputDefaultExpanded
-                )
+                let keepOpenForOutput = entry.initialDetailExpanded(disclosureMode: mode)
                 withAnimation(.almaEaseOut(duration: 0.22)) {
                     showDetail = keepOpenForOutput
                 }
             }
         }
-        .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
-            guard entry.hasCollapsibleOutput else { return }
+        .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
             if entry.isCommandTool, !userToggledOutput {
-                withAnimation(.almaEaseOut(duration: 0.18)) {
-                    showOutput = newDefault
+                let targetOutput = (newMode == .expanded)
+                if showOutput != targetOutput {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        showOutput = targetOutput
+                    }
                 }
             }
-            if !userPinnedOpen && (!entry.isRunning || entry.isReadFileTool) {
-                withAnimation(.almaEaseOut(duration: 0.18)) {
-                    showDetail = entry.initialDetailExpanded(defaultCommandOutputExpanded: newDefault)
+            if !userPinnedOpen && (newMode == .minimal || !entry.isRunning || entry.isReadFileTool) {
+                let targetDetail = entry.initialDetailExpanded(disclosureMode: newMode)
+                if showDetail != targetDetail {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        showDetail = targetDetail
+                    }
                 }
             }
+        }
+    }
+}
+
+/// Displays either live elapsed seconds for long-running active tools (>= 1s) or final duration once completed.
+private struct AlmaToolDurationView: View {
+    let durationMs: Int?
+    let createdAt: Date
+    let isRunning: Bool
+    var fontSize: CGFloat = 10
+
+    var body: some View {
+        if let ms = durationMs {
+            durationLabel(ms: ms, isLive: false)
+        } else if isRunning {
+            TimelineView(.periodic(from: createdAt, by: 1.0)) { context in
+                let elapsedMs = max(0, Int(context.date.timeIntervalSince(createdAt) * 1000))
+                if elapsedMs >= 1000 {
+                    durationLabel(ms: elapsedMs, isLive: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func durationLabel(ms: Int, isLive: Bool) -> some View {
+        if isLive {
+            let sec = max(1, ms / 1000)
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.ui(size: max(8.5, fontSize - 1), weight: .medium))
+                Text(formatElapsedSeconds(sec))
+                    .font(.code(fontSize, weight: .medium))
+            }
+            .foregroundStyle(Color.orange.opacity(0.9))
+        } else if ms >= 1000 {
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.ui(size: max(8.5, fontSize - 1), weight: .medium))
+                Text(formatDurationMs(ms))
+                    .font(.code(fontSize, weight: ms >= 5000 ? .medium : .regular))
+            }
+            .foregroundStyle(ms >= 5000 ? Color.difText2 : Color.difText3)
+        } else {
+            Text(formatDurationMs(ms))
+                .font(.code(fontSize))
+                .foregroundStyle(Color.difText3)
         }
     }
 }
@@ -4539,6 +4683,13 @@ private func formatDurationMs(_ ms: Int) -> String {
     if seconds < 60 { return String(format: "%.1fs", seconds) }
     let mins = Int(seconds) / 60
     let rem = Int(seconds) % 60
+    return "\(mins)m \(rem)s"
+}
+
+private func formatElapsedSeconds(_ totalSeconds: Int) -> String {
+    if totalSeconds < 60 { return "\(totalSeconds)s" }
+    let mins = totalSeconds / 60
+    let rem = totalSeconds % 60
     return "\(mins)m \(rem)s"
 }
 

@@ -56,6 +56,14 @@ struct RollbackFilesSheetTarget: Identifiable, Equatable, Sendable {
     let repoRootPath: String?
 }
 
+/// Ephemeral side-chat draft kept out of persistent storage until the user sends a message.
+struct PendingSideChatDraft: Identifiable, Equatable, Hashable, Sendable {
+    let id: UUID
+    let parentThreadID: UUID
+    let quote: String
+    var personaID: String?
+}
+
 /// Ephemeral unsent draft thread kept out of persistent storage until the user actually types/attaches
 /// (at which point it surfaces in the sidebar with a draft badge) and materialized only upon Send.
 struct AgentDraftThread: Identifiable, Equatable, Hashable, Sendable {
@@ -131,6 +139,7 @@ final class AgentWorkspaceViewModel {
         layoutMode == .rightPane ? .full : chatWidthMode
     }
     var activeSideChatThreadID: UUID? = nil
+    var pendingSideChatDraft: PendingSideChatDraft? = nil
     var threadIDsWithUnsentInput: Set<UUID> = []
 
     @ObservationIgnored var isSendingCurrentComposer = false
@@ -142,6 +151,7 @@ final class AgentWorkspaceViewModel {
     var draftText: String = ""
     var pendingAttachments: [ChatAttachment] = []
     var composerFocusToken: Int = 0
+    var composerUndoResetToken: Int = 0
     var connectSheetToken: Int = 0
     var schedulesSheetToken: Int = 0
     var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
@@ -533,6 +543,7 @@ final class AgentWorkspaceViewModel {
         selectedPersonaID = personaID
         if !draftText.isEmpty { draftText = "" }
         if !pendingAttachments.isEmpty { pendingAttachments = [] }
+        composerUndoResetToken += 1
         composerFocusToken += 1
     }
 
@@ -641,6 +652,7 @@ final class AgentWorkspaceViewModel {
         pendingDraft = nil
         selectedThreadID = threadID
         restoreComposerForRealThread(threadID)
+        composerUndoResetToken += 1
     }
 
     func selectDraft(_ draftID: UUID) {
@@ -660,6 +672,7 @@ final class AgentWorkspaceViewModel {
         selectedPersonaID = draft.personaID
         draftText = draft.draftText
         pendingAttachments = draft.pendingAttachments
+        composerUndoResetToken += 1
         composerFocusToken += 1
     }
 
@@ -676,6 +689,7 @@ final class AgentWorkspaceViewModel {
             if let fallbackID = selectedThreadID {
                 restoreComposerForRealThread(fallbackID)
             }
+            composerUndoResetToken += 1
         }
     }
 
@@ -691,9 +705,8 @@ final class AgentWorkspaceViewModel {
             newThreadProjectPickerPresented = false
             return .closedProjectPicker
         }
-        if activeSideChatThreadID != nil {
-            activeSideChatThreadID = nil
-            isSideChatComposerFocused = false
+        if hasActiveSideChat {
+            closeSideChat()
             return .closedSideChat
         }
         if let draft = activeDraft ?? activeDraftID.flatMap({ id in
@@ -710,6 +723,7 @@ final class AgentWorkspaceViewModel {
             hasClosedActiveSession = true
             draftText = ""
             pendingAttachments = []
+            composerUndoResetToken += 1
             return .closedDraft
         }
         if let current = selectedThread {
@@ -718,14 +732,14 @@ final class AgentWorkspaceViewModel {
                 return .closedSideChat
             }
             saveComposerForRealThread(current.id)
-            activeSideChatThreadID = nil
-            isSideChatComposerFocused = false
+            closeSideChat()
             activeDraftID = nil
             pendingDraft = nil
             selectedThreadID = nil
             hasClosedActiveSession = true
             draftText = ""
             pendingAttachments = []
+            composerUndoResetToken += 1
             return .closedThread
         }
         return .none
@@ -808,9 +822,54 @@ final class AgentWorkspaceViewModel {
         threadIDsWithUnsentInput.remove(threadID)
     }
 
+    var hasActiveSideChat: Bool {
+        activeSideChatThreadID != nil || pendingSideChatDraft != nil
+    }
+
+    func closeSideChat() {
+        activeSideChatThreadID = nil
+        pendingSideChatDraft = nil
+        isSideChatComposerFocused = false
+    }
+
+    /// Consumes a pending side-chat draft on first message send, promoting its ID into `activeSideChatThreadID`.
+    func consumeSideChatDraftForSend(id: UUID) -> PendingSideChatDraft? {
+        guard let draft = pendingSideChatDraft, draft.id == id else { return nil }
+        pendingSideChatDraft = nil
+        activeSideChatThreadID = draft.id
+        return draft
+    }
+
     var activeSideChatThread: AgentThreadRecord? {
-        guard let activeSideChatThreadID else { return nil }
-        return threads.first(where: { $0.id == activeSideChatThreadID })
+        if let activeSideChatThreadID,
+           let persisted = threads.first(where: { $0.id == activeSideChatThreadID }) {
+            return persisted
+        }
+        guard let draft = pendingSideChatDraft else { return nil }
+        let parent = threads.first(where: { $0.id == draft.parentThreadID })
+        let compactQuote = draft.quote
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleSuffix = compactQuote.isEmpty ? "" : ": \(String(compactQuote.prefix(36)))"
+        let now = Date()
+        return AgentThreadRecord(
+            id: draft.id,
+            title: "Side Chat\(titleSuffix)",
+            origin: .sideChat,
+            projectID: parent?.projectID,
+            repoRootPath: parent?.repoRootPath,
+            worktreePath: parent?.worktreePath,
+            providerSessionID: nil,
+            providerInstanceID: parent?.providerInstanceID ?? selectedModelSelection.instanceID,
+            modelSelection: parent?.modelSelection ?? selectedModelSelection,
+            runtimeMode: parent?.runtimeMode ?? selectedRuntimeMode,
+            interactionMode: .default,
+            createdAt: now,
+            updatedAt: now,
+            parentThreadID: draft.parentThreadID,
+            sideChatSourceQuote: draft.quote,
+            personaID: draft.personaID ?? parent?.personaID
+        )
     }
 
     var activeThreadAggregatedChangedFiles: [TurnChangedFile] {
@@ -3242,10 +3301,14 @@ private final class TimelineDampedScroller {
         stop()
         hideManualScroller()
         guard let scrollView, let docView = scrollView.documentView else { return }
+        scrollView.layoutSubtreeIfNeeded()
+        docView.layoutSubtreeIfNeeded()
         let targetY = bottomOriginY(for: scrollView, documentView: docView)
         let clipView = scrollView.contentView
-        clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
-        scrollView.reflectScrolledClipView(clipView)
+        if abs(clipView.bounds.origin.y - targetY) > 0.5 {
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+        }
         syncScrollerVisibility()
     }
 
@@ -3634,6 +3697,51 @@ struct AgentTimelineScrollView: View {
         return (prefix, prefix)
     }
 
+    nonisolated static let initialWindowTurnCount = 6
+    nonisolated static let loadMoreBatchCount = 10
+
+    /// Determines whether switching to `thread` should immediately show a lightweight loading screen
+    /// and prewarm markdown blocks off the main thread before mounting the timeline.
+    nonisolated static func needsDeferredHydration(for thread: AgentThreadRecord) -> Bool {
+        guard !thread.turns.isEmpty else { return false }
+        if thread.turns.count > 4 { return true }
+        var weight = 0
+        for turn in thread.turns {
+            weight += turn.assistantMarkdown.count + turn.userMessage.count + turn.items.count * 220
+            if weight > 6_000 { return true }
+        }
+        return false
+    }
+
+    /// Computes the tail-first visible turn slice so opening a long conversation only mounts the latest turns initially.
+    nonisolated static func visibleWindowRange(totalTurns: Int, windowCount: Int) -> Range<Int> {
+        guard totalTurns > 0 else { return 0..<0 }
+        let clamped = max(1, min(totalTurns, windowCount))
+        return (totalTurns - clamped)..<totalTurns
+    }
+
+    /// Extracts markdown strings from the initial visible tail window so `MarkdownBlockCache` can prewarm off-main-thread.
+    nonisolated static func collectTailMarkdowns(
+        for thread: AgentThreadRecord,
+        windowCount: Int = initialWindowTurnCount
+    ) -> [String] {
+        let range = visibleWindowRange(totalTurns: thread.turns.count, windowCount: windowCount)
+        var texts: [String] = []
+        texts.reserveCapacity(range.count * 2)
+        for idx in range {
+            let turn = thread.turns[idx]
+            if !turn.assistantMarkdown.isEmpty {
+                texts.append(turn.assistantMarkdown)
+            }
+            for item in turn.items {
+                if case .markdown(let md) = item.kind, !md.isEmpty {
+                    texts.append(md)
+                }
+            }
+        }
+        return texts
+    }
+
     /// Detects SwiftUI `ScrollView` / `LazyVStack` landing in blank space below content after an active block collapses.
     nonisolated static func isViewportStrandedBelowContent(
         contentFrame: CGRect,
@@ -3655,9 +3763,13 @@ struct AgentTimelineScrollView: View {
         tolerance: CGFloat = 0.5
     ) -> CGFloat? {
         guard viewportHeight > 1 else { return nil }
-        _ = isFlipped
-        let minValidY = documentBounds.minY - topInset
-        let maxValidY = max(minValidY, documentBounds.maxY + bottomInset - viewportHeight)
+        let minValidY = isFlipped ? (documentBounds.minY - topInset) : (documentBounds.minY - bottomInset)
+        let maxValidY = max(
+            minValidY,
+            isFlipped
+                ? (documentBounds.maxY + bottomInset - viewportHeight)
+                : (documentBounds.maxY + topInset - viewportHeight)
+        )
         if currentOriginY > maxValidY + tolerance {
             return maxValidY
         }
@@ -3680,6 +3792,8 @@ struct AgentTimelineScrollView: View {
     @State private var dampedScroller = TimelineDampedScroller()
     @State private var lastContentOffsetY: CGFloat = 0
     @State private var lastDistanceFromBottom: CGFloat = 0
+    @State private var hydratedThreadID: UUID?
+    @State private var visibleWindowCount: Int = AgentTimelineScrollView.initialWindowTurnCount
 
     private func resolvedHorizontalInsets(for width: CGFloat?) -> (leading: CGFloat, trailing: CGFloat) {
         if let horizontalPadding {
@@ -3764,6 +3878,11 @@ struct AgentTimelineScrollView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             if let thread, !thread.turns.isEmpty {
+                let isHydrated = (hydratedThreadID == thread.id) || !Self.needsDeferredHydration(for: thread)
+                if !isHydrated {
+                    timelineLoadingView(for: thread)
+                        .transition(.opacity)
+                } else {
                 let resolvedViewportWidth = (containerWidth.flatMap { $0 > 1 ? $0 : nil })
                     ?? (viewportSize.width > 1 ? viewportSize.width : nil)
                 let modeMaxWidth = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
@@ -3778,33 +3897,44 @@ struct AgentTimelineScrollView: View {
                 }()
                 let insets = resolvedHorizontalInsets(for: targetColumnWidth ?? resolvedViewportWidth)
                 let effectiveMarkdownMaxWidth = currentMarkdownMaxWidth
+                let windowRange = Self.visibleWindowRange(
+                    totalTurns: thread.turns.count,
+                    windowCount: visibleWindowCount
+                )
+                let hiddenOlderCount = windowRange.lowerBound
+                let split = Self.splitPrefixAndTailCount(totalTurns: windowRange.count)
+                let lazyEndIndex = windowRange.lowerBound + split.lazyPrefixCount
+                let lazyPrefixRange = windowRange.lowerBound..<lazyEndIndex
+                let eagerTailRange = lazyEndIndex..<windowRange.upperBound
 
                 ScrollViewReader { proxy in
-                    let turnSplit = Self.splitPrefixAndTailCount(totalTurns: thread.turns.count)
                     ZStack(alignment: .bottom) {
                         ScrollView(.vertical, showsIndicators: false) {
                             VStack(alignment: .leading, spacing: 18) {
-                                if turnSplit.lazyPrefixCount > 0 {
+                                if hiddenOlderCount > 0 {
+                                    earlierTurnsBanner(
+                                        hiddenOlderCount: hiddenOlderCount,
+                                        totalTurns: thread.turns.count
+                                    )
+                                }
+
+                                if !lazyPrefixRange.isEmpty {
                                     LazyVStack(alignment: .leading, spacing: 18) {
-                                        ForEach(0..<turnSplit.lazyPrefixCount, id: \.self) { index in
-                                            turnRow(for: thread.turns[index], turnNumber: index + 1, in: thread)
-                                                .id(thread.turns[index].id)
+                                        ForEach(thread.turns[lazyPrefixRange].enumerated().map { (offset: lazyPrefixRange.lowerBound + $0.offset, turn: $0.element) }, id: \.turn.id) { entry in
+                                            turnRow(for: entry.turn, turnNumber: entry.offset + 1, in: thread)
                                         }
                                     }
                                 }
 
-                                ForEach(turnSplit.eagerStartIndex..<thread.turns.count, id: \.self) { index in
-                                    turnRow(for: thread.turns[index], turnNumber: index + 1, in: thread)
-                                        .id(thread.turns[index].id)
-                                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                                ForEach(thread.turns[eagerTailRange].enumerated().map { (offset: eagerTailRange.lowerBound + $0.offset, turn: $0.element) }, id: \.turn.id) { entry in
+                                    turnRow(for: entry.turn, turnNumber: entry.offset + 1, in: thread)
                                 }
 
                                 Color.clear
                                     .frame(height: 16 + max(0, bottomOverlayInset))
+                                    .animation(.almaDisclosureSpring, value: bottomOverlayInset)
                                     .id("workspace-timeline-bottom")
                             }
-                            .animation(.almaDisclosureSpring, value: thread.turns.map(\.id))
-                            .animation(.almaDisclosureSpring, value: bottomOverlayInset)
                             .padding(.leading, insets.leading)
                             .padding(.trailing, insets.trailing)
                             .padding(.vertical, verticalPadding)
@@ -3888,6 +4018,11 @@ struct AgentTimelineScrollView: View {
                                 hasPinnedAnchor: pinnedTurnID != nil,
                                 isUserScrolling: dampedScroller.hasRecentUserScrollInput || !dampedScroller.isAttached
                             )
+                            let scrollingUpNearTop = hiddenOlderCount > 0
+                                && !near
+                                && dampedScroller.hasRecentUserScrollInput
+                                && contentOffsetY < 96
+                                && contentOffsetY < lastContentOffsetY
                             lastContentOffsetY = contentOffsetY
                             lastDistanceFromBottom = distanceFromBottom
                             if near != isNearBottom {
@@ -3896,6 +4031,9 @@ struct AgentTimelineScrollView: View {
                                     pinnedTurnID = nil
                                 }
                                 refreshActiveTurnIndex(turns: thread.turns)
+                            }
+                            if scrollingUpNearTop {
+                                visibleWindowCount = min(thread.turns.count, visibleWindowCount + Self.loadMoreBatchCount)
                             }
                         }
 
@@ -3941,8 +4079,18 @@ struct AgentTimelineScrollView: View {
                                     let targetTurn = thread.turns[index]
                                     pinnedTurnID = targetTurn.id
                                     activeTurnIndex = index
-                                    withAnimation(.almaEaseOut(duration: 0.24)) {
-                                        proxy.scrollTo(targetTurn.id, anchor: .top)
+                                    if index < windowRange.lowerBound {
+                                        visibleWindowCount = min(thread.turns.count, max(visibleWindowCount, thread.turns.count - index + 2))
+                                        Task { @MainActor in
+                                            await Task.yield()
+                                            withAnimation(.almaEaseOut(duration: 0.24)) {
+                                                proxy.scrollTo(targetTurn.id, anchor: .top)
+                                            }
+                                        }
+                                    } else {
+                                        withAnimation(.almaEaseOut(duration: 0.24)) {
+                                            proxy.scrollTo(targetTurn.id, anchor: .top)
+                                        }
                                     }
                                 },
                                 onScrubToTurn: { index in
@@ -3951,7 +4099,15 @@ struct AgentTimelineScrollView: View {
                                     let targetTurn = thread.turns[index]
                                     pinnedTurnID = targetTurn.id
                                     activeTurnIndex = index
-                                    proxy.scrollTo(targetTurn.id, anchor: .top)
+                                    if index < windowRange.lowerBound {
+                                        visibleWindowCount = min(thread.turns.count, max(visibleWindowCount, thread.turns.count - index + 2))
+                                        Task { @MainActor in
+                                            await Task.yield()
+                                            proxy.scrollTo(targetTurn.id, anchor: .top)
+                                        }
+                                    } else {
+                                        proxy.scrollTo(targetTurn.id, anchor: .top)
+                                    }
                                 },
                                 onQuoteTurn: { turn in
                                     quoteTextIntoComposer(Self.formatTurnQuote(for: turn))
@@ -3962,8 +4118,7 @@ struct AgentTimelineScrollView: View {
                     }
                     .onAppear {
                         let appearThreadID = thread.id
-                        activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
-                        dampedScroller.stop()
+                        resetScrollState(for: thread.turns)
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                         scheduleBottomSettle(for: appearThreadID, proxy: proxy)
                     }
@@ -3975,18 +4130,7 @@ struct AgentTimelineScrollView: View {
                         dampedScroller.detach()
                     }
                     .onChange(of: thread.id) { _, newThreadID in
-                        scrollThrottleTask?.cancel()
-                        scrollThrottleTask = nil
-                        postCompletionClampTask?.cancel()
-                        postCompletionClampTask = nil
-                        dampedScroller.stop()
-                        framesCache.frames = [:]
-                        pinnedTurnID = nil
-                        isNearBottom = true
-                        lastContentOffsetY = 0
-                        lastDistanceFromBottom = 0
-                        activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
-                        lastAutoScrollAt = Date()
+                        resetScrollState(for: thread.turns)
                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                         scheduleBottomSettle(for: newThreadID, proxy: proxy)
                     }
@@ -4090,6 +4234,7 @@ struct AgentTimelineScrollView: View {
                         }
                     }
                 }
+                }
             } else {
                 let isClosedEmpty = (thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession)
                 let isPendingNewWorktree = (thread == nil && viewModel.activeDraft?.createNewWorktree == true)
@@ -4110,6 +4255,95 @@ struct AgentTimelineScrollView: View {
             }
         }
         .clipped()
+        .task(id: thread?.id) {
+            guard let activeThread = thread else {
+                hydratedThreadID = nil
+                visibleWindowCount = Self.initialWindowTurnCount
+                resetScrollState(for: [])
+                return
+            }
+            visibleWindowCount = Self.initialWindowTurnCount
+            resetScrollState(for: activeThread.turns)
+            let targetID = activeThread.id
+            guard Self.needsDeferredHydration(for: activeThread) else {
+                hydratedThreadID = targetID
+                return
+            }
+            // Yield one frame so the switched header/sidebar/loading view paints immediately (<16ms).
+            try? await Task.sleep(for: .milliseconds(16))
+            guard !Task.isCancelled else { return }
+            let tailMarkdowns = Self.collectTailMarkdowns(
+                for: activeThread,
+                windowCount: Self.initialWindowTurnCount
+            )
+            if !tailMarkdowns.isEmpty {
+                await Task.detached(priority: .userInitiated) {
+                    MarkdownBlockCache.shared.prewarm(markdowns: tailMarkdowns)
+                }.value
+            }
+            guard !Task.isCancelled else { return }
+            hydratedThreadID = targetID
+        }
+    }
+
+    @ViewBuilder
+    private func timelineLoadingView(for thread: AgentThreadRecord) -> some View {
+        VStack(spacing: 12) {
+            AlmaWorkingDotGrid(phase: .circleOrbit, size: 22)
+            VStack(spacing: 4) {
+                AlmaShimmerText(
+                    text: L("Loading conversation…", "正在加载会话…"),
+                    isActive: true,
+                    font: .ui(size: 12.5, weight: .medium)
+                )
+                Text(L("\(thread.turns.count) turns", "共 \(thread.turns.count) 轮对话"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.bottom, max(0, bottomOverlayInset))
+    }
+
+    @ViewBuilder
+    private func earlierTurnsBanner(hiddenOlderCount: Int, totalTurns: Int) -> some View {
+        let nextBatch = min(Self.loadMoreBatchCount, hiddenOlderCount)
+        HStack(spacing: 8) {
+            Button {
+                visibleWindowCount = min(totalTurns, visibleWindowCount + Self.loadMoreBatchCount)
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.ui(size: 10.5, weight: .medium))
+                    Text(L(
+                        "Load \(nextBatch) earlier turns (\(hiddenOlderCount) remaining)",
+                        "加载更早的 \(nextBatch) 轮（还有 \(hiddenOlderCount) 轮）"
+                    ))
+                    .font(.ui(size: 11, weight: .medium))
+                }
+                .foregroundStyle(Color.difText2)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .almaGlassChip()
+            }
+            .buttonStyle(.plain)
+
+            if hiddenOlderCount > Self.loadMoreBatchCount {
+                Button {
+                    visibleWindowCount = totalTurns
+                } label: {
+                    Text(L("Load all", "全部展开"))
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .almaGlassChip()
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .padding(.top, 4)
     }
 
     private func quoteTextIntoComposer(_ quote: String) {
@@ -4140,23 +4374,36 @@ struct AgentTimelineScrollView: View {
         }
     }
 
+    private func resetScrollState(for turns: [AgentTurnRecord]) {
+        scrollThrottleTask?.cancel()
+        scrollThrottleTask = nil
+        postCompletionClampTask?.cancel()
+        postCompletionClampTask = nil
+        dampedScroller.stop()
+        framesCache.frames = [:]
+        pinnedTurnID = nil
+        isNearBottom = true
+        lastContentOffsetY = 0
+        lastDistanceFromBottom = 0
+        activeTurnIndex = turns.isEmpty ? nil : turns.count - 1
+        lastAutoScrollAt = Date()
+    }
+
     private func scheduleBottomSettle(for targetThreadID: UUID, proxy: ScrollViewProxy) {
         postCompletionClampTask?.cancel()
         postCompletionClampTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled, self.thread?.id == targetThreadID, isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+            proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
             if dampedScroller.isAttached {
                 dampedScroller.snapToBottom()
-            } else {
-                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
             }
             for delayMs in [60, 180] {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled, self.thread?.id == targetThreadID, isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                 if dampedScroller.isAttached {
                     dampedScroller.snapToBottom()
-                } else {
-                    proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                 }
             }
         }
@@ -4211,6 +4458,7 @@ struct AgentTimelineScrollView: View {
             hidePendingInteractiveQuestions: true,
             questionDraftsByRequestID: thread.questionDraftsByRequestID,
             availableContentWidth: currentMarkdownMaxWidth,
+            toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
             onOpenURL: viewModel.onOpenLink,
             onResolveRuntimeRequest: { reqID, resolution in
                 viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
@@ -5456,6 +5704,7 @@ struct AgentComposerPanel: View {
                             ? L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…")
                             : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）"),
                         focusToken: viewModel.composerFocusToken,
+                        undoResetToken: viewModel.composerUndoResetToken,
                         minHeight: UI.s(42),
                         maxHeight: UI.s(144),
                         onIdealHeightChange: { newHeight in
@@ -5474,11 +5723,16 @@ struct AgentComposerPanel: View {
                             }
                         },
                         onFocusChange: { composerFocused = $0 },
-                        onPasteAttachments: { outcome in
-                            let items = outcome.attachments
-                            guard !items.isEmpty else { return false }
-                            viewModel.pendingAttachments.append(contentsOf: items)
-                            return outcome.shouldConsumePaste
+                        onPasteAttachments: { [weak viewModel] outcome, textView in
+                            guard let viewModel else { return false }
+                            return AlmaComposerAttachmentUndo.applyPasteOutcome(
+                                outcome,
+                                textView: textView,
+                                attachments: Binding(
+                                    get: { [weak viewModel] in viewModel?.pendingAttachments ?? [] },
+                                    set: { [weak viewModel] in viewModel?.pendingAttachments = $0 }
+                                )
+                            )
                         },
                         onKeyCommand: { keyCode in
                             if !displayedSlashItems.isEmpty {
@@ -6446,6 +6700,7 @@ struct AgentComposerPanel: View {
         withAnimation(.almaEaseOut(duration: 0.18)) {
             viewModel.draftText = ""
             viewModel.pendingAttachments = []
+            viewModel.composerUndoResetToken += 1
         }
         viewModel.isSendingCurrentComposer = false
     }
@@ -6992,6 +7247,7 @@ struct AgentSideChatDrawer: View {
     @State private var sideDraftText = ""
     @State private var sidePendingAttachments: [ChatAttachment] = []
     @State private var sideFocusToken = 0
+    @State private var sideUndoResetToken = 0
     @State private var sideComposerFocused = false
     @State private var isSideDropTargeted = false
     @State private var sideEditorHeight: CGFloat = UI.s(34)
@@ -7112,6 +7368,11 @@ struct AgentSideChatDrawer: View {
             )
         }
         .composerLiquidGlassPanel(role: .composer, cornerRadius: 18)
+        .onChange(of: sideThread.id) { _, _ in
+            sideDraftText = ""
+            sidePendingAttachments = []
+            sideUndoResetToken += 1
+        }
     }
 
     private func floatingHeader(excerpt: String) -> some View {
@@ -7187,7 +7448,7 @@ struct AgentSideChatDrawer: View {
                 }
 
                 Button {
-                    viewModel.activeSideChatThreadID = nil
+                    viewModel.closeSideChat()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.ui(size: 9.5, weight: .bold))
@@ -7223,6 +7484,7 @@ struct AgentSideChatDrawer: View {
                 text: $sideDraftText,
                 placeholder: L("Ask in side chat…", "在旁聊中追问…"),
                 focusToken: sideFocusToken,
+                undoResetToken: sideUndoResetToken,
                 minHeight: UI.s(34),
                 maxHeight: UI.s(96),
                 onIdealHeightChange: { newHeight in
@@ -7240,11 +7502,12 @@ struct AgentSideChatDrawer: View {
                         viewModel.onUserInteraction?()
                     }
                 },
-                onPasteAttachments: { outcome in
-                    let items = outcome.attachments
-                    guard !items.isEmpty else { return false }
-                    sidePendingAttachments.append(contentsOf: items)
-                    return outcome.shouldConsumePaste
+                onPasteAttachments: { outcome, textView in
+                    AlmaComposerAttachmentUndo.applyPasteOutcome(
+                        outcome,
+                        textView: textView,
+                        attachments: $sidePendingAttachments
+                    )
                 }
             )
             .frame(height: sideEditorHeight)
@@ -7301,6 +7564,7 @@ struct AgentSideChatDrawer: View {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
         sideDraftText = ""
         sidePendingAttachments = []
+        sideUndoResetToken += 1
         viewModel.onSendMessage?(
             sideThread.id,
             text,
@@ -7312,21 +7576,90 @@ struct AgentSideChatDrawer: View {
 
 // MARK: - IME-Safe NSTextView Composer
 
+/// Coordinates Undo/Redo for composer image attachments so pasting mixed images + text
+/// undoes and redoes as one atomic `⌘Z` / `⇧⌘Z` operation.
+@MainActor
+enum AlmaComposerAttachmentUndo {
+    /// Applies a pasteboard outcome, registering symmetric Undo/Redo actions on `textView.undoManager`,
+    /// and returns whether default text insertion should be suppressed.
+    @discardableResult
+    static func applyPasteOutcome(
+        _ outcome: AgentAttachmentImageStore.ClipboardPasteOutcome,
+        textView: NSTextView,
+        attachments: Binding<[ChatAttachment]>
+    ) -> Bool {
+        let items = outcome.attachments
+        guard !items.isEmpty else { return false }
+        appendWithUndo(items, target: textView, undoManager: textView.undoManager, attachments: attachments)
+        return outcome.shouldConsumePaste
+    }
+
+    static func appendWithUndo(
+        _ items: [ChatAttachment],
+        target: AnyObject,
+        undoManager: UndoManager?,
+        attachments: Binding<[ChatAttachment]>
+    ) {
+        guard !items.isEmpty else { return }
+        var current = attachments.wrappedValue
+        let existingIDs = Set(current.map(\.id))
+        let fresh = items.filter { !existingIDs.contains($0.id) }
+        if !fresh.isEmpty {
+            current.append(contentsOf: fresh)
+            attachments.wrappedValue = current
+        }
+        registerRemoval(of: items, target: target, undoManager: undoManager, attachments: attachments)
+    }
+
+    private static func registerRemoval(
+        of items: [ChatAttachment],
+        target: AnyObject,
+        undoManager: UndoManager?,
+        attachments: Binding<[ChatAttachment]>
+    ) {
+        guard let undoManager else { return }
+        let ids = Set(items.map(\.id))
+        undoManager.registerUndo(withTarget: target) { nextTarget in
+            MainActor.assumeIsolated {
+                var current = attachments.wrappedValue
+                current.removeAll { ids.contains($0.id) }
+                attachments.wrappedValue = current
+                registerRestore(of: items, target: nextTarget, undoManager: undoManager, attachments: attachments)
+            }
+        }
+    }
+
+    private static func registerRestore(
+        of items: [ChatAttachment],
+        target: AnyObject,
+        undoManager: UndoManager?,
+        attachments: Binding<[ChatAttachment]>
+    ) {
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: target) { nextTarget in
+            MainActor.assumeIsolated {
+                appendWithUndo(items, target: nextTarget, undoManager: undoManager, attachments: attachments)
+            }
+        }
+    }
+}
+
 /// Multi-line composer matching `AgentFollowUpEditor` so `AppDelegate` responder and `hasMarkedText()` guards work natively.
 struct AlmaComposerEditor: NSViewRepresentable {
     @Binding var text: String
     var placeholder: String
     var focusToken: Int
+    var undoResetToken: Int = 0
     var minHeight: CGFloat = UI.s(42)
     var maxHeight: CGFloat = UI.s(144)
     var onIdealHeightChange: ((CGFloat) -> Void)? = nil
     var onSubmit: () -> Void
     var onCancel: () -> Void
     var onFocusChange: (Bool) -> Void
-    var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome) -> Bool)? = nil
+    var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome, NSTextView) -> Bool)? = nil
     var onKeyCommand: ((UInt16) -> Bool)? = nil
 
-    final class TextView: NSTextView {
+    final class TextView: UndoIsolatedTextView {
         var placeholder = "" { didSet { needsDisplay = true } }
         var minEditorHeight: CGFloat = UI.s(42)
         var maxEditorHeight: CGFloat = UI.s(144)
@@ -7334,7 +7667,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         var onSubmit: (() -> Void)?
         var onCancel: (() -> Void)?
         var onFocusChange: ((Bool) -> Void)?
-        var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome) -> Bool)?
+        var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome, NSTextView) -> Bool)?
         var onKeyCommand: ((UInt16) -> Bool)?
 
         private var lastMeasuredWidth: CGFloat = -1
@@ -7394,11 +7727,33 @@ struct AlmaComposerEditor: NSViewRepresentable {
             return super.validateUserInterfaceItem(item)
         }
 
+        @discardableResult
+        func handleAttachmentOutcome(
+            _ outcome: AgentAttachmentImageStore.ClipboardPasteOutcome,
+            fallbackTextPaste: (() -> Void)? = nil
+        ) -> Bool {
+            guard !outcome.attachments.isEmpty else {
+                fallbackTextPaste?()
+                return false
+            }
+            breakUndoCoalescing()
+            let manager = undoManager
+            manager?.beginUndoGrouping()
+            let consumed = onPasteAttachments?(outcome, self) ?? outcome.shouldConsumePaste
+            if !consumed {
+                fallbackTextPaste?()
+            }
+            manager?.endUndoGrouping()
+            return true
+        }
+
         override func paste(_ sender: Any?) {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
             if !outcome.attachments.isEmpty {
-                let consumed = onPasteAttachments?(outcome) ?? outcome.shouldConsumePaste
-                if consumed { return }
+                _ = handleAttachmentOutcome(outcome) {
+                    super.paste(sender)
+                }
+                return
             }
             super.paste(sender)
         }
@@ -7406,8 +7761,10 @@ struct AlmaComposerEditor: NSViewRepresentable {
         override func pasteAsPlainText(_ sender: Any?) {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
             if !outcome.attachments.isEmpty {
-                let consumed = onPasteAttachments?(outcome) ?? outcome.shouldConsumePaste
-                if consumed { return }
+                _ = handleAttachmentOutcome(outcome) {
+                    super.pasteAsPlainText(sender)
+                }
+                return
             }
             super.pasteAsPlainText(sender)
         }
@@ -7421,11 +7778,10 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: sender.draggingPasteboard)
-            guard !outcome.attachments.isEmpty, let onPasteAttachments else {
+            guard !outcome.attachments.isEmpty, onPasteAttachments != nil else {
                 return super.performDragOperation(sender)
             }
-            _ = onPasteAttachments(outcome)
-            return true
+            return handleAttachmentOutcome(outcome)
         }
 
         override func keyDown(with event: NSEvent) {
@@ -7481,6 +7837,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: AlmaComposerEditor
         var lastToken = Int.min
+        var lastUndoResetToken = Int.min
 
         init(_ parent: AlmaComposerEditor) { self.parent = parent }
 
@@ -7531,10 +7888,17 @@ struct AlmaComposerEditor: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? TextView else { return }
         context.coordinator.parent = self
+        if context.coordinator.lastUndoResetToken != undoResetToken {
+            let shouldClear = context.coordinator.lastUndoResetToken != Int.min
+            context.coordinator.lastUndoResetToken = undoResetToken
+            if shouldClear {
+                view.clearUndoHistory()
+            }
+        }
         if !view.hasMarkedText() {
             configure(view)
             if view.string != text {
-                view.string = text
+                view.setProgrammaticString(text)
                 view.recomputeIdealHeight(force: true)
             }
         }

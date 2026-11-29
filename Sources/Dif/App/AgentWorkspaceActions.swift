@@ -690,7 +690,15 @@ extension AppStore {
         syncAgentWorkspaceContext()
         let recovery = await coordinator.orchestration.recoverInterruptedRuns(prepareAutoResume: true)
         let threads = await coordinator.orchestration.listThreads(includeArchived: true)
-        agentWorkspace.threads = threads
+        let emptySideChats = threads.filter { $0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning }
+        if !emptySideChats.isEmpty {
+            for orphan in emptySideChats {
+                _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: orphan.id))
+            }
+            agentWorkspace.threads = threads.filter { !($0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning) }
+        } else {
+            agentWorkspace.threads = threads
+        }
         if agentWorkspace.selectedThreadID == nil {
             agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
         }
@@ -1014,6 +1022,10 @@ extension AppStore {
                 if case .toolCall(let existing, _, _, _, _, _, _, _) = $0.kind { return existing == id }
                 return false
             }), case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let seg, let dur) = turn.items[i].kind {
+                var durationMs = dur
+                if durationMs == nil, status.isTerminal {
+                    durationMs = max(0, Int(Date().timeIntervalSince(turn.items[i].createdAt) * 1000))
+                }
                 let merged = CommandToolFormatter.mergeToolCallUpdate(
                     previousTitle: prevTitle,
                     previousKind: prevKind,
@@ -1029,7 +1041,7 @@ extension AppStore {
                     output: output ?? prevOutput,
                     status: status,
                     segmentKey: seg,
-                    durationMs: dur
+                    durationMs: durationMs
                 )
             }
         case .usageUpdated(let usage):
@@ -1497,7 +1509,7 @@ extension AppStore {
             }
             if let side = self.agentWorkspace.activeSideChatThread,
                side.parentThreadID != threadID {
-                self.agentWorkspace.activeSideChatThreadID = nil
+                self.agentWorkspace.closeSideChat()
             }
             self.markAgentThreadRead(threadID)
             self.refreshAgentWorkspaceFiles()
@@ -1562,8 +1574,8 @@ extension AppStore {
         agentWorkspace.onDeleteThread = { [weak self, weak coordinator] threadID in
             Task { [weak self, weak coordinator] in
                 _ = try? await coordinator?.orchestration.execute(.deleteThread(threadID: threadID))
-                if self?.agentWorkspace.activeSideChatThreadID == threadID {
-                    self?.agentWorkspace.activeSideChatThreadID = nil
+                if self?.agentWorkspace.activeSideChatThread?.id == threadID {
+                    self?.agentWorkspace.closeSideChat()
                 }
             }
         }
@@ -1596,6 +1608,7 @@ extension AppStore {
         agentWorkspace.onSendMessage = { [weak self] threadID, text, attachments, mode in
             guard let self else { return }
             let consumedDraft = self.agentWorkspace.consumeDraftForSend(id: threadID)
+            let consumedSideDraft = self.agentWorkspace.consumeSideChatDraftForSend(id: threadID)
             let turnID = UUID()
             self.applyOptimisticOutgoingMessage(
                 threadID: threadID,
@@ -1603,7 +1616,8 @@ extension AppStore {
                 text: text,
                 attachments: attachments,
                 mode: mode,
-                draftContext: consumedDraft
+                draftContext: consumedDraft,
+                sideChatDraft: consumedSideDraft
             )
             Task { [weak self] in
                 await self?.sendAgentMessage(
@@ -1612,7 +1626,8 @@ extension AppStore {
                     text: text,
                     attachments: attachments,
                     mode: mode,
-                    draftContext: consumedDraft
+                    draftContext: consumedDraft,
+                    sideChatDraft: consumedSideDraft
                 )
             }
         }
@@ -1788,23 +1803,16 @@ extension AppStore {
             self?.openTurnChangedFileDiff(file)
         }
 
-        agentWorkspace.onOpenSideChat = { [weak self, weak coordinator] parentThreadID, quote in
-            guard let self, let coordinator else { return }
-            Task { [weak self] in
-                do {
-                    let persona = self?.agentWorkspace.selectedPersonaID ?? self?.settings.defaultAgentPersonaID
-                    let sideThread = try await coordinator.orchestration.createSideChatThread(
-                        parentThreadID: parentThreadID,
-                        quote: quote,
-                        personaID: persona
-                    )
-                    guard let self else { return }
-                    self.upsertThreadInViewModel(sideThread)
-                    self.agentWorkspace.activeSideChatThreadID = sideThread.id
-                } catch {
-                    self?.showToast(error.localizedDescription)
-                }
-            }
+        agentWorkspace.onOpenSideChat = { [weak self] parentThreadID, quote in
+            guard let self else { return }
+            let persona = self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
+            self.agentWorkspace.activeSideChatThreadID = nil
+            self.agentWorkspace.pendingSideChatDraft = PendingSideChatDraft(
+                id: UUID(),
+                parentThreadID: parentThreadID,
+                quote: quote,
+                personaID: persona
+            )
         }
 
         agentWorkspace.onBringBackSideChat = { [weak self] sideThreadID in
@@ -2154,7 +2162,8 @@ extension AppStore {
         text: String,
         attachments: [ChatAttachment],
         mode: MessageDispatchMode,
-        draftContext: AgentDraftThread? = nil
+        draftContext: AgentDraftThread? = nil,
+        sideChatDraft: PendingSideChatDraft? = nil
     ) {
         let extracted = AgentPromptContextEnvelope.extract(from: text)
         let displayText = extracted.userMessage
@@ -2209,6 +2218,50 @@ extension AppStore {
             agentWorkspace.threads[existingIdx].settledOverride = .active
             agentWorkspace.threads[existingIdx].unsettledAt = now
             agentWorkspace.threads[existingIdx].updatedAt = now
+        } else if let sideChatDraft {
+            let parent = agentWorkspace.threads.first(where: { $0.id == sideChatDraft.parentThreadID })
+            let compactQuote = sideChatDraft.quote
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let titleSuffix = compactQuote.isEmpty ? "" : ": \(String(compactQuote.prefix(36)))"
+            let selection = parent?.modelSelection ?? agentWorkspace.selectedModelSelection
+            let rememberedRuntimeMode = parent?.runtimeMode ?? settings.runtimeMode(for: selection.provider)
+            let personaID = sideChatDraft.personaID ?? parent?.personaID
+            let optimisticTurn = AgentTurnRecord(
+                id: turnID,
+                userMessage: displayText,
+                fullPrompt: extracted.fullPrompt,
+                attachments: attachments,
+                interactionMode: .default,
+                runtimeMode: rememberedRuntimeMode,
+                modelSelection: selection,
+                status: .running,
+                startedAt: now
+            )
+            let placeholderThread = AgentThreadRecord(
+                id: threadID,
+                title: "Side Chat\(titleSuffix)",
+                origin: .sideChat,
+                projectID: parent?.projectID,
+                repoRootPath: parent?.repoRootPath,
+                worktreePath: parent?.worktreePath,
+                providerSessionID: nil,
+                providerInstanceID: parent?.providerInstanceID ?? selection.instanceID,
+                modelSelection: selection,
+                runtimeMode: rememberedRuntimeMode,
+                interactionMode: .default,
+                turns: [optimisticTurn],
+                isRunning: true,
+                latestTurnStatus: .running,
+                createdAt: now,
+                updatedAt: now,
+                parentThreadID: sideChatDraft.parentThreadID,
+                sideChatSourceQuote: sideChatDraft.quote,
+                personaID: personaID
+            )
+            agentServices?.pendingOptimisticTurnsByThreadID[threadID] = optimisticTurn
+            agentWorkspace.threads.append(placeholderThread)
+            agentWorkspace.activeSideChatThreadID = threadID
         } else {
             let boundProject = draftContext?.projectID.flatMap { self.project($0) } ?? currentProject
             let fallbackTitle = inputPrefix ?? "New Thread"
@@ -2277,7 +2330,8 @@ extension AppStore {
         text: String,
         attachments: [ChatAttachment],
         mode: MessageDispatchMode,
-        draftContext: AgentDraftThread? = nil
+        draftContext: AgentDraftThread? = nil,
+        sideChatDraft: PendingSideChatDraft? = nil
     ) async {
         guard let coordinator = agentServices else { return }
         let attachmentNames = attachments.map(\.name)
@@ -2288,60 +2342,76 @@ extension AppStore {
 
         var thread = await coordinator.orchestration.thread(id: threadID)
         if thread == nil {
-            let initialTitle = inputPrefix ?? "New Thread"
-            let draftProject = draftContext?.projectID.flatMap { self.project($0) }
-            if draftContext?.createNewWorktree == true {
-                if let provisioned = await provisionRandomWorktree(
-                    from: draftProject ?? currentProject,
-                    fallbackRepoPath: draftContext?.repoRootPath,
-                    selectInMainWindow: settings.agentLayoutMode != .detachedWindow
-                ) {
+            if let sideChatDraft {
+                thread = try? await coordinator.orchestration.createSideChatThread(
+                    id: threadID,
+                    parentThreadID: sideChatDraft.parentThreadID,
+                    quote: sideChatDraft.quote,
+                    personaID: sideChatDraft.personaID
+                )
+            } else {
+                let initialTitle = inputPrefix ?? "New Thread"
+                let draftProject = draftContext?.projectID.flatMap { self.project($0) }
+                if draftContext?.createNewWorktree == true {
+                    if let provisioned = await provisionRandomWorktree(
+                        from: draftProject ?? currentProject,
+                        fallbackRepoPath: draftContext?.repoRootPath,
+                        selectInMainWindow: settings.agentLayoutMode != .detachedWindow
+                    ) {
+                        thread = await createAgentThread(
+                            origin: .chat,
+                            id: threadID,
+                            title: initialTitle,
+                            project: provisioned.project ?? draftProject,
+                            repoRootPathOverride: provisioned.repoRootPath,
+                            worktreePathOverride: provisioned.worktreePath,
+                            modelSelectionOverride: draftContext?.modelSelection,
+                            runtimeModeOverride: draftContext?.runtimeMode,
+                            interactionModeOverride: draftContext?.interactionMode,
+                            personaIDOverride: draftContext?.personaID
+                        )
+                    }
+                } else {
                     thread = await createAgentThread(
                         origin: .chat,
                         id: threadID,
                         title: initialTitle,
-                        project: provisioned.project ?? draftProject,
-                        repoRootPathOverride: provisioned.repoRootPath,
-                        worktreePathOverride: provisioned.worktreePath,
+                        project: draftProject,
+                        repoRootPathOverride: draftContext?.repoRootPath,
+                        worktreePathOverride: draftContext?.worktreePath,
                         modelSelectionOverride: draftContext?.modelSelection,
                         runtimeModeOverride: draftContext?.runtimeMode,
                         interactionModeOverride: draftContext?.interactionMode,
                         personaIDOverride: draftContext?.personaID
                     )
                 }
-            } else {
-                thread = await createAgentThread(
-                    origin: .chat,
-                    id: threadID,
-                    title: initialTitle,
-                    project: draftProject,
-                    repoRootPathOverride: draftContext?.repoRootPath,
-                    worktreePathOverride: draftContext?.worktreePath,
-                    modelSelectionOverride: draftContext?.modelSelection,
-                    runtimeModeOverride: draftContext?.runtimeMode,
-                    interactionModeOverride: draftContext?.interactionMode,
-                    personaIDOverride: draftContext?.personaID
-                )
-            }
-            if let created = thread, settings.autoGenerateThreadTitles {
-                if let persistedRefinement = try? await coordinator.orchestration.applyGeneratedThreadTitle(
-                    id: created.id,
-                    title: created.title,
-                    isManual: false,
-                    needsRefinement: true
-                ) {
-                    upsertThreadInViewModel(persistedRefinement)
-                    thread = persistedRefinement
+                if let created = thread, settings.autoGenerateThreadTitles {
+                    if let persistedRefinement = try? await coordinator.orchestration.applyGeneratedThreadTitle(
+                        id: created.id,
+                        title: created.title,
+                        isManual: false,
+                        needsRefinement: true
+                    ) {
+                        upsertThreadInViewModel(persistedRefinement)
+                        thread = persistedRefinement
+                    }
                 }
             }
         }
         guard var activeThread = thread else {
             removeOptimisticTurnIfFailed(threadID: threadID, turnID: turnID, coordinator: coordinator)
+            if sideChatDraft != nil {
+                agentWorkspace.threads.removeAll { $0.id == threadID && $0.turns.isEmpty }
+                if agentWorkspace.activeSideChatThreadID == threadID {
+                    agentWorkspace.closeSideChat()
+                }
+            }
             return
         }
 
         let isFirstTurn = activeThread.turns.isEmpty
-        if isFirstTurn && AgentThreadRecord.isPlaceholderTitle(activeThread.title), let inputPrefix {
+        if !activeThread.origin.isChildThread,
+           isFirstTurn && AgentThreadRecord.isPlaceholderTitle(activeThread.title), let inputPrefix {
             if let prefixed = try? await coordinator.orchestration.applyGeneratedThreadTitle(
                 id: activeThread.id,
                 title: inputPrefix,
@@ -2353,15 +2423,19 @@ extension AppStore {
             }
         }
 
-        let worktreePrep = await prepareTitleAndWorktreeForFirstTurnIfNeeded(
-            thread: activeThread,
-            userMessage: text,
-            attachmentNames: attachmentNames,
-            coordinator: coordinator
-        )
-        activeThread = worktreePrep.thread
+        var worktreePrep: (thread: AgentThreadRecord, titleGeneratedByAI: Bool) = (activeThread, false)
+        if !activeThread.origin.isChildThread {
+            worktreePrep = await prepareTitleAndWorktreeForFirstTurnIfNeeded(
+                thread: activeThread,
+                userMessage: text,
+                attachmentNames: attachmentNames,
+                coordinator: coordinator
+            )
+            activeThread = worktreePrep.thread
+        }
 
         let needsAsyncTitle = settings.autoGenerateThreadTitles
+            && !activeThread.origin.isChildThread
             && !activeThread.hasCustomTitle
             && !worktreePrep.titleGeneratedByAI
             && (isFirstTurn || activeThread.titleNeedsRefinement || AgentThreadRecord.isPlaceholderTitle(activeThread.title))
@@ -3179,7 +3253,7 @@ extension AppStore {
         } else {
             agentWorkspace.draftText += "\n\n" + summary
         }
-        agentWorkspace.activeSideChatThreadID = nil
+        agentWorkspace.closeSideChat()
         if let parentID = sideThread.parentThreadID {
             agentWorkspace.selectedThreadID = parentID
         }

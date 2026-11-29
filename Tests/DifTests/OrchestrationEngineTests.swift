@@ -1502,7 +1502,14 @@ final class OrchestrationEngineTests: XCTestCase {
             )],
             isRunning: true,
             latestTurnStatus: .running,
-            parentThreadID: runningThread.id
+            parentThreadID: runningThread.id,
+            subagentMetadata: AgentSubagentMetadata(
+                providerSubagentID: "sub-orphan-1",
+                childSessionID: "sess-sub-1",
+                role: "Codebase Researcher",
+                status: .running,
+                startedAt: Date().addingTimeInterval(-30)
+            )
         )
 
         let repeatedCrashThread = AgentThreadRecord(
@@ -1554,12 +1561,166 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertFalse(settledSub.isRunning)
         XCTAssertEqual(settledSub.turns.count, 1)
         XCTAssertEqual(settledSub.turns[0].status, .cancelled)
+        XCTAssertEqual(settledSub.subagentMetadata?.status, .cancelled)
+        XCTAssertNotNil(settledSub.subagentMetadata?.finishedAt)
 
         let settledLoopFetched = await engine2.thread(id: repeatedCrashThread.id)
         let settledLoop = try XCTUnwrap(settledLoopFetched)
         XCTAssertFalse(settledLoop.isRunning)
         XCTAssertEqual(settledLoop.turns.count, 2, "Crash-loop guard must avoid auto-resuming zero-progress continuation")
         XCTAssertEqual(settledLoop.turns[1].status, .cancelled)
+    }
+
+    func testSettlingParentThreadCascadesToAllDescendantSubagents() async throws {
+        let driver = MockProviderDriver(kind: .claude, session: MockProviderSession(provider: .claude))
+        let (store, _, engine) = makeEngine(driver: driver)
+        let parent = AgentThreadRecord(
+            title: "Parent Session",
+            origin: .chat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(userMessage: "Build feature", assistantMarkdown: "Done", status: .completed)],
+            hasUnread: true,
+            isRunning: false,
+            latestTurnStatus: .completed
+        )
+        let completedChild = AgentThreadRecord(
+            title: "Subagent Completed",
+            origin: .subagent,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(userMessage: "Research", assistantMarkdown: "Found", status: .completed)],
+            hasUnread: true,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            parentThreadID: parent.id,
+            subagentMetadata: AgentSubagentMetadata(providerSubagentID: "sub-1", status: .completed)
+        )
+        let failedChild = AgentThreadRecord(
+            title: "Subagent Failed",
+            origin: .subagent,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(userMessage: "Run check", status: .failed("timeout"))],
+            hasUnread: false,
+            isRunning: false,
+            latestTurnStatus: .failed("timeout"),
+            parentThreadID: parent.id,
+            subagentMetadata: AgentSubagentMetadata(providerSubagentID: "sub-2", status: .failed)
+        )
+        let runningChild = AgentThreadRecord(
+            title: "Subagent Orphaned Running",
+            origin: .subagent,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(userMessage: "Background scan", status: .running)],
+            hasUnread: true,
+            isRunning: true,
+            latestTurnStatus: .running,
+            parentThreadID: parent.id,
+            subagentMetadata: AgentSubagentMetadata(providerSubagentID: "sub-3", status: .running)
+        )
+        let grandChild = AgentThreadRecord(
+            title: "Nested Subagent",
+            origin: .subagent,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(userMessage: "Deep dive", assistantMarkdown: "OK", status: .completed)],
+            hasUnread: false,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            parentThreadID: completedChild.id,
+            subagentMetadata: AgentSubagentMetadata(providerSubagentID: "sub-nested", status: .completed)
+        )
+        let sideChat = AgentThreadRecord(
+            title: "Side Chat",
+            origin: .sideChat,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            turns: [AgentTurnRecord(userMessage: "Side Q", assistantMarkdown: "Side A", status: .completed)],
+            hasUnread: false,
+            isRunning: false,
+            latestTurnStatus: .completed,
+            parentThreadID: parent.id
+        )
+
+        for record in [parent, completedChild, failedChild, runningChild, grandChild, sideChat] {
+            try await store.save(record)
+        }
+
+        let settledParentRaw = try await engine.execute(.setThreadSettled(threadID: parent.id, settled: true))
+        let settledParent = try XCTUnwrap(settledParentRaw)
+        XCTAssertTrue(settledParent.isSettled)
+
+        for childID in [completedChild.id, failedChild.id, runningChild.id, grandChild.id] {
+            let childFetched = await engine.thread(id: childID)
+            let child = try XCTUnwrap(childFetched)
+            XCTAssertTrue(child.isSettled, "Descendant subagent \(child.title) must be settled when parent settles")
+            XCTAssertEqual(child.settledOverride, .settled)
+            XCTAssertFalse(child.isRunning)
+            XCTAssertFalse(child.hasUnread)
+            XCTAssertFalse(child.subagentMetadata?.status.isActive ?? false)
+        }
+
+        let sideFetched = await engine.thread(id: sideChat.id)
+        XCTAssertFalse(try XCTUnwrap(sideFetched).isSettled, "Side chat should not be implicitly settled with subagents")
+
+        // Reopening parent as active must not revive historical subagents back into active mobile list.
+        let reopenedRaw = try await engine.execute(.setThreadSettled(threadID: parent.id, settled: false))
+        XCTAssertFalse(try XCTUnwrap(reopenedRaw).isSettled)
+        let stillSettledChild = await engine.thread(id: completedChild.id)
+        XCTAssertTrue(try XCTUnwrap(stillSettledChild).isSettled)
+
+        // Mobile `thread.settle` (.settleThread) must also mark parent and descendants settled.
+        let mobileSettledRaw = try await engine.execute(.settleThread(threadID: parent.id))
+        XCTAssertTrue(try XCTUnwrap(mobileSettledRaw).isSettled)
+        let childAfterMobileSettle = await engine.thread(id: grandChild.id)
+        XCTAssertTrue(try XCTUnwrap(childAfterMobileSettle).isSettled)
+    }
+
+    func testFinalizeTurnCancelsStillActiveSubagentChildThreads() async throws {
+        let session = MockProviderSession(provider: .claude)
+        session.customDeltaEmitter = { onDelta in
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "call_sub_unfinished",
+                childSessionID: "sess-sub-unfinished",
+                title: "Background Researcher",
+                role: "Researcher",
+                status: .running,
+                prompt: "Inspect files"
+            )))
+            onDelta(.messageDelta("Parent finished without waiting for subagent."))
+        }
+        let driver = MockProviderDriver(kind: .claude, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+
+        let created = try await engine.execute(.createThread(
+            id: nil,
+            title: "Parent Turn Finalize",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .claude, modelID: "mock-model"),
+            runtimeMode: .readOnly,
+            interactionMode: .default
+        ))
+        let parent = try XCTUnwrap(created)
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: parent.id,
+            text: "Run research",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await engine.thread(id: parent.id)?.isRunning == false }
+
+        let allThreads = await engine.listThreads(includeArchived: true)
+        let child = try XCTUnwrap(allThreads.first(where: { $0.origin == .subagent && $0.parentThreadID == parent.id }))
+        XCTAssertFalse(child.isRunning)
+        XCTAssertEqual(child.subagentMetadata?.status, .cancelled)
+        XCTAssertNotNil(child.subagentMetadata?.finishedAt)
+        XCTAssertEqual(child.turns.first?.status, .cancelled)
     }
 
     func testTaskStepsPersistenceAndPerTurnReset() async throws {

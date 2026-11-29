@@ -268,13 +268,53 @@ enum AntigravitySubagentSupport: Sendable {
 
     // MARK: - Detached On-Disk Child Transcript & Inbox Scanner
 
+    /// Records byte sizes of existing child `transcript.jsonl` files for `rootSessionID` right after resuming a session,
+    /// so stalled subagents left behind by a previous process crash are never re-emitted as `.running` during a new turn.
+    static func captureExistingChildTranscriptSizes(
+        profileDirectory: URL,
+        rootSessionID: String
+    ) -> [String: Int64] {
+        guard isSafeSessionID(rootSessionID) else { return [:] }
+        let brainRoot = profileDirectory
+            .appendingPathComponent("antigravity-acp", isDirectory: true)
+            .appendingPathComponent("brain", isDirectory: true)
+            .resolvingSymlinksInPath()
+        guard let rootDir = safeSubpath(brainRoot, components: [rootSessionID], expectingDirectory: true),
+              let subagentsDir = safeSubpath(rootDir, components: [".system_generated", "subagents"], expectingDirectory: true),
+              let items = try? FileManager.default.contentsOfDirectory(atPath: subagentsDir.path) else {
+            return [:]
+        }
+        var sizes: [String: Int64] = [:]
+        for item in items where item.hasSuffix(".json") {
+            let childID = String(item.dropLast(5))
+            guard isSafeSessionID(childID) else { continue }
+            sizes[childID] = childTranscriptFileSize(brainRoot: brainRoot, childID: childID)
+            if sizes.count >= maxDetachedChildren { break }
+        }
+        return sizes
+    }
+
+    private static func childTranscriptFileSize(brainRoot: URL, childID: String) -> Int64 {
+        guard let transcriptURL = safeSubpath(
+            brainRoot,
+            components: [childID, ".system_generated", "logs", "transcript.jsonl"],
+            expectingDirectory: false
+        ),
+        let attrs = try? FileManager.default.attributesOfItem(atPath: transcriptURL.path),
+        let number = attrs[.size] as? NSNumber else {
+            return 0
+        }
+        return number.int64Value
+    }
+
     /// Scans `antigravity-acp/brain/<rootSessionID>` for child subagents, matches each child to its launching tool call,
     /// parses `<childID>/.system_generated/logs/transcript.jsonl`, and checks `<rootSessionID>/.system_generated/messages/` for replies.
     static func scanSubagentSnapshots(
         profileDirectory: URL,
         rootSessionID: String,
         knownLaunchesBySubagentID: [String: LaunchDescriptor],
-        finalize: Bool
+        finalize: Bool,
+        preExistingChildTranscriptSizes: [String: Int64] = [:]
     ) -> [ScannedSubagentSnapshot] {
         guard isSafeSessionID(rootSessionID) else { return [] }
         let brainRoot = profileDirectory
@@ -343,6 +383,15 @@ enum AntigravitySubagentSupport: Sendable {
                 knownLaunches: knownLaunchesBySubagentID
             )
 
+            // Skip historical subagents already present on disk before this session resumed unless they were
+            // explicitly re-tracked in the current session or received new transcript output since resume.
+            if let baselineSize = preExistingChildTranscriptSizes[childID], matchingTracked == nil {
+                let currentSize = childTranscriptFileSize(brainRoot: brainRoot, childID: childID)
+                if currentSize <= baselineSize {
+                    continue
+                }
+            }
+
             let subagentID = matchingTracked?.subagentID
                 ?? launchMsg?.toolCallID
                 ?? "agy-child:\(childID)"
@@ -367,11 +416,23 @@ enum AntigravitySubagentSupport: Sendable {
                 finalize: finalize
             )
 
-            let replyFromInbox = repliesBySender[childID]?.text
+            let replyEntry = repliesBySender[childID]
+            let replyFromInbox = replyEntry?.text
             let deliveredResult = replyFromInbox
                 ?? (transcriptParsed.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? nil
                     : transcriptParsed.assistantMarkdown)
+
+            let hasFreshInboxReply: Bool = {
+                guard replyFromInbox != nil else { return false }
+                if transcriptParsed.hasCompletedFinalResponse || transcriptParsed.items.isEmpty {
+                    return true
+                }
+                if let replyTS = replyEntry?.timestamp, let lastStepTS = transcriptParsed.lastEffectiveStepAt {
+                    return replyTS >= lastStepTS && !transcriptParsed.hasActiveToolOrPlanner
+                }
+                return false
+            }()
 
             let resolvedStatus: AgentSubagentStatus = {
                 if detachedMeta?.state == "SUBAGENT_STATE_KILLED" || swarmRoster[childID]?.killed == true {
@@ -380,16 +441,16 @@ enum AntigravitySubagentSupport: Sendable {
                 if transcriptParsed.hasFatalError && (deliveredResult?.isEmpty ?? true) {
                     return .failed
                 }
-                if replyFromInbox != nil && !transcriptParsed.isRunning {
+                if hasFreshInboxReply && !transcriptParsed.hasActiveToolOrPlanner {
                     return .completed
                 }
-                if !transcriptParsed.items.isEmpty && !transcriptParsed.isRunning && (finalize || replyFromInbox != nil || transcriptParsed.lastStepStatus == "DONE") {
+                if !transcriptParsed.isRunning && transcriptParsed.hasCompletedFinalResponse {
                     return transcriptParsed.hasFatalError && deliveredResult == nil ? .failed : .completed
                 }
-                if swarmRoster[childID]?.parked == true && deliveredResult != nil {
+                if swarmRoster[childID]?.parked == true && deliveredResult != nil && !transcriptParsed.hasActiveToolOrPlanner {
                     return .completed
                 }
-                if finalize {
+                if finalize && !transcriptParsed.hasActiveToolOrPlanner {
                     return transcriptParsed.hasFatalError ? .failed : .completed
                 }
                 return .running
@@ -438,7 +499,7 @@ enum AntigravitySubagentSupport: Sendable {
                 resultText: deliveredResult,
                 errorMessage: transcriptParsed.errorMessage,
                 startedAt: transcriptParsed.startedAt,
-                finishedAt: resolvedStatus.isTerminal ? (transcriptParsed.finishedAt ?? Date()) : nil
+                finishedAt: resolvedStatus.isTerminal ? transcriptParsed.finishedAt : nil
             )
             snapshots.append(ScannedSubagentSnapshot(update: update, transcript: snapshot))
         }
@@ -455,9 +516,12 @@ enum AntigravitySubagentSupport: Sendable {
         var modelID: String?
         var usage: MessageTraceUsage?
         var isRunning: Bool
+        var hasActiveToolOrPlanner: Bool = false
+        var hasCompletedFinalResponse: Bool = false
         var hasFatalError: Bool
         var errorMessage: String?
         var lastStepStatus: String?
+        var lastEffectiveStepAt: Date? = nil
         var startedAt: Date?
         var finishedAt: Date?
     }
@@ -526,6 +590,7 @@ enum AntigravitySubagentSupport: Sendable {
         var hasFatalError = false
         var latestError: String?
         var plannerStepsCount = 0
+        let fallbackTimestamp = Date(timeIntervalSince1970: 0)
 
         var cursor = 0
         while cursor < steps.count {
@@ -544,7 +609,7 @@ enum AntigravitySubagentSupport: Sendable {
                 if let delivered = extractDeliveredSystemMessage(from: step.content) {
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):sys"),
-                        createdAt: step.createdAt ?? Date(),
+                        createdAt: step.createdAt ?? fallbackTimestamp,
                         kind: .statusNote(text: delivered, isError: false)
                     ))
                 }
@@ -557,7 +622,7 @@ enum AntigravitySubagentSupport: Sendable {
                     let clean = extractUserRequestBody(from: text)
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):usr"),
-                        createdAt: step.createdAt ?? Date(),
+                        createdAt: step.createdAt ?? fallbackTimestamp,
                         kind: .statusNote(text: "User: \(clean)", isError: false)
                     ))
                 }
@@ -572,7 +637,7 @@ enum AntigravitySubagentSupport: Sendable {
                     latestError = err
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):err"),
-                        createdAt: step.createdAt ?? Date(),
+                        createdAt: step.createdAt ?? fallbackTimestamp,
                         kind: .error(err)
                     ))
                 }
@@ -601,7 +666,7 @@ enum AntigravitySubagentSupport: Sendable {
                     thinkingChunks.append(thinking)
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):think"),
-                        createdAt: step.createdAt ?? Date(),
+                        createdAt: step.createdAt ?? fallbackTimestamp,
                         kind: .thinking(text: thinking, isStreaming: stepRunning, durationSeconds: nil)
                     ))
                 }
@@ -610,7 +675,7 @@ enum AntigravitySubagentSupport: Sendable {
                     assistantChunks.append(content)
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):md"),
-                        createdAt: step.createdAt ?? Date(),
+                        createdAt: step.createdAt ?? fallbackTimestamp,
                         kind: .markdown(text: content)
                     ))
                 }
@@ -672,7 +737,7 @@ enum AntigravitySubagentSupport: Sendable {
                         }()
                         items.append(AgentTurnItem(
                             id: itemUUID,
-                            createdAt: resultStep?.createdAt ?? step.createdAt ?? Date(),
+                            createdAt: resultStep?.createdAt ?? step.createdAt ?? fallbackTimestamp,
                             kind: .toolCall(
                                 id: "agy-child-tool-\(step.index)-\(toolIdx)",
                                 title: formatted.title,
@@ -699,7 +764,7 @@ enum AntigravitySubagentSupport: Sendable {
                     latestError = err
                     items.append(AgentTurnItem(
                         id: deterministicUUID(seed: "agy:\(childID):step:\(step.index):err"),
-                        createdAt: step.createdAt ?? Date(),
+                        createdAt: step.createdAt ?? fallbackTimestamp,
                         kind: .error(err)
                     ))
                 }
@@ -709,6 +774,15 @@ enum AntigravitySubagentSupport: Sendable {
 
         let startedAt = steps.first(where: { $0.createdAt != nil })?.createdAt
         let finishedAt = steps.last(where: { $0.createdAt != nil })?.createdAt
+        let lastEffectiveStep = steps.last(where: { $0.type != "CHECKPOINT" })
+        let lastEffectiveStatus = lastEffectiveStep?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let hasCompletedFinalResponse = (lastEffectiveStep?.type == "PLANNER_RESPONSE"
+            && (lastEffectiveStep?.toolCalls.isEmpty ?? true)
+            && lastEffectiveStatus == "DONE")
+        let hasActiveToolOrPlanner = isStillRunning
+        let awaitingNextPlannerTurn = !finalize && !steps.isEmpty && !hasCompletedFinalResponse && !hasFatalError
+        let effectiveIsRunning = isStillRunning || awaitingNextPlannerTurn
+
         let durationMs = (startedAt != nil && finishedAt != nil)
             ? max(0, Int(finishedAt!.timeIntervalSince(startedAt!) * 1000))
             : nil
@@ -733,10 +807,13 @@ enum AntigravitySubagentSupport: Sendable {
             thinkingText: thinkingChunks.joined(separator: "\n\n"),
             modelID: detectedModel,
             usage: usage,
-            isRunning: isStillRunning,
+            isRunning: effectiveIsRunning,
+            hasActiveToolOrPlanner: hasActiveToolOrPlanner,
+            hasCompletedFinalResponse: hasCompletedFinalResponse,
             hasFatalError: hasFatalError,
             errorMessage: latestError,
             lastStepStatus: steps.last?.status?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+            lastEffectiveStepAt: lastEffectiveStep?.createdAt ?? finishedAt,
             startedAt: startedAt,
             finishedAt: finishedAt
         )

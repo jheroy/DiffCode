@@ -351,7 +351,7 @@ private struct AgentTurnCard: View {
     let onOpenURL: (URL) -> OpenURLAction.Result
 
     @State private var showFullPrompt = false
-    @State private var showThinking = false
+    @State private var showThinking = Settings.shared.agentToolDisclosureMode == .minimal
 
     var body: some View {
         let trimmedThinking = turn.thinking.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -529,10 +529,10 @@ private struct AgentToolCallRow: View {
     init(call: AgentToolCallRecord) {
         self.call = call
         let formatted = CommandToolFormatter.format(rawTitle: call.title, rawKind: call.kind, inputText: call.input)
-        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+        let mode = Settings.shared.agentToolDisclosureMode
         let hasOutput = !(call.output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        _expanded = State(initialValue: formatted.hasCollapsibleOutput && defaultExpanded && hasOutput)
-        _showOutput = State(initialValue: formatted.hasCollapsibleOutput ? defaultExpanded : true)
+        _expanded = State(initialValue: mode != .minimal && formatted.hasCollapsibleOutput && mode == .expanded && hasOutput)
+        _showOutput = State(initialValue: formatted.hasCollapsibleOutput ? (mode == .expanded) : true)
     }
 
     private var formattedCall: FormattedCommandToolCall {
@@ -618,14 +618,15 @@ private struct AgentToolCallRow: View {
             }
         }
         .almaGlassPanel(panelRole, cornerRadius: 9)
-        .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
+        .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
             guard formattedCall.hasCollapsibleOutput else { return }
+            let defaultExpanded = (newMode == .expanded)
             if formattedCall.isCommandTool, !userToggledOutput {
-                showOutput = newDefault
+                showOutput = defaultExpanded
             }
             if !userPinnedOpen {
                 let hasOutput = !(call.output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                expanded = newDefault && hasOutput
+                expanded = defaultExpanded && hasOutput
             }
         }
     }
@@ -792,7 +793,7 @@ private struct AgentFollowUpEditor: NSViewRepresentable {
     var onCancel: () -> Void
     var onFocusChange: (Bool) -> Void
 
-    final class TextView: NSTextView {
+    final class TextView: UndoIsolatedTextView {
         var placeholder = "" { didSet { needsDisplay = true } }
         var onSubmit: (() -> Void)?
         var onCancel: (() -> Void)?
@@ -893,7 +894,7 @@ private struct AgentFollowUpEditor: NSViewRepresentable {
         context.coordinator.parent = self
         if !view.hasMarkedText() {
             configure(view)
-            if view.string != text { view.string = text }
+            view.setProgrammaticString(text)
         }
         if context.coordinator.lastToken != focusToken {
             context.coordinator.lastToken = focusToken

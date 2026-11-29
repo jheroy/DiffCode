@@ -352,7 +352,7 @@ actor ThreadStore {
         return record
     }
 
-    /// Clears unread/running flags and finalizes any orphaned active turn as `.cancelled`.
+    /// Clears unread/running flags, finalizes any orphaned active turn/subagent as `.cancelled`, and marks the thread settled.
     @discardableResult
     func settle(id: UUID) throws -> AgentThreadRecord? {
         ensureLoaded()
@@ -374,6 +374,20 @@ actor ThreadStore {
         }
         if let lastStatus = record.latestTurnStatus, lastStatus.isActive {
             record.latestTurnStatus = .cancelled
+            mutated = true
+        }
+        if var meta = record.subagentMetadata, meta.status.isActive {
+            meta.status = .cancelled
+            meta.finishedAt = meta.finishedAt ?? now
+            record.subagentMetadata = meta
+            mutated = true
+        }
+        if record.settledOverride != .settled {
+            record.settledOverride = .settled
+            record.settledAt = now
+            mutated = true
+        } else if record.settledAt == nil {
+            record.settledAt = now
             mutated = true
         }
         if mutated {

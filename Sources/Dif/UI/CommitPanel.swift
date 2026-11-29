@@ -319,7 +319,7 @@ struct CommitMessageEditor: NSViewRepresentable {
     var onCancel: () -> Void
     var onFocusChange: (Bool) -> Void
 
-    final class TextView: NSTextView {
+    final class TextView: UndoIsolatedTextView {
         var placeholder = "" { didSet { needsDisplay = true } }
         var onSubmit: (() -> Void)?
         var onCommitAndPush: (() -> Void)?
@@ -436,7 +436,7 @@ struct CommitMessageEditor: NSViewRepresentable {
         // while the changes refreshed was lost.
         if !view.hasMarkedText() {
             configure(view)
-            if view.string != text { view.string = text }
+            view.setProgrammaticString(text)
         }
         if context.coordinator.lastToken != focusToken {
             let first = context.coordinator.lastToken == Int.min

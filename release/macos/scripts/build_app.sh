@@ -66,8 +66,12 @@ public_key="$(/usr/bin/plutil -extract SUPublicEDKey raw -o - "$info_plist" 2>/d
 [[ -n "$public_key" && "$public_key" != YOUR_* ]] || fail "SUPublicEDKey is missing: fill in release/macos/AppInfo.local.env"
 print_step "Sparkle feed: $feed_url"
 
-# 应用必须是自包含的：不能依赖 Homebrew 的动态库。
+# 应用必须是自包含的：不能依赖 Homebrew 的动态库（仅扫描 Mach-O 二进制，避免对所有资源文件唤起 otool）。
 while IFS= read -r -d '' candidate; do
+  case "$(file -b "$candidate" 2>/dev/null || true)" in
+    Mach-O*) ;;
+    *) continue ;;
+  esac
   linked="$(otool -L "$candidate" 2>/dev/null | awk 'NR > 1 { print $1 }' || true)"
   if grep -qE '^(/opt/homebrew|/usr/local)/' <<<"$linked"; then
     fail "$candidate links a library outside the app bundle (Homebrew)"

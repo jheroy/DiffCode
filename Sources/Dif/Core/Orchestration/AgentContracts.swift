@@ -883,6 +883,15 @@ enum ToolCallStatus: String, Codable, Hashable, Sendable {
     case approvalRequested = "approval-requested"
     case approvalResponded = "approval-responded"
     case cancelled
+
+    var isTerminal: Bool {
+        switch self {
+        case .outputAvailable, .outputError, .outputDenied, .permissionDenied, .cancelled:
+            return true
+        case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested, .approvalResponded:
+            return false
+        }
+    }
 }
 
 /// Execution status of a structured task-progress step (Antigravity `update_steps` or ACP `plan`).
@@ -1357,6 +1366,7 @@ enum AgentTurnStatus: Codable, Equatable, Hashable, Sendable {
 /// Persisted record of one user -> agent turn with timeline items, metrics, and rollback checkpoint.
 struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: UUID
+    var clientMessageID: String?
     var userMessage: String
     var fullPrompt: String?
     var attachments: [ChatAttachment]
@@ -1378,6 +1388,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id
+        case clientMessageID
         case userMessage
         case fullPrompt
         case attachments
@@ -1400,6 +1411,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     init(
         id: UUID = UUID(),
+        clientMessageID: String? = nil,
         userMessage: String,
         fullPrompt: String? = nil,
         attachments: [ChatAttachment] = [],
@@ -1420,6 +1432,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         taskSteps: [AgentTaskStep] = []
     ) {
         self.id = id
+        self.clientMessageID = clientMessageID
         self.userMessage = userMessage
         self.fullPrompt = fullPrompt
         self.attachments = attachments
@@ -1443,6 +1456,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
+        clientMessageID = try container.decodeIfPresent(String.self, forKey: .clientMessageID)
         userMessage = try container.decode(String.self, forKey: .userMessage)
         fullPrompt = try container.decodeIfPresent(String.self, forKey: .fullPrompt)
         attachments = try container.decodeIfPresent([ChatAttachment].self, forKey: .attachments) ?? []
@@ -1467,6 +1481,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
 /// Pending follow-up message queued while a thread turn is active.
 struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: UUID
+    var clientMessageID: String?
     var text: String
     var attachments: [ChatAttachment]
     var interactionMode: InteractionMode
@@ -1476,6 +1491,7 @@ struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable
 
     init(
         id: UUID = UUID(),
+        clientMessageID: String? = nil,
         text: String,
         attachments: [ChatAttachment] = [],
         interactionMode: InteractionMode = .default,
@@ -1484,6 +1500,7 @@ struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable
         isPinned: Bool = false
     ) {
         self.id = id
+        self.clientMessageID = clientMessageID
         self.text = text
         self.attachments = attachments
         self.interactionMode = interactionMode
@@ -1717,7 +1734,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 
     var isSettled: Bool {
-        if isRunning || hasUnread || latestTurnStatus == .waitingApproval || latestTurnStatus?.isFailed == true || !queuedMessages.isEmpty {
+        if isRunning || hasUnread || latestTurnStatus == .waitingApproval || !queuedMessages.isEmpty {
             return false
         }
         return settledOverride == .settled
@@ -2114,7 +2131,7 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case setThreadPersona(threadID: UUID, personaID: String?)
     case setThreadWorktree(threadID: UUID, projectID: UUID?, repoRootPath: String?, worktreePath: String?)
     case switchProvider(threadID: UUID, modelSelection: ModelSelection)
-    case dispatchMessage(threadID: UUID, text: String, attachments: [ChatAttachment], mode: MessageDispatchMode)
+    case dispatchMessage(threadID: UUID, text: String, attachments: [ChatAttachment], mode: MessageDispatchMode, clientMessageID: String? = nil)
     case interruptRun(threadID: UUID, clearQueue: Bool)
     case stopThread(threadID: UUID)
     case editQueuedMessage(threadID: UUID, messageID: UUID, text: String)

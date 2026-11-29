@@ -960,27 +960,43 @@ enum MarkdownDocumentParser {
 
 // MARK: - Memoized Block Cache
 
-@MainActor
-private final class MarkdownBlockCache {
+final class MarkdownBlockCache: @unchecked Sendable {
     static let shared = MarkdownBlockCache()
 
+    private let lock = NSLock()
     private var entries: [String: [MarkdownBlock]] = [:]
     private var order: [String] = []
-    private let maxEntries = 1024
+    private let maxEntries = 4096
 
     func blocks(for text: String) -> [MarkdownBlock] {
         guard !text.isEmpty else { return [] }
+        lock.lock()
         if let hit = entries[text] {
+            lock.unlock()
             return hit
         }
+        lock.unlock()
+
         let parsed = MarkdownDocumentParser.parse(text)
-        entries[text] = parsed
-        order.append(text)
-        if order.count > maxEntries {
-            let oldest = order.removeFirst()
-            entries.removeValue(forKey: oldest)
+
+        lock.lock()
+        if entries[text] == nil {
+            entries[text] = parsed
+            order.append(text)
+            if order.count > maxEntries {
+                let oldest = order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
         }
+        lock.unlock()
         return parsed
+    }
+
+    /// Pre-parses a batch of markdown strings (safe to invoke from background threads before mounting a long thread).
+    func prewarm(markdowns: [String]) {
+        for text in markdowns where !text.isEmpty {
+            _ = blocks(for: text)
+        }
     }
 }
 
@@ -990,7 +1006,7 @@ private final class MarkdownAttributedRenderCache {
 
     private var entries: [AlmaSelectableMarkdownText.Coordinator.RenderSignature: NSAttributedString] = [:]
     private var order: [AlmaSelectableMarkdownText.Coordinator.RenderSignature] = []
-    private let maxEntries = 1024
+    private let maxEntries = 4096
 
     func get(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> NSAttributedString? {
         entries[key]
@@ -1028,13 +1044,20 @@ struct AlmaMarkdownView: View {
 
     var body: some View {
         let _ = syncSelectionCallbacks()
-        let split = MarkdownDocumentParser.splitStreamingDocument(markdown)
-        let prefixBlocks = split.completedPrefix.isEmpty
-            ? []
-            : MarkdownBlockCache.shared.blocks(for: split.completedPrefix)
-        let tailBlocks = split.activeTail.isEmpty
-            ? []
-            : MarkdownDocumentParser.parse(split.activeTail)
+        let (prefixBlocks, tailBlocks): ([MarkdownBlock], [MarkdownBlock]) = {
+            if isStreaming {
+                let split = MarkdownDocumentParser.splitStreamingDocument(markdown)
+                let prefix = split.completedPrefix.isEmpty
+                    ? []
+                    : MarkdownBlockCache.shared.blocks(for: split.completedPrefix)
+                let tail = split.activeTail.isEmpty
+                    ? []
+                    : MarkdownDocumentParser.parse(split.activeTail)
+                return (prefix, tail)
+            }
+            let prefix = markdown.isEmpty ? [] : MarkdownBlockCache.shared.blocks(for: markdown)
+            return (prefix, [])
+        }()
 
         VStack(alignment: .leading, spacing: 9) {
             ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
@@ -1697,7 +1720,7 @@ private final class MarkdownCodeHighlightCache {
 
     private var entries: [Key: AttributedString] = [:]
     private var order: [Key] = []
-    private let maxEntries = 512
+    private let maxEntries = 2048
 
     func get(_ key: Key) -> AttributedString? {
         entries[key]
@@ -2957,22 +2980,36 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         let attr = context.coordinator.attributedString(for: self, signature: sig)
         if let w = proposal.width {
             if !w.isFinite {
-                return MarkdownAttributedMeasurer.measure(attr, maxWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil })
+                return MarkdownAttributedMeasurer.measure(
+                    attr,
+                    signature: sig,
+                    maxWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+                )
             }
             if w <= 0 {
                 // Minimum-width probe (e.g. inside HStack/Grid) must not fall back to unbounded single-line width.
-                let measured = MarkdownAttributedMeasurer.measure(attr, maxWidth: 1)
+                let measured = MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: 1)
                 return CGSize(width: 1, height: measured.height)
             }
             let capped = envMaxWidth.flatMap { $0 > 1 ? min(w, $0) : nil } ?? w
-            return MarkdownAttributedMeasurer.measure(attr, maxWidth: capped)
+            return MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: capped)
         }
-        return MarkdownAttributedMeasurer.measure(attr, maxWidth: nil, maxMeasuredWidth: envMaxWidth)
+        return MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: nil, maxMeasuredWidth: envMaxWidth)
     }
 }
 
 @MainActor
 private enum MarkdownAttributedMeasurer {
+    private struct CacheKey: Hashable {
+        let signature: AlmaSelectableMarkdownText.Coordinator.RenderSignature
+        let maxWidthHalfPt: Int
+        let maxMeasuredHalfPt: Int
+    }
+
+    private static var sizeCache: [CacheKey: CGSize] = [:]
+    private static var cacheOrder: [CacheKey] = []
+    private static let maxCacheEntries = 8192
+
     private static let textStorage = NSTextStorage()
     private static let layoutManager: NSLayoutManager = {
         let lm = NSLayoutManager()
@@ -2986,7 +3023,28 @@ private enum MarkdownAttributedMeasurer {
         return tc
     }()
 
-    static func measure(_ attr: NSAttributedString, maxWidth: CGFloat?, maxMeasuredWidth: CGFloat? = nil) -> CGSize {
+    private static func quantize(_ value: CGFloat?) -> Int {
+        guard let value, value.isFinite else { return -1 }
+        return Int((value * 2).rounded())
+    }
+
+    static func measure(
+        _ attr: NSAttributedString,
+        signature: AlmaSelectableMarkdownText.Coordinator.RenderSignature? = nil,
+        maxWidth: CGFloat?,
+        maxMeasuredWidth: CGFloat? = nil
+    ) -> CGSize {
+        let cacheKey = signature.map {
+            CacheKey(
+                signature: $0,
+                maxWidthHalfPt: quantize(maxWidth),
+                maxMeasuredHalfPt: quantize(maxMeasuredWidth)
+            )
+        }
+        if let cacheKey, let cached = sizeCache[cacheKey] {
+            return cached
+        }
+
         let containerWidth = maxWidth ?? maxMeasuredWidth.flatMap { $0 > 1 ? $0 : nil } ?? CGFloat.greatestFiniteMagnitude
         textStorage.setAttributedString(attr)
         textContainer.containerSize = NSSize(
@@ -3005,7 +3063,19 @@ private enum MarkdownAttributedMeasurer {
             width = naturalWidth
         }
         let height = max(1, ceil(used.height))
-        return CGSize(width: width, height: height)
+        let size = CGSize(width: width, height: height)
+
+        if let cacheKey {
+            if sizeCache[cacheKey] == nil {
+                if cacheOrder.count >= maxCacheEntries {
+                    let oldest = cacheOrder.removeFirst()
+                    sizeCache.removeValue(forKey: oldest)
+                }
+                cacheOrder.append(cacheKey)
+            }
+            sizeCache[cacheKey] = size
+        }
+        return size
     }
 }
 

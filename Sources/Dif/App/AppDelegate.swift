@@ -182,7 +182,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// The undo stack of the text field being typed in, if one is.
     private var textUndoManager: UndoManager? {
-        guard let text = store.window?.firstResponder as? NSTextView, text.window != nil else { return nil }
+        let targetWindow = NSApp.keyWindow ?? store.window
+        guard let text = targetWindow?.firstResponder as? NSTextView, text.window != nil else { return nil }
         return text.undoManager
     }
 
