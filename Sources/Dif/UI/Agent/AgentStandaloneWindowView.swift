@@ -29,8 +29,18 @@ struct AgentStandaloneWindowView: View {
     @State private var renamingThread: AgentThreadRecord? = nil
     @State private var renameDraft: String = ""
     @State private var composerDockHeight: CGFloat = 120
+    @State private var queuedStripHeight: CGFloat = 0
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
+
+    private var hasQueuedStrip: Bool {
+        guard let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent else { return false }
+        return true
+    }
+
+    private var totalBottomDockInset: CGFloat {
+        composerDockHeight + (hasQueuedStrip && queuedStripHeight > 0 ? queuedStripHeight + 6 : 0)
+    }
 
     var body: some View {
         ZStack {
@@ -792,7 +802,7 @@ struct AgentStandaloneWindowView: View {
                     viewModel: viewModel,
                     thread: thread,
                     containerSize: geo.size,
-                    composerDockHeight: composerDockHeight
+                    composerDockHeight: totalBottomDockInset
                 )
             }
             .overlay {
@@ -828,44 +838,58 @@ struct AgentStandaloneWindowView: View {
                 Rectangle().fill(Color.difHairline).frame(height: 1)
             }
 
-            AgentTimelineScrollView(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
-
-            if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
-                Rectangle().fill(Color.difHairline).frame(height: 1)
-                AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
-            }
-
-            Rectangle().fill(Color.difHairline).frame(height: 1)
-
-            if let thread, thread.origin == .subagent {
-                AgentSubagentFooterBar(
-                    viewModel: viewModel,
-                    subagentThread: thread
-                )
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
-                    if abs(newHeight - composerDockHeight) > 0.5 {
-                        composerDockHeight = newHeight
-                    }
-                }
-            } else {
-                AgentComposerPanel(
+            ZStack(alignment: .bottom) {
+                AgentTimelineScrollView(
                     viewModel: viewModel,
                     thread: thread,
                     containerWidth: availableWidth,
-                    onOpenPersonasManager: {
-                        if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                            onOpenSettingsTab("agent")
-                        } else {
-                            schedulesInitialTab = .personas
-                            showSchedulesSkillsSheet = true
-                        }
-                    }
+                    bottomOverlayInset: totalBottomDockInset
                 )
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
-                    if abs(newHeight - composerDockHeight) > 0.5 {
-                        composerDockHeight = newHeight
+
+                VStack(spacing: 6) {
+                    if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
+                        AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                                if abs(newHeight - queuedStripHeight) > 0.5 {
+                                    queuedStripHeight = newHeight
+                                }
+                            }
+                            .onDisappear {
+                                queuedStripHeight = 0
+                            }
+                    }
+
+                    if let thread, thread.origin == .subagent {
+                        AgentSubagentFooterBar(
+                            viewModel: viewModel,
+                            subagentThread: thread
+                        )
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                            if abs(newHeight - composerDockHeight) > 0.5 {
+                                composerDockHeight = newHeight
+                            }
+                        }
+                    } else {
+                        AgentComposerPanel(
+                            viewModel: viewModel,
+                            thread: thread,
+                            containerWidth: availableWidth,
+                            onComposerDockHeightChange: { newHeight in
+                                if abs(newHeight - composerDockHeight) > 0.5 {
+                                    composerDockHeight = newHeight
+                                }
+                            },
+                            onOpenPersonasManager: {
+                                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                                    onOpenSettingsTab("agent")
+                                } else {
+                                    schedulesInitialTab = .personas
+                                    showSchedulesSkillsSheet = true
+                                }
+                            }
+                        )
                     }
                 }
             }
