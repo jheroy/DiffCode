@@ -1699,7 +1699,41 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         var turnID: UUID
     }
 
+    private final class SubagentEntriesCache: @unchecked Sendable {
+        static let shared = SubagentEntriesCache()
+        private let lock = NSLock()
+        private var entriesByThreadID: [UUID: (turns: [AgentTurnRecord], entries: [SubagentEntry])] = [:]
+        private var order: [UUID] = []
+        private let maxEntries = 256
+
+        func get(threadID: UUID, turns: [AgentTurnRecord]) -> [SubagentEntry]? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let cached = entriesByThreadID[threadID], cached.turns == turns else {
+                return nil
+            }
+            return cached.entries
+        }
+
+        func set(_ result: [SubagentEntry], threadID: UUID, turns: [AgentTurnRecord]) {
+            lock.lock()
+            defer { lock.unlock() }
+            if entriesByThreadID[threadID] == nil {
+                if order.count >= maxEntries {
+                    let oldest = order.removeFirst()
+                    entriesByThreadID.removeValue(forKey: oldest)
+                }
+                order.append(threadID)
+            }
+            entriesByThreadID[threadID] = (turns, result)
+        }
+    }
+
     var subagentEntries: [SubagentEntry] {
+        guard !turns.isEmpty else { return [] }
+        if let cached = SubagentEntriesCache.shared.get(threadID: id, turns: turns) {
+            return cached
+        }
         var orderedIDs: [String] = []
         var byID: [String: SubagentEntry] = [:]
         for turn in turns {
@@ -1730,7 +1764,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
                 }
             }
         }
-        return orderedIDs.compactMap { byID[$0] }
+        let result = orderedIDs.compactMap { byID[$0] }
+        SubagentEntriesCache.shared.set(result, threadID: id, turns: turns)
+        return result
     }
 
     var isSettled: Bool {

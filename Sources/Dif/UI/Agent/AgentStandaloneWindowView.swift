@@ -634,9 +634,12 @@ struct AgentStandaloneWindowView: View {
 
         return HStack(spacing: 6) {
             Button {
-                viewModel.selectedThreadID = item.id
-                viewModel.onMarkThreadRead?(item.id)
-                viewModel.onSelectThread?(item.id)
+                if let onSelect = viewModel.onSelectThread {
+                    onSelect(item.id)
+                } else {
+                    viewModel.selectRealThread(item.id)
+                    viewModel.onMarkThreadRead?(item.id)
+                }
             } label: {
                 HStack(spacing: 6) {
                     let hasUnsent = viewModel.hasUnsentInput(for: item.id)
@@ -722,9 +725,12 @@ struct AgentStandaloneWindowView: View {
         }
         .contextMenu {
             Button {
-                viewModel.selectedThreadID = item.id
-                viewModel.onMarkThreadRead?(item.id)
-                viewModel.onSelectThread?(item.id)
+                if let onSelect = viewModel.onSelectThread {
+                    onSelect(item.id)
+                } else {
+                    viewModel.selectRealThread(item.id)
+                    viewModel.onMarkThreadRead?(item.id)
+                }
             } label: {
                 Label(L("Select Thread", "切换到此会话"), systemImage: "bubble.left.and.sparkles")
             }

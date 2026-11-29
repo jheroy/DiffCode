@@ -906,4 +906,82 @@ final class AgentTimelineGroupingTests: XCTestCase {
             XCTFail("Expected Mermaid diagram to parse")
         }
     }
+
+    @MainActor
+    func testBypassCachesInvalidateOnMutationAndSelectRealThreadIsIdempotent() {
+        let file1 = TurnChangedFile(path: "Sources/A.swift", statusCode: "M", additions: 3, deletions: 1)
+        let file2 = TurnChangedFile(path: "Sources/B.swift", statusCode: "A", additions: 10, deletions: 0)
+        var thread = AgentThreadRecord(
+            title: "Bypass Cache Test",
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "u1",
+                    items: [
+                        AgentTurnItem(kind: .subagent(
+                            id: "sub-1",
+                            title: "Researcher",
+                            role: "research",
+                            agentType: "research",
+                            modelID: nil,
+                            status: .running,
+                            prompt: nil,
+                            resultText: nil,
+                            errorMessage: nil,
+                            childThreadID: nil,
+                            childSessionID: nil,
+                            usage: nil,
+                            durationMs: nil
+                        ))
+                    ],
+                    assistantMarkdown: "a1",
+                    status: .completed,
+                    changedFiles: [file1]
+                )
+            ]
+        )
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [thread]
+        XCTAssertEqual(vm.aggregatedChangedFiles(for: thread).map(\.path), ["Sources/A.swift"])
+        XCTAssertEqual(thread.subagentEntries.first?.status, AgentSubagentStatus.running)
+        let layout1 = MinimapTickLayout.build(for: thread.turns, viewportHeight: 600)
+        XCTAssertEqual(MinimapTickLayout.build(for: thread.turns, viewportHeight: 600), layout1)
+
+        // Mutate turns -> caches must invalidate cleanly
+        thread.turns.append(
+            AgentTurnRecord(
+                userMessage: "u2",
+                items: [
+                    AgentTurnItem(kind: .subagent(
+                        id: "sub-1",
+                        title: "Researcher",
+                        role: "research",
+                        agentType: "research",
+                        modelID: nil,
+                        status: .completed,
+                        prompt: nil,
+                        resultText: "done",
+                        errorMessage: nil,
+                        childThreadID: nil,
+                        childSessionID: nil,
+                        usage: nil,
+                        durationMs: 120
+                    ))
+                ],
+                assistantMarkdown: "a2",
+                status: .completed,
+                changedFiles: [file2]
+            )
+        )
+        XCTAssertEqual(vm.aggregatedChangedFiles(for: thread).map(\.path), ["Sources/A.swift", "Sources/B.swift"])
+        XCTAssertEqual(thread.subagentEntries.first?.status, AgentSubagentStatus.completed)
+        let layout2 = MinimapTickLayout.build(for: thread.turns, viewportHeight: 600)
+        XCTAssertNotEqual(layout1, layout2)
+
+        // Idempotent thread re-selection must not bump composerUndoResetToken
+        vm.selectRealThread(thread.id)
+        let tokenAfterFirst = vm.composerUndoResetToken
+        vm.selectRealThread(thread.id)
+        XCTAssertEqual(vm.composerUndoResetToken, tokenAfterFirst)
+    }
 }

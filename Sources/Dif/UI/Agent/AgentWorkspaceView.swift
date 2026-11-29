@@ -643,15 +643,21 @@ final class AgentWorkspaceViewModel {
     }
 
     func selectRealThread(_ threadID: UUID) {
+        if selectedThreadID == threadID,
+           activeDraftID == nil,
+           pendingDraft == nil,
+           !hasClosedActiveSession {
+            return
+        }
         if let currentID = selectedThread?.id, currentID != threadID {
             saveComposerForRealThread(currentID)
         } else if activeDraftID != nil {
             syncActiveDraftContent()
         }
-        hasClosedActiveSession = false
-        activeDraftID = nil
-        pendingDraft = nil
-        selectedThreadID = threadID
+        if hasClosedActiveSession { hasClosedActiveSession = false }
+        if activeDraftID != nil { activeDraftID = nil }
+        if pendingDraft != nil { pendingDraft = nil }
+        if selectedThreadID != threadID { selectedThreadID = threadID }
         restoreComposerForRealThread(threadID)
         composerUndoResetToken += 1
     }
@@ -785,14 +791,14 @@ final class AgentWorkspaceViewModel {
 
     private func restoreComposerForRealThread(_ threadID: UUID) {
         if let saved = unsentComposerByThreadID[threadID] {
-            draftText = saved.text
-            pendingAttachments = saved.attachments
+            if draftText != saved.text { draftText = saved.text }
+            if pendingAttachments != saved.attachments { pendingAttachments = saved.attachments }
             if !threadIDsWithUnsentInput.contains(threadID) {
                 threadIDsWithUnsentInput.insert(threadID)
             }
         } else {
-            draftText = ""
-            pendingAttachments = []
+            if !draftText.isEmpty { draftText = "" }
+            if !pendingAttachments.isEmpty { pendingAttachments = [] }
             threadIDsWithUnsentInput.remove(threadID)
         }
     }
@@ -873,13 +879,30 @@ final class AgentWorkspaceViewModel {
         )
     }
 
+    @ObservationIgnored
+    private var changedFilesCache: [UUID: (turns: [AgentTurnRecord], files: [TurnChangedFile])] = [:]
+    @ObservationIgnored
+    private var changedFilesCacheOrder: [UUID] = []
+
     var activeThreadAggregatedChangedFiles: [TurnChangedFile] {
         aggregatedChangedFiles(for: selectedThread)
     }
 
     func aggregatedChangedFiles(for thread: AgentThreadRecord?) -> [TurnChangedFile] {
-        guard let turns = thread?.turns else { return [] }
-        return TurnChangedFile.mergeOrdered(turns.flatMap(\.changedFiles))
+        guard let thread, !thread.turns.isEmpty else { return [] }
+        if let cached = changedFilesCache[thread.id], cached.turns == thread.turns {
+            return cached.files
+        }
+        let merged = TurnChangedFile.mergeOrdered(thread.turns.flatMap(\.changedFiles))
+        if changedFilesCache[thread.id] == nil {
+            if changedFilesCacheOrder.count >= 256 {
+                let oldest = changedFilesCacheOrder.removeFirst()
+                changedFilesCache.removeValue(forKey: oldest)
+            }
+            changedFilesCacheOrder.append(thread.id)
+        }
+        changedFilesCache[thread.id] = (thread.turns, merged)
+        return merged
     }
 
     func presentImagePreview(_ attachments: [ChatAttachment], selectedID: UUID) {
@@ -2549,9 +2572,12 @@ struct AgentThreadSwitcherMenu: View {
             title: compactTitle,
             isSelected: item.id == currentThread?.id
         ) {
-            viewModel.selectedThreadID = item.id
-            viewModel.onMarkThreadRead?(item.id)
-            viewModel.onSelectThread?(item.id)
+            if let onSelect = viewModel.onSelectThread {
+                onSelect(item.id)
+            } else {
+                viewModel.selectRealThread(item.id)
+                viewModel.onMarkThreadRead?(item.id)
+            }
         } icon: {
             Image(systemName: iconName)
         }
@@ -3304,6 +3330,13 @@ private final class TimelineDampedScroller {
         velocity = 0
         lastAppliedY = nil
         onSettled = nil
+    }
+
+    /// Returns `true` when the attached clipView is already resting at the live bottom without forcing layout.
+    var isAtBottom: Bool {
+        guard let scrollView, let docView = scrollView.documentView else { return false }
+        let targetY = bottomOriginY(for: scrollView, documentView: docView)
+        return abs(scrollView.contentView.bounds.origin.y - targetY) <= 1.0
     }
 
     /// Snaps immediately without spring animation (used when switching threads or clamping blank voids).
@@ -4736,13 +4769,15 @@ struct AgentTimelineScrollView: View {
         postCompletionClampTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled, self.thread?.id == targetThreadID, isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
-            proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
-            if dampedScroller.isAttached {
-                dampedScroller.snapToBottom()
+            if !dampedScroller.isAttached || !dampedScroller.isAtBottom {
+                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                if dampedScroller.isAttached {
+                    dampedScroller.snapToBottom()
+                }
             }
-            for delayMs in [60, 180] {
-                try? await Task.sleep(for: .milliseconds(delayMs))
-                guard !Task.isCancelled, self.thread?.id == targetThreadID, isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled, self.thread?.id == targetThreadID, isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+            if !dampedScroller.isAttached || !dampedScroller.isAtBottom {
                 proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                 if dampedScroller.isAttached {
                     dampedScroller.snapToBottom()
@@ -5067,9 +5102,58 @@ struct MinimapTickLayout: Equatable, Sendable {
         return ticks[clamped].turnIndex
     }
 
+    private struct LayoutCacheKey: Hashable {
+        let firstTurnID: UUID?
+        let turnCount: Int
+        let viewportHalfPt: Int
+    }
+
+    private final class LayoutCache: @unchecked Sendable {
+        static let shared = LayoutCache()
+        private let lock = NSLock()
+        private var entries: [LayoutCacheKey: (turns: [AgentTurnRecord], layout: MinimapTickLayout)] = [:]
+        private var order: [LayoutCacheKey] = []
+        private let maxEntries = 64
+
+        func get(for turns: [AgentTurnRecord], viewportHeight: CGFloat) -> MinimapTickLayout? {
+            let key = LayoutCacheKey(
+                firstTurnID: turns.first?.id,
+                turnCount: turns.count,
+                viewportHalfPt: Int((viewportHeight * 2).rounded())
+            )
+            lock.lock()
+            defer { lock.unlock() }
+            guard let cached = entries[key], cached.turns == turns else {
+                return nil
+            }
+            return cached.layout
+        }
+
+        func set(_ layout: MinimapTickLayout, for turns: [AgentTurnRecord], viewportHeight: CGFloat) {
+            let key = LayoutCacheKey(
+                firstTurnID: turns.first?.id,
+                turnCount: turns.count,
+                viewportHalfPt: Int((viewportHeight * 2).rounded())
+            )
+            lock.lock()
+            defer { lock.unlock() }
+            if entries[key] == nil {
+                if order.count >= maxEntries {
+                    let oldest = order.removeFirst()
+                    entries.removeValue(forKey: oldest)
+                }
+                order.append(key)
+            }
+            entries[key] = (turns, layout)
+        }
+    }
+
     static func build(for turns: [AgentTurnRecord], viewportHeight: CGFloat) -> MinimapTickLayout {
         guard !turns.isEmpty else {
             return MinimapTickLayout(ticks: [], tickHeight: 2.5, tickSpacing: 5.5, railVerticalPadding: 10, railTopY: 14)
+        }
+        if let cached = LayoutCache.shared.get(for: turns, viewportHeight: viewportHeight) {
+            return cached
         }
 
         let maxMicroTicksPerTurn: Int = {
@@ -5140,13 +5224,15 @@ struct MinimapTickLayout: Equatable, Sendable {
         let totalHeight = CGFloat(ticks.count) * tickHeight + CGFloat(max(0, ticks.count - 1)) * fittedSpacing
         let railTopY = max(14, (viewportHeight - totalHeight) / 2)
 
-        return MinimapTickLayout(
+        let built = MinimapTickLayout(
             ticks: ticks,
             tickHeight: tickHeight,
             tickSpacing: fittedSpacing,
             railVerticalPadding: railVerticalPadding,
             railTopY: railTopY
         )
+        LayoutCache.shared.set(built, for: turns, viewportHeight: viewportHeight)
+        return built
     }
 }
 

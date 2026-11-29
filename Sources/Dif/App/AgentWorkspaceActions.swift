@@ -967,7 +967,9 @@ extension AppStore {
             }
         }
         if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == normalized.id }) {
-            agentWorkspace.threads[idx] = normalized
+            if agentWorkspace.threads[idx] != normalized {
+                agentWorkspace.threads[idx] = normalized
+            }
         } else {
             agentWorkspace.threads.append(normalized)
         }
@@ -1566,7 +1568,8 @@ extension AppStore {
         agentWorkspace.onSelectThread = { [weak self] threadID in
             guard let self else { return }
             self.agentWorkspace.selectRealThread(threadID)
-            if let selected = self.agentWorkspace.threads.first(where: { $0.id == threadID }) {
+            if let selected = self.agentWorkspace.threads.first(where: { $0.id == threadID }),
+               self.agentWorkspace.selectedRuntimeMode != selected.runtimeMode {
                 self.agentWorkspace.selectedRuntimeMode = selected.runtimeMode
             }
             if let side = self.agentWorkspace.activeSideChatThread,
@@ -3507,7 +3510,8 @@ extension AppStore {
         let workspaceKey = workspaceRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? ""
         let changed = (workspaceKey != coordinator.activeSlashWorkspaceKey) || forceRefreshProviders
         guard changed else { return }
-        if workspaceKey != coordinator.activeSlashWorkspaceKey {
+        if workspaceKey != coordinator.activeSlashWorkspaceKey,
+           !agentWorkspace.providerSlashCommandsByProvider.isEmpty {
             agentWorkspace.providerSlashCommandsByProvider = [:]
         }
         coordinator.activeSlashWorkspaceKey = workspaceKey
@@ -3524,7 +3528,9 @@ extension AppStore {
             guard !Task.isCancelled else { return }
             let stillSameAfterCache = (self.agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? "") == workspaceKey
             guard stillSameAfterCache else { return }
-            self.agentWorkspace.providerSlashCommandsByProvider = cachedCommands
+            if self.agentWorkspace.providerSlashCommandsByProvider != cachedCommands {
+                self.agentWorkspace.providerSlashCommandsByProvider = cachedCommands
+            }
 
             let enabledConfigs = configs.filter(\.isEnabled)
             var fetchedByProvider: [T3ProviderKind: [ProviderSlashCommandDescriptor]] = [:]
@@ -3549,7 +3555,9 @@ extension AppStore {
             let stillSameAfterFetch = (self.agentWorkspace.activeRepoOrWorktreeRoot.map { Self.canonicalWorktreeKey(for: $0) } ?? "") == workspaceKey
             guard stillSameAfterFetch else { return }
             _ = coordinator
-            self.agentWorkspace.providerSlashCommandsByProvider = fetchedByProvider
+            if self.agentWorkspace.providerSlashCommandsByProvider != fetchedByProvider {
+                self.agentWorkspace.providerSlashCommandsByProvider = fetchedByProvider
+            }
         }
     }
 
@@ -3623,15 +3631,23 @@ extension AppStore {
         for idx in list.indices {
             list[idx].isEnabled = !disabled.contains(list[idx].id)
         }
-        agentWorkspace.discoveredSkills = list
+        if agentWorkspace.discoveredSkills != list {
+            agentWorkspace.discoveredSkills = list
+        }
 
         let personas = await SkillRegistry.shared.listPersonas(repoRootPath: repo)
-        agentWorkspace.availablePersonas = personas
-        if let saved = settings.defaultAgentPersonaID,
-           personas.contains(where: { $0.id == saved }) {
-            agentWorkspace.selectedPersonaID = saved
-        } else {
-            agentWorkspace.selectedPersonaID = personas.first(where: \.isDefault)?.id ?? "soul-engineer"
+        if agentWorkspace.availablePersonas != personas {
+            agentWorkspace.availablePersonas = personas
+        }
+        let targetPersonaID: String = {
+            if let saved = settings.defaultAgentPersonaID,
+               personas.contains(where: { $0.id == saved }) {
+                return saved
+            }
+            return personas.first(where: \.isDefault)?.id ?? "soul-engineer"
+        }()
+        if agentWorkspace.selectedPersonaID != targetPersonaID {
+            agentWorkspace.selectedPersonaID = targetPersonaID
         }
     }
 
