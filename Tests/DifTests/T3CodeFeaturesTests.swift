@@ -1,0 +1,471 @@
+import AppKit
+import Foundation
+import SwiftUI
+import XCTest
+@testable import DifKit
+
+final class T3CodeFeaturesTests: XCTestCase {
+    private var tempRoot: URL!
+
+    override func setUp() async throws {
+        tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-t3features-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: tempRoot)
+    }
+
+    // MARK: - 1. Task Steps Overlay Auto-Close
+
+    @MainActor
+    func testTaskStepsOverlayHidesAutomaticallyWhenAllStepsCompleted() {
+        let inProgressSteps = [
+            AgentTaskStep(id: "1", title: "Read files", status: .done),
+            AgentTaskStep(id: "2", title: "Edit code", status: .inProgress),
+        ]
+        XCTAssertTrue(AgentTaskStepsOverlay.shouldDisplay(steps: inProgressSteps, isDismissed: false))
+        XCTAssertFalse(AgentTaskStepsOverlay.shouldDisplay(steps: inProgressSteps, isDismissed: true))
+
+        let allDoneSteps = [
+            AgentTaskStep(id: "1", title: "Read files", status: .done),
+            AgentTaskStep(id: "2", title: "Edit code", status: .skipped),
+        ]
+        XCTAssertFalse(AgentTaskStepsOverlay.shouldDisplay(steps: allDoneSteps, isDismissed: false))
+
+        let failedSteps = [
+            AgentTaskStep(id: "1", title: "Read files", status: .done),
+            AgentTaskStep(id: "2", title: "Run tests", status: .failed),
+        ]
+        XCTAssertTrue(AgentTaskStepsOverlay.shouldDisplay(steps: failedSteps, isDismissed: false))
+        XCTAssertFalse(AgentTaskStepsOverlay.shouldDisplay(steps: [], isDismissed: false))
+    }
+
+    // MARK: - 2. Session-Isolated Changed Files
+
+    func testSessionFileAttributionIsolatesSameDirectorySessions() throws {
+        let repo = tempRoot.appendingPathComponent("repo-attr", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        let repoCanonical = CanonicalPathCache.resolve(repo.path)
+
+        let items = [
+            AgentTurnItem(kind: .toolCall(
+                id: "tc-1",
+                title: "edit_file",
+                kind: "edit",
+                input: "{\"TargetFile\":\"\(repoCanonical)/Sources/FileA.swift\"}",
+                output: "ok",
+                status: .outputAvailable
+            )),
+        ]
+        let attr = SessionFileAttribution.analyze(items: items, repoRoot: repo)
+        XCTAssertEqual(attr.editedPaths, ["Sources/FileA.swift"])
+        XCTAssertFalse(attr.hasShellCommands)
+
+        let candidates = [
+            TurnChangedFile(path: "Sources/FileA.swift", statusCode: "M", additions: 3, deletions: 1),
+            TurnChangedFile(path: "Sources/FileB.swift", statusCode: "M", additions: 10, deletions: 2),
+        ]
+        let filteredNoShell = SessionFileAttribution.filterChangedFiles(
+            candidates,
+            selfAttribution: attr,
+            peerExcludedPaths: [],
+            hasOverlappingPeerRuns: false
+        )
+        XCTAssertEqual(filteredNoShell.map(\.path), ["Sources/FileA.swift"])
+
+        let attrWithShell = SessionFileAttribution.TurnAttribution(
+            editedPaths: ["Sources/FileA.swift"],
+            hasShellCommands: true
+        )
+        let filteredWithPeer = SessionFileAttribution.filterChangedFiles(
+            candidates,
+            selfAttribution: attrWithShell,
+            peerExcludedPaths: ["Sources/FileB.swift"],
+            hasOverlappingPeerRuns: true
+        )
+        XCTAssertEqual(filteredWithPeer.map(\.path), ["Sources/FileA.swift"])
+    }
+
+    func testOrchestrationEngineIsolatesChangedFilesAcrossSameDirectorySessions() async throws {
+        let repoDir = tempRoot.appendingPathComponent("git-repo", isDirectory: true)
+        let threadsDir = tempRoot.appendingPathComponent("threads", isDirectory: true)
+        let checkpointsDir = tempRoot.appendingPathComponent("checkpoints", isDirectory: true)
+        try FileManager.default.createDirectory(at: repoDir, withIntermediateDirectories: true)
+
+        try runGit(["init", "-q", "-b", "main"], in: repoDir)
+        try writeFile("A.swift", "let a = 1\n", in: repoDir)
+        try writeFile("B.swift", "let b = 1\n", in: repoDir)
+        try runGit(["add", "-A"], in: repoDir)
+        try runGit(["commit", "-q", "-m", "init"], in: repoDir)
+
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let driver = DualSessionMockDriver(repoDir: repoDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in kind == .agy ? driver : nil }
+        )
+
+        let threadA = try await engine.execute(.createThread(
+            id: nil,
+            title: "Session A",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))!
+        let threadB = try await engine.execute(.createThread(
+            id: nil,
+            title: "Session B",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))!
+
+        // Session A Turn 1 edits only A.swift -> toTreeOID is frozen immediately on completion.
+        _ = try await engine.execute(.dispatchMessage(threadID: threadA.id, text: "edit A", attachments: [], mode: .startImmediately))
+        try await waitUntil { await engine.thread(id: threadA.id)?.isRunning == false }
+
+        // Session B Turn 1 edits only B.swift in the same directory.
+        _ = try await engine.execute(.dispatchMessage(threadID: threadB.id, text: "edit B", attachments: [], mode: .startImmediately))
+        try await waitUntil { await engine.thread(id: threadB.id)?.isRunning == false }
+
+        // Session A Turn 2 starts & edits A.swift again -> Turn 1 must NOT absorb Session B's B.swift!
+        _ = try await engine.execute(.dispatchMessage(threadID: threadA.id, text: "edit A", attachments: [], mode: .startImmediately))
+        try await waitUntil {
+            let t = await engine.thread(id: threadA.id)
+            return t?.isRunning == false && t?.turns.count == 2
+        }
+
+        let finalA = await engine.thread(id: threadA.id)!
+        let finalB = await engine.thread(id: threadB.id)!
+        XCTAssertEqual(finalA.turns[0].changedFiles.map(\.path), ["A.swift"])
+        XCTAssertNotNil(finalA.turns[0].changedFiles.first?.toTreeOID)
+        XCTAssertEqual(finalA.turns[1].changedFiles.map(\.path), ["A.swift"])
+        XCTAssertEqual(finalB.turns[0].changedFiles.map(\.path), ["B.swift"])
+
+        // No-op turn skips post-turn tree snapshot even when unchanged untracked files already exist.
+        try writeFile("notes.tmp", "hello\n", in: repoDir)
+        let noopSnap = try await checkpoints.capture(threadID: threadA.id, turnID: UUID(), repoRoot: repoDir)
+        let unchangedOutcome = await checkpoints.capturePostTurnSnapshotIfChanged(since: noopSnap)
+        if case .unchanged? = unchangedOutcome {
+            // Expected
+        } else {
+            XCTFail("Expected .unchanged when no files were modified since pre-snapshot")
+        }
+
+        // Editing an existing untracked file triggers .snapshot instead of .unchanged.
+        try writeFile("notes.tmp", "hello updated\n", in: repoDir)
+        let changedOutcome = await checkpoints.capturePostTurnSnapshotIfChanged(since: noopSnap)
+        if case .snapshot = changedOutcome {
+            // Expected
+        } else {
+            XCTFail("Expected .snapshot when a pre-existing untracked file changed")
+        }
+    }
+
+    // MARK: - 3. Draft State Persistence Across Restarts
+
+    @MainActor
+    func testAgentDraftStatePersistsAndRestoresAcrossRestart() {
+        let storageURL = tempRoot.appendingPathComponent("agent-drafts.json", isDirectory: false)
+        let storage = AgentDraftStorage(fileURL: storageURL)
+
+        let existingThread = AgentThreadRecord(
+            id: UUID(),
+            title: "Existing Thread",
+            origin: .chat,
+            projectID: UUID(),
+            repoRootPath: tempRoot.path,
+            worktreePath: tempRoot.path,
+            modelSelection: ModelSelection(provider: .agy)
+        )
+        let draftAttachment = ChatAttachment(
+            id: UUID(),
+            kind: .file,
+            name: "notes.txt",
+            path: "/tmp/notes.txt",
+            mimeType: "text/plain"
+        )
+
+        let vm1 = AgentWorkspaceViewModel()
+        vm1.threads = [existingThread]
+        vm1.onDraftStateChanged = { state, immediate in
+            if immediate {
+                storage.saveImmediately(state)
+            } else {
+                storage.saveImmediately(state)
+            }
+        }
+        vm1.selectRealThread(existingThread.id)
+        vm1.draftText = "Unsent work on existing thread"
+        vm1.pendingAttachments = [draftAttachment]
+        vm1.syncActiveRealThreadUnsentState(for: existingThread.id)
+
+        vm1.beginNewDraft(
+            projectID: existingThread.projectID,
+            repoRootPath: tempRoot.path,
+            worktreePath: tempRoot.path,
+            createNewWorktree: false,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            personaID: "soul-engineer"
+        )
+        vm1.draftText = "Brand new unsent draft"
+        vm1.syncActiveDraftContent()
+        vm1.flushDraftPersistence()
+
+        // Simulate app restart with fresh ViewModel & storage instance.
+        let reloadedStorage = AgentDraftStorage(fileURL: storageURL)
+        let loadedState = reloadedStorage.load()
+
+        let vm2 = AgentWorkspaceViewModel()
+        vm2.threads = [existingThread]
+        vm2.restorePersistedDraftState(loadedState)
+
+        XCTAssertEqual(vm2.draftThreads.count, 1)
+        XCTAssertEqual(vm2.draftThreads.first?.draftText, "Brand new unsent draft")
+        XCTAssertEqual(vm2.activeDraftID, vm2.draftThreads.first?.id)
+        XCTAssertEqual(vm2.draftText, "Brand new unsent draft")
+        XCTAssertTrue(vm2.hasUnsentInput(for: existingThread.id))
+
+        vm2.selectRealThread(existingThread.id)
+        XCTAssertEqual(vm2.draftText, "Unsent work on existing thread")
+        XCTAssertEqual(vm2.pendingAttachments, [draftAttachment])
+    }
+
+    // MARK: - 4. Session Metadata Copy, Pasteboard, Token Display & Prompt Expansion
+
+    @MainActor
+    func testSessionReferenceCopyPasteTokensAndPromptExpansion() throws {
+        let threadID = UUID()
+        let thread = AgentThreadRecord(
+            id: threadID,
+            title: "Fix Auth Session",
+            origin: .chat,
+            projectID: UUID(),
+            repoRootPath: "/tmp/repo",
+            worktreePath: "/tmp/repo-wt",
+            providerSessionID: "acp-session-99",
+            modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen")
+        )
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        AgentSnapshotClipboard.copySessionID(thread.id, pasteboard: pb)
+        XCTAssertEqual(pb.string(forType: .string), threadID.uuidString)
+
+        AgentSnapshotClipboard.copySessionMetadata(thread, pasteboard: pb)
+        let sessionData = try XCTUnwrap(pb.data(forType: AgentSnapshotClipboard.sessionReferencePasteboardType))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decodedRef = try decoder.decode(SessionReference.self, from: sessionData)
+        XCTAssertEqual(decodedRef.id, threadID)
+        XCTAssertEqual(decodedRef.title, "Fix Auth Session")
+        XCTAssertEqual(decodedRef.worktreePath, "/tmp/repo-wt")
+        XCTAssertEqual(decodedRef.providerSessionID, "acp-session-99")
+
+        let token = SessionReferenceCodec.encodeToken(decodedRef)
+        let rawComposer = "Please inspect \(token) for regressions"
+        XCTAssertEqual(
+            SessionReferenceCodec.plainDisplayString(from: rawComposer),
+            "Please inspect Fix Auth Session for regressions"
+        )
+
+        // Prompt envelope keeps UI token in userMessage while expanding full metadata in fullPrompt.
+        let extracted = AgentPromptContextEnvelope.extract(from: rawComposer)
+        XCTAssertEqual(extracted.userMessage, rawComposer)
+        let fullPrompt = try XCTUnwrap(extracted.fullPrompt)
+        XCTAssertTrue(fullPrompt.contains("[Referenced Sessions Metadata]"))
+        XCTAssertTrue(fullPrompt.contains(threadID.uuidString))
+        XCTAssertTrue(fullPrompt.contains("Fix Auth Session"))
+        XCTAssertTrue(fullPrompt.contains("/tmp/repo-wt"))
+        XCTAssertTrue(fullPrompt.contains("acp-session-99"))
+
+        // Title fallback strips encoded tokens into clean session name.
+        XCTAssertEqual(
+            ThreadTitleService.inputPrefixFallbackTitle(from: rawComposer, attachmentNames: []),
+            "Please inspect Fix Auth Session for regressions"
+        )
+
+        // Composer TextView round-trips inline attachment pill + serialized token.
+        let tv = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 300, height: 60))
+        tv.isRichText = true
+        tv.isEditable = true
+        tv.setProgrammaticSerializedText(rawComposer)
+        XCTAssertEqual(tv.serializedSessionText(), rawComposer)
+        let att = tv.textStorage?.attribute(.attachment, at: 15, effectiveRange: nil) as? SessionReferenceTextAttachment
+        XCTAssertEqual(att?.reference.id, threadID)
+        XCTAssertEqual(att?.reference.title, "Fix Auth Session")
+    }
+
+    // MARK: - 5. Click Worktree Changes Badge -> Open & Navigate to Changes Page
+
+    @MainActor
+    func testOpenChangesNavigatesDirectlyToChangesPage() throws {
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevListVisible = store.listVisible
+        let prevAgentVisible = store.agentPaneVisible
+        let prevLayout = store.settings.agentLayoutMode
+        defer {
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+            store.listVisible = prevListVisible
+            store.agentPaneVisible = prevAgentVisible
+            store.settings.agentLayoutMode = prevLayout
+        }
+
+        let wtURL = tempRoot.appendingPathComponent("wt-feature", isDirectory: true)
+        try FileManager.default.createDirectory(at: wtURL, withIntermediateDirectories: true)
+        let wt = Project(url: wtURL)
+        wt.worktreeOf = UUID()
+        let wtProject = wt
+        wtProject.status.changes = [
+            FileChange(path: "Sources/Foo.swift", kind: .modified),
+            FileChange(path: "Sources/Bar.swift", kind: .added),
+        ]
+        wtProject.tab = .files
+        wtProject.selectedChangeID = nil
+
+        store.projects = [wtProject]
+        store.selectedProjectID = nil
+        store.listVisible = false
+        store.settings.agentLayoutMode = .replaceViewer
+        store.agentPaneVisible = true
+
+        store.openChanges(for: wtProject)
+
+        XCTAssertEqual(store.selectedProjectID, wtProject.id)
+        XCTAssertTrue(store.listVisible)
+        XCTAssertEqual(wtProject.tab, .changes)
+        XCTAssertTrue(wtProject.hasUserChosenTab)
+        XCTAssertFalse(store.agentPaneVisible)
+        XCTAssertEqual(wtProject.selectedChangeID, ChangeRow.fileID("Sources/Foo.swift"))
+    }
+
+    // MARK: - Helpers
+
+    private func writeFile(_ relPath: String, _ content: String, in dir: URL) throws {
+        let url = dir.appendingPathComponent(relPath, isDirectory: false)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(content.utf8).write(to: url)
+    }
+
+    private func runGit(_ arguments: [String], in dir: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: Git.executable)
+        process.arguments = [
+            "-c", "user.name=Dif Tests",
+            "-c", "user.email=tests@example.invalid",
+            "-c", "commit.gpgsign=false",
+        ] + arguments
+        process.currentDirectoryURL = dir
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+    }
+
+    private func waitUntil(
+        timeoutSeconds: TimeInterval = 5.0,
+        _ condition: @escaping () async -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if await condition() {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTFail("Timed out waiting for condition")
+    }
+}
+
+private final class DualSessionMockDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind = .agy
+    let transportKind: ProviderTransportKind = .acp
+    let repoDir: URL
+
+    init(repoDir: URL) {
+        self.repoDir = repoDir
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, instanceID: config.id, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] {
+        []
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        DualSessionMockSession(repoDir: repoDir)
+    }
+}
+
+private final class DualSessionMockSession: T3ProviderSession, @unchecked Sendable {
+    let provider: T3ProviderKind = .agy
+    let sessionID: String = UUID().uuidString
+    let repoDir: URL
+    private let lock = NSLock()
+    private var counter = 0
+
+    init(repoDir: URL) {
+        self.repoDir = repoDir
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        let targetRel = prompt.contains("edit B") ? "B.swift" : "A.swift"
+        let nextVal = lock.withLock { () -> Int in
+            counter += 1
+            return counter + 1
+        }
+        let targetURL = repoDir.appendingPathComponent(targetRel, isDirectory: false)
+        try Data("let val = \(nextVal)\n".utf8).write(to: targetURL)
+        onDelta(.toolCallStarted(
+            id: "edit-\(nextVal)",
+            title: "edit_file",
+            kind: "edit",
+            input: "{\"TargetFile\":\"\(targetURL.path)\"}",
+            segmentKey: "edit"
+        ))
+        onDelta(.toolCallUpdated(id: "edit-\(nextVal)", title: "edit_file", status: .outputAvailable, input: nil, output: "ok"))
+        onDelta(.messageDelta("Edited \(targetRel)"))
+        onDelta(.turnCompleted(stopReason: "end_turn"))
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func interrupt() async throws {}
+    func close() async {}
+}

@@ -1616,6 +1616,7 @@ private struct AlmaUserBubbleBlock: View {
     var onRollbackFiles: (() -> Void)? = nil
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.colorScheme) private var colorScheme
     @State private var hovering = false
     @State private var showFullPrompt = false
     @State private var copiedPrompt = false
@@ -1659,7 +1660,7 @@ private struct AlmaUserBubbleBlock: View {
                         }
 
                         if hasText {
-                            Text(trimmedText)
+                            userMessageTextView(trimmedText)
                                 .font(.ui(size: 12.5))
                                 .foregroundStyle(Color.difText)
                                 .textSelection(.enabled)
@@ -1788,6 +1789,42 @@ private struct AlmaUserBubbleBlock: View {
             try? await Task.sleep(for: .seconds(1.3))
             copiedPrompt = false
         }
+    }
+
+    @ViewBuilder
+    private func userMessageTextView(_ rawText: String) -> some View {
+        let segments = SessionReferenceCodec.parseSegments(from: rawText)
+        let hasSession = segments.contains {
+            if case .session = $0 { return true }
+            return false
+        }
+        if !hasSession {
+            Text(rawText)
+        } else {
+            Text(Self.attributedUserMessage(segments: segments, isDark: colorScheme == .dark))
+        }
+    }
+
+    private static func attributedUserMessage(
+        segments: [SessionReferenceCodec.Segment],
+        isDark: Bool
+    ) -> AttributedString {
+        var result = AttributedString()
+        let badgeFG = isDark ? Color(NSColor(hex: 0x5EEAD4)) : Color(NSColor(hex: 0x0F766E))
+        let badgeBG = Color.teal.opacity(isDark ? 0.22 : 0.14)
+        for segment in segments {
+            switch segment {
+            case .text(let chunk):
+                result.append(AttributedString(chunk))
+            case .session(let ref):
+                var token = AttributedString(" \(ref.title) ")
+                token.foregroundColor = badgeFG
+                token.backgroundColor = badgeBG
+                token.font = .ui(size: 12.5, weight: .semibold)
+                result.append(token)
+            }
+        }
+        return result
     }
 
     private func attachmentStrip(_ attachments: [ChatAttachment]) -> some View {

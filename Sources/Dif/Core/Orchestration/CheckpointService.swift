@@ -27,6 +27,17 @@ actor CheckpointService {
         var untrackedFiles: [String]
     }
 
+    struct PostTurnTreeSnapshot: Sendable {
+        var trackedTreeOID: String
+        var fullTreeOID: String
+        var untrackedFiles: [String]
+    }
+
+    enum PostTurnCaptureOutcome: Sendable {
+        case unchanged
+        case snapshot(PostTurnTreeSnapshot)
+    }
+
     /// Root checkpoint storage directory (`~/Library/Application Support/DiffCode/checkpoints`, or isolated under XCTest).
     static var defaultRootURL: URL {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
@@ -89,6 +100,52 @@ actor CheckpointService {
         try persistSnapshot(snapshot, into: turnDir)
         snapshotsByTurnID[turnID] = snapshot
         return snapshot
+    }
+
+    /// Reuses `preSnapshot.repoRootPath` and skips `captureTreeOIDs` when the working tree has not changed
+    /// since `preSnapshot` (pure Q&A / no-op turns incur zero temp-index or tree-object writes).
+    func capturePostTurnSnapshotIfChanged(since preSnapshot: CheckpointSnapshot) async -> PostTurnCaptureOutcome? {
+        let repoRoot = URL(fileURLWithPath: preSnapshot.repoRootPath, isDirectory: true)
+        guard FileManager.default.fileExists(atPath: repoRoot.path),
+              let trackedTreeOID = preSnapshot.treeOID, !trackedTreeOID.isEmpty else {
+            return nil
+        }
+
+        var hasTrackedChanges = false
+        do {
+            _ = try await Git.run(["diff", "--quiet", trackedTreeOID], in: repoRoot)
+        } catch {
+            hasTrackedChanges = true
+        }
+
+        guard let currentUntracked = try? await listUntrackedPaths(in: repoRoot) else {
+            return nil
+        }
+
+        let prevUntracked = untrackedFiles(for: preSnapshot)
+        let hasUntrackedChanges = hasTrackedChanges
+            || Set(currentUntracked) != Set(prevUntracked)
+            || untrackedContentsDiffer(currentUntracked, since: preSnapshot, repoRoot: repoRoot)
+
+        if !hasTrackedChanges && !hasUntrackedChanges {
+            return .unchanged
+        }
+
+        let headOID = try? await Git.runString(["rev-parse", "--verify", "HEAD"], in: repoRoot)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveHead = (headOID?.isEmpty == true) ? nil : headOID
+        guard let treeOIDs = try? await captureTreeOIDs(
+            in: repoRoot,
+            headOID: effectiveHead,
+            hasUntracked: !currentUntracked.isEmpty
+        ) else {
+            return nil
+        }
+        return .snapshot(PostTurnTreeSnapshot(
+            trackedTreeOID: treeOIDs.trackedTreeOID,
+            fullTreeOID: treeOIDs.fullTreeOID,
+            untrackedFiles: currentUntracked
+        ))
     }
 
     /// Looks up a previously captured snapshot from memory or disk.
@@ -340,6 +397,54 @@ actor CheckpointService {
         return files.sorted { $0.path < $1.path }
     }
 
+    /// Computes changed files between `prevSnapshot` and an immediate `PostTurnTreeSnapshot`,
+    /// freezing `toTreeOID` so later edits by other sessions never pollute this turn's diff.
+    func changedFiles(
+        from prevSnapshot: CheckpointSnapshot,
+        toPostTurn post: PostTurnTreeSnapshot
+    ) async -> [TurnChangedFile] {
+        guard let trackedFromOID = prevSnapshot.treeOID, !trackedFromOID.isEmpty else { return [] }
+        let repoRoot = URL(fileURLWithPath: prevSnapshot.repoRootPath, isDirectory: true)
+        let prevUntracked = untrackedFiles(for: prevSnapshot)
+        let hasFullSnapshots = (prevSnapshot.fullTreeOID?.isEmpty == false) && !post.fullTreeOID.isEmpty
+        let fromOID = hasFullSnapshots ? prevSnapshot.fullTreeOID! : trackedFromOID
+        let toOID = hasFullSnapshots ? post.fullTreeOID : post.trackedTreeOID
+
+        var files = await changedFiles(
+            fromOID: fromOID,
+            toOID: toOID,
+            untrackedBefore: prevUntracked,
+            repoRoot: repoRoot
+        )
+        let prevSet = Set(prevUntracked)
+        let nextSet = Set(post.untrackedFiles)
+        if hasFullSnapshots {
+            for idx in files.indices {
+                let path = files[idx].path
+                if nextSet.contains(path) && !prevSet.contains(path) && files[idx].statusCode.uppercased() == "A" {
+                    files[idx].isUntracked = true
+                }
+            }
+            return files.sorted { $0.path < $1.path }
+        }
+        var seen = Set(files.map(\.path))
+        for path in post.untrackedFiles where !prevSet.contains(path) && !seen.contains(path) {
+            seen.insert(path)
+            let liveURL = repoRoot.appendingPathComponent(path, isDirectory: false)
+            files.append(TurnChangedFile(
+                path: path,
+                oldPath: nil,
+                statusCode: "A",
+                additions: Self.countTextLines(at: liveURL),
+                deletions: 0,
+                fromTreeOID: fromOID,
+                toTreeOID: toOID,
+                isUntracked: true
+            ))
+        }
+        return files.sorted { $0.path < $1.path }
+    }
+
     /// Computes the net changed files across an ordered list of turns using the earliest available checkpoint
     /// against the live working tree, falling back to merged per-turn records when snapshots are absent.
     func computeAggregateChangedFiles(
@@ -466,6 +571,36 @@ actor CheckpointService {
         let manifestData = try Self.makeEncoder().encode(UntrackedManifest(untrackedFiles: backedUp))
         try manifestData.write(to: manifestURL, options: .atomic)
         return manifestURL
+    }
+
+    private func untrackedContentsDiffer(
+        _ paths: [String],
+        since preSnapshot: CheckpointSnapshot,
+        repoRoot: URL
+    ) -> Bool {
+        guard !paths.isEmpty else { return false }
+        guard paths.count <= 200 else { return true }
+        let fm = FileManager.default
+        let backupRoot = checkpointDirectory(threadID: preSnapshot.threadID, turnID: preSnapshot.turnID)
+            .appendingPathComponent("untracked", isDirectory: true)
+        for path in paths {
+            let liveURL = repoRoot.appendingPathComponent(path, isDirectory: false)
+            let backupURL = backupRoot.appendingPathComponent(path, isDirectory: false)
+            guard let liveAttrs = try? fm.attributesOfItem(atPath: liveURL.path),
+                  let backupAttrs = try? fm.attributesOfItem(atPath: backupURL.path),
+                  let liveSize = (liveAttrs[.size] as? NSNumber)?.int64Value,
+                  let backupSize = (backupAttrs[.size] as? NSNumber)?.int64Value,
+                  liveSize == backupSize else {
+                return true
+            }
+            guard liveSize <= 5 * 1024 * 1024,
+                  let liveData = try? Data(contentsOf: liveURL),
+                  let backupData = try? Data(contentsOf: backupURL),
+                  liveData == backupData else {
+                return true
+            }
+        }
+        return false
     }
 
     private func loadUntrackedManifest(for checkpoint: CheckpointSnapshot) -> UntrackedManifest {

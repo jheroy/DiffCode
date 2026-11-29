@@ -17,9 +17,33 @@ extension EnvironmentValues {
 /// as either raw source text or crisp PNG images.
 @MainActor
 enum AgentSnapshotClipboard {
+    static let sessionReferencePasteboardType = NSPasteboard.PasteboardType("com.nanshanbei.DiffCode.session-reference.v1")
+    static let composerTextPasteboardType = NSPasteboard.PasteboardType("com.nanshanbei.DiffCode.composer-text.v1")
+
     static func copyText(_ text: String, pasteboard: NSPasteboard = .general) {
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
+    }
+
+    static func copySessionID(_ threadID: UUID, pasteboard: NSPasteboard = .general) {
+        copyText(threadID.uuidString, pasteboard: pasteboard)
+    }
+
+    static func copySessionMetadata(_ thread: AgentThreadRecord, pasteboard: NSPasteboard = .general) {
+        let reference = SessionReference(thread: thread)
+        let item = NSPasteboardItem()
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(reference) {
+            item.setData(data, forType: sessionReferencePasteboardType)
+        }
+        let jsonString = SessionReferenceCodec.clipboardJSONString(for: reference)
+        item.setString(jsonString, forType: .string)
+        pasteboard.clearContents()
+        if !pasteboard.writeObjects([item]) {
+            pasteboard.setString(jsonString, forType: .string)
+        }
     }
 
     /// Copies a user message together with its image/file attachments using a structured pasteboard flavor
@@ -30,22 +54,28 @@ enum AgentSnapshotClipboard {
         attachments: [ChatAttachment],
         pasteboard: NSPasteboard = .general
     ) {
-        guard !attachments.isEmpty else {
+        let plainText = SessionReferenceCodec.plainDisplayString(from: text)
+        let hasSessionTokens = plainText != text
+
+        guard !attachments.isEmpty || hasSessionTokens else {
             copyText(text, pasteboard: pasteboard)
             return
         }
 
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPlain = plainText.trimmingCharacters(in: .whitespacesAndNewlines)
         let payload = AgentAttachmentImageStore.CopiedUserMessagePayload(
             text: text,
             attachments: attachments
         )
         let item = NSPasteboardItem()
-        if let payloadData = try? JSONEncoder().encode(payload) {
+        if !attachments.isEmpty, let payloadData = try? JSONEncoder().encode(payload) {
             item.setData(payloadData, forType: AgentAttachmentImageStore.userMessagePayloadPasteboardType)
         }
-        if !trimmed.isEmpty {
-            item.setString(text, forType: .string)
+        if hasSessionTokens, let rawData = text.data(using: .utf8) {
+            item.setData(rawData, forType: composerTextPasteboardType)
+        }
+        if !trimmedPlain.isEmpty {
+            item.setString(plainText, forType: .string)
         } else if let firstImage = attachments.first(where: { $0.kind == .image }),
                   let path = firstImage.path,
                   let image = NSImage(contentsOfFile: path),
@@ -58,8 +88,8 @@ enum AgentSnapshotClipboard {
         }
 
         pasteboard.clearContents()
-        if !pasteboard.writeObjects([item]), !trimmed.isEmpty {
-            pasteboard.setString(text, forType: .string)
+        if !pasteboard.writeObjects([item]), !trimmedPlain.isEmpty {
+            pasteboard.setString(plainText, forType: .string)
         }
     }
 

@@ -2424,7 +2424,22 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 fallbackMeta: update["_meta"]
             )
             let resolvedKind = formatted.kind
-            let input = formatted.input
+            var input = formatted.input
+            let locationPaths = (update["locations"]?.arrayValue ?? [])
+                .compactMap { $0["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if !locationPaths.isEmpty,
+               let kindLower = resolvedKind?.lowercased(),
+               ["edit", "write", "delete", "move", "patch"].contains(kindLower) {
+                let missing = locationPaths.filter { path in
+                    guard let input else { return true }
+                    return !input.contains(path)
+                }
+                if !missing.isEmpty {
+                    let joined = missing.joined(separator: "\n")
+                    input = (input?.isEmpty == false) ? "\(input!)\n\(joined)" : joined
+                }
+            }
             let output = (update["rawOutput"] ?? update["content"])?.compactText()
             if kind == "tool_call" {
                 return [.toolCallStarted(

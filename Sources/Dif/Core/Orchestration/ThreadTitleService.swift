@@ -72,7 +72,9 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let extractedUser = SessionReferenceCodec.plainDisplayString(
+            from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        )
         let cleanMessage = extractedUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMessage = cleanMessage.isEmpty ? userMessage.trimmingCharacters(in: .whitespacesAndNewlines) : cleanMessage
         let trimmedProject = nonEmpty(projectTitle)
@@ -190,7 +192,9 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let extractedUser = SessionReferenceCodec.plainDisplayString(
+            from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        )
         let cleanMessage = extractedUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMessage = cleanMessage.isEmpty ? userMessage.trimmingCharacters(in: .whitespacesAndNewlines) : cleanMessage
         let trimmedProject = nonEmpty(projectTitle)
@@ -255,7 +259,9 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let extractedUser = SessionReferenceCodec.plainDisplayString(
+            from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        )
         let effectiveMessage = nonEmpty(extractedUser) ?? nonEmpty(userMessage) ?? ""
         let trimmedProject = nonEmpty(projectTitle)
         let trimmedInstructions = nonEmpty(customInstructions)
@@ -510,7 +516,9 @@ enum ThreadTitleService: Sendable {
 
     /// Best-effort local ASCII slug fallback extracted from English technical tokens when offline or timed out.
     static func heuristicWorktreeSlugFallback(from message: String) -> String? {
-        let extracted = AgentPromptContextEnvelope.extract(from: message).userMessage
+        let extracted = SessionReferenceCodec.plainDisplayString(
+            from: AgentPromptContextEnvelope.extract(from: message).userMessage
+        )
         var text = extracted
             .replacingOccurrences(of: #"```[\s\S]*?```"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
@@ -549,7 +557,9 @@ enum ThreadTitleService: Sendable {
 
     /// Generates a clean local fallback title only when AI generation fails/is offline and the user message is descriptive enough.
     static func heuristicFallbackTitle(from message: String, projectTitle: String?) -> String? {
-        let extracted = AgentPromptContextEnvelope.extract(from: message).userMessage
+        let extracted = SessionReferenceCodec.plainDisplayString(
+            from: AgentPromptContextEnvelope.extract(from: message).userMessage
+        )
         let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 

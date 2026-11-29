@@ -561,6 +561,7 @@ private struct ProjectRow: View {
     var directSessionCount = 0
     @Environment(AppStore.self) private var store
     @State private var hovering = false
+    @State private var hoveringChangesBadge = false
 
     private var rootProjectForIcon: Project {
         var cursor = project
@@ -684,13 +685,28 @@ private struct ProjectRow: View {
                     .foregroundStyle(.orange)
                     .help(project.errorMessage ?? "")
             } else if changes > 0 {
-                Text("\(changes)")
-                    .font(.ui(size: 10.5, weight: .semibold, design: .rounded))
-                    .foregroundStyle(isSelected ? Color.white : Color.difText2)
-                    .padding(.horizontal, 6.5)
-                    .padding(.vertical, 1.5)
-                    .background(Capsule().fill(isSelected ? Color.difAccent.opacity(0.85) : Color.difText.opacity(0.08)))
-                    .overlay(Capsule().strokeBorder(isSelected ? Color.white.opacity(0.24) : Color.difText.opacity(0.10), lineWidth: 0.5))
+                let badgeFG: Color = isSelected ? .white : (hoveringChangesBadge ? .difAccent : .difText2)
+                let badgeFill: Color = isSelected
+                    ? Color.difAccent.opacity(hoveringChangesBadge ? 1.0 : 0.85)
+                    : (hoveringChangesBadge ? Color.difAccent.opacity(0.16) : Color.difText.opacity(0.08))
+                let badgeStroke: Color = isSelected
+                    ? Color.white.opacity(hoveringChangesBadge ? 0.42 : 0.24)
+                    : (hoveringChangesBadge ? Color.difAccent.opacity(0.32) : Color.difText.opacity(0.10))
+                Button {
+                    store.openChanges(for: project)
+                } label: {
+                    Text("\(changes)")
+                        .font(.ui(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(badgeFG)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(badgeFill))
+                        .overlay(Capsule().strokeBorder(badgeStroke, lineWidth: 0.5))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hoveringChangesBadge = $0 }
+                .difHelp(L("Open Changes (\(changes))", "打开变更页面 (\(changes))"))
             }
         }
         .padding(.horizontal, 8)
@@ -1271,6 +1287,20 @@ private struct SidebarActiveThreadRow: View {
                 Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.sparkles")
             }
 
+            Button {
+                AgentSnapshotClipboard.copySessionID(current.id)
+                store.showToast(L("Copied Session ID", "已复制会话 ID"))
+            } label: {
+                Label(L("Copy Session ID", "复制会话 ID"), systemImage: "number")
+            }
+
+            Button {
+                AgentSnapshotClipboard.copySessionMetadata(current)
+                store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+            } label: {
+                Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
+            }
+
             Divider()
 
             Button {
@@ -1706,6 +1736,20 @@ private struct SidebarSettledThreadRow: View {
                 openThread()
             } label: {
                 Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.sparkles")
+            }
+
+            Button {
+                AgentSnapshotClipboard.copySessionID(thread.id)
+                store.showToast(L("Copied Session ID", "已复制会话 ID"))
+            } label: {
+                Label(L("Copy Session ID", "复制会话 ID"), systemImage: "number")
+            }
+
+            Button {
+                AgentSnapshotClipboard.copySessionMetadata(thread)
+                store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+            } label: {
+                Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
             }
 
             Button {

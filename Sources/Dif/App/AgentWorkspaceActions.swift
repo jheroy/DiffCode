@@ -126,6 +126,13 @@ extension AppStore {
         MacDeviceService.shared.endAllKeepAwake()
         MacDeviceService.shared.setDockBadge(nil)
 
+        if let currentID = agentWorkspace.selectedThread?.id {
+            agentWorkspace.syncActiveRealThreadUnsentState(for: currentID)
+        } else if agentWorkspace.activeDraftID != nil {
+            agentWorkspace.syncActiveDraftContent()
+        }
+        AgentDraftStorage.shared.saveImmediately(agentWorkspace.persistedDraftStateSnapshot())
+
         coordinator.detachedWindowController?.closeProgrammatically()
         coordinator.detachedWindowController = nil
         coordinator.terminalManager.terminateAll()
@@ -309,11 +316,18 @@ extension AppStore {
         if settings.openedAgentWorktreePaths.contains(where: { Self.canonicalWorktreeKey(for: $0) == key }) {
             return true
         }
-        return agentWorkspace.threads.contains { thread in
+        if agentWorkspace.threads.contains(where: { thread in
             !thread.isArchived
                 && !thread.origin.isChildThread
                 && (thread.projectID == project.id
                     || thread.worktreePath.map({ Self.canonicalWorktreeKey(for: $0) == key }) == true)
+        }) {
+            return true
+        }
+        return agentWorkspace.draftThreads.contains { draft in
+            draft.hasUserContent
+                && (draft.projectID == project.id
+                    || draft.worktreePath.map({ Self.canonicalWorktreeKey(for: $0) == key }) == true)
         }
     }
 
@@ -697,8 +711,13 @@ extension AppStore {
         } else {
             agentWorkspace.threads = threads
         }
-        if agentWorkspace.selectedThreadID == nil {
+        let persistedDrafts = AgentDraftStorage.shared.load()
+        agentWorkspace.restorePersistedDraftState(persistedDrafts)
+        if agentWorkspace.selectedThreadID == nil && agentWorkspace.activeDraftID == nil {
             agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
+            if let selectedID = agentWorkspace.selectedThreadID {
+                agentWorkspace.restoreComposerForRealThread(selectedID)
+            }
         }
         if settings.agentLayoutMode != .detachedWindow, let currentProject {
             let hasSession = hasOpenedAgentSession(for: currentProject)
@@ -1565,6 +1584,14 @@ extension AppStore {
             }
         }
 
+        agentWorkspace.onDraftStateChanged = { state, immediate in
+            if immediate {
+                AgentDraftStorage.shared.saveImmediately(state)
+            } else {
+                AgentDraftStorage.shared.scheduleSave(state)
+            }
+        }
+
         agentWorkspace.onSelectThread = { [weak self] threadID in
             guard let self else { return }
             self.agentWorkspace.selectRealThread(threadID)
@@ -1637,6 +1664,7 @@ extension AppStore {
         }
 
         agentWorkspace.onDeleteThread = { [weak self, weak coordinator] threadID in
+            self?.agentWorkspace.clearUnsentInput(for: threadID)
             Task { [weak self, weak coordinator] in
                 _ = try? await coordinator?.orchestration.execute(.deleteThread(threadID: threadID))
                 if self?.agentWorkspace.activeSideChatThread?.id == threadID {
@@ -2223,6 +2251,7 @@ extension AppStore {
             agentWorkspace.activeDraftID = nil
             agentWorkspace.pendingDraft = nil
             agentWorkspace.selectedThreadID = record.id
+            agentWorkspace.flushDraftPersistence()
         }
         refreshAgentWorkspaceFiles()
         return record

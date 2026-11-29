@@ -82,8 +82,13 @@ struct AgentTaskStepsOverlay: View {
         return dismissedTurnKeys.contains(turnKey)
     }
 
+    static func shouldDisplay(steps: [AgentTaskStep], isDismissed: Bool) -> Bool {
+        let summary = AgentTaskStepsSummary(steps: steps)
+        return !summary.steps.isEmpty && !isDismissed && !summary.isAllCompleted
+    }
+
     private var shouldShow: Bool {
-        !steps.isEmpty && !isDismissed
+        Self.shouldDisplay(steps: steps, isDismissed: isDismissed)
     }
 
     var body: some View {

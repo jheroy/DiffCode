@@ -64,9 +64,8 @@ struct PendingSideChatDraft: Identifiable, Equatable, Hashable, Sendable {
     var personaID: String?
 }
 
-/// Ephemeral unsent draft thread kept out of persistent storage until the user actually types/attaches
-/// (at which point it surfaces in the sidebar with a draft badge) and materialized only upon Send.
-struct AgentDraftThread: Identifiable, Equatable, Hashable, Sendable {
+/// Ephemeral unsent draft thread persisted across restarts until the user sends or discards it.
+struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     let id: UUID
     var projectID: UUID?
     var repoRootPath: String?
@@ -86,7 +85,7 @@ struct AgentDraftThread: Identifiable, Equatable, Hashable, Sendable {
     }
 
     var sidebarPreviewTitle: String {
-        let singleLine = draftText
+        let singleLine = SessionReferenceCodec.plainDisplayString(from: draftText)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !singleLine.isEmpty {
@@ -145,6 +144,8 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored var isSendingCurrentComposer = false
     @ObservationIgnored var isMainComposerFocused = false
     @ObservationIgnored var isSideChatComposerFocused = false
+    @ObservationIgnored var suppressDraftPersistence = false
+    @ObservationIgnored var onDraftStateChanged: ((PersistedAgentDraftState, Bool) -> Void)? = nil
     @ObservationIgnored var unsentComposerByThreadID: [UUID: (text: String, attachments: [ChatAttachment])] = [:]
     @ObservationIgnored var timelineVisibleWindowByThreadID: [UUID: Int] = [:]
 
@@ -603,6 +604,7 @@ final class AgentWorkspaceViewModel {
             draftThreads.removeAll { $0.id == current.id }
             pendingDraft = current
         }
+        notifyDraftStateChanged(immediate: false)
     }
 
     func updateActiveDraftWorktree(
@@ -628,6 +630,7 @@ final class AgentWorkspaceViewModel {
             } else {
                 pendingDraft = draft
             }
+            notifyDraftStateChanged(immediate: false)
         } else {
             beginNewDraft(
                 projectID: projectID,
@@ -660,6 +663,7 @@ final class AgentWorkspaceViewModel {
         if selectedThreadID != threadID { selectedThreadID = threadID }
         restoreComposerForRealThread(threadID)
         composerUndoResetToken += 1
+        notifyDraftStateChanged(immediate: false)
     }
 
     func selectDraft(_ draftID: UUID) {
@@ -681,6 +685,7 @@ final class AgentWorkspaceViewModel {
         pendingAttachments = draft.pendingAttachments
         composerUndoResetToken += 1
         composerFocusToken += 1
+        notifyDraftStateChanged(immediate: false)
     }
 
     func discardDraft(_ draftID: UUID) {
@@ -698,6 +703,7 @@ final class AgentWorkspaceViewModel {
             }
             composerUndoResetToken += 1
         }
+        notifyDraftStateChanged(immediate: true)
     }
 
     /// Closes only the active preview / picker / side-chat / draft / thread session without closing any window.
@@ -731,6 +737,7 @@ final class AgentWorkspaceViewModel {
             draftText = ""
             pendingAttachments = []
             composerUndoResetToken += 1
+            notifyDraftStateChanged(immediate: true)
             return .closedDraft
         }
         if let current = selectedThread {
@@ -747,6 +754,7 @@ final class AgentWorkspaceViewModel {
             draftText = ""
             pendingAttachments = []
             composerUndoResetToken += 1
+            notifyDraftStateChanged(immediate: true)
             return .closedThread
         }
         return .none
@@ -772,6 +780,7 @@ final class AgentWorkspaceViewModel {
         if pendingDraft?.id == id {
             pendingDraft = nil
         }
+        notifyDraftStateChanged(immediate: true)
         return matched
     }
 
@@ -789,7 +798,7 @@ final class AgentWorkspaceViewModel {
         }
     }
 
-    private func restoreComposerForRealThread(_ threadID: UUID) {
+    func restoreComposerForRealThread(_ threadID: UUID) {
         if let saved = unsentComposerByThreadID[threadID] {
             if draftText != saved.text { draftText = saved.text }
             if pendingAttachments != saved.attachments { pendingAttachments = saved.attachments }
@@ -822,11 +831,105 @@ final class AgentWorkspaceViewModel {
             unsentComposerByThreadID.removeValue(forKey: threadID)
             threadIDsWithUnsentInput.remove(threadID)
         }
+        notifyDraftStateChanged(immediate: false)
     }
 
     func clearUnsentInput(for threadID: UUID) {
         unsentComposerByThreadID.removeValue(forKey: threadID)
         threadIDsWithUnsentInput.remove(threadID)
+        notifyDraftStateChanged(immediate: true)
+    }
+
+    /// Produces a serializable snapshot of all non-empty drafts, per-thread unsent inputs, and active selection.
+    func persistedDraftStateSnapshot() -> PersistedAgentDraftState {
+        var unsentMap: [String: PersistedUnsentComposer] = [:]
+        for (id, entry) in unsentComposerByThreadID {
+            let item = PersistedUnsentComposer(text: entry.text, attachments: entry.attachments)
+            if item.hasUserContent {
+                unsentMap[id.uuidString] = item
+            }
+        }
+        if !isSendingCurrentComposer, activeDraftID == nil, let tid = selectedThread?.id {
+            let activeItem = PersistedUnsentComposer(text: draftText, attachments: pendingAttachments)
+            if activeItem.hasUserContent {
+                unsentMap[tid.uuidString] = activeItem
+            } else {
+                unsentMap.removeValue(forKey: tid.uuidString)
+            }
+        }
+        var drafts = draftThreads.filter(\.hasUserContent)
+        if !isSendingCurrentComposer,
+           selectedThread == nil,
+           let currentDraft = activeDraft,
+           currentDraft.hasUserContent,
+           !drafts.contains(where: { $0.id == currentDraft.id }) {
+            drafts.insert(currentDraft, at: 0)
+        }
+        let persistedActiveDraftID: UUID? = {
+            guard let activeDraftID, drafts.contains(where: { $0.id == activeDraftID }) else {
+                return nil
+            }
+            return activeDraftID
+        }()
+        return PersistedAgentDraftState(
+            version: 1,
+            draftThreads: drafts,
+            unsentComposersByThreadID: unsentMap,
+            activeDraftID: persistedActiveDraftID,
+            selectedThreadID: persistedActiveDraftID == nil ? selectedThreadID : nil
+        )
+    }
+
+    /// Restores persisted draft threads and per-thread unsent composer inputs after launch hydration.
+    func restorePersistedDraftState(_ state: PersistedAgentDraftState) {
+        suppressDraftPersistence = true
+        defer { suppressDraftPersistence = false }
+
+        let validThreadIDs = Set(threads.map(\.id))
+        var restoredUnsent: [UUID: (text: String, attachments: [ChatAttachment])] = [:]
+        var restoredIDs: Set<UUID> = []
+        for (rawID, entry) in state.unsentComposersByThreadID {
+            guard let id = UUID(uuidString: rawID),
+                  validThreadIDs.contains(id),
+                  entry.hasUserContent else { continue }
+            restoredUnsent[id] = (entry.text, entry.attachments)
+            restoredIDs.insert(id)
+        }
+        unsentComposerByThreadID = restoredUnsent
+        threadIDsWithUnsentInput = restoredIDs
+        draftThreads = state.draftThreads.filter(\.hasUserContent)
+
+        if let savedDraftID = state.activeDraftID,
+           let savedDraft = draftThreads.first(where: { $0.id == savedDraftID }) {
+            hasClosedActiveSession = false
+            selectedThreadID = nil
+            pendingDraft = nil
+            activeDraftID = savedDraft.id
+            selectedModelSelection = savedDraft.modelSelection
+            selectedRuntimeMode = savedDraft.runtimeMode
+            selectedInteractionMode = savedDraft.interactionMode
+            selectedPersonaID = savedDraft.personaID
+            draftText = savedDraft.draftText
+            pendingAttachments = savedDraft.pendingAttachments
+            composerUndoResetToken += 1
+        } else if let savedThreadID = state.selectedThreadID,
+                  threads.contains(where: { $0.id == savedThreadID && !$0.isArchived && !$0.origin.isChildThread }) {
+            hasClosedActiveSession = false
+            pendingDraft = nil
+            activeDraftID = nil
+            selectedThreadID = savedThreadID
+            restoreComposerForRealThread(savedThreadID)
+            composerUndoResetToken += 1
+        }
+    }
+
+    private func notifyDraftStateChanged(immediate: Bool) {
+        guard !suppressDraftPersistence else { return }
+        onDraftStateChanged?(persistedDraftStateSnapshot(), immediate)
+    }
+
+    func flushDraftPersistence() {
+        notifyDraftStateChanged(immediate: true)
     }
 
     var hasActiveSideChat: Bool {
@@ -2363,6 +2466,20 @@ struct AgentThreadContextMenuItems: View {
     let thread: AgentThreadRecord
 
     var body: some View {
+        Button {
+            AgentSnapshotClipboard.copySessionID(thread.id)
+        } label: {
+            Label(L("Copy Session ID", "复制会话 ID"), systemImage: "number")
+        }
+
+        Button {
+            AgentSnapshotClipboard.copySessionMetadata(thread)
+        } label: {
+            Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
+        }
+
+        Divider()
+
         Button {
             viewModel.onRegenerateThreadTitle?(thread.id)
         } label: {
@@ -7283,6 +7400,7 @@ struct AgentComposerPanel: View {
             viewModel.composerUndoResetToken += 1
         }
         viewModel.isSendingCurrentComposer = false
+        viewModel.flushDraftPersistence()
     }
 
     private func applyModelSelection(_ selection: ModelSelection) {
@@ -8224,6 +8342,126 @@ enum AlmaComposerAttachmentUndo {
     }
 }
 
+/// Inline attachment cell rendering a pasted `SessionReference` as a special-colored capsule with its session name.
+final class SessionReferenceAttachmentCell: NSTextAttachmentCell {
+    nonisolated let reference: SessionReference
+    nonisolated let fontScale: CGFloat
+
+    init(reference: SessionReference, fontScale: CGFloat) {
+        self.reference = reference
+        self.fontScale = fontScale
+        super.init(textCell: reference.title)
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private nonisolated var pillFont: NSFont {
+        NSFont.systemFont(ofSize: 11.5 * fontScale, weight: .semibold)
+    }
+
+    private nonisolated func displayTitleAndWidth() -> (title: String, textWidth: CGFloat) {
+        let maxTextWidth = 220 * fontScale
+        let attrs: [NSAttributedString.Key: Any] = [.font: pillFont]
+        let raw = reference.title.isEmpty ? reference.id.uuidString : reference.title
+        let fullWidth = (raw as NSString).size(withAttributes: attrs).width
+        if fullWidth <= maxTextWidth {
+            return (raw, ceil(fullWidth))
+        }
+        var end = raw.count
+        while end > 1 {
+            let candidate = String(raw.prefix(end)) + "…"
+            let w = (candidate as NSString).size(withAttributes: attrs).width
+            if w <= maxTextWidth {
+                return (candidate, ceil(w))
+            }
+            end -= 1
+        }
+        return ("…", ceil(("…" as NSString).size(withAttributes: attrs).width))
+    }
+
+    override func cellSize() -> NSSize {
+        let font = pillFont
+        let (_, textWidth) = displayTitleAndWidth()
+        let iconSize = 10 * fontScale
+        let hPad = 6 * fontScale
+        let gap = 4 * fontScale
+        let width = hPad * 2 + iconSize + gap + textWidth
+        let height = ceil(font.ascender - font.descender) + 4
+        return NSSize(width: width, height: height)
+    }
+
+    override func cellBaselineOffset() -> NSPoint {
+        NSPoint(x: 0, y: pillFont.descender - 1.5)
+    }
+
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
+        let isDark = controlView?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let fillColor = NSColor.systemTeal.withAlphaComponent(isDark ? 0.22 : 0.14)
+        let strokeColor = NSColor.systemTeal.withAlphaComponent(isDark ? 0.50 : 0.40)
+        let fgColor = isDark ? NSColor(hex: 0x5EEAD4) : NSColor(hex: 0x0F766E)
+
+        let pillRect = cellFrame.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: 5.5, yRadius: 5.5)
+        fillColor.setFill()
+        path.fill()
+        strokeColor.setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+
+        let hPad = 6 * fontScale
+        let iconSize = 10 * fontScale
+        let gap = 4 * fontScale
+
+        if let symbol = NSImage(systemSymbolName: "bubble.left.fill", accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 9.5 * fontScale, weight: .semibold)
+            let configured = symbol.withSymbolConfiguration(config) ?? symbol
+            configured.isTemplate = true
+            let iconRect = NSRect(
+                x: pillRect.minX + hPad,
+                y: pillRect.midY - iconSize * 0.5,
+                width: iconSize,
+                height: iconSize
+            )
+            fgColor.set()
+            configured.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        let (title, _) = displayTitleAndWidth()
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: pillFont,
+            .foregroundColor: fgColor,
+        ]
+        let textSize = (title as NSString).size(withAttributes: attrs)
+        let textRect = NSRect(
+            x: pillRect.minX + hPad + iconSize + gap,
+            y: pillRect.midY - textSize.height * 0.5,
+            width: textSize.width,
+            height: textSize.height
+        )
+        (title as NSString).draw(in: textRect, withAttributes: attrs)
+    }
+}
+
+/// Inline `NSTextAttachment` carrying `SessionReference` metadata inside `AlmaComposerEditor`.
+final class SessionReferenceTextAttachment: NSTextAttachment {
+    let reference: SessionReference
+
+    @MainActor
+    init(reference: SessionReference, fontScale: CGFloat) {
+        self.reference = reference
+        super.init(data: nil, ofType: nil)
+        self.attachmentCell = SessionReferenceAttachmentCell(reference: reference, fontScale: fontScale)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
 /// Multi-line composer matching `AgentFollowUpEditor` so `AppDelegate` responder and `hasMarkedText()` guards work natively.
 struct AlmaComposerEditor: NSViewRepresentable {
     @Binding var text: String
@@ -8241,6 +8479,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
     final class TextView: UndoIsolatedTextView {
         var placeholder = "" { didSet { needsDisplay = true } }
+        var editorFontScale: CGFloat = 1.0
         var minEditorHeight: CGFloat = UI.s(42)
         var maxEditorHeight: CGFloat = UI.s(144)
         var onIdealHeightChange: ((CGFloat) -> Void)?
@@ -8253,6 +8492,63 @@ struct AlmaComposerEditor: NSViewRepresentable {
         private var lastMeasuredWidth: CGFloat = -1
         private var lastMeasuredText: String?
         private var lastReportedHeight: CGFloat = -1
+
+        func baseTypingAttributes() -> [NSAttributedString.Key: Any] {
+            [
+                .font: NSFont.systemFont(ofSize: 12 * editorFontScale),
+                .foregroundColor: Palette.textPrimary,
+            ]
+        }
+
+        func serializedSessionText(in subrange: NSRange? = nil) -> String {
+            guard let storage = textStorage else { return string }
+            let targetRange = subrange ?? NSRange(location: 0, length: storage.length)
+            guard targetRange.length > 0 else { return "" }
+            var output = ""
+            let rawNS = storage.string as NSString
+            storage.enumerateAttribute(.attachment, in: targetRange, options: []) { value, range, _ in
+                if let sessionAtt = value as? SessionReferenceTextAttachment {
+                    output.append(SessionReferenceCodec.encodeToken(sessionAtt.reference))
+                } else {
+                    let chunk = rawNS.substring(with: range).replacingOccurrences(of: "\u{FFFC}", with: "")
+                    output.append(chunk)
+                }
+            }
+            return output
+        }
+
+        func attributedString(fromSerialized serialized: String) -> NSAttributedString {
+            let segments = SessionReferenceCodec.parseSegments(from: serialized)
+            let attr = NSMutableAttributedString()
+            let baseAttrs = baseTypingAttributes()
+            for segment in segments {
+                switch segment {
+                case .text(let chunk):
+                    attr.append(NSAttributedString(string: chunk, attributes: baseAttrs))
+                case .session(let ref):
+                    let attachment = SessionReferenceTextAttachment(reference: ref, fontScale: editorFontScale)
+                    attr.append(NSAttributedString(attachment: attachment))
+                }
+            }
+            return attr
+        }
+
+        func setProgrammaticSerializedText(_ newValue: String) {
+            guard serializedSessionText() != newValue else { return }
+            clearUndoHistory()
+            textStorage?.setAttributedString(attributedString(fromSerialized: newValue))
+            typingAttributes = baseTypingAttributes()
+        }
+
+        private func insertAttributedWithUndo(_ insertion: NSAttributedString) {
+            let range = selectedRange()
+            guard shouldChangeText(in: range, replacementString: insertion.string) else { return }
+            textStorage?.replaceCharacters(in: range, with: insertion)
+            let nextLocation = range.location + insertion.length
+            setSelectedRange(NSRange(location: nextLocation, length: 0))
+            didChangeText()
+            typingAttributes = baseTypingAttributes()
+        }
 
         override func layout() {
             super.layout()
@@ -8275,11 +8571,12 @@ struct AlmaComposerEditor: NSViewRepresentable {
         func recomputeIdealHeight(force: Bool = false) {
             guard bounds.width > 8 else { return }
             let width = bounds.width
-            if !force, abs(width - lastMeasuredWidth) < 0.5, lastMeasuredText == string {
+            let currentSerialized = serializedSessionText()
+            if !force, abs(width - lastMeasuredWidth) < 0.5, lastMeasuredText == currentSerialized {
                 return
             }
             lastMeasuredWidth = width
-            lastMeasuredText = string
+            lastMeasuredText = currentSerialized
             guard let clamped = measuredIdealHeight() else { return }
             if abs(clamped - lastReportedHeight) > 0.5 {
                 lastReportedHeight = clamped
@@ -8291,6 +8588,12 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         func canPaste(from pasteboard: NSPasteboard) -> Bool {
             guard isEditable else { return false }
+            if pasteboard.availableType(from: [
+                AgentSnapshotClipboard.sessionReferencePasteboardType,
+                AgentSnapshotClipboard.composerTextPasteboardType,
+            ]) != nil {
+                return true
+            }
             if AgentAttachmentImageStore.canExtractAttachments(from: pasteboard) {
                 return true
             }
@@ -8327,23 +8630,109 @@ struct AlmaComposerEditor: NSViewRepresentable {
             return true
         }
 
+        private func tryPasteSessionReference(from pasteboard: NSPasteboard = .general) -> Bool {
+            if let composerData = pasteboard.data(forType: AgentSnapshotClipboard.composerTextPasteboardType),
+               let serialized = String(data: composerData, encoding: .utf8),
+               !serialized.isEmpty {
+                insertAttributedWithUndo(attributedString(fromSerialized: serialized))
+                return true
+            }
+            if let sessionData = pasteboard.data(forType: AgentSnapshotClipboard.sessionReferencePasteboardType) {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                if let ref = try? decoder.decode(SessionReference.self, from: sessionData) {
+                    let attachment = SessionReferenceTextAttachment(reference: ref, fontScale: editorFontScale)
+                    insertAttributedWithUndo(NSAttributedString(attachment: attachment))
+                    return true
+                }
+            }
+            if let rawString = pasteboard.string(forType: .string),
+               rawString.contains(SessionReferenceCodec.tokenPrefix) {
+                insertAttributedWithUndo(attributedString(fromSerialized: rawString))
+                return true
+            }
+            return false
+        }
+
+        @discardableResult
+        private func writeSelectionSessionCopyIfNeeded() -> Bool {
+            let sel = selectedRange()
+            guard sel.length > 0 else { return false }
+            let serialized = serializedSessionText(in: sel)
+            let plain = SessionReferenceCodec.plainDisplayString(from: serialized)
+            guard serialized != plain else { return false }
+
+            let pb = NSPasteboard.general
+            let item = NSPasteboardItem()
+            if let serializedData = serialized.data(using: .utf8) {
+                item.setData(serializedData, forType: AgentSnapshotClipboard.composerTextPasteboardType)
+            }
+            if sel.length == 1,
+               let storage = textStorage,
+               let att = storage.attribute(.attachment, at: sel.location, effectiveRange: nil) as? SessionReferenceTextAttachment {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                encoder.outputFormatting = [.sortedKeys]
+                if let data = try? encoder.encode(att.reference) {
+                    item.setData(data, forType: AgentSnapshotClipboard.sessionReferencePasteboardType)
+                }
+            }
+            item.setString(plain, forType: .string)
+            pb.clearContents()
+            return pb.writeObjects([item])
+        }
+
+        override func copy(_ sender: Any?) {
+            if writeSelectionSessionCopyIfNeeded() {
+                return
+            }
+            super.copy(sender)
+        }
+
+        override func cut(_ sender: Any?) {
+            if writeSelectionSessionCopyIfNeeded() {
+                let sel = selectedRange()
+                if shouldChangeText(in: sel, replacementString: "") {
+                    textStorage?.replaceCharacters(in: sel, with: "")
+                    setSelectedRange(NSRange(location: sel.location, length: 0))
+                    didChangeText()
+                }
+                return
+            }
+            super.cut(sender)
+        }
+
+        private func performSuperPasteAsPlainText(_ sender: Any?) {
+            super.pasteAsPlainText(sender)
+        }
+
         override func paste(_ sender: Any?) {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
             if !outcome.attachments.isEmpty {
                 _ = handleAttachmentOutcome(outcome) {
-                    super.paste(sender)
+                    if !self.tryPasteSessionReference() {
+                        self.performSuperPasteAsPlainText(sender)
+                    }
                 }
                 return
             }
-            super.paste(sender)
+            if tryPasteSessionReference() {
+                return
+            }
+            super.pasteAsPlainText(sender)
         }
 
         override func pasteAsPlainText(_ sender: Any?) {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
             if !outcome.attachments.isEmpty {
                 _ = handleAttachmentOutcome(outcome) {
-                    super.pasteAsPlainText(sender)
+                    if !self.tryPasteSessionReference() {
+                        self.performSuperPasteAsPlainText(sender)
+                    }
                 }
+                return
+            }
+            if tryPasteSessionReference() {
                 return
             }
             super.pasteAsPlainText(sender)
@@ -8393,7 +8782,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 y: textContainerOrigin.y
             )
             (placeholder as NSString).draw(at: origin, withAttributes: [
-                .font: font ?? NSFont.systemFont(ofSize: 12 * UI.scale),
+                .font: font ?? NSFont.systemFont(ofSize: 12 * editorFontScale),
                 .foregroundColor: Palette.textTertiary,
             ])
         }
@@ -8423,10 +8812,15 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSTextView else { return }
-            if !view.hasMarkedText(), parent.text != view.string {
-                parent.text = view.string
+            let tv = view as? TextView
+            let serialized = tv?.serializedSessionText() ?? view.string
+            if !view.hasMarkedText(), parent.text != serialized {
+                parent.text = serialized
             }
-            (view as? TextView)?.recomputeIdealHeight(force: true)
+            if !view.hasMarkedText(), let tv {
+                tv.typingAttributes = tv.baseTypingAttributes()
+            }
+            tv?.recomputeIdealHeight(force: true)
             view.scrollRangeToVisible(view.selectedRange())
             view.needsDisplay = true
         }
@@ -8445,8 +8839,9 @@ struct AlmaComposerEditor: NSViewRepresentable {
         let view = TextView()
         view.delegate = context.coordinator
         view.drawsBackground = false
-        view.isRichText = false
+        view.isRichText = true
         view.importsGraphics = false
+        view.allowsImageEditing = false
         view.allowsUndo = true
         view.isAutomaticQuoteSubstitutionEnabled = false
         view.isAutomaticDashSubstitutionEnabled = false
@@ -8461,7 +8856,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.registerForDraggedTypes([.fileURL, .png, .tiff])
         scroll.documentView = view
         configure(view)
-        view.string = text
+        view.setProgrammaticSerializedText(text)
         return scroll
     }
 
@@ -8477,8 +8872,8 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
         if !view.hasMarkedText() {
             configure(view)
-            if view.string != text {
-                view.setProgrammaticString(text)
+            if view.serializedSessionText() != text {
+                view.setProgrammaticSerializedText(text)
                 view.recomputeIdealHeight(force: true)
             }
         }
@@ -8491,11 +8886,12 @@ struct AlmaComposerEditor: NSViewRepresentable {
     }
 
     private func configure(_ view: TextView) {
+        view.editorFontScale = UI.scale
         let font = NSFont.systemFont(ofSize: 12 * UI.scale)
         if view.font != font { view.font = font }
         view.textColor = Palette.textPrimary
         view.insertionPointColor = Palette.accent
-        view.typingAttributes = [.font: font, .foregroundColor: Palette.textPrimary]
+        view.typingAttributes = view.baseTypingAttributes()
         view.placeholder = placeholder
         view.minEditorHeight = minHeight
         view.maxEditorHeight = maxHeight

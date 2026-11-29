@@ -1471,6 +1471,61 @@ final class AppStore {
         }
     }
 
+    /// Opens and navigates directly to the Changes page (`ProjectTab.changes` + visible list column) for `project`.
+    func openChanges(for project: Project) {
+        var target = project
+        if project.changes.isEmpty,
+           hiddenChanges(under: project) > 0,
+           let index = projects.firstIndex(where: { $0.id == project.id }) {
+            collapsedProjects.remove(project.url.path)
+            if let childIndex = ProjectTree.descendants(of: index, parents: projectParents)
+                .first(where: { !projects[$0].changes.isEmpty }) {
+                target = projects[childIndex]
+                let ancestors = ProjectTree.ancestors(of: childIndex, parents: projectParents).map { projects[$0].url.path }
+                collapsedProjects.subtract(ancestors)
+            }
+        }
+        if selectedProjectID != target.id {
+            select(target, reconcileAgentPane: false, syncViewerImmediately: false)
+        } else {
+            target.refresh()
+        }
+        lastFocusedContentSurface = .viewer
+        showViewerFromReplaceAgentIfNeeded()
+        exitExternalFileMode()
+        pendingGroupHunkFocus = nil
+        target.hasUserChosenTab = true
+        target.browsedPath = nil
+        if target.comparison != nil {
+            endComparison(in: target, sync: false)
+        }
+        if target.tab != .changes {
+            target.tab = .changes
+        }
+        if target.selectedChangeID == nil,
+           let firstFile = ChangeTree.orderedFiles(
+               changes: target.changes,
+               flat: settings.flatList,
+               filter: target.filter,
+               splitUnversioned: true
+           ).first {
+            for ancestor in ChangeTree.ancestors(of: firstFile.path, in: target.collapsed) {
+                target.collapsed.remove(ancestor)
+            }
+            target.selectedChangeID = ChangeRow.fileID(firstFile.path)
+        }
+        if !listVisible {
+            suppressListOpenDefaultTab = true
+            withAnimation(.snappy(duration: 0.2)) {
+                listVisible = true
+            }
+            suppressListOpenDefaultTab = false
+        }
+        syncViewer()
+        schedulePersistLogState(for: target)
+        focusList()
+    }
+
     /// Moves to the next/previous file in the active list. Returns false at either end.
     @discardableResult
     func stepFile(_ delta: Int) -> Bool {

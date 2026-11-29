@@ -1617,25 +1617,36 @@ enum AgentPromptContextEnvelope {
 
     /// Splits an enveloped prompt into clean display `userMessage` and marker-free `fullPrompt` for provider execution.
     static func extract(from rawText: String) -> (userMessage: String, fullPrompt: String?) {
-        guard rawText.hasPrefix(startTag) else {
-            return (rawText, nil)
+        let context: String
+        let userPart: String
+        if rawText.hasPrefix(startTag),
+           let afterStart = rawText.index(rawText.startIndex, offsetBy: startTag.count, limitedBy: rawText.endIndex),
+           let endRange = rawText.range(of: endTag, range: afterStart..<rawText.endIndex) {
+            context = String(rawText[afterStart..<endRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            var extractedUser = String(rawText[endRange.upperBound...])
+            if extractedUser.hasPrefix("\r\n") {
+                extractedUser.removeFirst(2)
+            } else if extractedUser.hasPrefix("\n") || extractedUser.hasPrefix("\r") {
+                extractedUser.removeFirst(1)
+            }
+            userPart = extractedUser
+        } else {
+            context = ""
+            userPart = rawText
         }
-        let afterStart = rawText.index(rawText.startIndex, offsetBy: startTag.count)
-        guard let endRange = rawText.range(of: endTag, range: afterStart..<rawText.endIndex) else {
-            return (rawText, nil)
-        }
-        let context = String(rawText[afterStart..<endRange.lowerBound])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        var userPart = String(rawText[endRange.upperBound...])
-        if userPart.hasPrefix("\r\n") {
-            userPart.removeFirst(2)
-        } else if userPart.hasPrefix("\n") || userPart.hasPrefix("\r") {
-            userPart.removeFirst(1)
-        }
-        guard !context.isEmpty else {
+
+        let sessionRefs = SessionReferenceCodec.extractReferences(from: userPart)
+        let sessionContext = SessionReferenceCodec.agentPromptContext(for: sessionRefs)
+        let combinedContext = [context, sessionContext]
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n\n---\n\n")
+
+        guard !combinedContext.isEmpty else {
             return (userPart, nil)
         }
-        let fullPrompt = userPart.isEmpty ? context : "\(context)\n\n---\n\n\(userPart)"
+        let expandedUser = sessionRefs.isEmpty ? userPart : SessionReferenceCodec.agentPromptUserText(from: userPart)
+        let fullPrompt = expandedUser.isEmpty ? combinedContext : "\(combinedContext)\n\n---\n\n\(expandedUser)"
         return (userPart, fullPrompt)
     }
 }

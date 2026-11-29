@@ -77,6 +77,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     private struct ActiveRun {
         var turnID: UUID
         var task: Task<Void, Never>
+        var canonicalRepoRoot: String = ""
+        var concurrentPeerThreadIDs: Set<UUID> = []
         var wasInterruptedByUser: Bool = false
         var thinkingStartedAt: Date?
         var firstTokenAt: Date?
@@ -1344,7 +1346,22 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 resumeSessionID: resumeSessionID
             )
         }
-        activeRuns[threadID] = ActiveRun(turnID: turnID, task: task)
+        let canonicalRunRoot: String = {
+            let base = existingRecord.worktreePath ?? existingRecord.repoRootPath ?? workingDirectory.path
+            return CanonicalPathCache.resolve(base)
+        }()
+        var peerThreadIDs: Set<UUID> = []
+        for (peerID, var peerRun) in activeRuns where peerID != threadID && peerRun.canonicalRepoRoot == canonicalRunRoot {
+            peerThreadIDs.insert(peerID)
+            peerRun.concurrentPeerThreadIDs.insert(threadID)
+            activeRuns[peerID] = peerRun
+        }
+        activeRuns[threadID] = ActiveRun(
+            turnID: turnID,
+            task: task,
+            canonicalRepoRoot: canonicalRunRoot,
+            concurrentPeerThreadIDs: peerThreadIDs
+        )
         return record
     }
 
@@ -1362,8 +1379,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             await checkpointService.deleteCheckpoint(threadID: threadID, turnID: turnID)
             return
         }
-        let frozenPrevFiles: [TurnChangedFile]
+        let prevTurnNeedsFreeze: Bool
         if let prevTurnID,
+           let existing = await threadStore.thread(id: threadID),
+           let prevTurn = existing.turns.first(where: { $0.id == prevTurnID }) {
+            prevTurnNeedsFreeze = prevTurn.changedFiles.contains { $0.toTreeOID == nil }
+        } else {
+            prevTurnNeedsFreeze = false
+        }
+        let frozenPrevFiles: [TurnChangedFile]
+        if prevTurnNeedsFreeze,
+           let prevTurnID,
            let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurnID) {
             frozenPrevFiles = await checkpointService.changedFiles(from: prevSnapshot, to: snapshot)
         } else {
@@ -1373,7 +1399,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             if let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) {
                 record.turns[turnIdx].checkpointID = snapshot.id
             }
-            if let prevTurnID,
+            if prevTurnNeedsFreeze,
+               let prevTurnID,
                let prevIdx = record.turns.firstIndex(where: { $0.id == prevTurnID }) {
                 record.turns[prevIdx].changedFiles = frozenPrevFiles
             }
@@ -1809,20 +1836,102 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    private func isolateSessionChangedFiles(
+        _ rawChangedFiles: [TurnChangedFile],
+        threadID: UUID,
+        turnID: UUID,
+        preSnapshot: CheckpointSnapshot?,
+        activeRun: ActiveRun?
+    ) async -> [TurnChangedFile] {
+        guard !rawChangedFiles.isEmpty, let preSnapshot else {
+            return rawChangedFiles
+        }
+        let allThreads = await threadStore.listThreads(includeArchived: true)
+        guard let selfThread = allThreads.first(where: { $0.id == threadID }),
+              let selfTurn = selfThread.turns.first(where: { $0.id == turnID }) else {
+            return rawChangedFiles
+        }
+        let repoURL = URL(fileURLWithPath: preSnapshot.repoRootPath, isDirectory: true)
+        let canonicalSnapRoot = CanonicalPathCache.resolve(preSnapshot.repoRootPath)
+
+        let childThreadIDs: Set<UUID> = Set(selfTurn.items.compactMap { item in
+            if case .subagent(_, _, _, _, _, _, _, _, _, let cid, _, _, _) = item.kind {
+                return cid
+            }
+            return nil
+        })
+        let childThreads = allThreads.filter { childThreadIDs.contains($0.id) }
+        let selfAttribution = SessionFileAttribution.analyze(
+            items: selfTurn.items,
+            childThreads: childThreads,
+            repoRoot: repoURL
+        )
+
+        let turnStart = selfTurn.startedAt
+        let turnEnd = Date()
+        let explicitPeerIDs = activeRun?.concurrentPeerThreadIDs ?? []
+        var peerExcludedPaths: Set<String> = []
+        var hasOverlappingPeers = !explicitPeerIDs.isEmpty
+
+        for other in allThreads where other.id != threadID && !childThreadIDs.contains(other.id) && other.parentThreadID != threadID {
+            let otherRootRaw = other.worktreePath ?? other.repoRootPath
+            let sameRoot = otherRootRaw.map { CanonicalPathCache.resolve($0) == canonicalSnapRoot } ?? false
+            guard sameRoot || explicitPeerIDs.contains(other.id) else { continue }
+
+            for peerTurn in other.turns {
+                let peerEnd = peerTurn.finishedAt ?? turnEnd
+                let overlaps = peerTurn.startedAt <= turnEnd && peerEnd >= turnStart
+                guard overlaps || (explicitPeerIDs.contains(other.id) && peerEnd >= turnStart) else {
+                    continue
+                }
+                hasOverlappingPeers = true
+                let peerAttr = SessionFileAttribution.analyze(items: peerTurn.items, repoRoot: repoURL)
+                peerExcludedPaths.formUnion(peerAttr.editedPaths)
+                if peerAttr.editedPaths.isEmpty && !peerTurn.changedFiles.isEmpty {
+                    peerExcludedPaths.formUnion(peerTurn.changedFiles.map(\.path))
+                }
+            }
+        }
+
+        return SessionFileAttribution.filterChangedFiles(
+            rawChangedFiles,
+            selfAttribution: selfAttribution,
+            peerExcludedPaths: peerExcludedPaths,
+            hasOverlappingPeerRuns: hasOverlappingPeers
+        )
+    }
+
     private func finalizeTurn(
         threadID: UUID,
         turnID: UUID,
         initialStatus: AgentTurnStatus,
         thrownFailureMessage: String?
     ) async {
-        let computedChangedFiles: [TurnChangedFile]
-        if let snap = await checkpointService.snapshot(threadID: threadID, turnID: turnID) {
-            computedChangedFiles = await checkpointService.changedFiles(from: snap, to: nil)
+        let preSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: turnID)
+        let rawChangedFiles: [TurnChangedFile]
+        if let snap = preSnapshot {
+            if let outcome = await checkpointService.capturePostTurnSnapshotIfChanged(since: snap) {
+                switch outcome {
+                case .unchanged:
+                    rawChangedFiles = []
+                case .snapshot(let postSnap):
+                    rawChangedFiles = await checkpointService.changedFiles(from: snap, toPostTurn: postSnap)
+                }
+            } else {
+                rawChangedFiles = await checkpointService.changedFiles(from: snap, to: nil)
+            }
         } else {
-            computedChangedFiles = []
+            rawChangedFiles = []
         }
 
         let run = activeRuns.removeValue(forKey: threadID)
+        let computedChangedFiles: [TurnChangedFile] = await isolateSessionChangedFiles(
+            rawChangedFiles,
+            threadID: threadID,
+            turnID: turnID,
+            preSnapshot: preSnapshot,
+            activeRun: run
+        )
         let wasInterrupted = run?.wasInterruptedByUser == true
         cancelPendingRequests(for: threadID, decision: .cancel)
         pruneResolvedRequests(for: threadID)
