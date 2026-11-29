@@ -1253,6 +1253,8 @@ struct AgentWorkspaceView: View {
     @State private var showChangedFilesPopover = false
     @State private var composerDockHeight: CGFloat = 120
     @State private var queuedStripHeight: CGFloat = 0
+    @State private var attachmentStripHeight: CGFloat = 0
+    @State private var taskStepsOverlayHeight: CGFloat = 0
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -1276,11 +1278,30 @@ struct AgentWorkspaceView: View {
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
             .clipped()
             .overlay(alignment: .bottom) {
+                AgentTaskStepsOverlay(
+                    threadID: thread?.id,
+                    turnID: thread?.turns.last?.id,
+                    steps: thread?.currentTurnTaskSteps ?? [],
+                    isTurnActive: thread?.turns.last?.status.isActive ?? (thread?.isRunning ?? false),
+                    containerWidth: geo.size.width,
+                    containerHeight: geo.size.height,
+                    chatWidthMode: viewModel.effectiveChatWidthMode,
+                    composerDockHeight: totalBottomDockInset + (attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0),
+                    onHeightChange: { newHeight in
+                        if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
+                            taskStepsOverlayHeight = newHeight
+                        }
+                    }
+                )
+            }
+            .overlay(alignment: .bottom) {
                 AgentFloatingQuestionOverlay(
                     viewModel: viewModel,
                     thread: thread,
                     containerSize: geo.size,
                     composerDockHeight: totalBottomDockInset
+                        + (attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0)
+                        + (taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + 8 : 0)
                 )
             }
             .overlay {
@@ -1381,6 +1402,11 @@ struct AgentWorkspaceView: View {
                             onComposerDockHeightChange: { newHeight in
                                 if abs(newHeight - composerDockHeight) > 0.5 {
                                     composerDockHeight = newHeight
+                                }
+                            },
+                            onAttachmentStripHeightChange: { newHeight in
+                                if abs(newHeight - attachmentStripHeight) > 0.5 {
+                                    attachmentStripHeight = newHeight
                                 }
                             },
                             onOpenPersonasManager: {
@@ -5263,6 +5289,7 @@ struct AgentComposerPanel: View {
     let thread: AgentThreadRecord?
     var containerWidth: CGFloat? = nil
     var onComposerDockHeightChange: ((CGFloat) -> Void)? = nil
+    var onAttachmentStripHeightChange: ((CGFloat) -> Void)? = nil
     var onOpenPersonasManager: (() -> Void)? = nil
 
     private struct MentionFileItem: Identifiable {
@@ -5380,6 +5407,12 @@ struct AgentComposerPanel: View {
                             viewModel.pendingAttachments.removeAll { $0.id == id }
                         }
                     )
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                        onAttachmentStripHeightChange?(newHeight)
+                    }
+                    .onDisappear {
+                        onAttachmentStripHeightChange?(0)
+                    }
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -6934,6 +6967,7 @@ struct AgentSideChatDrawer: View {
     @State private var isSideDropTargeted = false
     @State private var sideEditorHeight: CGFloat = UI.s(34)
     @State private var sideComposerDockHeight: CGFloat = 68
+    @State private var sideAttachmentStripHeight: CGFloat = 0
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -6984,6 +7018,14 @@ struct AgentSideChatDrawer: View {
                                     sidePendingAttachments.removeAll { $0.id == id }
                                 }
                             )
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                                if abs(newHeight - sideAttachmentStripHeight) > 0.5 {
+                                    sideAttachmentStripHeight = newHeight
+                                }
+                            }
+                            .onDisappear {
+                                sideAttachmentStripHeight = 0
+                            }
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
 
@@ -7005,6 +7047,21 @@ struct AgentSideChatDrawer: View {
                     }
                 }
             }
+        }
+        .overlay(alignment: .bottom) {
+            AgentTaskStepsOverlay(
+                threadID: sideThread.id,
+                turnID: sideThread.turns.last?.id,
+                steps: sideThread.currentTurnTaskSteps,
+                isTurnActive: sideThread.turns.last?.status.isActive ?? sideThread.isRunning,
+                containerWidth: 0,
+                containerHeight: 360,
+                chatWidthMode: .narrow,
+                composerDockHeight: sideComposerDockHeight + (sideAttachmentStripHeight > 0 ? sideAttachmentStripHeight + 6 : 0),
+                horizontalInsetsOverride: (11, 11),
+                useMaxContentWidth: false,
+                isCompact: true
+            )
         }
         .background(floatingGlassBackground)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))

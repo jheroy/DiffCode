@@ -1696,6 +1696,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     fallbackStopReason: existingStopReason
                 )
 
+            case .taskStepsUpdated(let steps):
+                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
+                turn.taskSteps = steps
+
             case .slashCommandsUpdated, .subagentUpdated, .subagentChildEvent:
                 break
 
@@ -2146,6 +2150,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         let madeProgress = !lastTurn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !lastTurn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !lastTurn.taskSteps.isEmpty
             || lastTurn.items.contains { item in
                 switch item.kind {
                 case .toolCall, .subagent, .runtimeRequest, .markdown:

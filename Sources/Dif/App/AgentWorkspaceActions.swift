@@ -1034,6 +1034,14 @@ extension AppStore {
                 usage,
                 fallbackToolCallsCount: toolCallsCount
             )
+        case .taskStepsUpdated(let steps):
+            for i in turn.items.indices.reversed() {
+                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
+                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
+                    break
+                }
+            }
+            turn.taskSteps = steps
         case .slashCommandsUpdated:
             break
         case .statusNote(let note):

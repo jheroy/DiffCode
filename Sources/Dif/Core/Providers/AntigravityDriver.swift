@@ -2316,6 +2316,14 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     static func parseSessionUpdate(_ params: JSONValue?) -> [ProviderStreamDelta] {
+        var ignoredKnownIDs: Set<String> = []
+        return parseSessionUpdate(params, knownTaskStepToolCallIDs: &ignoredKnownIDs)
+    }
+
+    static func parseSessionUpdate(
+        _ params: JSONValue?,
+        knownTaskStepToolCallIDs: inout Set<String>
+    ) -> [ProviderStreamDelta] {
         guard let update = params?["update"],
               let kind = update["sessionUpdate"]?.stringValue else {
             return []
@@ -2335,15 +2343,36 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 return [.messageDelta(text)]
             }
             return []
+        case "plan":
+            if let steps = parsePlanSteps(from: update) {
+                return [.taskStepsUpdated(steps)]
+            }
+            return []
         case "tool_call", "tool_call_update":
             let rawID = (update["toolCallId"]?.stringValue ?? update["id"]?.stringValue ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let id = rawID.isEmpty ? "agy-tool-\(UUID().uuidString)" : rawID
-            let title = (update["title"]?.stringValue ?? update["name"]?.stringValue ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawTitle = (update["title"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawName = (update["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = rawTitle.isEmpty ? rawName : rawTitle
             let toolKind = update["kind"]?.stringValue
             let rawStatus = update["status"]?.stringValue?.lowercased()
             let mappedStatus: ToolCallStatus = kind == "tool_call" ? .inputAvailable : mapACPToolStatus(rawStatus)
+
+            if isUpdateStepsToolCall(
+                title: rawTitle,
+                name: rawName,
+                meta: update["_meta"]
+            ) || (!rawID.isEmpty && knownTaskStepToolCallIDs.contains(rawID)) {
+                if !rawID.isEmpty {
+                    knownTaskStepToolCallIDs.insert(rawID)
+                }
+                if let steps = parseUpdateSteps(from: update) {
+                    return [.taskStepsUpdated(steps)]
+                }
+                return []
+            }
+
             if let launches = AntigravitySubagentSupport.classifyToolCall(
                 toolCallID: id,
                 title: title,
@@ -2406,6 +2435,67 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         default:
             return []
         }
+    }
+
+    private static func isUpdateStepsToolCall(title: String, name: String?, meta: JSONValue?) -> Bool {
+        if meta?["is_mcp_tool_call"]?.boolValue == true {
+            return false
+        }
+        if meta?["antigravity"]?["tool"]?.stringValue?.lowercased() == "update_steps" {
+            return true
+        }
+        if title.lowercased().contains("update_steps") {
+            return true
+        }
+        if let name, name.lowercased().contains("update_steps") {
+            return true
+        }
+        return false
+    }
+
+    static func parseUpdateSteps(from update: JSONValue) -> [AgentTaskStep]? {
+        let resolvedInput: JSONValue? = {
+            guard let raw = update["rawInput"] else { return nil }
+            if case .string(let str) = raw,
+               let data = str.data(using: .utf8),
+               let decoded = try? JSONValue.decode(from: data) {
+                return decoded
+            }
+            return raw
+        }()
+        guard let rawSteps = resolvedInput?["steps"]?.arrayValue ?? update["steps"]?.arrayValue else {
+            return nil
+        }
+        return parseStepEntries(rawSteps, primaryTitleKeys: ["title", "content", "name"])
+    }
+
+    static func parsePlanSteps(from update: JSONValue) -> [AgentTaskStep]? {
+        guard let rawEntries = update["entries"]?.arrayValue ?? update["plan"]?["entries"]?.arrayValue else {
+            return nil
+        }
+        return parseStepEntries(rawEntries, primaryTitleKeys: ["content", "title", "text"])
+    }
+
+    private static func parseStepEntries(_ rawEntries: [JSONValue], primaryTitleKeys: [String]) -> [AgentTaskStep] {
+        var steps: [AgentTaskStep] = []
+        steps.reserveCapacity(rawEntries.count)
+        for (idx, entry) in rawEntries.enumerated() {
+            var resolvedTitle = ""
+            for key in primaryTitleKeys {
+                if let val = entry[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !val.isEmpty {
+                    resolvedTitle = val
+                    break
+                }
+            }
+            guard !resolvedTitle.isEmpty else { continue }
+            let status = AgentTaskStepStatus(rawACPStatus: entry["status"]?.stringValue) ?? .pending
+            let priority = AgentTaskStepPriority(rawValueInsensitive: entry["priority"]?.stringValue)
+            let explicitID = entry["id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (explicitID?.isEmpty == false) ? explicitID! : "\(idx):\(resolvedTitle)"
+            steps.append(AgentTaskStep(id: id, title: resolvedTitle, status: status, priority: priority))
+        }
+        return steps
     }
 
     /// Parses ACP `session/update` (`sessionUpdate == "available_commands_update"`) into normalized slash commands & skills.
@@ -2621,6 +2711,7 @@ private actor AntigravitySessionActor {
     private var trackedSubagentLaunches: [String: AntigravitySubagentSupport.LaunchDescriptor] = [:]
     private var emittedSubagentSnapshots: [String: AntigravitySubagentSupport.ScannedSubagentSnapshot] = [:]
     private var subagentPollTask: Task<Void, Never>?
+    private var suppressedTaskStepToolCallIDs: Set<String> = []
 
     init(
         executable: String,
@@ -3044,7 +3135,7 @@ private actor AntigravitySessionActor {
 
     private func handleNotification(method: String, params: JSONValue?) async {
         guard method == "session/update" else { return }
-        let deltas = AntigravityDriver.parseSessionUpdate(params)
+        let deltas = AntigravityDriver.parseSessionUpdate(params, knownTaskStepToolCallIDs: &suppressedTaskStepToolCallIDs)
         for delta in deltas {
             if case .slashCommandsUpdated(let cmds) = delta {
                 onSlashCommandsUpdated?(cmds)
@@ -3060,7 +3151,7 @@ private actor AntigravitySessionActor {
                     thinkingStart = Date()
                 }
                 onDelta(delta)
-            case .messageDelta, .toolCallStarted:
+            case .messageDelta, .toolCallStarted, .taskStepsUpdated:
                 finishThinkingIfNeeded(onDelta: onDelta)
                 onDelta(delta)
             case .subagentUpdated(let payload):

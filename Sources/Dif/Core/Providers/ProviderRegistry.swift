@@ -643,6 +643,8 @@ actor ProviderRegistry {
                                         status: status.rawValue,
                                         output: output
                                     ))
+                                case .taskStepsUpdated(let steps):
+                                    onEvent(.taskStepsUpdated(steps))
                                 case .statusNote(let note):
                                     onEvent(.statusNote(note))
                                 case .thinkingFinished,

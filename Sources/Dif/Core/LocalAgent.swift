@@ -62,6 +62,7 @@ enum AgentStreamEvent: Equatable, Sendable {
         status: String?,
         output: String?
     )
+    case taskStepsUpdated([AgentTaskStep])
     case statusNote(String)
 }
 

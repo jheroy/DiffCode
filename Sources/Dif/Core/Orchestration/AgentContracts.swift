@@ -729,6 +729,7 @@ enum ProviderStreamDelta: Codable, Equatable, Hashable, Sendable {
     case userInputRequested(id: String, title: String?, questions: [UserInputQuestion])
     case usageUpdated(MessageTraceUsage)
     case slashCommandsUpdated([ProviderSlashCommandDescriptor])
+    case taskStepsUpdated([AgentTaskStep])
     case subagentUpdated(SubagentUpdatePayload)
     case subagentChildEvent(subagentID: String, childSessionID: String?, event: SubagentChildEventPayload)
     case statusNote(String)
@@ -882,6 +883,83 @@ enum ToolCallStatus: String, Codable, Hashable, Sendable {
     case approvalRequested = "approval-requested"
     case approvalResponded = "approval-responded"
     case cancelled
+}
+
+/// Execution status of a structured task-progress step (Antigravity `update_steps` or ACP `plan`).
+enum AgentTaskStepStatus: String, Codable, Equatable, Hashable, Sendable {
+    case pending
+    case inProgress = "in_progress"
+    case done
+    case skipped
+    case failed
+
+    init?(rawACPStatus: String?) {
+        guard let raw = rawACPStatus?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_"),
+              !raw.isEmpty else {
+            return nil
+        }
+        switch raw {
+        case "pending", "todo", "queued", "not_started":
+            self = .pending
+        case "in_progress", "inprogress", "running", "active", "working":
+            self = .inProgress
+        case "done", "completed", "complete", "finished", "success":
+            self = .done
+        case "skipped", "skip", "cancelled", "canceled":
+            self = .skipped
+        case "failed", "fail", "error":
+            self = .failed
+        default:
+            return nil
+        }
+    }
+
+    var isTerminal: Bool {
+        switch self {
+        case .done, .skipped, .failed: return true
+        case .pending, .inProgress: return false
+        }
+    }
+}
+
+/// Priority level optionally supplied by ACP `plan` entries.
+enum AgentTaskStepPriority: String, Codable, Equatable, Hashable, Sendable {
+    case high
+    case medium
+    case low
+
+    init?(rawValueInsensitive: String?) {
+        guard let raw = rawValueInsensitive?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+              !raw.isEmpty else {
+            return nil
+        }
+        self.init(rawValue: raw)
+    }
+}
+
+/// One structured step in a turn's live task-progress checklist.
+struct AgentTaskStep: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var status: AgentTaskStepStatus
+    var priority: AgentTaskStepPriority?
+
+    init(
+        id: String? = nil,
+        title: String,
+        status: AgentTaskStepStatus = .pending,
+        priority: AgentTaskStepPriority? = nil
+    ) {
+        self.id = id ?? title
+        self.title = title
+        self.status = status
+        self.priority = priority
+    }
 }
 
 /// Structured elicitation question presented to the user (from ACP `ask_question` / `interaction_*`).
@@ -1296,6 +1374,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var finishedAt: Date?
     var changedFiles: [TurnChangedFile]
     var isAutoResumeContinuation: Bool
+    var taskSteps: [AgentTaskStep]
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -1316,6 +1395,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case finishedAt
         case changedFiles
         case isAutoResumeContinuation
+        case taskSteps
     }
 
     init(
@@ -1336,7 +1416,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         startedAt: Date = Date(),
         finishedAt: Date? = nil,
         changedFiles: [TurnChangedFile] = [],
-        isAutoResumeContinuation: Bool = false
+        isAutoResumeContinuation: Bool = false,
+        taskSteps: [AgentTaskStep] = []
     ) {
         self.id = id
         self.userMessage = userMessage
@@ -1356,6 +1437,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.finishedAt = finishedAt
         self.changedFiles = changedFiles
         self.isAutoResumeContinuation = isAutoResumeContinuation
+        self.taskSteps = taskSteps
     }
 
     init(from decoder: Decoder) throws {
@@ -1378,6 +1460,7 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         finishedAt = try container.decodeIfPresent(Date.self, forKey: .finishedAt)
         changedFiles = try container.decodeIfPresent([TurnChangedFile].self, forKey: .changedFiles) ?? []
         isAutoResumeContinuation = try container.decodeIfPresent(Bool.self, forKey: .isAutoResumeContinuation) ?? false
+        taskSteps = try container.decodeIfPresent([AgentTaskStep].self, forKey: .taskSteps) ?? []
     }
 }
 
@@ -1575,6 +1658,11 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var questionDraftsByRequestID: [String: RuntimeRequestDraft]
 
     var isChildThread: Bool { origin.isChildThread }
+
+    /// Structured task-progress steps from the latest turn in this thread (automatically reset when a new turn begins).
+    var currentTurnTaskSteps: [AgentTaskStep] {
+        turns.last?.taskSteps ?? []
+    }
 
     /// Deduplicated subagent summary item across all turns in this thread (preserving first-seen order).
     struct SubagentEntry: Identifiable, Equatable, Hashable, Sendable {
