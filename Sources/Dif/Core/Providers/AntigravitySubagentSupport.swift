@@ -932,6 +932,13 @@ enum AntigravitySubagentSupport: Sendable {
         }
         let summary = stringValue(in: args, keys: ["toolSummary"])
         if readToolNames.contains(lower) {
+            if lower == "read_file" || lower == "view_file" || lower == "read" || lower == "view" || lower == "read_text_file" {
+                let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: "read", rawInput: args)
+                if formatted.isReadFileTool {
+                    let resolvedTitle = formatted.title.isEmpty ? name : formatted.title
+                    return (resolvedTitle, formatted.kind ?? "read", formatted.input)
+                }
+            }
             let path = stringValue(in: args, keys: ["Path", "AbsolutePath", "File", "DirectoryPath", "path", "file_path", "filePath"])
             return (summary ?? path.map { "Read \($0)" } ?? name, "read", rawCompactInput)
         }

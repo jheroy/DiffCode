@@ -242,18 +242,20 @@ final class CommandToolCardTests: XCTestCase {
         XCTAssertFalse(runningCommand.initialOutputExpanded(defaultCommandOutputExpanded: false))
         XCTAssertTrue(runningCommand.initialOutputExpanded(defaultCommandOutputExpanded: true))
 
-        let nonCommandRead = AlmaTimelineSegment.ToolCallEntry(
+        let nonCollapsibleEdit = AlmaTimelineSegment.ToolCallEntry(
             itemID: UUID(),
-            callID: "read-1",
-            title: "Read Settings.swift",
-            kind: "read",
+            callID: "edit-1",
+            title: "Edit Settings.swift",
+            kind: "edit",
             input: nil,
-            output: "contents",
+            output: "updated",
             status: .outputAvailable
         )
-        XCTAssertFalse(nonCommandRead.isCommandTool)
-        XCTAssertFalse(nonCommandRead.initialDetailExpanded(defaultCommandOutputExpanded: true))
-        XCTAssertTrue(nonCommandRead.initialOutputExpanded(defaultCommandOutputExpanded: false))
+        XCTAssertFalse(nonCollapsibleEdit.isCommandTool)
+        XCTAssertFalse(nonCollapsibleEdit.isReadFileTool)
+        XCTAssertFalse(nonCollapsibleEdit.hasCollapsibleOutput)
+        XCTAssertFalse(nonCollapsibleEdit.initialDetailExpanded(defaultCommandOutputExpanded: true))
+        XCTAssertTrue(nonCollapsibleEdit.initialOutputExpanded(defaultCommandOutputExpanded: false))
     }
 
     func testLocalAgentAndSubagentTranscriptCommandFormatting() {
@@ -307,5 +309,84 @@ final class CommandToolCardTests: XCTestCase {
         XCTAssertEqual(kind, "execute")
         XCTAssertEqual(input, "swift build")
         XCTAssertEqual(output, "Build complete!")
+    }
+
+    @MainActor
+    func testReadFileToolDisplaysFilenameAndLineRangeWithCollapsibleOutputDefault() {
+        let antigravityRead = CommandToolFormatter.format(
+            rawTitle: "Read /Users/dev/Repo/Sources/Dif/UI/Agent/AgentWorkspaceView.swift",
+            rawKind: "read",
+            rawInput: .object([
+                "Path": .string("/Users/dev/Repo/Sources/Dif/UI/Agent/AgentWorkspaceView.swift"),
+                "StartLine": .int(5515),
+                "EndLine": .int(5550),
+            ])
+        )
+        XCTAssertTrue(antigravityRead.isReadFileTool)
+        XCTAssertFalse(antigravityRead.isCommandTool)
+        XCTAssertTrue(antigravityRead.hasCollapsibleOutput)
+        XCTAssertEqual(antigravityRead.kind, "read")
+        XCTAssertEqual(antigravityRead.title, "AgentWorkspaceView.swift:5515-5550")
+        XCTAssertNil(antigravityRead.input)
+
+        let claudeRead = CommandToolFormatter.format(
+            rawTitle: "Read",
+            rawKind: nil,
+            rawInput: .object([
+                "file_path": .string("/Users/dev/Repo/Sources/Dif/Core/CommandToolFormatter.swift"),
+                "offset": .int(100),
+                "limit": .int(25),
+            ])
+        )
+        XCTAssertTrue(claudeRead.isReadFileTool)
+        XCTAssertEqual(claudeRead.kind, "read")
+        XCTAssertEqual(claudeRead.title, "CommandToolFormatter.swift:100-124")
+        XCTAssertNil(claudeRead.input)
+
+        let wholeFileRead = CommandToolFormatter.format(
+            rawTitle: "read_file",
+            rawKind: "other",
+            rawInput: .object([
+                "Path": .string("/Users/dev/Repo/Package.swift"),
+            ])
+        )
+        XCTAssertTrue(wholeFileRead.isReadFileTool)
+        XCTAssertEqual(wholeFileRead.title, "Package.swift")
+        XCTAssertNil(wholeFileRead.input)
+
+        let listDir = CommandToolFormatter.format(
+            rawTitle: "list_dir",
+            rawKind: "read",
+            rawInput: .object([
+                "DirectoryPath": .string("/Users/dev/Repo/Sources"),
+            ])
+        )
+        XCTAssertFalse(listDir.isReadFileTool)
+
+        let merged = CommandToolFormatter.mergeToolCallUpdate(
+            previousTitle: antigravityRead.title,
+            previousKind: antigravityRead.kind,
+            previousInput: antigravityRead.input,
+            incomingTitle: "Read /Users/dev/Repo/Sources/Dif/UI/Agent/AgentWorkspaceView.swift",
+            incomingInput: nil
+        )
+        XCTAssertEqual(merged.title, "AgentWorkspaceView.swift:5515-5550")
+        XCTAssertNil(merged.input)
+
+        let readEntry = AlmaTimelineSegment.ToolCallEntry(
+            itemID: UUID(),
+            callID: "call-read-1",
+            title: "view_file",
+            kind: "read",
+            input: #"{"Path":"/Users/dev/Repo/Sources/Dif/App/Settings.swift","StartLine":1,"EndLine":80}"#,
+            output: "1: import Foundation\n2: ...",
+            status: .outputAvailable
+        )
+        XCTAssertEqual(readEntry.displayTitle, "Settings.swift:1-80")
+        XCTAssertNil(readEntry.displayInput)
+        XCTAssertFalse(readEntry.initialDetailExpanded(defaultCommandOutputExpanded: false))
+        XCTAssertTrue(readEntry.initialOutputExpanded(defaultCommandOutputExpanded: false))
+        XCTAssertTrue(readEntry.initialDetailExpanded(defaultCommandOutputExpanded: true))
+        XCTAssertTrue(readEntry.initialOutputExpanded(defaultCommandOutputExpanded: true))
     }
 }

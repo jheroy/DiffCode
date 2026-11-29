@@ -108,7 +108,9 @@ enum AgentAttachmentImageStore {
         hasTabularText: Bool,
         hasURL: Bool
     ) -> RawImageDisposition {
-        let trimmedText = plainText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedText = (plainText ?? "")
+            .replacingOccurrences(of: "\u{fffc}", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if hasTabularText && !trimmedText.isEmpty {
             return .skip
         }
@@ -200,9 +202,12 @@ enum AgentAttachmentImageStore {
             if !attachments.isEmpty {
                 return .attachOnly(attachments)
             }
-            // Non-image files/directories were on the pasteboard (e.g. Finder copy of a `.swift` file);
-            // avoid mistaking Finder's icon TIFF for a pasted image.
-            return .none
+            // Non-image files/directories were on the pasteboard (e.g. Finder copy of a folder);
+            // avoid mistaking Finder's icon TIFF for a pasted image when real file URLs exist on disk.
+            let fm = FileManager.default
+            if fileURLs.contains(where: { fm.fileExists(atPath: $0.path) }) {
+                return .none
+            }
         }
 
         let types = Set(pasteboard.types ?? [])
@@ -717,43 +722,38 @@ private struct ComposerLiquidGlassPanelModifier: ViewModifier {
         }
     }
 
-    @ViewBuilder
-    private func glassBackdrop(shape: RoundedRectangle) -> some View {
-        if #available(macOS 26.0, *), !isSnapshotRender {
-            shape
-                .fill(Color.clear)
-                .glassEffect(.regular.tint(tint), in: shape)
-        } else if !isSnapshotRender {
-            shape
-                .fill(.ultraThinMaterial)
-                .overlay(shape.fill(tint))
-        } else {
-            shape.fill(fallbackFill)
-        }
-    }
-
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let shadowRadius: CGFloat = role == .composer ? 14 : 11
         let shadowY: CGFloat = role == .composer ? 5 : 4
+        let border = LinearGradient(
+            colors: [
+                Color.white.opacity(dark ? 0.22 : 0.76),
+                Color.white.opacity(dark ? 0.07 : 0.24)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
 
-        content
-            .background(glassBackdrop(shape: shape))
-            .clipShape(shape)
-            .overlay(
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(dark ? 0.22 : 0.76),
-                            Color.white.opacity(dark ? 0.07 : 0.24)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 0.9
-                )
-            )
-            .shadow(color: Color.black.opacity(dark ? 0.34 : 0.12), radius: shadowRadius, y: shadowY)
+        if #available(macOS 26.0, *), !isSnapshotRender {
+            content
+                .clipShape(shape)
+                .glassEffect(.regular.tint(tint), in: shape)
+                .overlay(shape.strokeBorder(border, lineWidth: 0.9))
+                .shadow(color: Color.black.opacity(dark ? 0.34 : 0.12), radius: shadowRadius, y: shadowY)
+        } else if !isSnapshotRender {
+            content
+                .background(shape.fill(.ultraThinMaterial).overlay(shape.fill(tint)))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(border, lineWidth: 0.9))
+                .shadow(color: Color.black.opacity(dark ? 0.30 : 0.10), radius: shadowRadius, y: shadowY)
+        } else {
+            content
+                .background(shape.fill(fallbackFill))
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(border, lineWidth: 0.9))
+                .shadow(color: Color.black.opacity(dark ? 0.28 : 0.10), radius: shadowRadius, y: shadowY)
+        }
     }
 }
 

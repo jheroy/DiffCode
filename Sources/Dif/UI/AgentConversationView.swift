@@ -531,8 +531,8 @@ private struct AgentToolCallRow: View {
         let formatted = CommandToolFormatter.format(rawTitle: call.title, rawKind: call.kind, inputText: call.input)
         let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
         let hasOutput = !(call.output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        _expanded = State(initialValue: formatted.isCommandTool && defaultExpanded && hasOutput)
-        _showOutput = State(initialValue: formatted.isCommandTool ? defaultExpanded : true)
+        _expanded = State(initialValue: formatted.hasCollapsibleOutput && defaultExpanded && hasOutput)
+        _showOutput = State(initialValue: formatted.hasCollapsibleOutput ? defaultExpanded : true)
     }
 
     private var formattedCall: FormattedCommandToolCall {
@@ -548,7 +548,8 @@ private struct AgentToolCallRow: View {
     }
 
     private var displayInput: String? {
-        formattedCall.isCommandTool ? formattedCall.input : call.input
+        if formattedCall.isReadFileTool { return nil }
+        return formattedCall.isCommandTool ? formattedCall.input : call.input
     }
 
     private var iconName: String {
@@ -618,8 +619,8 @@ private struct AgentToolCallRow: View {
         }
         .almaGlassPanel(panelRole, cornerRadius: 9)
         .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
-            guard formattedCall.isCommandTool else { return }
-            if !userToggledOutput {
+            guard formattedCall.hasCollapsibleOutput else { return }
+            if formattedCall.isCommandTool, !userToggledOutput {
                 showOutput = newDefault
             }
             if !userPinnedOpen {

@@ -1292,9 +1292,9 @@ enum ACPTransport {
         let status = (update["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawInputJSON = update["rawInput"].flatMap { JSONValue.fromAny($0) }
         let formatted = CommandToolFormatter.format(rawTitle: rawTitle, rawKind: rawKind, rawInput: rawInputJSON)
-        let title = formatted.isCommandTool ? formatted.title : rawTitle
-        let kind = formatted.isCommandTool ? formatted.kind : (rawKind?.isEmpty == true ? nil : rawKind)
-        let input = formatted.isCommandTool ? formatted.input : formatCompactToolPayload(update["rawInput"])
+        let title = formatted.shouldUseFormattedPresentation ? formatted.title : rawTitle
+        let kind = formatted.shouldUseFormattedPresentation ? formatted.kind : (rawKind?.isEmpty == true ? nil : rawKind)
+        let input = formatted.shouldUseFormattedPresentation ? formatted.input : formatCompactToolPayload(update["rawInput"])
         let output = formatCompactToolPayload(update["rawOutput"] ?? update["content"])
         return .toolActivity(
             id: resolvedID,

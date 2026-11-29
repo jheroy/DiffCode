@@ -148,8 +148,6 @@ struct SidebarView: View {
                     let projectDrafts = AppEnvironment.isAppStore ? [] : (draftsByProject[project.id] ?? [])
                     let projectThreads = AppEnvironment.isAppStore ? [] : (activeByProject[project.id] ?? [])
                     let totalDirectSessions = projectDrafts.count + projectThreads.count
-                    let drafts = !isCollapsed ? projectDrafts : []
-                    let threads = !isCollapsed ? projectThreads : []
                     let hasChildWorktrees = project.worktreeOf == nil && rowItems.dropFirst(idx + 1).contains { next in
                         next.project.worktreeOf == project.id
                     }
@@ -175,34 +173,43 @@ struct SidebarView: View {
                         directSessionCount: totalDirectSessions
                     )
                     .frame(height: Self.rowHeight)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
 
-                    ForEach(drafts) { draft in
-                        SidebarDraftThreadRow(
-                            project: project,
-                            draft: draft,
-                            depth: row.depth,
-                            isWorktreeOwner: project.worktreeOf != nil,
-                            continuingWorktreeTrunkOwnerDepth: continuingTrunkOwnerDepth,
-                            isSelected: store.agentWorkspace.selectedThread == nil
-                                && store.agentWorkspace.activeDraftID == draft.id
-                        )
-                        .frame(height: Self.threadRowHeight)
-                    }
+                    if !projectDrafts.isEmpty || !projectThreads.isEmpty {
+                        AlmaCollapsibleContent(isExpanded: !isCollapsed) {
+                            VStack(spacing: Self.rowSpacing) {
+                                ForEach(projectDrafts) { draft in
+                                    SidebarDraftThreadRow(
+                                        project: project,
+                                        draft: draft,
+                                        depth: row.depth,
+                                        isWorktreeOwner: project.worktreeOf != nil,
+                                        continuingWorktreeTrunkOwnerDepth: continuingTrunkOwnerDepth,
+                                        isSelected: store.agentWorkspace.selectedThread == nil
+                                            && store.agentWorkspace.activeDraftID == draft.id
+                                    )
+                                    .frame(height: Self.threadRowHeight)
+                                }
 
-                    ForEach(threads) { thread in
-                        SidebarActiveThreadRow(
-                            project: project,
-                            thread: thread,
-                            depth: row.depth,
-                            isWorktreeOwner: project.worktreeOf != nil,
-                            continuingWorktreeTrunkOwnerDepth: continuingTrunkOwnerDepth,
-                            isSelected: store.agentWorkspace.selectedThreadID == thread.id
-                                && store.agentWorkspace.activeDraftID == nil
-                        )
-                        .frame(height: Self.threadRowHeight)
+                                ForEach(projectThreads) { thread in
+                                    SidebarActiveThreadRow(
+                                        project: project,
+                                        thread: thread,
+                                        depth: row.depth,
+                                        isWorktreeOwner: project.worktreeOf != nil,
+                                        continuingWorktreeTrunkOwnerDepth: continuingTrunkOwnerDepth,
+                                        isSelected: store.agentWorkspace.selectedThreadID == thread.id
+                                            && store.agentWorkspace.activeDraftID == nil
+                                    )
+                                    .frame(height: Self.threadRowHeight)
+                                }
+                            }
+                        }
                     }
                 }
             }
+            .animation(.almaDisclosureSpring, value: store.collapsedProjects)
+            .animation(.almaDisclosureSpring, value: rows.map(\.index))
             .padding(.horizontal, 8)
             .padding(.bottom, Self.bottomPadding)
         }
@@ -596,10 +603,15 @@ private struct ProjectRow: View {
 
             HStack(spacing: 8) {
                 if nested {
-                    Button { store.toggleCollapsed(project) } label: {
+                    Button {
+                        withAnimation(.almaDisclosureSpring) {
+                            store.toggleCollapsed(project)
+                        }
+                    } label: {
                         Image(systemName: "chevron.right")
                             .font(.ui(size: 9, weight: .semibold))
                             .rotationEffect(.degrees(collapsed ? 0 : 90))
+                            .animation(.almaDisclosureSpring, value: collapsed)
                             .foregroundStyle((hasChildren || hasChildWorktrees) ? Color.difText3 : Color.difText3.opacity(0.45))
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .contentShape(Rectangle())
@@ -747,7 +759,11 @@ private struct ProjectRow: View {
             }
             Divider()
             if hasChildren {
-                Button(collapsed ? L("Expand", "展开") : L("Collapse", "折叠")) { store.toggleCollapsed(project) }
+                Button(collapsed ? L("Expand", "展开") : L("Collapse", "折叠")) {
+                    withAnimation(.almaDisclosureSpring) {
+                        store.toggleCollapsed(project)
+                    }
+                }
             }
             // A work tree git lists follows git: nothing to order or to remove here.
             if !project.isDerived {
@@ -1447,23 +1463,25 @@ private struct SidebarSettledThreadsPanel: View {
                             ForEach(groups) { group in
                                 let isCollapsed = collapsedGroupKeys.contains(group.id)
                                 settledGroupHeader(group, isCollapsed: isCollapsed)
-                                if !isCollapsed {
-                                    ForEach(group.threads) { item in
-                                        let owner = SidebarView.owningProject(for: item, byID: byID, byPath: byPath)
-                                        let rootProject = SidebarView.rootOwningProject(
-                                            for: item,
-                                            projects: store.projects,
-                                            byID: byID,
-                                            byPath: byPath
-                                        ) ?? group.project
-                                        SidebarSettledThreadRow(
-                                            thread: item,
-                                            ownerProject: owner,
-                                            iconProject: rootProject,
-                                            subtitle: subtitle(for: item, owner: owner, omitRootProjectName: true),
-                                            isSelected: store.agentWorkspace.selectedThreadID == item.id
-                                        )
-                                        .padding(.leading, 10)
+                                AlmaCollapsibleContent(isExpanded: !isCollapsed) {
+                                    VStack(spacing: 2) {
+                                        ForEach(group.threads) { item in
+                                            let owner = SidebarView.owningProject(for: item, byID: byID, byPath: byPath)
+                                            let rootProject = SidebarView.rootOwningProject(
+                                                for: item,
+                                                projects: store.projects,
+                                                byID: byID,
+                                                byPath: byPath
+                                            ) ?? group.project
+                                            SidebarSettledThreadRow(
+                                                thread: item,
+                                                ownerProject: owner,
+                                                iconProject: rootProject,
+                                                subtitle: subtitle(for: item, owner: owner, omitRootProjectName: true),
+                                                isSelected: store.agentWorkspace.selectedThreadID == item.id
+                                            )
+                                            .padding(.leading, 10)
+                                        }
                                     }
                                 }
                             }
@@ -1495,7 +1513,7 @@ private struct SidebarSettledThreadsPanel: View {
 
     private func settledGroupHeader(_ group: SidebarView.SettledThreadProjectGroup, isCollapsed: Bool) -> some View {
         Button {
-            withAnimation(.snappy(duration: 0.16)) {
+            withAnimation(.almaDisclosureSpring) {
                 if isCollapsed {
                     collapsedGroupKeys.remove(group.id)
                 } else {
@@ -1508,6 +1526,7 @@ private struct SidebarSettledThreadsPanel: View {
                     .font(.ui(size: 8.5, weight: .bold))
                     .foregroundStyle(Color.difText3)
                     .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                    .animation(.almaDisclosureSpring, value: isCollapsed)
                     .frame(width: UI.s(10))
 
                 if let proj = group.project {

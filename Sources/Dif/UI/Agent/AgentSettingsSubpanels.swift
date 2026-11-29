@@ -1094,7 +1094,7 @@ struct AgentSettingsPanel: View {
                 .frame(width: UI.s(236))
             }
 
-            AgentSettingsRow(title: L("Command tool output", "命令工具输出")) {
+            AgentSettingsRow(title: L("Command & file read output", "命令与文件读取输出")) {
                 GlassTextSegmentedPicker(
                     options: [
                         (false, L("Collapsed", "默认折叠")),
@@ -1114,8 +1114,8 @@ struct AgentSettingsPanel: View {
                 .frame(width: UI.s(236))
             }
 
-            Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width. Command tool output can still be toggled per card.",
-                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务（右侧栏模式固定使用全宽）。命令工具输出仍可在单个卡片内手动切换展开或折叠。"))
+            Text(L("These defaults apply to newly created agent threads and scheduled tasks. Right Sidebar mode always uses Full Width. Command and file-read outputs can still be toggled per card.",
+                   "上述默认设置将用于新建的 Agent 会话与未指定模型的定时任务（右侧栏模式固定使用全宽）。命令与文件读取输出仍可在单个卡片内手动切换展开或折叠。"))
                 .font(.ui(size: 11))
                 .foregroundStyle(Color.difText3)
                 .fixedSize(horizontal: false, vertical: true)

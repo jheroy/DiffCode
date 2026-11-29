@@ -1263,8 +1263,20 @@ struct AgentWorkspaceView: View {
         return true
     }
 
-    private var totalBottomDockInset: CGFloat {
+    private var hasPendingAttachments: Bool {
+        thread?.origin != .subagent && !viewModel.pendingAttachments.isEmpty
+    }
+
+    private var composerBaseDockInset: CGFloat {
         composerDockHeight + (hasQueuedStrip && queuedStripHeight > 0 ? queuedStripHeight + 6 : 0)
+    }
+
+    private var composerPlusAttachmentsInset: CGFloat {
+        composerBaseDockInset + (hasPendingAttachments && attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0)
+    }
+
+    private var totalBottomDockInset: CGFloat {
+        composerPlusAttachmentsInset + (taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + 8 : 0)
     }
 
     var body: some View {
@@ -1286,7 +1298,7 @@ struct AgentWorkspaceView: View {
                     containerWidth: geo.size.width,
                     containerHeight: geo.size.height,
                     chatWidthMode: viewModel.effectiveChatWidthMode,
-                    composerDockHeight: totalBottomDockInset + (attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0),
+                    composerDockHeight: composerPlusAttachmentsInset,
                     onHeightChange: { newHeight in
                         if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
                             taskStepsOverlayHeight = newHeight
@@ -1300,8 +1312,6 @@ struct AgentWorkspaceView: View {
                     thread: thread,
                     containerSize: geo.size,
                     composerDockHeight: totalBottomDockInset
-                        + (attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0)
-                        + (taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + 8 : 0)
                 )
             }
             .overlay {
@@ -1635,27 +1645,24 @@ struct AgentComposerWorkspaceControls: View {
         let activeSelection = thread?.modelSelection ?? viewModel.selectedModelSelection
         let activeInstance = viewModel.activeInstance(for: activeSelection)
 
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if showWorkspacePills {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        projectWorktreePill
-                        branchSelectorPill(
-                            targetPath: branchTargetPath,
-                            targetKey: branchTargetKey,
-                            branchText: currentBranchText
-                        )
-                    }
+                HStack(spacing: 6) {
+                    projectWorktreePill
+                    branchSelectorPill(
+                        targetPath: branchTargetPath,
+                        targetKey: branchTargetKey,
+                        branchText: currentBranchText
+                    )
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .layoutPriority(-1)
+                .layoutPriority(0)
             }
-
-            Spacer(minLength: 4)
 
             if let activeInstance {
                 providerQuotaBar(for: activeInstance)
                     .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -1713,22 +1720,27 @@ struct AgentComposerWorkspaceControls: View {
                 customIconData: iconData,
                 size: 13
             )
+            .fixedSize()
             .opacity(canSwitchWorkspace ? 1.0 : 0.72)
 
             Text(workspaceTitle)
                 .font(.ui(size: 11, weight: .medium))
                 .foregroundStyle(canSwitchWorkspace ? Color.difText : Color.difText3)
                 .lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(.tail)
+                .frame(minWidth: 28, alignment: .leading)
 
-            Image(systemName: "chevron.down")
-                .font(.ui(size: 7.5, weight: .bold))
-                .foregroundStyle(Color.difText3)
-                .opacity(canSwitchWorkspace ? 1 : 0)
+            if canSwitchWorkspace {
+                Image(systemName: "chevron.down")
+                    .font(.ui(size: 7.5, weight: .bold))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 4)
+        .frame(minWidth: 0)
         .frame(height: UI.s(21))
-        .fixedSize(horizontal: true, vertical: true)
+        .fixedSize(horizontal: false, vertical: true)
 
         if canSwitchWorkspace {
             Menu {
@@ -1788,7 +1800,8 @@ struct AgentComposerWorkspaceControls: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: 52)
             .difHelp(L("Switch Project or Worktree (editable before sending)", "切换项目或 Worktree（发送前可修改）"))
         } else {
             pillLabel
@@ -1811,20 +1824,25 @@ struct AgentComposerWorkspaceControls: View {
             Image(systemName: "arrow.triangle.branch")
                 .font(.ui(size: 9.5, weight: .semibold))
                 .foregroundStyle(canSwitchBranch ? Color.difAccent : Color.difText3)
+                .fixedSize()
                 .opacity(canSwitchBranch ? 1.0 : 0.72)
             Text(branchText)
                 .font(.code(10.5))
                 .foregroundStyle(canSwitchBranch ? Color.difText : Color.difText3)
                 .lineLimit(1)
-                .truncationMode(.middle)
-            Image(systemName: "chevron.down")
-                .font(.ui(size: 7.5, weight: .bold))
-                .foregroundStyle(Color.difText3)
-                .opacity(canSwitchBranch ? 1 : 0)
+                .truncationMode(.tail)
+                .frame(minWidth: 28, alignment: .leading)
+            if canSwitchBranch {
+                Image(systemName: "chevron.down")
+                    .font(.ui(size: 7.5, weight: .bold))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize()
+            }
         }
         .padding(.horizontal, 4)
+        .frame(minWidth: 0)
         .frame(height: UI.s(21))
-        .fixedSize(horizontal: true, vertical: true)
+        .fixedSize(horizontal: false, vertical: true)
 
         if canSwitchBranch, let targetPath {
             Menu {
@@ -1878,7 +1896,8 @@ struct AgentComposerWorkspaceControls: View {
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .fixedSize()
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minWidth: 52)
             .difHelp(L("Switch branch of this worktree", "切换当前 Worktree 所在分支"))
         } else {
             labelView
@@ -3299,7 +3318,7 @@ private final class TimelineDampedScroller {
         let currentY = clipView.bounds.origin.y
 
         // Yield immediately if user trackpad/wheel moved scroll position away from our programmatic chase.
-        if let expectedY = lastAppliedY, abs(currentY - expectedY) > 6.0 {
+        if hasRecentUserScrollInput, let expectedY = lastAppliedY, abs(currentY - expectedY) > 6.0 {
             stop()
             return
         }
@@ -3777,12 +3796,15 @@ struct AgentTimelineScrollView: View {
                                 ForEach(turnSplit.eagerStartIndex..<thread.turns.count, id: \.self) { index in
                                     turnRow(for: thread.turns[index], turnNumber: index + 1, in: thread)
                                         .id(thread.turns[index].id)
+                                        .transition(.opacity.combined(with: .move(edge: .bottom)))
                                 }
 
                                 Color.clear
                                     .frame(height: 16 + max(0, bottomOverlayInset))
                                     .id("workspace-timeline-bottom")
                             }
+                            .animation(.almaDisclosureSpring, value: thread.turns.map(\.id))
+                            .animation(.almaDisclosureSpring, value: bottomOverlayInset)
                             .padding(.leading, insets.leading)
                             .padding(.trailing, insets.trailing)
                             .padding(.vertical, verticalPadding)
@@ -3823,10 +3845,12 @@ struct AgentTimelineScrollView: View {
                                 viewportSize = newSize
                                 refreshActiveTurnIndex(turns: thread.turns)
                                 if shrank && isNearBottom && !dampedScroller.hasRecentUserScrollInput {
-                                    if dampedScroller.isAttached {
-                                        dampedScroller.snapToBottom()
-                                    } else {
+                                    if !dampedScroller.chaseBottom(omega: 10.5, onSettled: {
                                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                    }) {
+                                        withAnimation(.almaDisclosureSpring) {
+                                            proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                        }
                                     }
                                 }
                             }
@@ -3979,21 +4003,23 @@ struct AgentTimelineScrollView: View {
                     }
                     .onChange(of: thread.isRunning) { wasRunning, nowRunning in
                         if wasRunning && !nowRunning {
-                            dampedScroller.clampToBoundsIfOvershot()
                             postCompletionClampTask?.cancel()
                             postCompletionClampTask = Task { @MainActor in
                                 await Task.yield()
                                 guard !Task.isCancelled else { return }
-                                dampedScroller.clampToBoundsIfOvershot()
-                                if isNearBottom {
-                                    if dampedScroller.isAttached {
-                                        dampedScroller.snapToBottom()
-                                    } else {
-                                        if let lastTurnID = thread.turns.last?.id {
-                                            proxy.scrollTo(lastTurnID, anchor: .bottom)
-                                        }
+                                if isNearBottom && !dampedScroller.hasRecentUserScrollInput {
+                                    if !dampedScroller.chaseBottom(omega: 9.8, onSettled: {
                                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                    }) {
+                                        withAnimation(.almaDisclosureSpring) {
+                                            if let lastTurnID = thread.turns.last?.id {
+                                                proxy.scrollTo(lastTurnID, anchor: .bottom)
+                                            }
+                                            proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                        }
                                     }
+                                } else {
+                                    dampedScroller.clampToBoundsIfOvershot()
                                 }
                             }
                         }
@@ -4004,13 +4030,15 @@ struct AgentTimelineScrollView: View {
                         pinnedTurnID = nil
                         activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         lastAutoScrollAt = Date()
-                        if dampedScroller.isAttached {
-                            dampedScroller.snapToBottom()
-                        } else {
-                            if let lastTurnID = thread.turns.last?.id {
-                                proxy.scrollTo(lastTurnID, anchor: .bottom)
-                            }
+                        if !dampedScroller.chaseBottom(omega: 10.5, onSettled: {
                             proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                        }) {
+                            withAnimation(.almaDisclosureSpring) {
+                                if let lastTurnID = thread.turns.last?.id {
+                                    proxy.scrollTo(lastTurnID, anchor: .bottom)
+                                }
+                                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                            }
                         }
                     }
                     .onChange(of: scrollToBottomToken) { _, _ in
@@ -4052,14 +4080,12 @@ struct AgentTimelineScrollView: View {
                         Task { @MainActor in
                             await Task.yield()
                             guard isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
-                            if newInset > oldInset {
-                                if dampedScroller.isAttached {
-                                    dampedScroller.snapToBottom()
-                                } else {
+                            if !dampedScroller.chaseBottom(omega: 10.5, onSettled: {
+                                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                            }) {
+                                withAnimation(.almaDisclosureSpring) {
                                     proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                                 }
-                            } else {
-                                dampedScroller.clampToBoundsIfOvershot()
                             }
                         }
                     }
@@ -5380,8 +5406,7 @@ struct AgentComposerPanel: View {
         } ?? false
         let showWorkspaceControls = !viewModel.projectsSnapshot.isEmpty || thread != nil || hasActiveQuota
 
-        return GlassGroup(spacing: 8) {
-            VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 8) {
                 if !displayedSlashItems.isEmpty {
                     slashAutocompletePopup(
                         items: displayedSlashItems,
@@ -5528,7 +5553,11 @@ struct AgentComposerPanel: View {
                 }
             }
             .animation(.almaEaseOut(duration: 0.20), value: viewModel.pendingAttachments.isEmpty)
-        }
+            .onChange(of: viewModel.pendingAttachments.isEmpty) { _, isEmpty in
+                if isEmpty {
+                    onAttachmentStripHeightChange?(0)
+                }
+            }
         .padding(.leading, CGFloat(composerInsets.leading))
         .padding(.trailing, CGFloat(composerInsets.trailing))
         .padding(.bottom, 10)
@@ -6968,8 +6997,19 @@ struct AgentSideChatDrawer: View {
     @State private var sideEditorHeight: CGFloat = UI.s(34)
     @State private var sideComposerDockHeight: CGFloat = 68
     @State private var sideAttachmentStripHeight: CGFloat = 0
+    @State private var sideTaskStepsOverlayHeight: CGFloat = 0
 
     private var dark: Bool { colorScheme == .dark }
+
+    private var sidePlusAttachmentsInset: CGFloat {
+        sideComposerDockHeight
+            + (!sidePendingAttachments.isEmpty && sideAttachmentStripHeight > 0 ? sideAttachmentStripHeight + 6 : 0)
+    }
+
+    private var sideTotalBottomDockInset: CGFloat {
+        sidePlusAttachmentsInset
+            + (sideTaskStepsOverlayHeight > 0 ? sideTaskStepsOverlayHeight + 6 : 0)
+    }
 
     var body: some View {
         let excerpt = (sideThread.sideChatSourceQuote ?? sideThread.title)
@@ -6987,7 +7027,7 @@ struct AgentSideChatDrawer: View {
                     thread: sideThread,
                     horizontalPadding: 12,
                     verticalPadding: 10,
-                    bottomOverlayInset: sideComposerDockHeight,
+                    bottomOverlayInset: sideTotalBottomDockInset,
                     emptyTitle: L("Focused Side Chat", "专注旁聊"),
                     emptyDetail: L(
                         "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
@@ -7005,39 +7045,42 @@ struct AgentSideChatDrawer: View {
                     }
                 )
 
-                GlassGroup(spacing: 6) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if !sidePendingAttachments.isEmpty {
-                            AgentComposerAttachmentStrip(
-                                attachments: sidePendingAttachments,
-                                compact: true,
-                                onPreviewImage: { images, selectedID in
-                                    viewModel.presentImagePreview(images, selectedID: selectedID)
-                                },
-                                onRemove: { id in
-                                    sidePendingAttachments.removeAll { $0.id == id }
-                                }
-                            )
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
-                                if abs(newHeight - sideAttachmentStripHeight) > 0.5 {
-                                    sideAttachmentStripHeight = newHeight
-                                }
+                VStack(alignment: .leading, spacing: 6) {
+                    if !sidePendingAttachments.isEmpty {
+                        AgentComposerAttachmentStrip(
+                            attachments: sidePendingAttachments,
+                            compact: true,
+                            onPreviewImage: { images, selectedID in
+                                viewModel.presentImagePreview(images, selectedID: selectedID)
+                            },
+                            onRemove: { id in
+                                sidePendingAttachments.removeAll { $0.id == id }
                             }
-                            .onDisappear {
-                                sideAttachmentStripHeight = 0
+                        )
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                            if abs(newHeight - sideAttachmentStripHeight) > 0.5 {
+                                sideAttachmentStripHeight = newHeight
                             }
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
-
-                        sideComposerBar
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
-                                let dock = newHeight + 9
-                                if abs(dock - sideComposerDockHeight) > 0.5 {
-                                    sideComposerDockHeight = dock
-                                }
-                            }
+                        .onDisappear {
+                            sideAttachmentStripHeight = 0
+                        }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
-                    .animation(.almaEaseOut(duration: 0.20), value: sidePendingAttachments.isEmpty)
+
+                    sideComposerBar
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                            let dock = newHeight + 9
+                            if abs(dock - sideComposerDockHeight) > 0.5 {
+                                sideComposerDockHeight = dock
+                            }
+                        }
+                }
+                .animation(.almaEaseOut(duration: 0.20), value: sidePendingAttachments.isEmpty)
+                .onChange(of: sidePendingAttachments.isEmpty) { _, isEmpty in
+                    if isEmpty {
+                        sideAttachmentStripHeight = 0
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 9)
@@ -7057,46 +7100,18 @@ struct AgentSideChatDrawer: View {
                 containerWidth: 0,
                 containerHeight: 360,
                 chatWidthMode: .narrow,
-                composerDockHeight: sideComposerDockHeight + (sideAttachmentStripHeight > 0 ? sideAttachmentStripHeight + 6 : 0),
+                composerDockHeight: sidePlusAttachmentsInset,
                 horizontalInsetsOverride: (11, 11),
                 useMaxContentWidth: false,
-                isCompact: true
+                isCompact: true,
+                onHeightChange: { newHeight in
+                    if abs(newHeight - sideTaskStepsOverlayHeight) > 0.5 {
+                        sideTaskStepsOverlayHeight = newHeight
+                    }
+                }
             )
         }
-        .background(floatingGlassBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(dark ? 0.24 : 0.72),
-                            Color.white.opacity(dark ? 0.08 : 0.24)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1
-                )
-        )
-        .shadow(color: Color.black.opacity(dark ? 0.42 : 0.16), radius: 22, y: 10)
-    }
-
-    @ViewBuilder
-    private var floatingGlassBackground: some View {
-        let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
-        let tint = dark
-            ? Color(NSColor(hex: 0x161922, alpha: 0.42))
-            : Color(NSColor(hex: 0xF8FAFE, alpha: 0.68))
-        if #available(macOS 26.0, *) {
-            shape
-                .fill(Color.clear)
-                .glassEffect(.regular.tint(tint), in: shape)
-        } else {
-            shape
-                .fill(.ultraThinMaterial)
-                .overlay(shape.fill(tint))
-        }
+        .composerLiquidGlassPanel(role: .composer, cornerRadius: 18)
     }
 
     private func floatingHeader(excerpt: String) -> some View {
@@ -7361,6 +7376,24 @@ struct AlmaComposerEditor: NSViewRepresentable {
             }
         }
 
+        func canPaste(from pasteboard: NSPasteboard) -> Bool {
+            guard isEditable else { return false }
+            if AgentAttachmentImageStore.canExtractAttachments(from: pasteboard) {
+                return true
+            }
+            return pasteboard.canReadObject(forClasses: [NSString.self], options: nil)
+                || pasteboard.availableType(from: [.string]) != nil
+        }
+
+        override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(paste(_:)) || item.action == #selector(pasteAsPlainText(_:)) {
+                if canPaste(from: .general) {
+                    return true
+                }
+            }
+            return super.validateUserInterfaceItem(item)
+        }
+
         override func paste(_ sender: Any?) {
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
             if !outcome.attachments.isEmpty {
@@ -7368,6 +7401,15 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 if consumed { return }
             }
             super.paste(sender)
+        }
+
+        override func pasteAsPlainText(_ sender: Any?) {
+            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
+            if !outcome.attachments.isEmpty {
+                let consumed = onPasteAttachments?(outcome) ?? outcome.shouldConsumePaste
+                if consumed { return }
+            }
+            super.pasteAsPlainText(sender)
         }
 
         override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {

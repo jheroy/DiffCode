@@ -213,6 +213,14 @@ enum AlmaTimelineSegment: Identifiable {
             formattedCommand.isCommandTool
         }
 
+        var isReadFileTool: Bool {
+            formattedCommand.isReadFileTool
+        }
+
+        var hasCollapsibleOutput: Bool {
+            formattedCommand.hasCollapsibleOutput
+        }
+
         var displayTitle: String {
             let resolved = formattedCommand.title
             return resolved.isEmpty ? title : resolved
@@ -223,15 +231,19 @@ enum AlmaTimelineSegment: Identifiable {
         }
 
         var displayInput: String? {
-            formattedCommand.isCommandTool ? formattedCommand.input : input
+            if isReadFileTool { return nil }
+            return formattedCommand.isCommandTool ? formattedCommand.input : input
         }
 
         var hasOutput: Bool {
             !(output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         }
 
-        /// Returns initial row expansion state for `AlmaToolEntryRow`, honoring the command-output default setting.
+        /// Returns initial row expansion state for `AlmaToolEntryRow`, honoring the tool-output default setting.
         func initialDetailExpanded(defaultCommandOutputExpanded: Bool) -> Bool {
+            if isReadFileTool {
+                return defaultCommandOutputExpanded && hasOutput
+            }
             if isRunning { return true }
             if isCommandTool && defaultCommandOutputExpanded && hasOutput {
                 return true
@@ -239,7 +251,7 @@ enum AlmaTimelineSegment: Identifiable {
             return false
         }
 
-        /// Returns initial output disclosure state for command tools (`true` always for non-command tools).
+        /// Returns initial inner output disclosure state (`true` for read-file and non-command tools since read-file rows collapse directly at the card level).
         func initialOutputExpanded(defaultCommandOutputExpanded: Bool) -> Bool {
             isCommandTool ? defaultCommandOutputExpanded : true
         }
@@ -609,24 +621,58 @@ struct AlmaThreadTurnView: View, Equatable {
         return turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private struct SegmentLayoutKey: Equatable {
+        let segmentIDs: [String]
+        let isTurnActive: Bool
+        let hasChangedFiles: Bool
+        let hasError: Bool
+        let hasActionBar: Bool
+        let hasTraceFooter: Bool
+        let showsThinkingFallback: Bool
+        let showsEmptyWaiting: Bool
+    }
+
     var body: some View {
+        let preReplyIDs = trailingPreReplyItemIDs
+        let followedItemIDs = itemsFollowedBySubsequentOperation
+        let showsThinkingFallback = !hasStructuredThinking && !turn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let showsEmptyWaiting = turn.status.isActive && turn.items.isEmpty && turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasErrorBanner: Bool = {
+            if case .failed(let msg) = turn.status, !msg.isEmpty { return true }
+            return false
+        }()
+        let hasActionBar = !turn.status.isActive && !assistantPlainTextForActions.isEmpty
+        let hasTraceFooter = turn.trace != nil || !turn.status.isActive
+        let layoutKey = SegmentLayoutKey(
+            segmentIDs: segments.map(\.id),
+            isTurnActive: turn.status.isActive,
+            hasChangedFiles: !turn.changedFiles.isEmpty,
+            hasError: hasErrorBanner,
+            hasActionBar: hasActionBar,
+            hasTraceFooter: hasTraceFooter,
+            showsThinkingFallback: showsThinkingFallback,
+            showsEmptyWaiting: showsEmptyWaiting
+        )
+        let cardTransition = AnyTransition.opacity
+            .combined(with: .move(edge: .bottom))
+            .combined(with: .scale(scale: 0.985, anchor: .top))
+
         VStack(alignment: .leading, spacing: 12) {
             userBubbleRow
 
             VStack(alignment: .leading, spacing: 10) {
-                if !hasStructuredThinking && !turn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if showsThinkingFallback {
                     AlmaThinkingBlockView(
                         itemID: turn.id,
                         text: turn.thinkingText,
-                        isStreaming: turn.status.isActive && turn.items.isEmpty && turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                        isStreaming: showsEmptyWaiting,
                         durationSeconds: turn.thinkingDurationSeconds,
                         turnIsActive: turn.status.isActive,
                         hasSubsequentOperation: !turn.items.isEmpty || !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
+                    .transition(cardTransition)
                 }
 
-                let preReplyIDs = trailingPreReplyItemIDs
-                let followedItemIDs = itemsFollowedBySubsequentOperation
                 ForEach(segments) { segment in
                     switch segment {
                     case .activityGroup(_, let steps):
@@ -635,15 +681,18 @@ struct AlmaThreadTurnView: View, Equatable {
                             repoRootPath: repoRootPath,
                             fallbackThinkingDuration: turn.thinkingDurationSeconds
                         )
+                        .transition(cardTransition)
 
                     case .toolGroup(_, let entries):
                         AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
+                            .transition(cardTransition)
 
                     case .subagentGroup(_, let entries):
                         AlmaSubagentGroupView(
                             entries: entries,
                             onOpenSubagent: onOpenSubagent
                         )
+                        .transition(cardTransition)
 
                     case .item(let item):
                         itemView(
@@ -651,6 +700,7 @@ struct AlmaThreadTurnView: View, Equatable {
                             keepExpandedWhileActive: preReplyIDs.contains(item.id),
                             hasSubsequentOperation: followedItemIDs.contains(item.id)
                         )
+                        .transition(cardTransition)
                     }
                 }
 
@@ -663,9 +713,10 @@ struct AlmaThreadTurnView: View, Equatable {
                         onAskSelection: onAskSelectionInCurrentThread,
                         onSideChatSelection: onOpenSelectionInSideChat
                     )
+                    .transition(.opacity)
                 }
 
-                if turn.status.isActive && turn.items.isEmpty && turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if showsEmptyWaiting {
                     HStack(spacing: 7) {
                         AlmaWorkingDotGrid(phase: .circleOrbit, size: 13)
                         AlmaShimmerText(
@@ -677,29 +728,36 @@ struct AlmaThreadTurnView: View, Equatable {
                         )
                     }
                     .padding(.vertical, 2)
+                    .transition(cardTransition)
                 }
 
                 if case .failed(let errorMessage) = turn.status, !errorMessage.isEmpty {
                     errorBanner(errorMessage)
+                        .transition(cardTransition)
                 }
 
                 if !turn.changedFiles.isEmpty {
                     changedFilesStrip
+                        .transition(cardTransition)
                 }
 
-                if !turn.status.isActive && !assistantPlainTextForActions.isEmpty {
+                if hasActionBar {
                     assistantActionBar
+                        .transition(cardTransition)
                 }
 
-                if turn.trace != nil || !turn.status.isActive {
+                if hasTraceFooter {
                     AlmaMessageTraceFooter(
                         status: turn.status,
                         trace: turn.trace,
                         startedAt: turn.startedAt,
-                        finishedAt: turn.finishedAt
+                        finishedAt: turn.finishedAt,
+                        activeDotPhase: AlmaDotIndicatorPhase.resolve(for: turn)
                     )
+                    .transition(cardTransition)
                 }
             }
+            .animation(.almaDisclosureSpring, value: layoutKey)
             .frame(maxWidth: .infinity, alignment: .leading)
             .onHover { hovering in
                 withAnimation(.easeInOut(duration: 0.12)) {
@@ -1900,7 +1958,7 @@ struct AlmaActiveOperationCard: View {
     var repoRootPath: String? = nil
     var keepExpandedWhileActive: Bool = false
 
-    @State private var expanded = true
+    @State private var expanded: Bool
     @State private var showOutput: Bool
     @State private var userPinnedOpen = false
     @State private var userToggledOutput = false
@@ -1915,11 +1973,15 @@ struct AlmaActiveOperationCard: View {
         self.repoRootPath = repoRootPath
         self.keepExpandedWhileActive = keepExpandedWhileActive
         let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+        _expanded = State(initialValue: entry.isReadFileTool ? (defaultExpanded && entry.hasOutput) : true)
         _showOutput = State(initialValue: entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded))
     }
 
     private var shouldStayOpen: Bool {
-        entry.isRunning || keepExpandedWhileActive
+        if entry.isReadFileTool {
+            return false
+        }
+        return entry.isRunning || keepExpandedWhileActive
     }
 
     private var shortenedTitle: String {
@@ -1947,8 +2009,10 @@ struct AlmaActiveOperationCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let hasPayload = (shortenedInput != nil || shortenedOutput != nil)
+        return VStack(alignment: .leading, spacing: 0) {
             Button {
+                guard hasPayload || !entry.isReadFileTool else { return }
                 withAnimation(.almaDisclosureSpring) {
                     expanded.toggle()
                 }
@@ -1984,16 +2048,18 @@ struct AlmaActiveOperationCard: View {
 
                     AlmaToolStatusBadge(status: entry.status)
 
-                    AlmaCollapsibleChevron(isExpanded: expanded)
+                    if hasPayload || !entry.isReadFileTool {
+                        AlmaCollapsibleChevron(isExpanded: expanded)
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .difHelp(expanded ? L("Collapse tool details", "收起工具输入输出详情") : L("Expand tool details", "展开查看工具输入输出详情"))
+            .difHelp((hasPayload || !entry.isReadFileTool) ? (expanded ? L("Collapse tool details", "收起工具输入输出详情") : L("Expand tool details", "展开查看工具输入输出详情")) : nil)
 
-            AlmaCollapsibleContent(isExpanded: expanded && (shortenedInput != nil || shortenedOutput != nil)) {
+            AlmaCollapsibleContent(isExpanded: expanded && hasPayload) {
                 VStack(alignment: .leading, spacing: 0) {
                     Rectangle()
                         .fill(Color.difHairline)
@@ -2041,15 +2107,32 @@ struct AlmaActiveOperationCard: View {
         }
         .almaGlassPanel(activeOperationPanelRole, cornerRadius: 10)
         .onAppear {
-            expanded = shouldStayOpen
-            if shouldStayOpen {
-                userPinnedOpen = false
+            let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+            if entry.isReadFileTool {
+                if !userPinnedOpen {
+                    expanded = defaultExpanded && entry.hasOutput
+                }
+            } else {
+                expanded = shouldStayOpen
+                if shouldStayOpen {
+                    userPinnedOpen = false
+                }
             }
             if !userToggledOutput {
-                showOutput = entry.initialOutputExpanded(defaultCommandOutputExpanded: Settings.shared.commandToolOutputDefaultExpanded)
+                showOutput = entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded)
+            }
+        }
+        .onChange(of: entry.hasOutput) { _, hasOutput in
+            guard entry.isReadFileTool, !userPinnedOpen else { return }
+            let target = Settings.shared.commandToolOutputDefaultExpanded && hasOutput
+            if expanded != target {
+                withAnimation(.almaEaseOut(duration: 0.18)) {
+                    expanded = target
+                }
             }
         }
         .onChange(of: shouldStayOpen) { _, keepOpen in
+            guard !entry.isReadFileTool else { return }
             if keepOpen {
                 userPinnedOpen = false
                 withAnimation(.almaEaseOut(duration: 0.22)) {
@@ -2062,6 +2145,11 @@ struct AlmaActiveOperationCard: View {
             }
         }
         .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
+            if entry.isReadFileTool && !userPinnedOpen {
+                withAnimation(.almaEaseOut(duration: 0.18)) {
+                    expanded = newDefault && entry.hasOutput
+                }
+            }
             guard entry.isCommandTool, !userToggledOutput else { return }
             withAnimation(.almaEaseOut(duration: 0.18)) {
                 showOutput = newDefault
@@ -2425,13 +2513,13 @@ private struct AlmaToolEntryRow: View {
             }
         }
         .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
-            guard entry.isCommandTool else { return }
-            if !userToggledOutput {
+            guard entry.hasCollapsibleOutput else { return }
+            if entry.isCommandTool, !userToggledOutput {
                 withAnimation(.almaEaseOut(duration: 0.18)) {
                     showOutput = newDefault
                 }
             }
-            if !userPinnedOpen && !entry.isRunning {
+            if !userPinnedOpen && (!entry.isRunning || entry.isReadFileTool) {
                 withAnimation(.almaEaseOut(duration: 0.18)) {
                     showDetail = entry.initialDetailExpanded(defaultCommandOutputExpanded: newDefault)
                 }
@@ -3241,6 +3329,7 @@ struct AlmaMessageTraceFooter: View {
     let trace: MessageTraceUsage?
     let startedAt: Date
     let finishedAt: Date?
+    var activeDotPhase: AlmaDotIndicatorPhase = .circleOrbit
 
     @State private var expanded = false
 
@@ -3377,7 +3466,13 @@ struct AlmaMessageTraceFooter: View {
         case .cancelled: (L("Cancelled", "已取消"), .difText3)
         }
         HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 5.5, height: 5.5)
+            if status == .running {
+                AlmaWorkingDotGrid(phase: activeDotPhase, size: 11, tint: color)
+            } else if status == .waitingApproval {
+                AlmaPendingInputStatusIcon(kind: .approval, size: 10)
+            } else {
+                Circle().fill(color).frame(width: 5.5, height: 5.5)
+            }
             Text(label)
                 .font(.ui(size: 10, weight: .semibold))
                 .foregroundStyle(color)
@@ -4341,10 +4436,8 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
         content
             .overlay {
                 switch state {
-                case .idle:
+                case .idle, .focused:
                     shape.strokeBorder(idleBorderColor, lineWidth: 1)
-                case .focused:
-                    shape.strokeBorder(Color.difAccent.opacity(0.62), lineWidth: 1)
                 case .dropTargeted:
                     shape.strokeBorder(Color.difAccent, lineWidth: 1.5)
                 case .running, .waitingInput:
@@ -4357,7 +4450,6 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                     TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
                         let t = reduceMotion ? 0.8 : context.date.timeIntervalSinceReferenceDate
                         let angle = Angle.radians(t * speed)
-                        let sheenOffset = sin(t * 1.4) * 0.45
 
                         let flowingGradient = AngularGradient(
                             gradient: Gradient(stops: [
@@ -4374,23 +4466,7 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                         )
 
                         ZStack {
-                            // Subtle travelling background shimmer inside the well.
-                            shape
-                                .fill(
-                                    LinearGradient(
-                                        colors: [
-                                            .clear,
-                                            accent.opacity(dark ? 0.055 : 0.045),
-                                            secondary.opacity(dark ? 0.045 : 0.035),
-                                            .clear,
-                                        ],
-                                        startPoint: UnitPoint(x: 0.1 + sheenOffset, y: 0.0),
-                                        endPoint: UnitPoint(x: 0.9 + sheenOffset, y: 1.0)
-                                    )
-                                )
-                                .allowsHitTesting(false)
-
-                            // Soft halo along the flowing border.
+                            // Soft halo along the flowing border only.
                             shape
                                 .strokeBorder(flowingGradient, lineWidth: 2.2)
                                 .blur(radius: 3.0)

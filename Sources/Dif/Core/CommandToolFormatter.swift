@@ -1,17 +1,25 @@
 import Foundation
 
-/// Normalized presentation metadata extracted from a tool call (especially shell/command tools).
+/// Normalized presentation metadata extracted from a tool call (shell/command or file-read tools).
 struct FormattedCommandToolCall: Equatable, Sendable {
     var isCommandTool: Bool
+    var isReadFileTool: Bool = false
     var title: String
     var kind: String?
     var input: String?
+
+    var shouldUseFormattedPresentation: Bool { isCommandTool || isReadFileTool }
+    var hasCollapsibleOutput: Bool { isCommandTool || isReadFileTool }
 }
 
-/// Extracts human-readable descriptions and concrete executed commands from command tool calls across providers.
+/// Extracts human-readable descriptions, commands, and file-read line ranges from tool calls across providers.
 enum CommandToolFormatter {
     private static let commandKinds: Set<String> = [
         "execute", "bash", "shell", "command", "run", "commandexecution", "command_execution",
+    ]
+
+    private static let readKinds: Set<String> = [
+        "read", "view",
     ]
 
     private static let nonCommandKinds: Set<String> = [
@@ -31,12 +39,41 @@ enum CommandToolFormatter {
         "run_terminal_cmd", "terminal",
     ]
 
+    private static let readToolNames: Set<String> = [
+        "read", "read_file", "read file",
+        "view", "view_file", "view file",
+        "read_text_file", "fs/read_text_file",
+    ]
+
+    private static let excludedReadToolNames: Set<String> = [
+        "list_dir", "list dir", "listdir", "read_dir",
+        "view_file_outline", "view file outline",
+        "view_code_item", "view code item",
+    ]
+
     private static let descriptionKeys: [String] = [
         "toolSummary", "description", "summary", "reason", "label", "title",
     ]
 
     private static let commandKeys: [String] = [
         "CommandLine", "command", "cmd", "commandLine", "script", "Command",
+    ]
+
+    private static let pathKeys: [String] = [
+        "Path", "path", "file_path", "filePath", "AbsolutePath", "absolutePath",
+        "target_file", "targetFile", "uri", "File", "file",
+    ]
+
+    private static let startLineKeys: [String] = [
+        "StartLine", "startLine", "start_line", "line_start", "from_line", "offset", "start",
+    ]
+
+    private static let endLineKeys: [String] = [
+        "EndLine", "endLine", "end_line", "line_end", "to_line", "end",
+    ]
+
+    private static let limitLineKeys: [String] = [
+        "limit", "num_lines", "line_count", "lines",
     ]
 
     /// Returns `true` when `title` is a generic command tool identifier (e.g. `run_command`, `Bash`, `shell`) rather than a task description.
@@ -90,8 +127,17 @@ enum CommandToolFormatter {
         }()
 
         guard isCommand else {
+            if let formattedRead = formatReadFileIfApplicable(
+                trimmedTitle: trimmedTitle,
+                normalizedKind: normalizedKind,
+                effectiveInput: effectiveInput,
+                rawInput: rawInput
+            ) {
+                return formattedRead
+            }
             return FormattedCommandToolCall(
                 isCommandTool: false,
+                isReadFileTool: false,
                 title: trimmedTitle,
                 kind: trimmedKind?.isEmpty == true ? nil : trimmedKind,
                 input: effectiveInput?.compactText() ?? rawInput?.compactText()
@@ -246,7 +292,7 @@ enum CommandToolFormatter {
         return false
     }
 
-    /// Merges an incremental `tool_call_update` onto an existing tool call while preserving command descriptions and normalizing command kind/input.
+    /// Merges an incremental `tool_call_update` onto an existing tool call while preserving command descriptions, file-read summaries, and normalized kind/input.
     static func mergeToolCallUpdate(
         previousTitle: String,
         previousKind: String?,
@@ -266,13 +312,202 @@ enum CommandToolFormatter {
             if let previousKind, !previousKind.isEmpty, previousKind.lowercased() != "other" {
                 return previousKind
             }
-            return formatted.isCommandTool ? formatted.kind : previousKind
+            return formatted.shouldUseFormattedPresentation ? formatted.kind : previousKind
         }()
         if formatted.isCommandTool {
             let finalTitle = (!formatted.title.isEmpty && !keepPrev) ? formatted.title : nextTitle
             return (finalTitle, resolvedKind, formatted.input ?? nextInput)
         }
+        if formatted.isReadFileTool {
+            let prevFormatted = format(rawTitle: previousTitle, rawKind: previousKind, inputText: previousInput)
+            if prevFormatted.isReadFileTool,
+               prevFormatted.title.contains(":"),
+               !formatted.title.contains(":") {
+                return (prevFormatted.title, resolvedKind ?? "read", nil)
+            }
+            let finalTitle = formatted.title.isEmpty ? nextTitle : formatted.title
+            return (finalTitle, resolvedKind ?? "read", nil)
+        }
         return (nextTitle, resolvedKind, nextInput)
+    }
+
+    // MARK: - File Read Formatting
+
+    private static func formatReadFileIfApplicable(
+        trimmedTitle: String,
+        normalizedKind: String,
+        effectiveInput: JSONValue?,
+        rawInput: JSONValue?
+    ) -> FormattedCommandToolCall? {
+        let lowerTitle = trimmedTitle.lowercased()
+        if excludedReadToolNames.contains(lowerTitle) {
+            return nil
+        }
+        for excluded in excludedReadToolNames where lowerTitle.contains(excluded) {
+            return nil
+        }
+        if !nonCommandKinds.contains(normalizedKind),
+           !normalizedKind.isEmpty,
+           normalizedKind != "other",
+           !readKinds.contains(normalizedKind) {
+            return nil
+        }
+        if nonCommandKinds.contains(normalizedKind), !readKinds.contains(normalizedKind) {
+            return nil
+        }
+
+        let isExplicitReadName: Bool = {
+            if readToolNames.contains(lowerTitle) { return true }
+            for prefix in ["running ", "run ", "reading ", "read ", "viewing ", "view "] where lowerTitle.hasPrefix(prefix) {
+                let remainder = String(lowerTitle.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if readToolNames.contains(remainder) { return true }
+            }
+            if lowerTitle.hasPrefix("read ") || lowerTitle.hasPrefix("reading ")
+                || lowerTitle.hasPrefix("view ") || lowerTitle.hasPrefix("viewing ") {
+                return true
+            }
+            return false
+        }()
+
+        let dict = effectiveInput?.objectValue
+        let extractedPath = extractFilePath(from: dict) ?? extractReadPathFromTitle(trimmedTitle)
+        let lineBounds = extractReadLineRange(from: dict) ?? extractLineRangeFromText(trimmedTitle)
+        let hasFileLikeReadArgs = extractedPath != nil || lineBounds.start != nil || lineBounds.end != nil
+
+        guard readKinds.contains(normalizedKind) || isExplicitReadName else {
+            return nil
+        }
+        guard hasFileLikeReadArgs || isExplicitReadName else {
+            return nil
+        }
+
+        let fileName = extractedPath.map(fileBasename) ?? nonGenericTitleTail(trimmedTitle)
+        let formattedSummary: String = {
+            let base = fileName.isEmpty ? trimmedTitle : fileName
+            if let start = lineBounds.start, let end = lineBounds.end {
+                return "\(base):\(start)-\(end)"
+            }
+            if let start = lineBounds.start {
+                return "\(base):\(start)+"
+            }
+            if let end = lineBounds.end {
+                return "\(base):1-\(end)"
+            }
+            return base
+        }()
+
+        return FormattedCommandToolCall(
+            isCommandTool: false,
+            isReadFileTool: true,
+            title: formattedSummary,
+            kind: "read",
+            input: nil
+        )
+    }
+
+    private static func extractFilePath(from dict: [String: JSONValue]?) -> String? {
+        guard let dict else { return nil }
+        for key in pathKeys {
+            if let raw = dict[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty {
+                if raw.hasPrefix("file://"), let url = URL(string: raw), url.isFileURL {
+                    return url.path
+                }
+                return raw
+            }
+        }
+        return nil
+    }
+
+    private static func extractReadPathFromTitle(_ title: String) -> String? {
+        let lower = title.lowercased()
+        var rest = title
+        for prefix in ["reading ", "read ", "viewing ", "view "] where lower.hasPrefix(prefix) {
+            rest = String(title.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+        guard !rest.isEmpty else { return nil }
+        let lowerRest = rest.lowercased()
+        if readToolNames.contains(lowerRest) || excludedReadToolNames.contains(lowerRest) {
+            return nil
+        }
+        // Strip trailing line range suffixes like `:10-20` or ` (L10-L20)` if present.
+        if let parenIdx = rest.lastIndex(of: "("),
+           rest.hasSuffix(")"),
+           rest[parenIdx...].contains(where: \.isNumber) {
+            rest = String(rest[..<parenIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let colonRange = rest.range(of: #":[0-9]+(?:-[0-9]+|\+)?$"#, options: .regularExpression) {
+            rest = String(rest[..<colonRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return rest.isEmpty ? nil : rest
+    }
+
+    private static func extractReadLineRange(from dict: [String: JSONValue]?) -> (start: Int?, end: Int?)? {
+        guard let dict else { return nil }
+        var startLine: Int?
+        for key in startLineKeys {
+            if let val = intValue(dict[key]), val > 0 {
+                startLine = val
+                break
+            }
+        }
+        var endLine: Int?
+        for key in endLineKeys {
+            if let val = intValue(dict[key]), val > 0 {
+                endLine = val
+                break
+            }
+        }
+        if endLine == nil, let startLine {
+            for key in limitLineKeys {
+                if let limit = intValue(dict[key]), limit > 0 {
+                    endLine = startLine + limit - 1
+                    break
+                }
+            }
+        }
+        guard startLine != nil || endLine != nil else { return nil }
+        return (startLine, endLine)
+    }
+
+    private static func extractLineRangeFromText(_ text: String) -> (start: Int?, end: Int?) {
+        if let match = text.range(of: #"(?:L|:)([0-9]+)\s*[-–]\s*L?([0-9]+)"#, options: .regularExpression) {
+            let sub = String(text[match])
+            let nums = sub.components(separatedBy: CharacterSet.decimalDigits.inverted).compactMap { Int($0) }
+            if nums.count >= 2 {
+                return (nums[0], nums[1])
+            }
+        }
+        return (nil, nil)
+    }
+
+    private static func intValue(_ value: JSONValue?) -> Int? {
+        guard let value else { return nil }
+        switch value {
+        case .int(let i):
+            return i
+        case .double(let d):
+            return Int(d)
+        case .string(let s):
+            return Int(s.trimmingCharacters(in: .whitespacesAndNewlines))
+        default:
+            return nil
+        }
+    }
+
+    private static func fileBasename(_ rawPath: String) -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let last = (trimmed as NSString).lastPathComponent
+        return last.isEmpty ? trimmed : last
+    }
+
+    private static func nonGenericTitleTail(_ title: String) -> String {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        if readToolNames.contains(lower) { return "" }
+        return extractReadPathFromTitle(trimmed).map(fileBasename) ?? ""
     }
 
     // MARK: - Private Helpers

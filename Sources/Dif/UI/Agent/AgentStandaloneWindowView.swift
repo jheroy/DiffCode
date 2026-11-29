@@ -30,6 +30,8 @@ struct AgentStandaloneWindowView: View {
     @State private var renameDraft: String = ""
     @State private var composerDockHeight: CGFloat = 120
     @State private var queuedStripHeight: CGFloat = 0
+    @State private var attachmentStripHeight: CGFloat = 0
+    @State private var taskStepsOverlayHeight: CGFloat = 0
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -38,8 +40,20 @@ struct AgentStandaloneWindowView: View {
         return true
     }
 
-    private var totalBottomDockInset: CGFloat {
+    private var hasPendingAttachments: Bool {
+        thread?.origin != .subagent && !viewModel.pendingAttachments.isEmpty
+    }
+
+    private var composerBaseDockInset: CGFloat {
         composerDockHeight + (hasQueuedStrip && queuedStripHeight > 0 ? queuedStripHeight + 6 : 0)
+    }
+
+    private var composerPlusAttachmentsInset: CGFloat {
+        composerBaseDockInset + (hasPendingAttachments && attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0)
+    }
+
+    private var totalBottomDockInset: CGFloat {
+        composerPlusAttachmentsInset + (taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + 8 : 0)
     }
 
     var body: some View {
@@ -480,10 +494,12 @@ struct AgentStandaloneWindowView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         activeProjectGroupHeader(group, isCollapsed: isCollapsed)
 
-                        if !isCollapsed {
-                            ForEach(group.threads) { item in
-                                threadSidebarRow(item, settled: false)
-                                    .padding(.leading, 12)
+                        AlmaCollapsibleContent(isExpanded: !isCollapsed) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                ForEach(group.threads) { item in
+                                    threadSidebarRow(item, settled: false)
+                                        .padding(.leading, 12)
+                                }
                             }
                         }
                     }
@@ -497,7 +513,7 @@ struct AgentStandaloneWindowView: View {
 
         return HStack(spacing: 6) {
             Button {
-                withAnimation(.snappy(duration: 0.16)) {
+                withAnimation(.almaDisclosureSpring) {
                     if collapsedProjectGroupIDs.contains(group.id) {
                         collapsedProjectGroupIDs.remove(group.id)
                     } else {
@@ -509,9 +525,11 @@ struct AgentStandaloneWindowView: View {
                 }
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+                    Image(systemName: "chevron.right")
                         .font(.ui(size: 8.5, weight: .bold))
                         .foregroundStyle(Color.difText3)
+                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                        .animation(.almaDisclosureSpring, value: isCollapsed)
                         .frame(width: 10)
 
                     if let project = group.project {
@@ -798,6 +816,23 @@ struct AgentStandaloneWindowView: View {
             .clipped()
             .islandCard(background: .difWindow)
             .overlay(alignment: .bottom) {
+                AgentTaskStepsOverlay(
+                    threadID: thread?.id,
+                    turnID: thread?.turns.last?.id,
+                    steps: thread?.currentTurnTaskSteps ?? [],
+                    isTurnActive: thread?.turns.last?.status.isActive ?? (thread?.isRunning ?? false),
+                    containerWidth: geo.size.width,
+                    containerHeight: geo.size.height,
+                    chatWidthMode: viewModel.effectiveChatWidthMode,
+                    composerDockHeight: composerPlusAttachmentsInset,
+                    onHeightChange: { newHeight in
+                        if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
+                            taskStepsOverlayHeight = newHeight
+                        }
+                    }
+                )
+            }
+            .overlay(alignment: .bottom) {
                 AgentFloatingQuestionOverlay(
                     viewModel: viewModel,
                     thread: thread,
@@ -879,6 +914,11 @@ struct AgentStandaloneWindowView: View {
                             onComposerDockHeightChange: { newHeight in
                                 if abs(newHeight - composerDockHeight) > 0.5 {
                                     composerDockHeight = newHeight
+                                }
+                            },
+                            onAttachmentStripHeightChange: { newHeight in
+                                if abs(newHeight - attachmentStripHeight) > 0.5 {
+                                    attachmentStripHeight = newHeight
                                 }
                             },
                             onOpenPersonasManager: {

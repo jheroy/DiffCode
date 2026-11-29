@@ -221,4 +221,32 @@ final class AgentImageAttachmentTests: XCTestCase {
         let existing = try FileManager.default.contentsOfDirectory(atPath: storeDir.path)
         XCTAssertTrue(existing.isEmpty)
     }
+
+    @MainActor
+    func testComposerEditorAllowsPasteForPureImageAndObjectReplacementClipboard() throws {
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let textView = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.isEditable = true
+
+        // Pure image clipboard without plain text must enable paste even when isRichText == false
+        pb.clearContents()
+        pb.setData(try makeSamplePNGData(width: 24, height: 24), forType: .png)
+        XCTAssertTrue(textView.canPaste(from: pb))
+
+        // Rich-text single-image copy containing U+FFFC attachment placeholder must still attach
+        XCTAssertEqual(
+            AgentAttachmentImageStore.shouldAttachRawPasteboardImage(
+                plainText: "\u{fffc}",
+                html: nil,
+                hasRichText: true,
+                hasTabularText: false,
+                hasURL: false
+            ),
+            .attachOnly
+        )
+    }
 }
