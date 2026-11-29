@@ -2388,12 +2388,31 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     ))
                 }
             }
-            let input = update["rawInput"]?.compactText()
+            let formatted = CommandToolFormatter.format(
+                rawTitle: title,
+                rawKind: toolKind,
+                rawInput: update["rawInput"],
+                fallbackMeta: update["_meta"]
+            )
+            let resolvedKind = formatted.kind
+            let input = formatted.input
             let output = (update["rawOutput"] ?? update["content"])?.compactText()
             if kind == "tool_call" {
-                return [.toolCallStarted(id: id, title: title.isEmpty ? "tool" : title, kind: toolKind, input: input, segmentKey: toolKind)]
+                return [.toolCallStarted(
+                    id: id,
+                    title: formatted.title.isEmpty ? "tool" : formatted.title,
+                    kind: resolvedKind,
+                    input: input,
+                    segmentKey: resolvedKind
+                )]
             } else {
-                return [.toolCallUpdated(id: id, title: title.isEmpty ? nil : title, status: mappedStatus, input: input, output: output)]
+                return [.toolCallUpdated(
+                    id: id,
+                    title: formatted.title.isEmpty ? nil : formatted.title,
+                    status: mappedStatus,
+                    input: input,
+                    output: output
+                )]
             }
         case "usage_update":
             if let usage = parseUsage(from: update) {

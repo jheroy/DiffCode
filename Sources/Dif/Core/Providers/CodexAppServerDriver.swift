@@ -491,14 +491,16 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
             let isCompleted = method == "item/completed"
             switch itemType {
             case "commandExecution":
-                let cmd = item["command"]?.stringValue ?? "shell"
+                let formatted = CommandToolFormatter.format(rawTitle: "", rawKind: "execute", rawInput: item)
+                let cmd = formatted.input ?? item["command"]?.stringValue ?? "shell"
+                let title = formatted.title.isEmpty ? cmd : formatted.title
                 let exitCode = item["exitCode"]?.intValue
                 let output = item["aggregatedOutput"]?.compactText()
                 if isCompleted {
                     let status: ToolCallStatus = (exitCode ?? 0) == 0 ? .outputAvailable : .outputError
-                    return [.toolCallUpdated(id: itemID, title: cmd, status: status, input: cmd, output: output)]
+                    return [.toolCallUpdated(id: itemID, title: title, status: status, input: cmd, output: output)]
                 }
-                return [.toolCallStarted(id: itemID, title: cmd, kind: "execute", input: cmd, segmentKey: "execute")]
+                return [.toolCallStarted(id: itemID, title: title, kind: "execute", input: cmd, segmentKey: "execute")]
             case "fileChange":
                 let input = item["changes"]?.compactText()
                 if isCompleted {

@@ -1014,11 +1014,18 @@ extension AppStore {
                 if case .toolCall(let existing, _, _, _, _, _, _, _) = $0.kind { return existing == id }
                 return false
             }), case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let seg, let dur) = turn.items[i].kind {
+                let merged = CommandToolFormatter.mergeToolCallUpdate(
+                    previousTitle: prevTitle,
+                    previousKind: prevKind,
+                    previousInput: prevInput,
+                    incomingTitle: title,
+                    incomingInput: input
+                )
                 turn.items[i].kind = .toolCall(
                     id: id,
-                    title: (title?.isEmpty == false) ? title! : prevTitle,
-                    kind: prevKind,
-                    input: input ?? prevInput,
+                    title: merged.title,
+                    kind: merged.kind,
+                    input: merged.input,
                     output: output ?? prevOutput,
                     status: status,
                     segmentKey: seg,

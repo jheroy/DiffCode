@@ -677,7 +677,7 @@ enum AntigravitySubagentSupport: Sendable {
                                 id: "agy-child-tool-\(step.index)-\(toolIdx)",
                                 title: formatted.title,
                                 kind: formatted.kind,
-                                input: decodedArgs?.compactText(),
+                                input: formatted.input,
                                 output: rawOut,
                                 status: callStatus,
                                 segmentKey: formatted.kind,
@@ -922,30 +922,32 @@ enum AntigravitySubagentSupport: Sendable {
         return .object(out)
     }
 
-    private static func formatTranscriptToolCall(name: String, args: JSONValue?) -> (title: String, kind: String) {
+    private static func formatTranscriptToolCall(name: String, args: JSONValue?) -> (title: String, kind: String, input: String?) {
         let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rawCompactInput = args?.compactText()
+        if executeToolNames.contains(lower) || lower == "exec_command" || lower == "execute_command" {
+            let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: "execute", rawInput: args)
+            let resolvedTitle = formatted.title.isEmpty ? name : formatted.title
+            return (resolvedTitle, formatted.kind ?? "execute", formatted.input ?? rawCompactInput)
+        }
         let summary = stringValue(in: args, keys: ["toolSummary"])
         if readToolNames.contains(lower) {
             let path = stringValue(in: args, keys: ["Path", "AbsolutePath", "File", "DirectoryPath", "path", "file_path", "filePath"])
-            return (summary ?? path.map { "Read \($0)" } ?? name, "read")
+            return (summary ?? path.map { "Read \($0)" } ?? name, "read", rawCompactInput)
         }
         if editToolNames.contains(lower) {
             let path = stringValue(in: args, keys: ["Path", "TargetFile", "AbsolutePath", "path", "file_path", "filePath"])
-            return (summary ?? path.map { "Edit \($0)" } ?? name, "edit")
-        }
-        if executeToolNames.contains(lower) {
-            let cmd = stringValue(in: args, keys: ["CommandLine", "command", "Command"])
-            return (summary ?? cmd ?? name, "execute")
+            return (summary ?? path.map { "Edit \($0)" } ?? name, "edit", rawCompactInput)
         }
         if searchToolNames.contains(lower) {
             let query = stringValue(in: args, keys: ["Query", "Pattern", "query", "pattern", "search_query", "q"])
-            return (summary ?? query.map { "Search \($0)" } ?? name, "search")
+            return (summary ?? query.map { "Search \($0)" } ?? name, "search", rawCompactInput)
         }
         if fetchToolNames.contains(lower) {
             let url = stringValue(in: args, keys: ["Url", "url", "URL"])
-            return (summary ?? url ?? name, "fetch")
+            return (summary ?? url ?? name, "fetch", rawCompactInput)
         }
-        return (summary ?? name, "other")
+        return (summary ?? name, "other", rawCompactInput)
     }
 
     private static func cleanToolResultContent(_ raw: String?) -> String? {

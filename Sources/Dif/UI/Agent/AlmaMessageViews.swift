@@ -204,6 +204,45 @@ enum AlmaTimelineSegment: Identifiable {
         var isWaitingApproval: Bool {
             status == .permissionRequested || status == .approvalRequested
         }
+
+        var formattedCommand: FormattedCommandToolCall {
+            CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+        }
+
+        var isCommandTool: Bool {
+            formattedCommand.isCommandTool
+        }
+
+        var displayTitle: String {
+            let resolved = formattedCommand.title
+            return resolved.isEmpty ? title : resolved
+        }
+
+        var displayKind: String? {
+            formattedCommand.kind ?? kind
+        }
+
+        var displayInput: String? {
+            formattedCommand.isCommandTool ? formattedCommand.input : input
+        }
+
+        var hasOutput: Bool {
+            !(output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        }
+
+        /// Returns initial row expansion state for `AlmaToolEntryRow`, honoring the command-output default setting.
+        func initialDetailExpanded(defaultCommandOutputExpanded: Bool) -> Bool {
+            if isRunning { return true }
+            if isCommandTool && defaultCommandOutputExpanded && hasOutput {
+                return true
+            }
+            return false
+        }
+
+        /// Returns initial output disclosure state for command tools (`true` always for non-command tools).
+        func initialOutputExpanded(defaultCommandOutputExpanded: Bool) -> Bool {
+            isCommandTool ? defaultCommandOutputExpanded : true
+        }
     }
 
     var id: String {
@@ -1375,7 +1414,7 @@ struct AlmaActivityGroupView: View {
         let permissionCount = permissionSteps.count
 
         if thinkingCount == 0 && permissionCount == 0 && toolCount == 1, let single = toolEntries.first {
-            return AlmaPathFormatter.shortenPaths(in: single.title, repoRootPath: repoRootPath)
+            return AlmaPathFormatter.shortenPaths(in: single.displayTitle, repoRootPath: repoRootPath)
         }
 
         var parts: [String] = []
@@ -1528,9 +1567,9 @@ struct AlmaActivityGroupView: View {
             return ("brain", .difAccent)
         case .toolCall(let entry):
             if entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied {
-                return (almaToolSymbol(kind: entry.kind, title: entry.title), .difRemoved)
+                return (almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle), .difRemoved)
             }
-            let sym = almaToolSymbol(kind: entry.kind, title: entry.title)
+            let sym = almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle)
             let tint: Color = switch sym {
             case "terminal": .orange
             case "pencil.line": .difAdded
@@ -1862,18 +1901,33 @@ struct AlmaActiveOperationCard: View {
     var keepExpandedWhileActive: Bool = false
 
     @State private var expanded = true
+    @State private var showOutput: Bool
     @State private var userPinnedOpen = false
+    @State private var userToggledOutput = false
+
+    @MainActor
+    init(
+        entry: AlmaTimelineSegment.ToolCallEntry,
+        repoRootPath: String? = nil,
+        keepExpandedWhileActive: Bool = false
+    ) {
+        self.entry = entry
+        self.repoRootPath = repoRootPath
+        self.keepExpandedWhileActive = keepExpandedWhileActive
+        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+        _showOutput = State(initialValue: entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded))
+    }
 
     private var shouldStayOpen: Bool {
         entry.isRunning || keepExpandedWhileActive
     }
 
     private var shortenedTitle: String {
-        AlmaPathFormatter.shortenPaths(in: entry.title, repoRootPath: repoRootPath)
+        AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
     }
 
     private var shortenedInput: String? {
-        guard let input = entry.input, !input.isEmpty else { return nil }
+        guard let input = entry.displayInput, !input.isEmpty else { return nil }
         return AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRootPath)
     }
 
@@ -1901,7 +1955,7 @@ struct AlmaActiveOperationCard: View {
                 userPinnedOpen = expanded
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: almaToolSymbol(kind: entry.kind, title: entry.title))
+                    Image(systemName: almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle))
                         .font(.ui(size: 11, weight: .semibold))
                         .foregroundStyle(entry.isRunning ? Color.orange : Color.difAccent)
 
@@ -1911,7 +1965,7 @@ struct AlmaActiveOperationCard: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    if let kind = entry.kind, !kind.isEmpty {
+                    if let kind = entry.displayKind, !kind.isEmpty {
                         Text(kind)
                             .font(.code(9.5))
                             .foregroundStyle(Color.difText3)
@@ -1947,45 +2001,28 @@ struct AlmaActiveOperationCard: View {
 
                     ScrollViewReader { proxy in
                         ScrollView {
-                            VStack(alignment: .leading, spacing: 6) {
-                                if let input = shortenedInput {
-                                    Text(L("Input", "输入"))
-                                        .font(.ui(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(Color.difText3)
-                                    Text(input)
-                                        .font(.code(10.5))
-                                        .foregroundStyle(Color.difText2)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(7)
-                                        .almaGlassWell(.toolInput, cornerRadius: 7)
-                                }
-                                if let output = shortenedOutput {
-                                    Text(L("Output", "输出"))
-                                        .font(.ui(size: 9.5, weight: .semibold))
-                                        .foregroundStyle(Color.difText3)
-                                    Text(output)
-                                        .font(.code(10.5))
-                                        .foregroundStyle(Color.difText)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .padding(7)
-                                        .almaGlassWell(isFailedOutput ? .toolErrorOutput : .toolOutput, cornerRadius: 7)
-                                }
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("active-op-bottom")
-                            }
+                            AlmaToolPayloadSectionsView(
+                                input: shortenedInput,
+                                output: shortenedOutput,
+                                isCommandTool: entry.isCommandTool,
+                                isFailedOutput: isFailedOutput,
+                                wellCornerRadius: 7,
+                                showOutput: $showOutput,
+                                onUserToggleOutput: { userToggledOutput = true }
+                            )
                             .padding(8)
+                            Color.clear
+                                .frame(height: 1)
+                                .id("active-op-bottom")
                         }
                         .frame(maxHeight: 220)
                         .onAppear {
-                            if entry.isRunning {
+                            if entry.isRunning && showOutput {
                                 proxy.scrollTo("active-op-bottom", anchor: .bottom)
                             }
                         }
                         .onChange(of: entry.output) { _, _ in
-                            if entry.isRunning {
+                            if entry.isRunning && showOutput {
                                 withAnimation(.easeOut(duration: 0.08)) {
                                     proxy.scrollTo("active-op-bottom", anchor: .bottom)
                                 }
@@ -2008,6 +2045,9 @@ struct AlmaActiveOperationCard: View {
             if shouldStayOpen {
                 userPinnedOpen = false
             }
+            if !userToggledOutput {
+                showOutput = entry.initialOutputExpanded(defaultCommandOutputExpanded: Settings.shared.commandToolOutputDefaultExpanded)
+            }
         }
         .onChange(of: shouldStayOpen) { _, keepOpen in
             if keepOpen {
@@ -2021,6 +2061,12 @@ struct AlmaActiveOperationCard: View {
                 }
             }
         }
+        .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
+            guard entry.isCommandTool, !userToggledOutput else { return }
+            withAnimation(.almaEaseOut(duration: 0.18)) {
+                showOutput = newDefault
+            }
+        }
     }
 }
 
@@ -2031,7 +2077,16 @@ struct AlmaToolGroupView: View {
     let entries: [AlmaTimelineSegment.ToolCallEntry]
     var repoRootPath: String? = nil
 
-    @State private var expanded = false
+    @State private var expanded: Bool
+
+    @MainActor
+    init(entries: [AlmaTimelineSegment.ToolCallEntry], repoRootPath: String? = nil) {
+        self.entries = entries
+        self.repoRootPath = repoRootPath
+        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+        let autoExpandSingleCommand = entries.count == 1 && entries[0].initialDetailExpanded(defaultCommandOutputExpanded: defaultExpanded)
+        _expanded = State(initialValue: autoExpandSingleCommand)
+    }
 
     private var aggregateStatus: ToolCallStatus {
         if entries.contains(where: { $0.status == .permissionRequested || $0.status == .approvalRequested }) {
@@ -2051,7 +2106,7 @@ struct AlmaToolGroupView: View {
 
     private var summaryTitle: String {
         if entries.count == 1, let first = entries.first {
-            return AlmaPathFormatter.shortenPaths(in: first.title, repoRootPath: repoRootPath)
+            return AlmaPathFormatter.shortenPaths(in: first.displayTitle, repoRootPath: repoRootPath)
         }
         let running = entries.filter { $0.status == .inputStreaming || $0.status == .inputAvailable }.count
         if running > 0 {
@@ -2073,7 +2128,7 @@ struct AlmaToolGroupView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: entries.count == 1 ? almaToolSymbol(kind: entries[0].kind, title: entries[0].title) : "wrench.and.screwdriver")
+                    Image(systemName: entries.count == 1 ? almaToolSymbol(kind: entries[0].displayKind, title: entries[0].displayTitle) : "wrench.and.screwdriver")
                         .font(.ui(size: 11, weight: .semibold))
                         .foregroundStyle(Color.difAccent)
 
@@ -2141,19 +2196,109 @@ struct AlmaToolGroupView: View {
     }
 }
 
+struct AlmaToolPayloadSectionsView: View {
+    let input: String?
+    let output: String?
+    let isCommandTool: Bool
+    let isFailedOutput: Bool
+    let wellCornerRadius: CGFloat
+    @Binding var showOutput: Bool
+    var onUserToggleOutput: (() -> Void)? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let input {
+                Text(L("Input", "输入"))
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+                Text(input)
+                    .font(.code(10.5))
+                    .foregroundStyle(Color.difText2)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(7)
+                    .almaGlassWell(.toolInput, cornerRadius: wellCornerRadius)
+            }
+            if let output {
+                if isCommandTool {
+                    Button {
+                        withAnimation(.almaDisclosureSpring) {
+                            showOutput.toggle()
+                        }
+                        onUserToggleOutput?()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(L("Output", "输出"))
+                                .font(.ui(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color.difText3)
+                            if !showOutput {
+                                Text(collapsedOutputHint(output))
+                                    .font(.code(9.5))
+                                    .foregroundStyle(Color.difText3.opacity(0.85))
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                            AlmaCollapsibleChevron(isExpanded: showOutput, size: 7.5)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(showOutput ? L("Collapse command output", "收起命令输出") : L("Expand command output", "展开命令输出"))
+
+                    AlmaCollapsibleContent(isExpanded: showOutput) {
+                        outputBox(output)
+                    }
+                } else {
+                    Text(L("Output", "输出"))
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.difText3)
+                    outputBox(output)
+                }
+            }
+        }
+    }
+
+    private func outputBox(_ output: String) -> some View {
+        Text(output)
+            .font(.code(10.5))
+            .foregroundStyle(Color.difText)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(7)
+            .almaGlassWell(isFailedOutput ? .toolErrorOutput : .toolOutput, cornerRadius: wellCornerRadius)
+    }
+
+    private func collapsedOutputHint(_ text: String) -> String {
+        let count = max(1, text.components(separatedBy: .newlines).count)
+        return count == 1 ? L("1 line", "1 行") : L("\(count) lines", "\(count) 行")
+    }
+}
+
 private struct AlmaToolEntryRow: View {
     let entry: AlmaTimelineSegment.ToolCallEntry
     let repoRootPath: String?
 
-    @State private var showDetail = false
+    @State private var showDetail: Bool
+    @State private var showOutput: Bool
     @State private var userPinnedOpen = false
+    @State private var userToggledOutput = false
+
+    @MainActor
+    init(entry: AlmaTimelineSegment.ToolCallEntry, repoRootPath: String?) {
+        self.entry = entry
+        self.repoRootPath = repoRootPath
+        let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+        _showDetail = State(initialValue: entry.initialDetailExpanded(defaultCommandOutputExpanded: defaultExpanded))
+        _showOutput = State(initialValue: entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded))
+    }
 
     private var shortenedTitle: String {
-        AlmaPathFormatter.shortenPaths(in: entry.title, repoRootPath: repoRootPath)
+        AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
     }
 
     private var shortenedInput: String? {
-        guard let input = entry.input, !input.isEmpty else { return nil }
+        guard let input = entry.displayInput, !input.isEmpty else { return nil }
         return AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRootPath)
     }
 
@@ -2180,7 +2325,7 @@ private struct AlmaToolEntryRow: View {
                 userPinnedOpen = showDetail
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: almaToolSymbol(kind: entry.kind, title: entry.title))
+                    Image(systemName: almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle))
                         .font(.ui(size: 10, weight: .semibold))
                         .foregroundStyle(isFailedOutput ? Color.difRemoved : Color.difText2)
 
@@ -2190,7 +2335,7 @@ private struct AlmaToolEntryRow: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
 
-                    if let kind = entry.kind, !kind.isEmpty {
+                    if let kind = entry.displayKind, !kind.isEmpty {
                         Text(kind)
                             .font(.code(9.5))
                             .foregroundStyle(Color.difText3)
@@ -2223,46 +2368,29 @@ private struct AlmaToolEntryRow: View {
             AlmaCollapsibleContent(isExpanded: showDetail && hasPayload) {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 6) {
-                            if let input = shortenedInput {
-                                Text(L("Input", "输入"))
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText3)
-                                Text(input)
-                                    .font(.code(10.5))
-                                    .foregroundStyle(Color.difText2)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(7)
-                                    .almaGlassWell(.toolInput, cornerRadius: 6)
-                            }
-                            if let output = shortenedOutput {
-                                Text(L("Output", "输出"))
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText3)
-                                Text(output)
-                                    .font(.code(10.5))
-                                    .foregroundStyle(Color.difText)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(7)
-                                    .almaGlassWell(isFailedOutput ? .toolErrorOutput : .toolOutput, cornerRadius: 6)
-                            }
-                            Color.clear
-                                .frame(height: 1)
-                                .id("tool-row-bottom")
-                        }
+                        AlmaToolPayloadSectionsView(
+                            input: shortenedInput,
+                            output: shortenedOutput,
+                            isCommandTool: entry.isCommandTool,
+                            isFailedOutput: isFailedOutput,
+                            wellCornerRadius: 6,
+                            showOutput: $showOutput,
+                            onUserToggleOutput: { userToggledOutput = true }
+                        )
                         .padding(.horizontal, 8)
                         .padding(.bottom, 6)
+                        Color.clear
+                            .frame(height: 1)
+                            .id("tool-row-bottom")
                     }
                     .frame(maxHeight: 220)
                     .onAppear {
-                        if entry.isRunning {
+                        if entry.isRunning && showOutput {
                             proxy.scrollTo("tool-row-bottom", anchor: .bottom)
                         }
                     }
                     .onChange(of: entry.output) { _, _ in
-                        if entry.isRunning {
+                        if entry.isRunning && showOutput {
                             withAnimation(.easeOut(duration: 0.08)) {
                                 proxy.scrollTo("tool-row-bottom", anchor: .bottom)
                             }
@@ -2273,9 +2401,12 @@ private struct AlmaToolEntryRow: View {
         }
         .almaGlassWell(isFailedOutput ? .toolErrorOutput : .toolRow, cornerRadius: 8)
         .onAppear {
-            if entry.isRunning {
-                showDetail = true
-                userPinnedOpen = false
+            let defaultExpanded = Settings.shared.commandToolOutputDefaultExpanded
+            if !userPinnedOpen {
+                showDetail = entry.initialDetailExpanded(defaultCommandOutputExpanded: defaultExpanded)
+            }
+            if !userToggledOutput {
+                showOutput = entry.initialOutputExpanded(defaultCommandOutputExpanded: defaultExpanded)
             }
         }
         .onChange(of: entry.isRunning) { _, running in
@@ -2285,8 +2416,24 @@ private struct AlmaToolEntryRow: View {
                     showDetail = true
                 }
             } else if !userPinnedOpen {
+                let keepOpenForOutput = entry.initialDetailExpanded(
+                    defaultCommandOutputExpanded: Settings.shared.commandToolOutputDefaultExpanded
+                )
                 withAnimation(.almaEaseOut(duration: 0.22)) {
-                    showDetail = false
+                    showDetail = keepOpenForOutput
+                }
+            }
+        }
+        .onChange(of: Settings.shared.commandToolOutputDefaultExpanded) { _, newDefault in
+            guard entry.isCommandTool else { return }
+            if !userToggledOutput {
+                withAnimation(.almaEaseOut(duration: 0.18)) {
+                    showOutput = newDefault
+                }
+            }
+            if !userPinnedOpen && !entry.isRunning {
+                withAnimation(.almaEaseOut(duration: 0.18)) {
+                    showDetail = entry.initialDetailExpanded(defaultCommandOutputExpanded: newDefault)
                 }
             }
         }

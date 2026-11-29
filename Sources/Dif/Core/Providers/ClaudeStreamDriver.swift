@@ -506,7 +506,14 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                         trackedSubagentsByID[id] = payload
                         deltas.append(.subagentUpdated(payload))
                     } else {
-                        emit(.toolCallStarted(id: id, title: name, kind: nil, input: inputJSON?.compactText(), segmentKey: nil))
+                        let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: inputJSON)
+                        emit(.toolCallStarted(
+                            id: id,
+                            title: formatted.title.isEmpty ? name : formatted.title,
+                            kind: formatted.kind,
+                            input: formatted.input,
+                            segmentKey: formatted.kind
+                        ))
                     }
                 }
             }
@@ -536,7 +543,14 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                             trackedSubagentsByID[id] = payload
                             deltas.append(.subagentUpdated(payload))
                         } else {
-                            emit(.toolCallStarted(id: id, title: name, kind: nil, input: inputJSON?.compactText(), segmentKey: nil))
+                            let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: inputJSON)
+                            emit(.toolCallStarted(
+                                id: id,
+                                title: formatted.title.isEmpty ? name : formatted.title,
+                                kind: formatted.kind,
+                                input: formatted.input,
+                                segmentKey: formatted.kind
+                            ))
                         }
                     default:
                         break

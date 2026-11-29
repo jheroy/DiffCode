@@ -583,13 +583,21 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         case "session.tool.input.started":
             let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
             let name = data["name"]?.stringValue ?? "tool"
-            return (sid, [.toolCallStarted(id: id, title: name, kind: nil, input: nil, segmentKey: nil)])
+            let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: nil)
+            return (sid, [.toolCallStarted(
+                id: id,
+                title: formatted.title.isEmpty ? name : formatted.title,
+                kind: formatted.kind,
+                input: formatted.input,
+                segmentKey: formatted.kind
+            )])
 
         case "session.tool.called":
             let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
             let name = data["name"]?.stringValue
-            let input = data["input"]?.compactText()
-            return (sid, [.toolCallUpdated(id: id, title: name, status: .inputAvailable, input: input, output: nil)])
+            let formatted = CommandToolFormatter.format(rawTitle: name ?? "", rawKind: nil, rawInput: data["input"])
+            let resolvedTitle = formatted.title.isEmpty ? name : formatted.title
+            return (sid, [.toolCallUpdated(id: id, title: resolvedTitle, status: .inputAvailable, input: formatted.input, output: nil)])
 
         case "session.tool.success":
             let id = data["id"]?.stringValue ?? "oc-tool-\(UUID().uuidString)"
@@ -677,7 +685,6 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                 let state = part["state"]
                 let rawStatus = state?["status"]?.stringValue ?? "running"
                 let inputObj = state?["input"]
-                let input = inputObj?.compactText()
                 let output = (state?["output"] ?? state?["error"])?.compactText()
                 let status: ToolCallStatus
                 switch rawStatus {
@@ -723,10 +730,18 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                         errorMessage: subStatus == .failed ? output : nil
                     ))])
                 }
+                let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: inputObj)
+                let resolvedTitle = formatted.title.isEmpty ? name : formatted.title
                 if rawStatus == "pending" || rawStatus == "running" {
-                    return (sid, [.toolCallStarted(id: id, title: name, kind: nil, input: input, segmentKey: nil)])
+                    return (sid, [.toolCallStarted(
+                        id: id,
+                        title: resolvedTitle,
+                        kind: formatted.kind,
+                        input: formatted.input,
+                        segmentKey: formatted.kind
+                    )])
                 }
-                return (sid, [.toolCallUpdated(id: id, title: name, status: status, input: input, output: output)])
+                return (sid, [.toolCallUpdated(id: id, title: resolvedTitle, status: status, input: formatted.input, output: output)])
             }
             return (sid, [])
 
@@ -1563,7 +1578,14 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
         case "tool_execution_start":
             let id = frame["toolCallId"]?.stringValue ?? "pi-tool-\(UUID().uuidString)"
             let name = frame["toolName"]?.stringValue ?? "tool"
-            return [.toolCallStarted(id: id, title: name, kind: nil, input: frame["args"]?.compactText(), segmentKey: nil)]
+            let formatted = CommandToolFormatter.format(rawTitle: name, rawKind: nil, rawInput: frame["args"])
+            return [.toolCallStarted(
+                id: id,
+                title: formatted.title.isEmpty ? name : formatted.title,
+                kind: formatted.kind,
+                input: formatted.input,
+                segmentKey: formatted.kind
+            )]
         case "tool_execution_update":
             let id = frame["toolCallId"]?.stringValue ?? ""
             guard !id.isEmpty else { return [] }

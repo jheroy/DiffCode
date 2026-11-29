@@ -1614,12 +1614,18 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
                 if let idx = Self.findToolCallIndex(id: id, in: turn.items),
                    case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[idx].kind {
-                    let nextTitle = (title?.isEmpty == false) ? title! : prevTitle
+                    let merged = CommandToolFormatter.mergeToolCallUpdate(
+                        previousTitle: prevTitle,
+                        previousKind: prevKind,
+                        previousInput: prevInput,
+                        incomingTitle: title,
+                        incomingInput: input
+                    )
                     turn.items[idx].kind = .toolCall(
                         id: id,
-                        title: nextTitle,
-                        kind: prevKind,
-                        input: input ?? prevInput,
+                        title: merged.title,
+                        kind: merged.kind,
+                        input: merged.input,
                         output: output ?? prevOutput,
                         status: status,
                         segmentKey: prevSegment,
@@ -2789,11 +2795,18 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         case .toolCallUpdated(let id, let title, let status, let input, let output):
             if let existingIdx = findToolCallIndex(id: id, in: turn.items),
                case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDur) = turn.items[existingIdx].kind {
+                let merged = CommandToolFormatter.mergeToolCallUpdate(
+                    previousTitle: prevTitle,
+                    previousKind: prevKind,
+                    previousInput: prevInput,
+                    incomingTitle: title,
+                    incomingInput: input
+                )
                 turn.items[existingIdx].kind = .toolCall(
                     id: id,
-                    title: (title?.isEmpty == false) ? title! : prevTitle,
-                    kind: prevKind,
-                    input: input ?? prevInput,
+                    title: merged.title,
+                    kind: merged.kind,
+                    input: merged.input,
                     output: output ?? prevOutput,
                     status: status,
                     segmentKey: prevSegment,
