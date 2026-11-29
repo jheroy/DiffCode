@@ -3079,6 +3079,7 @@ private final class TimelineDampedScroller {
     private var isManualScrollerVisible = false
     private var lastUserScrollInputAt: CFTimeInterval = 0
 
+    var isContinuousBottomPinEnabled = false
     var isAttached: Bool { scrollView != nil }
     var isActivelyUserScrolling: Bool { isUserLiveScrolling }
     var hasRecentUserScrollInput: Bool {
@@ -3155,9 +3156,17 @@ private final class TimelineDampedScroller {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.clampToBoundsIfOvershot()
+                self?.handleDocumentFrameChanged()
             }
         }
+    }
+
+    private func handleDocumentFrameChanged() {
+        if isContinuousBottomPinEnabled, !isUserLiveScrolling, !hasRecentUserScrollInput {
+            pinToBottomImmediately()
+            return
+        }
+        clampToBoundsIfOvershot()
     }
 
     func detach() {
@@ -3312,6 +3321,21 @@ private final class TimelineDampedScroller {
         syncScrollerVisibility()
     }
 
+    /// Synchronously keeps `contentView` locked to the live bottom while cards expand with SwiftUI springs so content never leaks below the pinned status bar.
+    func pinToBottomImmediately() {
+        guard !isUserLiveScrolling, !hasRecentUserScrollInput,
+              let scrollView, let docView = scrollView.documentView else { return }
+        stop()
+        let targetY = bottomOriginY(for: scrollView, documentView: docView)
+        let clipView = scrollView.contentView
+        if abs(clipView.bounds.origin.y - targetY) > 0.25 {
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+            lastAppliedY = targetY
+            syncScrollerVisibility()
+        }
+    }
+
     /// Synchronously clamps `contentView` inside document bounds if content shrinkage stranded viewport past the bottom.
     func clampToBoundsIfOvershot() {
         guard !isUserLiveScrolling, let scrollView, let docView = scrollView.documentView else { return }
@@ -3416,6 +3440,7 @@ private final class TimelineDampedScroller {
 /// Passive probe view inside `ScrollView` that resolves the backing AppKit `NSScrollView` without intercepting events.
 private struct TimelineNSScrollViewBridge: NSViewRepresentable {
     let scroller: TimelineDampedScroller
+    var pinToBottomOnResize: Bool = false
 
     final class ProbeNSView: NSView {
         weak var scroller: TimelineDampedScroller?
@@ -3433,16 +3458,19 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
     func makeNSView(context: Context) -> ProbeNSView {
         let view = ProbeNSView(frame: .zero)
         view.scroller = scroller
+        scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
         return view
     }
 
     func updateNSView(_ nsView: ProbeNSView, context: Context) {
         nsView.scroller = scroller
+        scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
         scroller.attach(to: nsView.enclosingScrollView)
     }
 
     static func dismantleNSView(_ nsView: ProbeNSView, coordinator: ()) {
         let enclosing = nsView.enclosingScrollView
+        nsView.scroller?.isContinuousBottomPinEnabled = false
         nsView.scroller?.detach(ifOwnedBy: enclosing)
         nsView.scroller = nil
     }
@@ -3700,6 +3728,32 @@ struct AgentTimelineScrollView: View {
     nonisolated static let initialWindowTurnCount = 6
     nonisolated static let loadMoreBatchCount = 10
 
+    /// Returns true once timeline content height reaches or exceeds the viewport height.
+    nonisolated static func hasContentFilledViewport(
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tolerance: CGFloat = 2
+    ) -> Bool {
+        guard viewportHeight > 1 else { return false }
+        return contentHeight >= viewportHeight - tolerance
+    }
+
+    /// Pins the active running trace footer at the viewport bottom once content has filled the screen and auto-follow is active.
+    nonisolated static func shouldPinActiveTraceFooter(
+        lastTurn: AgentTurnRecord?,
+        isNearBottom: Bool,
+        hasContentReachedBottom: Bool
+    ) -> Bool {
+        guard let lastTurn,
+              lastTurn.status.isActive,
+              lastTurn.trace != nil,
+              isNearBottom,
+              hasContentReachedBottom else {
+            return false
+        }
+        return true
+    }
+
     /// Determines whether switching to `thread` should immediately show a lightweight loading screen
     /// and prewarm markdown blocks off the main thread before mounting the timeline.
     nonisolated static func needsDeferredHydration(for thread: AgentThreadRecord) -> Bool {
@@ -3794,6 +3848,8 @@ struct AgentTimelineScrollView: View {
     @State private var lastDistanceFromBottom: CGFloat = 0
     @State private var hydratedThreadID: UUID?
     @State private var visibleWindowCount: Int = AgentTimelineScrollView.initialWindowTurnCount
+    @State private var hasContentReachedBottom = false
+    @State private var pinnedTraceFooterHeight: CGFloat = 30
 
     private func resolvedHorizontalInsets(for width: CGFloat?) -> (leading: CGFloat, trailing: CGFloat) {
         if let horizontalPadding {
@@ -3902,64 +3958,43 @@ struct AgentTimelineScrollView: View {
                     windowCount: visibleWindowCount
                 )
                 let hiddenOlderCount = windowRange.lowerBound
+                let activeLastTurn = thread.turns.last
+                let isPinningActiveTraceFooter = Self.shouldPinActiveTraceFooter(
+                    lastTurn: activeLastTurn,
+                    isNearBottom: isNearBottom,
+                    hasContentReachedBottom: hasContentReachedBottom
+                )
+                let activeFooterReserve: CGFloat = isPinningActiveTraceFooter ? (10 + pinnedTraceFooterHeight) : 0
                 let split = Self.splitPrefixAndTailCount(totalTurns: windowRange.count)
                 let lazyEndIndex = windowRange.lowerBound + split.lazyPrefixCount
                 let lazyPrefixRange = windowRange.lowerBound..<lazyEndIndex
                 let eagerTailRange = lazyEndIndex..<windowRange.upperBound
+                let lazyEntries = makeTurnEntries(in: lazyPrefixRange, thread: thread)
+                let eagerEntries = makeTurnEntries(in: eagerTailRange, thread: thread)
 
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
                         ScrollView(.vertical, showsIndicators: false) {
-                            VStack(alignment: .leading, spacing: 18) {
-                                if hiddenOlderCount > 0 {
-                                    earlierTurnsBanner(
-                                        hiddenOlderCount: hiddenOlderCount,
-                                        totalTurns: thread.turns.count
-                                    )
-                                }
-
-                                if !lazyPrefixRange.isEmpty {
-                                    LazyVStack(alignment: .leading, spacing: 18) {
-                                        ForEach(thread.turns[lazyPrefixRange].enumerated().map { (offset: lazyPrefixRange.lowerBound + $0.offset, turn: $0.element) }, id: \.turn.id) { entry in
-                                            turnRow(for: entry.turn, turnNumber: entry.offset + 1, in: thread)
-                                        }
-                                    }
-                                }
-
-                                ForEach(thread.turns[eagerTailRange].enumerated().map { (offset: eagerTailRange.lowerBound + $0.offset, turn: $0.element) }, id: \.turn.id) { entry in
-                                    turnRow(for: entry.turn, turnNumber: entry.offset + 1, in: thread)
-                                }
-
-                                Color.clear
-                                    .frame(height: 16 + max(0, bottomOverlayInset))
-                                    .animation(.almaDisclosureSpring, value: bottomOverlayInset)
-                                    .id("workspace-timeline-bottom")
-                            }
-                            .padding(.leading, insets.leading)
-                            .padding(.trailing, insets.trailing)
-                            .padding(.vertical, verticalPadding)
-                            .frame(
-                                width: targetColumnWidth,
-                                alignment: .leading
+                            timelineScrollContent(
+                                thread: thread,
+                                hiddenOlderCount: hiddenOlderCount,
+                                lazyEntries: lazyEntries,
+                                eagerEntries: eagerEntries,
+                                activeLastTurnID: activeLastTurn?.id,
+                                isPinningActiveTraceFooter: isPinningActiveTraceFooter,
+                                activeFooterReserve: activeFooterReserve,
+                                insets: insets,
+                                targetColumnWidth: targetColumnWidth,
+                                modeMaxWidth: modeMaxWidth,
+                                effectiveMarkdownMaxWidth: effectiveMarkdownMaxWidth
                             )
-                            .frame(
-                                maxWidth: .infinity,
-                                alignment: modeMaxWidth != nil ? .center : .leading
-                            )
-                            .environment(\.almaMarkdownMaxWidth, effectiveMarkdownMaxWidth)
-                            .background(
-                                GeometryReader { contentGeo in
-                                    Color.clear.preference(
-                                        key: TimelineContentFramePreferenceKey.self,
-                                        value: contentGeo.frame(in: .named("agentTimelineScroll"))
-                                    )
-                                }
-                            )
-                            .background(TimelineNSScrollViewBridge(scroller: dampedScroller))
                         }
                         .id(thread.id)
                         .defaultScrollAnchor(.bottom)
                         .clipped()
+                        .mask {
+                            timelineScrollMask(isPinningActiveTraceFooter: isPinningActiveTraceFooter)
+                        }
                         .coordinateSpace(name: "agentTimelineScroll")
                         .background(
                             GeometryReader { viewportGeo in
@@ -3993,6 +4028,13 @@ struct AgentTimelineScrollView: View {
                             guard !contentFrame.isNull, viewportSize.height > 1 else { return }
                             let contentOffsetY = max(0, -contentFrame.minY)
                             let distanceFromBottom = contentFrame.maxY - viewportSize.height
+                            let filled = Self.hasContentFilledViewport(
+                                contentHeight: contentFrame.height,
+                                viewportHeight: viewportSize.height
+                            )
+                            if filled != hasContentReachedBottom {
+                                hasContentReachedBottom = filled
+                            }
 
                             if Self.isViewportStrandedBelowContent(
                                 contentFrame: contentFrame,
@@ -4035,6 +4077,15 @@ struct AgentTimelineScrollView: View {
                             if scrollingUpNearTop {
                                 visibleWindowCount = min(thread.turns.count, visibleWindowCount + Self.loadMoreBatchCount)
                             }
+                        }
+
+                        if isPinningActiveTraceFooter, let activeTurn = activeLastTurn {
+                            pinnedActiveTraceFooterView(
+                                for: activeTurn,
+                                insets: insets,
+                                targetColumnWidth: targetColumnWidth,
+                                modeMaxWidth: modeMaxWidth
+                            )
                         }
 
                         Group {
@@ -4142,8 +4193,17 @@ struct AgentTimelineScrollView: View {
                     }
                     .onChange(of: timelineFingerprint) { _, _ in
                         guard isNearBottom else { return }
-                        let streaming = thread.isRunning || (thread.turns.last?.status.isActive ?? false)
-                        scheduleSmoothAutoScroll(proxy: proxy, isStreaming: streaming)
+                        let pinningActive = Self.shouldPinActiveTraceFooter(
+                            lastTurn: thread.turns.last,
+                            isNearBottom: isNearBottom,
+                            hasContentReachedBottom: hasContentReachedBottom
+                        )
+                        if pinningActive && dampedScroller.isAttached && !dampedScroller.hasRecentUserScrollInput {
+                            dampedScroller.pinToBottomImmediately()
+                        } else {
+                            let streaming = thread.isRunning || (thread.turns.last?.status.isActive ?? false)
+                            scheduleSmoothAutoScroll(proxy: proxy, isStreaming: streaming)
+                        }
                     }
                     .onChange(of: thread.isRunning) { wasRunning, nowRunning in
                         if wasRunning && !nowRunning {
@@ -4383,6 +4443,7 @@ struct AgentTimelineScrollView: View {
         framesCache.frames = [:]
         pinnedTurnID = nil
         isNearBottom = true
+        hasContentReachedBottom = false
         lastContentOffsetY = 0
         lastDistanceFromBottom = 0
         activeTurnIndex = turns.isEmpty ? nil : turns.count - 1
@@ -4441,8 +4502,158 @@ struct AgentTimelineScrollView: View {
         }
     }
 
+    private struct TimelineTurnEntry: Identifiable {
+        let offset: Int
+        let turn: AgentTurnRecord
+        var id: UUID { turn.id }
+    }
+
+    private func makeTurnEntries(in range: Range<Int>, thread: AgentThreadRecord) -> [TimelineTurnEntry] {
+        range.map { TimelineTurnEntry(offset: $0, turn: thread.turns[$0]) }
+    }
+
+    private func timelineScrollContent(
+        thread: AgentThreadRecord,
+        hiddenOlderCount: Int,
+        lazyEntries: [TimelineTurnEntry],
+        eagerEntries: [TimelineTurnEntry],
+        activeLastTurnID: UUID?,
+        isPinningActiveTraceFooter: Bool,
+        activeFooterReserve: CGFloat,
+        insets: (leading: CGFloat, trailing: CGFloat),
+        targetColumnWidth: CGFloat?,
+        modeMaxWidth: CGFloat?,
+        effectiveMarkdownMaxWidth: CGFloat?
+    ) -> some View {
+        let frameAlignment: Alignment = modeMaxWidth != nil ? .center : .leading
+
+        return VStack(alignment: .leading, spacing: 18) {
+            if hiddenOlderCount > 0 {
+                earlierTurnsBanner(
+                    hiddenOlderCount: hiddenOlderCount,
+                    totalTurns: thread.turns.count
+                )
+            }
+
+            if !lazyEntries.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    ForEach(lazyEntries) { entry in
+                        turnRow(
+                            for: entry.turn,
+                            turnNumber: entry.offset + 1,
+                            in: thread,
+                            suppressInlineTraceFooter: false
+                        )
+                    }
+                }
+            }
+
+            ForEach(eagerEntries) { entry in
+                turnRow(
+                    for: entry.turn,
+                    turnNumber: entry.offset + 1,
+                    in: thread,
+                    suppressInlineTraceFooter: isPinningActiveTraceFooter && entry.turn.id == activeLastTurnID
+                )
+            }
+
+            Color.clear
+                .frame(height: 16 + max(0, bottomOverlayInset) + activeFooterReserve)
+                .animation(.almaDisclosureSpring, value: bottomOverlayInset)
+                .id("workspace-timeline-bottom")
+        }
+        .padding(.leading, insets.leading)
+        .padding(.trailing, insets.trailing)
+        .padding(.vertical, verticalPadding)
+        .frame(
+            width: targetColumnWidth,
+            alignment: .leading
+        )
+        .frame(
+            maxWidth: .infinity,
+            alignment: frameAlignment
+        )
+        .environment(\.almaMarkdownMaxWidth, effectiveMarkdownMaxWidth)
+        .background(
+            GeometryReader { contentGeo in
+                Color.clear.preference(
+                    key: TimelineContentFramePreferenceKey.self,
+                    value: contentGeo.frame(in: .named("agentTimelineScroll"))
+                )
+            }
+        )
+        .background(
+            TimelineNSScrollViewBridge(
+                scroller: dampedScroller,
+                pinToBottomOnResize: isPinningActiveTraceFooter && !dampedScroller.hasRecentUserScrollInput
+            )
+        )
+    }
+
+    private func timelineScrollMask(isPinningActiveTraceFooter: Bool) -> some View {
+        let cutoffFromBottom = verticalPadding + 16 + 18 + max(0, bottomOverlayInset) + pinnedTraceFooterHeight + 2
+        let visibleHeight = max(0, viewportSize.height - cutoffFromBottom)
+        let activeMask = isPinningActiveTraceFooter && viewportSize.height > 1 && visibleHeight > 0
+
+        return Group {
+            if activeMask {
+                VStack(spacing: 0) {
+                    Color.black
+                        .frame(height: max(0, visibleHeight - 6))
+                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                        .frame(height: min(6, visibleHeight))
+                    Color.clear
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                Color.black
+            }
+        }
+    }
+
+    private func pinnedActiveTraceFooterView(
+        for activeTurn: AgentTurnRecord,
+        insets: (leading: CGFloat, trailing: CGFloat),
+        targetColumnWidth: CGFloat?,
+        modeMaxWidth: CGFloat?
+    ) -> some View {
+        let frameAlignment: Alignment = modeMaxWidth != nil ? .center : .leading
+        let bottomPad = verticalPadding + 16 + 18 + max(0, bottomOverlayInset)
+
+        return AlmaMessageTraceFooter(
+            status: activeTurn.status,
+            trace: activeTurn.trace,
+            startedAt: activeTurn.startedAt,
+            finishedAt: activeTurn.finishedAt,
+            activeDotPhase: AlmaDotIndicatorPhase.resolve(for: activeTurn)
+        )
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+            if newHeight > 1, abs(pinnedTraceFooterHeight - newHeight) > 0.5 {
+                pinnedTraceFooterHeight = newHeight
+            }
+        }
+        .padding(.leading, insets.leading)
+        .padding(.trailing, insets.trailing)
+        .frame(
+            width: targetColumnWidth,
+            alignment: .leading
+        )
+        .frame(
+            maxWidth: .infinity,
+            alignment: frameAlignment
+        )
+        .padding(.bottom, bottomPad)
+        .transition(.identity)
+        .zIndex(12)
+    }
+
     @ViewBuilder
-    private func turnRow(for turn: AgentTurnRecord, turnNumber: Int, in thread: AgentThreadRecord) -> some View {
+    private func turnRow(
+        for turn: AgentTurnRecord,
+        turnNumber: Int,
+        in thread: AgentThreadRecord,
+        suppressInlineTraceFooter: Bool
+    ) -> some View {
         let animatedSteers = Set(turn.items.compactMap { item -> UUID? in
             if case .userSteerMessage = item.kind, viewModel.recentSentTurnIDs.contains(item.id) {
                 return item.id
@@ -4459,6 +4670,7 @@ struct AgentTimelineScrollView: View {
             questionDraftsByRequestID: thread.questionDraftsByRequestID,
             availableContentWidth: currentMarkdownMaxWidth,
             toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
+            suppressInlineTraceFooter: suppressInlineTraceFooter,
             onOpenURL: viewModel.onOpenLink,
             onResolveRuntimeRequest: { reqID, resolution in
                 viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)

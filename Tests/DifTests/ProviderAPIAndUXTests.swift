@@ -2713,6 +2713,68 @@ extension ProviderAPIAndUXTests {
             ),
             324
         )
+
+        // Dual-mode active trace footer pinning & segment item ID tracking
+        let activeTurnWithTrace = AgentTurnRecord(
+            userMessage: "run",
+            assistantMarkdown: "streaming",
+            trace: MessageTraceUsage(inputTokens: 10, outputTokens: 5),
+            status: .running
+        )
+        let activeTurnWithoutTrace = AgentTurnRecord(
+            userMessage: "run",
+            assistantMarkdown: "",
+            trace: nil,
+            status: .running
+        )
+        let completedTurnWithTrace = AgentTurnRecord(
+            userMessage: "done",
+            assistantMarkdown: "ok",
+            trace: MessageTraceUsage(inputTokens: 10, outputTokens: 5),
+            status: .completed
+        )
+        XCTAssertFalse(AgentTimelineScrollView.hasContentFilledViewport(contentHeight: 320, viewportHeight: 600))
+        XCTAssertTrue(AgentTimelineScrollView.hasContentFilledViewport(contentHeight: 620, viewportHeight: 600))
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldPinActiveTraceFooter(
+                lastTurn: activeTurnWithTrace,
+                isNearBottom: true,
+                hasContentReachedBottom: false
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.shouldPinActiveTraceFooter(
+                lastTurn: activeTurnWithTrace,
+                isNearBottom: true,
+                hasContentReachedBottom: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldPinActiveTraceFooter(
+                lastTurn: activeTurnWithTrace,
+                isNearBottom: false,
+                hasContentReachedBottom: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldPinActiveTraceFooter(
+                lastTurn: activeTurnWithoutTrace,
+                isNearBottom: true,
+                hasContentReachedBottom: true
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.shouldPinActiveTraceFooter(
+                lastTurn: completedTurnWithTrace,
+                isNearBottom: true,
+                hasContentReachedBottom: true
+            )
+        )
+
+        let itemA = AgentTurnItem(kind: .thinking(text: "step1", isStreaming: false, durationSeconds: nil))
+        let itemB = AgentTurnItem(kind: .toolCall(id: "c1", title: "read", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil))
+        let grouped = AlmaTimelineSegment.group([itemA, itemB], isTurnActive: false)
+        XCTAssertEqual(grouped.first?.underlyingItemIDs, [itemA.id, itemB.id])
     }
 
     @MainActor

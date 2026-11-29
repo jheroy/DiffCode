@@ -153,6 +153,14 @@ enum AlmaTimelineSegment: Identifiable {
             resolution: RuntimeRequestResolution
         )
 
+        var itemID: UUID {
+            switch self {
+            case .thinking(let itemID, _, _): return itemID
+            case .toolCall(let entry): return entry.itemID
+            case .permissionDecision(let itemID, _, _, _, _, _): return itemID
+            }
+        }
+
         var id: String {
             switch self {
             case .thinking(let itemID, _, _):
@@ -279,6 +287,15 @@ enum AlmaTimelineSegment: Identifiable {
         case .activityGroup(let id, _): return id
         case .toolGroup(let id, _): return id
         case .subagentGroup(let id, _): return id
+        }
+    }
+
+    var underlyingItemIDs: [UUID] {
+        switch self {
+        case .item(let item): return [item.id]
+        case .activityGroup(_, let steps): return steps.map(\.itemID)
+        case .toolGroup(_, let entries): return entries.map(\.itemID)
+        case .subagentGroup(_, let entries): return entries.map(\.itemID)
         }
     }
 
@@ -537,6 +554,7 @@ struct AlmaThreadTurnView: View, Equatable {
             && lhs.questionDraftsByRequestID == rhs.questionDraftsByRequestID
             && lhs.availableContentWidth == rhs.availableContentWidth
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
+            && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
     }
 
     let turn: AgentTurnRecord
@@ -548,6 +566,7 @@ struct AlmaThreadTurnView: View, Equatable {
     var questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:]
     var availableContentWidth: CGFloat? = nil
     var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
+    var suppressInlineTraceFooter: Bool = false
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
     var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
@@ -566,6 +585,10 @@ struct AlmaThreadTurnView: View, Equatable {
     @State private var copiedAssistantReply = false
     @State private var changedFilesExpanded = true
     @State private var showRollbackFilesSheet = false
+    @State private var knownItemIDs: Set<UUID> = []
+    @State private var knownFallbackThinking = false
+    @State private var knownFallbackMarkdown = false
+    @State private var hasMountedInitialContent = false
 
     private var hasStructuredMarkdown: Bool {
         turn.items.contains {
@@ -663,7 +686,9 @@ struct AlmaThreadTurnView: View, Equatable {
             return false
         }()
         let hasActionBar = !turn.status.isActive && !assistantPlainTextForActions.isEmpty
-        let hasTraceFooter = turn.trace != nil || !turn.status.isActive
+        let hasTraceFooter = !suppressInlineTraceFooter && (turn.trace != nil || !turn.status.isActive)
+        let animateThinkingFallback = hasMountedInitialContent && turn.status.isActive && showsThinkingFallback && !knownFallbackThinking
+        let animateMarkdownFallback = hasMountedInitialContent && turn.status.isActive && hasFallbackAssistantMarkdown && !knownFallbackMarkdown
         let layoutKey = SegmentLayoutKey(
             segmentIDs: segments.map(\.id),
             isTurnActive: turn.status.isActive,
@@ -683,57 +708,72 @@ struct AlmaThreadTurnView: View, Equatable {
 
             VStack(alignment: .leading, spacing: 10) {
                 if showsThinkingFallback {
-                    AlmaThinkingBlockView(
-                        itemID: turn.id,
-                        text: turn.thinkingText,
-                        isStreaming: showsEmptyWaiting,
-                        durationSeconds: turn.thinkingDurationSeconds,
-                        turnIsActive: turn.status.isActive,
-                        hasSubsequentOperation: !turn.items.isEmpty || !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                    .transition(cardTransition)
+                    AlmaStreamingCardReveal(
+                        animateInsertion: animateThinkingFallback,
+                        isActiveStreaming: turn.status.isActive
+                    ) {
+                        AlmaThinkingBlockView(
+                            itemID: turn.id,
+                            text: turn.thinkingText,
+                            isStreaming: showsEmptyWaiting,
+                            durationSeconds: turn.thinkingDurationSeconds,
+                            turnIsActive: turn.status.isActive,
+                            hasSubsequentOperation: !turn.items.isEmpty || !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
+                    }
+                    .transition(.opacity)
                 }
 
                 ForEach(segments) { segment in
-                    switch segment {
-                    case .activityGroup(_, let steps):
-                        AlmaActivityGroupView(
-                            steps: steps,
-                            repoRootPath: repoRootPath,
-                            fallbackThinkingDuration: turn.thinkingDurationSeconds
-                        )
-                        .transition(cardTransition)
+                    let isNewCard = hasMountedInitialContent
+                        && turn.status.isActive
+                        && !segment.underlyingItemIDs.contains(where: knownItemIDs.contains)
+                    AlmaStreamingCardReveal(
+                        animateInsertion: isNewCard,
+                        isActiveStreaming: turn.status.isActive
+                    ) {
+                        switch segment {
+                        case .activityGroup(_, let steps):
+                            AlmaActivityGroupView(
+                                steps: steps,
+                                repoRootPath: repoRootPath,
+                                fallbackThinkingDuration: turn.thinkingDurationSeconds
+                            )
 
-                    case .toolGroup(_, let entries):
-                        AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
-                            .transition(cardTransition)
+                        case .toolGroup(_, let entries):
+                            AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
 
-                    case .subagentGroup(_, let entries):
-                        AlmaSubagentGroupView(
-                            entries: entries,
-                            onOpenSubagent: onOpenSubagent
-                        )
-                        .transition(cardTransition)
+                        case .subagentGroup(_, let entries):
+                            AlmaSubagentGroupView(
+                                entries: entries,
+                                onOpenSubagent: onOpenSubagent
+                            )
 
-                    case .item(let item):
-                        itemView(
-                            for: item,
-                            keepExpandedWhileActive: preReplyIDs.contains(item.id),
-                            hasSubsequentOperation: followedItemIDs.contains(item.id)
-                        )
-                        .transition(cardTransition)
+                        case .item(let item):
+                            itemView(
+                                for: item,
+                                keepExpandedWhileActive: preReplyIDs.contains(item.id),
+                                hasSubsequentOperation: followedItemIDs.contains(item.id)
+                            )
+                        }
                     }
+                    .transition(.opacity)
                 }
 
-                if !hasStructuredMarkdown && !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    AlmaMarkdownView(
-                        markdown: turn.assistantMarkdown,
-                        repoRootPath: repoRootPath,
-                        isStreaming: turn.status.isActive,
-                        onOpenURL: onOpenURL,
-                        onAskSelection: onAskSelectionInCurrentThread,
-                        onSideChatSelection: onOpenSelectionInSideChat
-                    )
+                if hasFallbackAssistantMarkdown {
+                    AlmaStreamingCardReveal(
+                        animateInsertion: animateMarkdownFallback,
+                        isActiveStreaming: turn.status.isActive
+                    ) {
+                        AlmaMarkdownView(
+                            markdown: turn.assistantMarkdown,
+                            repoRootPath: repoRootPath,
+                            isStreaming: turn.status.isActive,
+                            onOpenURL: onOpenURL,
+                            onAskSelection: onAskSelectionInCurrentThread,
+                            onSideChatSelection: onOpenSelectionInSideChat
+                        )
+                    }
                     .transition(.opacity)
                 }
 
@@ -749,7 +789,7 @@ struct AlmaThreadTurnView: View, Equatable {
                         )
                     }
                     .padding(.vertical, 2)
-                    .transition(cardTransition)
+                    .transition(.opacity)
                 }
 
                 if case .failed(let errorMessage) = turn.status, !errorMessage.isEmpty {
@@ -775,7 +815,7 @@ struct AlmaThreadTurnView: View, Equatable {
                         finishedAt: turn.finishedAt,
                         activeDotPhase: AlmaDotIndicatorPhase.resolve(for: turn)
                     )
-                    .transition(cardTransition)
+                    .transition(.identity)
                 }
             }
             .animation(.almaDisclosureSpring, value: layoutKey)
@@ -784,6 +824,34 @@ struct AlmaThreadTurnView: View, Equatable {
                 withAnimation(.easeInOut(duration: 0.12)) {
                     hoveringAssistantTurn = hovering
                 }
+            }
+        }
+        .onAppear {
+            syncKnownStreamingContent(
+                showsThinkingFallback: showsThinkingFallback,
+                hasFallbackMarkdown: hasFallbackAssistantMarkdown
+            )
+        }
+        .onChange(of: turn.items.count) { _, _ in
+            syncKnownStreamingContentDeferred(
+                showsThinkingFallback: showsThinkingFallback,
+                hasFallbackMarkdown: hasFallbackAssistantMarkdown
+            )
+        }
+        .onChange(of: showsThinkingFallback) { _, newValue in
+            if newValue {
+                syncKnownStreamingContentDeferred(
+                    showsThinkingFallback: true,
+                    hasFallbackMarkdown: hasFallbackAssistantMarkdown
+                )
+            }
+        }
+        .onChange(of: hasFallbackAssistantMarkdown) { _, newValue in
+            if newValue {
+                syncKnownStreamingContentDeferred(
+                    showsThinkingFallback: showsThinkingFallback,
+                    hasFallbackMarkdown: true
+                )
             }
         }
         .sheet(isPresented: $showRollbackFilesSheet) {
@@ -800,6 +868,24 @@ struct AlmaThreadTurnView: View, Equatable {
                     }
                 }
             )
+        }
+    }
+
+    private func syncKnownStreamingContent(showsThinkingFallback: Bool, hasFallbackMarkdown: Bool) {
+        knownItemIDs.formUnion(turn.items.map(\.id))
+        if showsThinkingFallback { knownFallbackThinking = true }
+        if hasFallbackMarkdown { knownFallbackMarkdown = true }
+        hasMountedInitialContent = true
+    }
+
+    private func syncKnownStreamingContentDeferred(showsThinkingFallback: Bool, hasFallbackMarkdown: Bool) {
+        let ids = turn.items.map(\.id)
+        Task { @MainActor in
+            await Task.yield()
+            knownItemIDs.formUnion(ids)
+            if showsThinkingFallback { knownFallbackThinking = true }
+            if hasFallbackMarkdown { knownFallbackMarkdown = true }
+            hasMountedInitialContent = true
         }
     }
 
@@ -4169,6 +4255,118 @@ struct AlmaCollapsibleContent<Content: View>: View {
                         if !isExpanded {
                             shouldRender = false
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Smoothly opens vertical space with a critically damped spring for both newly inserted cards
+/// and live streaming height growth so older content glides upward before new text appears.
+struct AlmaStreamingCardReveal<Content: View>: View {
+    let animateInsertion: Bool
+    var isActiveStreaming: Bool = false
+    @ViewBuilder let content: () -> Content
+
+    @State private var measuredHeight: CGFloat = 0
+    @State private var displayedHeight: CGFloat = 0
+    @State private var hasInitializedLayout = false
+    @State private var isInsertionPending: Bool
+    @State private var hasCompletedInsertion: Bool
+    @State private var revealOpacity: Double
+    @State private var revealScale: CGFloat
+    @State private var revealOffsetY: CGFloat
+    @State private var hasTriggered = false
+
+    init(
+        animateInsertion: Bool,
+        isActiveStreaming: Bool = false,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.animateInsertion = animateInsertion
+        self.isActiveStreaming = isActiveStreaming
+        self.content = content
+        _isInsertionPending = State(initialValue: animateInsertion)
+        _hasCompletedInsertion = State(initialValue: !animateInsertion)
+        _revealOpacity = State(initialValue: animateInsertion ? 0 : 1)
+        _revealScale = State(initialValue: animateInsertion ? 0.982 : 1)
+        _revealOffsetY = State(initialValue: animateInsertion ? 6 : 0)
+    }
+
+    var body: some View {
+        let shouldConstrainHeight = isInsertionPending
+            || !hasCompletedInsertion
+            || (isActiveStreaming && hasInitializedLayout)
+            || (hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5)
+        let targetHeight: CGFloat? = shouldConstrainHeight ? max(0, displayedHeight) : nil
+
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { newHeight in
+                    guard newHeight > 0 else { return }
+                    let delta = abs(measuredHeight - newHeight)
+                    guard delta > 0.5 || !hasInitializedLayout else { return }
+                    measuredHeight = newHeight
+                    if !hasInitializedLayout {
+                        hasInitializedLayout = true
+                        if !isInsertionPending {
+                            displayedHeight = newHeight
+                        }
+                        return
+                    }
+                    guard !isInsertionPending else { return }
+                    if isActiveStreaming && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                        withAnimation(.almaDisclosureSpring) {
+                            displayedHeight = newHeight
+                        }
+                    } else {
+                        displayedHeight = newHeight
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .opacity(revealOpacity)
+                .scaleEffect(revealScale, anchor: .top)
+                .offset(y: revealOffsetY)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: targetHeight, alignment: .top)
+        .clipped()
+        .onAppear {
+            guard animateInsertion, !hasTriggered else { return }
+            hasTriggered = true
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                isInsertionPending = false
+                displayedHeight = measuredHeight
+                revealOpacity = 1
+                revealScale = 1
+                revealOffsetY = 0
+                hasCompletedInsertion = true
+            } else {
+                Task { @MainActor in
+                    await Task.yield()
+                    isInsertionPending = false
+                    withAnimation(.almaDisclosureSpring, completionCriteria: .removed) {
+                        displayedHeight = measuredHeight
+                        revealOpacity = 1
+                        revealScale = 1
+                        revealOffsetY = 0
+                    } completion: {
+                        hasCompletedInsertion = true
+                    }
+                }
+            }
+        }
+        .onChange(of: isActiveStreaming) { _, active in
+            if !active && hasInitializedLayout && !isInsertionPending {
+                if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                    displayedHeight = measuredHeight
+                } else {
+                    withAnimation(.almaDisclosureSpring) {
+                        displayedHeight = measuredHeight
                     }
                 }
             }
