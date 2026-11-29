@@ -1445,4 +1445,451 @@ final class ConnectProtocolTests: XCTestCase {
         let messages = mobileLaunchResult["projection"]?["messages"]?.arrayValue ?? []
         XCTAssertEqual(messages.first?["id"]?.stringValue, clientMessageID)
     }
+
+    // MARK: - 7. Real-Time Thread Streaming Events, Trailing Flush & Turn Item Projection
+
+    func testSubscribeThreadLiveIncrementalEventsAndTrailingFlush() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-connect-stream-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let session = LocalStreamingMockSession()
+        let driver = LocalStreamingMockDriver(kind: .codex, session: session)
+        let store = ThreadStore(directoryURL: tempRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let orchestration = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in kind == .codex ? driver : nil }
+        )
+
+        let thread = try XCTUnwrap(try await orchestration.execute(
+            .createThread(
+                id: nil,
+                title: "Live Streaming",
+                origin: .t3Connect,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: nil,
+                modelSelection: ModelSelection(provider: .codex),
+                runtimeMode: .fullAccess,
+                interactionMode: .default
+            )
+        ))
+
+        let auth = ConnectAuthService(environmentID: "env-stream", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(orchestration: orchestration)
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-stream",
+            subject: "mobile-stream",
+            method: .bearerAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let collector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(
+                id: .int(10),
+                tag: "orchestration.subscribeThread",
+                payload: .object([
+                    "threadId": .string(thread.id.uuidString.lowercased()),
+                    "requestCompletionMarker": .bool(true),
+                ]),
+                headers: []
+            ),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { id, task in await collector.register(id: id, task: task) },
+            cancelStreamTask: { id in await collector.cancel(id: id) }
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        // Dispatch a turn that emits thinking, bash tool, task steps, and streaming text while staying open
+        _ = try await orchestration.execute(
+            .dispatchMessage(
+                threadID: thread.id,
+                text: "Run diagnostics",
+                attachments: [],
+                mode: .startImmediately,
+                clientMessageID: "msg-user-stream-1"
+            )
+        )
+
+        // Wait until the mock session is active and emit real-time deltas in a tight burst
+        try await session.waitUntilStarted()
+        session.emit(.thinkingDelta("Inspecting project layout..."))
+        session.emit(.toolCallStarted(id: "cmd-1", title: "Run tests", kind: "bash", input: "swift test", segmentKey: nil))
+        session.emit(.taskStepsUpdated([AgentTaskStep(title: "Inspect code", status: .inProgress)]))
+        session.emit(.messageDelta("Working "))
+        session.emit(.messageDelta("in real time!"))
+
+        // Wait past the 160ms trailing flush window while the turn is STILL running
+        try await Task.sleep(nanoseconds: 280_000_000)
+
+        let midTurnMessages = await collector.snapshotMessages()
+        let midChunkItems: [JSONValue] = midTurnMessages.flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }
+        // First chunk is initial snapshot + synchronized; subsequent live updates must be `kind: "event"`
+        XCTAssertEqual(midChunkItems.first?["kind"]?.stringValue, "snapshot")
+        XCTAssertTrue(midChunkItems.contains { $0["kind"]?.stringValue == "synchronized" })
+        let liveEvents = midChunkItems.filter { $0["kind"]?.stringValue == "event" }
+        XCTAssertFalse(liveEvents.isEmpty, "Expected incremental kind=event items while turn is still running")
+
+        let turnItemPayloads = liveEvents.compactMap { item -> JSONValue? in
+            guard item["event"]?["type"]?.stringValue == "turn-item.updated" else { return nil }
+            return item["event"]?["payload"]
+        }
+        let emittedTypes = Set(turnItemPayloads.compactMap { $0["type"]?.stringValue })
+        XCTAssertTrue(emittedTypes.contains("reasoning"), "Expected live reasoning item before completion")
+        XCTAssertTrue(emittedTypes.contains("command_execution"), "Expected live command_execution item before completion")
+        XCTAssertTrue(emittedTypes.contains("todo_list"), "Expected live todo_list item before completion")
+        XCTAssertTrue(emittedTypes.contains("assistant_message"), "Expected live assistant_message item before completion")
+
+        let latestAssistantText = turnItemPayloads
+            .filter { $0["type"]?.stringValue == "assistant_message" }
+            .last?["text"]?.stringValue
+        XCTAssertEqual(latestAssistantText, "Working in real time!", "Trailing flush must preserve final burst delta")
+
+        // Verify orchestration.getTurnItem returns the active command_execution item
+        if let cmdItemID = turnItemPayloads.last(where: { $0["type"]?.stringValue == "command_execution" })?["id"]?.stringValue {
+            let itemCollector = ConnectRPCTestCollector()
+            await router.handleRPCMessage(
+                .request(
+                    id: .int(11),
+                    tag: "orchestration.getTurnItem",
+                    payload: .object([
+                        "threadId": .string(thread.id.uuidString.lowercased()),
+                        "itemId": .string(cmdItemID),
+                    ]),
+                    headers: []
+                ),
+                principal: principal,
+                send: { msg in await itemCollector.append(msg) },
+                registerStreamTask: { _, _ in },
+                cancelStreamTask: { _ in }
+            )
+            let itemMsgs = await itemCollector.snapshotMessages()
+            guard case let .exit(_, .success(itemResp))? = itemMsgs.first else {
+                XCTFail("Expected orchestration.getTurnItem success")
+                return
+            }
+            XCTAssertEqual(itemResp["item"]?["type"]?.stringValue, "command_execution")
+        } else {
+            XCTFail("Expected command_execution item id")
+        }
+
+        // Complete the turn and verify final non-streaming events arrive
+        session.emit(.toolCallUpdated(id: "cmd-1", title: nil, status: .outputAvailable, input: nil, output: "All passed"))
+        session.emit(.turnCompleted(stopReason: "end_turn"))
+        session.finish()
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let finalMessages = await collector.snapshotMessages()
+        let finalTurnItems = finalMessages.flatMap { msg -> [JSONValue] in
+            guard case let .chunk(_, values) = msg else { return [] }
+            return values
+        }.compactMap { item -> JSONValue? in
+            guard item["kind"]?.stringValue == "event",
+                  item["event"]?["type"]?.stringValue == "turn-item.updated" else { return nil }
+            return item["event"]?["payload"]
+        }
+        let settledAssistant = finalTurnItems.last { $0["type"]?.stringValue == "assistant_message" }
+        XCTAssertEqual(settledAssistant?["streaming"]?.boolValue, false)
+        let settledCmd = finalTurnItems.last { $0["type"]?.stringValue == "command_execution" }
+        XCTAssertEqual(settledCmd?["status"]?.stringValue, "completed")
+        XCTAssertEqual(settledCmd?["output"]?.stringValue, "All passed")
+
+        await collector.cancel(id: .int(10))
+    }
+
+    // MARK: - 8. Mobile-Assisted Cloud Link Endpoints, SPKI PEM & Deep Links
+
+    func testMobileAssistedCloudLinkEndpointsAndDeepLinks() async throws {
+        XCTAssertTrue(ConnectAuthConstants.standardClientScopes.contains("relay:configure"))
+
+        // Backward-compatible RelayConfiguration JSON decoding defaults publishAgentActivity = true
+        let legacyJSON = Data("{\"isEnabled\":true,\"relayURL\":\"https://relay.t3.codes\",\"publishOnly\":true,\"useCloudflared\":false,\"clerkAuthenticated\":false}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(RelayConfiguration.self, from: legacyJSON)
+        XCTAssertTrue(decodedLegacy.publishAgentActivity)
+        XCTAssertTrue(decodedLegacy.liveActivitiesEnabled)
+
+        let auth = ConnectAuthService(environmentID: "env-link-test", persistToDisk: false)
+        let pem = await auth.hostPublicKeySPKIPEM
+        XCTAssertTrue(pem.hasPrefix("-----BEGIN PUBLIC KEY-----\n"))
+        XCTAssertTrue(pem.hasSuffix("\n-----END PUBLIC KEY-----"))
+
+        let relayService = CloudRelayAndNotifyService(authService: auth)
+        let syncedConfigs = LockedRelayConfigBox()
+        await relayService.setOnRelayConfigChanged { cfg in
+            syncedConfigs.set(cfg)
+        }
+
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(relayService: relayService)
+        )
+        await router.setListenPort(3899)
+
+        let readOnlyPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "s-ro",
+            subject: "mobile-ro",
+            method: .dpopAccessToken,
+            scopes: ["relay:read"],
+            proofKeyThumbprint: "tp-ro",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        do {
+            _ = try await router.handleConnectLinkProof(
+                body: Data("{\"challenge\":\"c\",\"relayIssuer\":\"https://relay.t3.codes\",\"endpoint\":{\"httpBaseUrl\":\"http://127.0.0.1:3899\",\"wsBaseUrl\":\"ws://127.0.0.1:3899/ws\",\"providerKind\":\"manual\"},\"origin\":{\"localHttpHost\":\"127.0.0.1\",\"localHttpPort\":3899}}".utf8),
+                principal: readOnlyPrincipal
+            )
+            XCTFail("Expected insufficient_scope for missing relay:configure")
+        } catch let err as ConnectAuthError {
+            XCTAssertEqual(err.httpStatus, 403)
+        }
+
+        let fullPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "s-rw",
+            subject: "mobile-rw",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-rw",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // 1. POST /api/connect/preferences
+        let prefsResp = try await router.handleConnectPreferences(
+            body: Data("{\"publishAgentActivity\":true,\"holdWebhooksWhileOffline\":false}".utf8),
+            principal: fullPrincipal
+        )
+        XCTAssertEqual(prefsResp.status, 200)
+        let prefsJSON = try JSONDecoder().decode(JSONValue.self, from: prefsResp.body)
+        XCTAssertEqual(prefsJSON["linked"]?.boolValue, false)
+
+        // 2. POST /api/connect/link-proof (caller origin must be ignored in favor of server loopback 127.0.0.1:3899)
+        let challengeBody = Data("{\"iat\":1700000000}".utf8)
+        let fakeChallenge = "eyJhbGciOiJFUzI1NiJ9.\(ConnectBase64URL.encode(challengeBody)).sig"
+        let linkProofReq: [String: Any] = [
+            "challenge": fakeChallenge,
+            "relayIssuer": "https://relay.t3.codes/",
+            "endpoint": [
+                "httpBaseUrl": "http://192.168.1.5:3899",
+                "wsBaseUrl": "ws://192.168.1.5:3899/ws",
+                "providerKind": "manual",
+            ],
+            "origin": [
+                "localHttpHost": "10.0.0.99",
+                "localHttpPort": 9999,
+            ],
+        ]
+        let proofResp = try await router.handleConnectLinkProof(
+            body: try JSONSerialization.data(withJSONObject: linkProofReq),
+            principal: fullPrincipal
+        )
+        XCTAssertEqual(proofResp.status, 200)
+        XCTAssertEqual(proofResp.headers["Cache-Control"], "no-store")
+        let proofJWT = try JSONDecoder().decode(String.self, from: proofResp.body)
+        let parts = proofJWT.split(separator: ".")
+        XCTAssertEqual(parts.count, 3)
+
+        // Verify Ed25519 signature and claims
+        let payloadData = try XCTUnwrap(ConnectBase64URL.decode(String(parts[1])))
+        let sigData = try XCTUnwrap(ConnectBase64URL.decode(String(parts[2])))
+        let rawPub = await auth.hostPublicKeyRawRepresentation
+        let pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: rawPub)
+        XCTAssertTrue(pubKey.isValidSignature(sigData, for: Data("\(parts[0]).\(parts[1])".utf8)))
+
+        let claims = try JSONDecoder().decode(JSONValue.self, from: payloadData)
+        XCTAssertEqual(claims["iss"]?.stringValue, "t3-env:env-link-test")
+        XCTAssertEqual(claims["aud"]?.stringValue, "https://relay.t3.codes")
+        XCTAssertEqual(claims["iat"]?.intValue, 1_700_000_000)
+        XCTAssertEqual(claims["origin"]?["localHttpHost"]?.stringValue, "127.0.0.1")
+        XCTAssertEqual(claims["origin"]?["localHttpPort"]?.intValue, 3899)
+        XCTAssertEqual(claims["environmentPublicKey"]?.stringValue, pem)
+        XCTAssertEqual(claims["scopes"]?.arrayValue?.compactMap(\.stringValue), ["agent_activity_notifications"])
+
+        // 3. POST /api/connect/relay-config
+        let relayCfgReq: [String: Any] = [
+            "relayUrl": "https://relay.t3.codes",
+            "relayIssuer": "https://relay.t3.codes",
+            "cloudUserId": "user_123",
+            "environmentCredential": "env-cred-secret",
+            "cloudMintPublicKey": "mint-pub-key",
+            "endpointRuntime": NSNull(),
+        ]
+        let cfgResp = try await router.handleConnectRelayConfig(
+            body: try JSONSerialization.data(withJSONObject: relayCfgReq),
+            principal: fullPrincipal
+        )
+        XCTAssertEqual(cfgResp.status, 200)
+        let synced = try XCTUnwrap(syncedConfigs.get())
+        XCTAssertTrue(synced.isEnabled)
+        XCTAssertTrue(synced.publishOnly)
+        XCTAssertTrue(synced.clerkAuthenticated)
+        XCTAssertEqual(synced.cloudUserId, "user_123")
+        XCTAssertEqual(synced.environmentCredential, "env-cred-secret")
+
+        // 4. GET /api/connect/link-state
+        let linkStateResp = try await router.handleConnectLinkState(principal: fullPrincipal)
+        let linkStateJSON = try JSONDecoder().decode(JSONValue.self, from: linkStateResp.body)
+        XCTAssertEqual(linkStateJSON["linked"]?.boolValue, true)
+        XCTAssertEqual(linkStateJSON["cloudUserId"]?.stringValue, "user_123")
+        XCTAssertEqual(linkStateJSON["publishAgentActivity"]?.boolValue, true)
+
+        // 5. POST /api/connect/unlink
+        let unlinkResp = try await router.handleConnectUnlink(principal: fullPrincipal)
+        XCTAssertEqual(unlinkResp.status, 200)
+        let afterUnlink = await relayService.currentLinkState()
+        XCTAssertEqual(afterUnlink["linked"]?.boolValue, false)
+
+        // 6. Direct notify deep link scheme (`t3code://threads/...`) and userInputRequested priority
+        let threadID = UUID()
+        let directLink = CloudRelayAndNotifyService.buildDirectNotifyDeepLink(
+            environmentID: "env-link-test",
+            threadID: threadID.uuidString.lowercased()
+        )
+        XCTAssertEqual(directLink, "t3code://threads/env-link-test/\(threadID.uuidString.lowercased())")
+        let ntfyConfig = DirectNotifyConfig(
+            channel: .ntfy,
+            isEnabled: true,
+            endpointURL: "https://ntfy.sh",
+            topicOrKey: "dif-topic"
+        )
+        let ntfyReq = try CloudRelayAndNotifyService.buildDirectNotifyRequest(
+            config: ntfyConfig,
+            event: DirectNotifyEvent(
+                kind: .userInputRequested,
+                title: "Need Input",
+                preview: "Pick an option",
+                threadID: threadID,
+                deepLink: directLink
+            )
+        )
+        XCTAssertEqual(ntfyReq.value(forHTTPHeaderField: "Priority"), "4")
+        XCTAssertEqual(ntfyReq.value(forHTTPHeaderField: "Click"), directLink)
+    }
+}
+
+private final class LockedRelayConfigBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var config: RelayConfiguration?
+
+    func set(_ value: RelayConfiguration) {
+        lock.lock()
+        config = value
+        lock.unlock()
+    }
+
+    func get() -> RelayConfiguration? {
+        lock.lock()
+        defer { lock.unlock() }
+        return config
+    }
+}
+
+private struct LocalStreamingMockDriver: T3ProviderDriver {
+    let kind: T3ProviderKind
+    let transportKind: ProviderTransportKind = .jsonRpcStdio
+    let session: LocalStreamingMockSession
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] {
+        [ProviderModelDescriptor(id: "mock", name: "Mock", provider: kind, isDefault: true)]
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        session
+    }
+}
+
+private final class LocalStreamingMockSession: T3ProviderSession, @unchecked Sendable {
+    let sessionID: String = "local-stream-session"
+    let provider: T3ProviderKind = .codex
+
+    private let lock = NSLock()
+    private var deltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
+    private var finishContinuation: CheckedContinuation<Void, Error>?
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+    private var hasStarted = false
+    private var isFinished = false
+
+    func waitUntilStarted() async {
+        let alreadyStarted = lock.withLock { hasStarted }
+        if alreadyStarted { return }
+        await withCheckedContinuation { cont in
+            lock.withLock {
+                if hasStarted {
+                    cont.resume()
+                } else {
+                    startedContinuation = cont
+                }
+            }
+        }
+    }
+
+    func emit(_ delta: ProviderStreamDelta) {
+        let handler = lock.withLock { deltaHandler }
+        handler?(delta)
+    }
+
+    func finish() {
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock {
+            isFinished = true
+            let c = finishContinuation
+            finishContinuation = nil
+            return c
+        }
+        cont?.resume()
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        let startCont: CheckedContinuation<Void, Never>? = lock.withLock {
+            deltaHandler = onDelta
+            hasStarted = true
+            let c = startedContinuation
+            startedContinuation = nil
+            return c
+        }
+        startCont?.resume()
+        onDelta(.sessionStarted(sessionID: sessionID, metadata: [:]))
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            lock.withLock {
+                if isFinished {
+                    cont.resume()
+                } else {
+                    finishContinuation = cont
+                }
+            }
+        }
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func interrupt() async throws { finish() }
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func close() async {}
 }

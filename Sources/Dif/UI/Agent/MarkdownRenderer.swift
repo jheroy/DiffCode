@@ -2276,13 +2276,25 @@ struct AlmaInlineMarkdownText: View {
     var color: Color = .difText
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
 
     var body: some View {
         let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: text)
         let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
         if let selectionCoordinator {
+            let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+            let baseline = MarkdownAttributedMeasurer.firstBaseline(
+                linkedMarkdown: linked,
+                rawFallbackText: text,
+                fontSize: fontSize,
+                weight: weight,
+                color: color,
+                colorScheme: colorScheme,
+                maxWidth: maxWidth
+            )
             AlmaSelectableMarkdownText(
                 linkedMarkdown: linked,
                 rawFallbackText: text,
@@ -2292,6 +2304,7 @@ struct AlmaInlineMarkdownText: View {
                 selectionCoordinator: selectionCoordinator,
                 onOpenURL: { url in openURL(url) }
             )
+            .alignmentGuide(.firstTextBaseline) { _ in baseline }
         } else if var attr = try? AttributedString(
             markdown: linked,
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -2826,7 +2839,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.publishSelectionIfNeeded()
         }
 
-        private static func buildAttributedString(
+        static func buildAttributedString(
             linkedMarkdown: String,
             rawFallbackText: String,
             fontSize: CGFloat,
@@ -2889,7 +2902,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             return output
         }
 
-        private static func nsFontWeight(_ weight: Font.Weight) -> NSFont.Weight {
+        static func nsFontWeight(_ weight: Font.Weight) -> NSFont.Weight {
             switch weight {
             case .ultraLight: return .ultraLight
             case .thin: return .thin
@@ -2999,14 +3012,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 }
 
 @MainActor
-private enum MarkdownAttributedMeasurer {
+enum MarkdownAttributedMeasurer {
+    typealias RenderSignature = AlmaSelectableMarkdownText.Coordinator.RenderSignature
+
     private struct CacheKey: Hashable {
-        let signature: AlmaSelectableMarkdownText.Coordinator.RenderSignature
+        let signature: RenderSignature
         let maxWidthHalfPt: Int
         let maxMeasuredHalfPt: Int
     }
 
-    private static var sizeCache: [CacheKey: CGSize] = [:]
+    struct Measurement: Equatable {
+        let size: CGSize
+        let firstBaseline: CGFloat
+    }
+
+    private static var cache: [CacheKey: Measurement] = [:]
     private static var cacheOrder: [CacheKey] = []
     private static let maxCacheEntries = 8192
 
@@ -3028,12 +3048,73 @@ private enum MarkdownAttributedMeasurer {
         return Int((value * 2).rounded())
     }
 
-    static func measure(
+    static func firstBaseline(
+        linkedMarkdown: String,
+        rawFallbackText: String,
+        fontSize: CGFloat,
+        weight: Font.Weight,
+        color: Color,
+        colorScheme: ColorScheme,
+        maxWidth: CGFloat?
+    ) -> CGFloat {
+        let sig = RenderSignature(
+            linkedMarkdown: linkedMarkdown,
+            rawFallbackText: rawFallbackText,
+            fontSize: fontSize,
+            weightRaw: "\(weight)",
+            color: color,
+            colorScheme: colorScheme,
+            uiScale: UI.scale,
+            codeFontFamily: Settings.shared.codeFontFamily
+        )
+        let attr: NSAttributedString
+        if let hit = MarkdownAttributedRenderCache.shared.get(sig) {
+            attr = hit
+        } else {
+            let built = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+                linkedMarkdown: linkedMarkdown,
+                rawFallbackText: rawFallbackText,
+                fontSize: fontSize,
+                weight: weight,
+                color: color
+            )
+            MarkdownAttributedRenderCache.shared.set(built, for: sig)
+            attr = built
+        }
+        let m = measureDetail(
+            attr,
+            signature: sig,
+            maxWidth: maxWidth,
+            fallbackFontSize: fontSize,
+            fallbackWeight: weight
+        )
+        return m.firstBaseline
+    }
+
+    fileprivate static func measure(
         _ attr: NSAttributedString,
-        signature: AlmaSelectableMarkdownText.Coordinator.RenderSignature? = nil,
+        signature: RenderSignature? = nil,
         maxWidth: CGFloat?,
         maxMeasuredWidth: CGFloat? = nil
     ) -> CGSize {
+        measureDetail(
+            attr,
+            signature: signature,
+            maxWidth: maxWidth,
+            maxMeasuredWidth: maxMeasuredWidth,
+            fallbackFontSize: 12.5,
+            fallbackWeight: .regular
+        ).size
+    }
+
+    static func measureDetail(
+        _ attr: NSAttributedString,
+        signature: RenderSignature? = nil,
+        maxWidth: CGFloat?,
+        maxMeasuredWidth: CGFloat? = nil,
+        fallbackFontSize: CGFloat = 12.5,
+        fallbackWeight: Font.Weight = .regular
+    ) -> Measurement {
         let cacheKey = signature.map {
             CacheKey(
                 signature: $0,
@@ -3041,7 +3122,7 @@ private enum MarkdownAttributedMeasurer {
                 maxMeasuredHalfPt: quantize(maxMeasuredWidth)
             )
         }
-        if let cacheKey, let cached = sizeCache[cacheKey] {
+        if let cacheKey, let cached = cache[cacheKey] {
             return cached
         }
 
@@ -3065,17 +3146,38 @@ private enum MarkdownAttributedMeasurer {
         let height = max(1, ceil(used.height))
         let size = CGSize(width: width, height: height)
 
+        let baseline: CGFloat
+        if layoutManager.numberOfGlyphs > 0 {
+            let lineFrag = layoutManager.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
+            let glyphPoint = layoutManager.location(forGlyphAt: 0)
+            let computed = lineFrag.minY + glyphPoint.y
+            if computed.isFinite && computed > 0 {
+                baseline = computed
+            } else {
+                baseline = NSFont.systemFont(
+                    ofSize: fallbackFontSize * UI.scale,
+                    weight: AlmaSelectableMarkdownText.Coordinator.nsFontWeight(fallbackWeight)
+                ).ascender
+            }
+        } else {
+            baseline = NSFont.systemFont(
+                ofSize: fallbackFontSize * UI.scale,
+                weight: AlmaSelectableMarkdownText.Coordinator.nsFontWeight(fallbackWeight)
+            ).ascender
+        }
+
+        let measurement = Measurement(size: size, firstBaseline: baseline)
         if let cacheKey {
-            if sizeCache[cacheKey] == nil {
+            if cache[cacheKey] == nil {
                 if cacheOrder.count >= maxCacheEntries {
                     let oldest = cacheOrder.removeFirst()
-                    sizeCache.removeValue(forKey: oldest)
+                    cache.removeValue(forKey: oldest)
                 }
                 cacheOrder.append(cacheKey)
             }
-            sizeCache[cacheKey] = size
+            cache[cacheKey] = measurement
         }
-        return size
+        return measurement
     }
 }
 

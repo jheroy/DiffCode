@@ -387,9 +387,10 @@ struct ConnectTurnDiffResult: Codable, Equatable, Sendable {
     var diff: String
 }
 
-/// Decoupled Sendable bridge injecting orchestration, project, provider, scheduler, and server config into the RPC router.
+/// Decoupled Sendable bridge injecting orchestration, relay, project, provider, scheduler, and server config into the RPC router.
 struct ConnectServiceBridge: Sendable {
     var orchestration: (any OrchestrationServiceProtocol)?
+    var relayService: CloudRelayAndNotifyService?
     var environmentLabel: String
     var serverVersion: String
     var listProjects: @Sendable () async -> [ConnectProjectSummary]
@@ -406,6 +407,7 @@ struct ConnectServiceBridge: Sendable {
 
     init(
         orchestration: (any OrchestrationServiceProtocol)? = nil,
+        relayService: CloudRelayAndNotifyService? = nil,
         environmentLabel: String = Host.current().localizedName ?? "DiffCode Mac",
         serverVersion: String = "1.0.0",
         listProjects: @escaping @Sendable () async -> [ConnectProjectSummary] = { [] },
@@ -425,6 +427,7 @@ struct ConnectServiceBridge: Sendable {
         getServerConfig: @escaping @Sendable () async -> JSONValue = { .object([:]) }
     ) {
         self.orchestration = orchestration
+        self.relayService = relayService
         self.environmentLabel = environmentLabel
         self.serverVersion = serverVersion
         self.listProjects = listProjects
@@ -574,6 +577,153 @@ actor EffectRPCRouter {
             status: 200,
             headers: ["Content-Type": "application/json"],
             body: try JSONEncoder().encode(snapshot)
+        )
+    }
+
+    // MARK: - Mobile-Assisted Cloud Link REST Handlers (`/api/connect/*`)
+
+    private func requireRelayService() throws -> CloudRelayAndNotifyService {
+        guard let relayService = bridge.relayService else {
+            throw ConnectAuthError.internalError(reason: "relay_unavailable")
+        }
+        return relayService
+    }
+
+    func handleConnectLinkState(principal: ConnectAuthenticatedPrincipal) async throws -> ConnectHTTPResponsePayload {
+        guard principal.scopes.contains("relay:read") else {
+            throw ConnectAuthError.insufficientScope(requiredScope: "relay:read")
+        }
+        let relayService = try requireRelayService()
+        let state = await relayService.currentLinkState()
+        return ConnectHTTPResponsePayload(
+            status: 200,
+            headers: ["Content-Type": "application/json"],
+            body: try JSONEncoder().encode(state)
+        )
+    }
+
+    func handleConnectPreferences(
+        body: Data,
+        principal: ConnectAuthenticatedPrincipal
+    ) async throws -> ConnectHTTPResponsePayload {
+        guard principal.scopes.contains("relay:write") else {
+            throw ConnectAuthError.insufficientScope(requiredScope: "relay:write")
+        }
+        let relayService = try requireRelayService()
+        let payload = try JSONDecoder().decode(JSONValue.self, from: body)
+        guard let obj = payload.objectValue,
+              let publish = obj["publishAgentActivity"]?.boolValue else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_preferences_payload")
+        }
+        let hold = obj["holdWebhooksWhileOffline"]?.boolValue
+        let state = await relayService.updateCloudPreferences(
+            publishAgentActivity: publish,
+            holdWebhooksWhileOffline: hold
+        )
+        return ConnectHTTPResponsePayload(
+            status: 200,
+            headers: ["Content-Type": "application/json"],
+            body: try JSONEncoder().encode(state)
+        )
+    }
+
+    func handleConnectLiveActivityPreference(
+        body: Data,
+        principal: ConnectAuthenticatedPrincipal
+    ) async throws -> ConnectHTTPResponsePayload {
+        guard principal.scopes.contains("relay:write") else {
+            throw ConnectAuthError.insufficientScope(requiredScope: "relay:write")
+        }
+        let relayService = try requireRelayService()
+        let payload = try JSONDecoder().decode(JSONValue.self, from: body)
+        guard let enabled = payload.objectValue?["liveActivitiesEnabled"]?.boolValue else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_live_activity_payload")
+        }
+        let result = await relayService.updateLiveActivityPreference(enabled: enabled)
+        return ConnectHTTPResponsePayload(
+            status: 200,
+            headers: ["Content-Type": "application/json"],
+            body: try JSONEncoder().encode(result)
+        )
+    }
+
+    func handleConnectLinkProof(
+        body: Data,
+        principal: ConnectAuthenticatedPrincipal,
+        fallbackPort: UInt16? = nil
+    ) async throws -> ConnectHTTPResponsePayload {
+        guard principal.scopes.contains("relay:configure") else {
+            throw ConnectAuthError.insufficientScope(requiredScope: "relay:configure")
+        }
+        let relayService = try requireRelayService()
+        let payload = try JSONDecoder().decode(JSONValue.self, from: body)
+        guard let obj = payload.objectValue,
+              let challenge = obj["challenge"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !challenge.isEmpty,
+              let relayIssuer = obj["relayIssuer"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !relayIssuer.isEmpty,
+              let endpoint = obj["endpoint"],
+              endpoint.objectValue != nil else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_link_proof_request")
+        }
+        let effectivePort = listenPort ?? fallbackPort ?? 3773
+        let descriptor = await environmentDescriptor()
+        let proof = try await relayService.buildEnvironmentLinkProof(
+            challenge: challenge,
+            relayIssuer: relayIssuer,
+            endpoint: endpoint,
+            descriptor: descriptor,
+            listenPort: effectivePort
+        )
+        return ConnectHTTPResponsePayload(
+            status: 200,
+            headers: [
+                "Content-Type": "application/json",
+                "Cache-Control": "no-store",
+            ],
+            body: try JSONEncoder().encode(proof)
+        )
+    }
+
+    func handleConnectRelayConfig(
+        body: Data,
+        principal: ConnectAuthenticatedPrincipal
+    ) async throws -> ConnectHTTPResponsePayload {
+        guard principal.scopes.contains("relay:configure") else {
+            throw ConnectAuthError.insufficientScope(requiredScope: "relay:configure")
+        }
+        let relayService = try requireRelayService()
+        let payload = try JSONDecoder().decode(JSONValue.self, from: body)
+        guard let obj = payload.objectValue,
+              let relayUrl = obj["relayUrl"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !relayUrl.isEmpty,
+              let cloudUserId = obj["cloudUserId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !cloudUserId.isEmpty,
+              let envCredential = obj["environmentCredential"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !envCredential.isEmpty,
+              let mintPublicKey = obj["cloudMintPublicKey"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !mintPublicKey.isEmpty else {
+            throw ConnectAuthError.invalidRequest(reason: "invalid_relay_config_request")
+        }
+        let result = await relayService.applyMobileRelayConfig(
+            relayUrl: relayUrl,
+            relayIssuer: obj["relayIssuer"]?.stringValue,
+            cloudUserId: cloudUserId,
+            environmentCredential: envCredential,
+            cloudMintPublicKey: mintPublicKey,
+            endpointRuntime: obj["endpointRuntime"]
+        )
+        return ConnectHTTPResponsePayload(
+            status: 200,
+            headers: ["Content-Type": "application/json"],
+            body: try JSONEncoder().encode(result)
+        )
+    }
+
+    func handleConnectUnlink(principal: ConnectAuthenticatedPrincipal) async throws -> ConnectHTTPResponsePayload {
+        guard principal.scopes.contains("relay:configure") else {
+            throw ConnectAuthError.insufficientScope(requiredScope: "relay:configure")
+        }
+        let relayService = try requireRelayService()
+        let result = await relayService.unlinkCloudRelay()
+        return ConnectHTTPResponsePayload(
+            status: 200,
+            headers: ["Content-Type": "application/json"],
+            body: try JSONEncoder().encode(result)
         )
     }
 
@@ -808,6 +958,24 @@ actor EffectRPCRouter {
             }
             return try buildV2ThreadProjection(thread: thread)
 
+        case "orchestration.getTurnItem":
+            guard principal.scopes.contains("orchestration:read") else {
+                throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
+            }
+            guard let obj = payload.objectValue,
+                  let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr),
+                  let itemID = obj["itemId"]?.stringValue,
+                  let thread = await bridge.orchestration?.thread(id: threadID) else {
+                throw ConnectAuthError.invalidRequest(reason: "thread_not_found")
+            }
+            let projection = try buildV2ThreadProjection(thread: thread)
+            let turnItems = projection["turnItems"]?.arrayValue ?? []
+            guard let matched = turnItems.first(where: { $0["id"]?.stringValue == itemID }) else {
+                throw ConnectAuthError.invalidRequest(reason: "turn_item_not_found")
+            }
+            return .object(["item": matched])
+
         case "projects.list":
             guard principal.scopes.contains("orchestration:read") else {
                 throw ConnectAuthError.insufficientScope(requiredScope: "orchestration:read")
@@ -1001,13 +1169,11 @@ actor EffectRPCRouter {
                     .object(["kind": .string("synchronized")]),
                 ]))
                 if let orchestration = bridge.orchestration {
-                    let stream = await orchestration.eventStream(for: nil)
-                    for await event in stream {
-                        if Task.isCancelled { break }
-                        if let chunkItem = try? serializeShellEvent(event) {
-                            await send(.chunk(requestId: id, values: [chunkItem]))
-                        }
-                    }
+                    try await streamShellUpdates(
+                        orchestration: orchestration,
+                        requestID: id,
+                        send: send
+                    )
                 }
                 await waitUntilCancelled()
             } catch let authError as ConnectAuthError {
@@ -1028,44 +1194,12 @@ actor EffectRPCRouter {
             }
             let compactIds = payload.objectValue?["acceptCompactIds"]?.boolValue ?? false
             do {
-                if let thread = await bridge.orchestration?.thread(id: threadID) {
-                    let bounded = try buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds)
-                    var chunkObj = bounded.objectValue ?? [:]
-                    chunkObj["kind"] = .string("snapshot")
-                    await send(.chunk(requestId: id, values: [
-                        .object(chunkObj),
-                        .object(["kind": .string("synchronized")]),
-                    ]))
-                }
-                if let orchestration = bridge.orchestration {
-                    let stream = await orchestration.eventStream(for: threadID)
-                    var lastDeltaPushAt = Date.distantPast
-                    for await event in stream {
-                        if Task.isCancelled { break }
-                        let latestThread: AgentThreadRecord?
-                        switch event {
-                        case let .threadSnapshot(thread),
-                             let .threadCreated(thread),
-                             let .threadUpdated(thread):
-                            latestThread = thread
-                        case .turnDelta:
-                            let now = Date()
-                            guard now.timeIntervalSince(lastDeltaPushAt) >= 0.25 else { continue }
-                            lastDeltaPushAt = now
-                            latestThread = await orchestration.thread(id: threadID)
-                        case .turnStarted, .turnFinished, .runtimeRequestOpened, .runtimeRequestResolved, .checkpointRestored:
-                            lastDeltaPushAt = Date()
-                            latestThread = await orchestration.thread(id: threadID)
-                        case .threadDeleted:
-                            continue
-                        }
-                        guard let latestThread else { continue }
-                        let bounded = try buildThreadBoundedSnapshot(thread: latestThread, compactIds: compactIds)
-                        var chunkObj = bounded.objectValue ?? [:]
-                        chunkObj["kind"] = .string("snapshot")
-                        await send(.chunk(requestId: id, values: [.object(chunkObj)]))
-                    }
-                }
+                try await streamThreadUpdates(
+                    threadID: threadID,
+                    compactIds: compactIds,
+                    requestID: id,
+                    send: send
+                )
                 await waitUntilCancelled()
             } catch let authError as ConnectAuthError {
                 await send(.exit(requestId: id, exit: .failure(cause: [.fail(error: authError.rpcErrorJSON())])))
@@ -1080,6 +1214,378 @@ actor EffectRPCRouter {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 5_000_000_000)
         }
+    }
+
+    // MARK: - Live Shell & Thread Streaming
+
+    private enum ThreadStreamWakeup: Sendable {
+        case event(OrchestrationEvent)
+        case flushDelta
+    }
+
+    private enum ShellStreamWakeup: Sendable {
+        case event(OrchestrationEvent)
+        case flushDelta(threadID: UUID)
+    }
+
+    private func streamShellUpdates(
+        orchestration: any OrchestrationServiceProtocol,
+        requestID: EffectRPCRequestID,
+        send: @escaping @Sendable (EffectRPCMessage) async -> Void
+    ) async throws {
+        let stream = await orchestration.eventStream(for: nil)
+        let (wakeups, continuation) = AsyncStream<ShellStreamWakeup>.makeStream()
+        let forwarder = Task {
+            for await event in stream {
+                if Task.isCancelled { break }
+                continuation.yield(.event(event))
+            }
+            continuation.finish()
+        }
+        var pendingFlushTasks: [UUID: Task<Void, Never>] = [:]
+        var lastDeltaPushAtByThread: [UUID: Date] = [:]
+        defer {
+            for task in pendingFlushTasks.values { task.cancel() }
+            forwarder.cancel()
+            continuation.finish()
+        }
+
+        for await wakeup in wakeups {
+            if Task.isCancelled { break }
+            switch wakeup {
+            case let .event(event):
+                switch event {
+                case .threadCreated, .threadUpdated, .threadSnapshot, .threadDeleted:
+                    if let chunkItem = try? serializeShellEvent(event) {
+                        await send(.chunk(requestId: requestID, values: [chunkItem]))
+                    }
+                case let .turnStarted(threadID, _),
+                     let .turnFinished(threadID, _),
+                     let .runtimeRequestOpened(threadID, _, _, _, _, _),
+                     let .runtimeRequestResolved(threadID, _, _),
+                     let .checkpointRestored(threadID, _, _):
+                    pendingFlushTasks.removeValue(forKey: threadID)?.cancel()
+                    lastDeltaPushAtByThread[threadID] = Date()
+                    if let thread = await orchestration.thread(id: threadID),
+                       let chunkItem = try? serializeShellEvent(.threadUpdated(thread)) {
+                        await send(.chunk(requestId: requestID, values: [chunkItem]))
+                    }
+                case let .turnDelta(threadID, _, _):
+                    let now = Date()
+                    let last = lastDeltaPushAtByThread[threadID] ?? .distantPast
+                    if now.timeIntervalSince(last) >= 0.45 {
+                        pendingFlushTasks.removeValue(forKey: threadID)?.cancel()
+                        lastDeltaPushAtByThread[threadID] = now
+                        if let thread = await orchestration.thread(id: threadID),
+                           let chunkItem = try? serializeShellEvent(.threadUpdated(thread)) {
+                            await send(.chunk(requestId: requestID, values: [chunkItem]))
+                        }
+                    } else if pendingFlushTasks[threadID] == nil {
+                        pendingFlushTasks[threadID] = Task {
+                            try? await Task.sleep(nanoseconds: 450_000_000)
+                            if !Task.isCancelled {
+                                continuation.yield(.flushDelta(threadID: threadID))
+                            }
+                        }
+                    }
+                }
+
+            case let .flushDelta(threadID):
+                pendingFlushTasks.removeValue(forKey: threadID)
+                lastDeltaPushAtByThread[threadID] = Date()
+                if let thread = await orchestration.thread(id: threadID),
+                   let chunkItem = try? serializeShellEvent(.threadUpdated(thread)) {
+                    await send(.chunk(requestId: requestID, values: [chunkItem]))
+                }
+            }
+        }
+    }
+
+    private func streamThreadUpdates(
+        threadID: UUID,
+        compactIds: Bool,
+        requestID: EffectRPCRequestID,
+        send: @escaping @Sendable (EffectRPCMessage) async -> Void
+    ) async throws {
+        guard let orchestration = bridge.orchestration else { return }
+        // Subscribe before reading initial thread so concurrent turn deltas/creations aren't missed.
+        let stream = await orchestration.eventStream(for: threadID)
+        var emittedState: ProjectionDiffState?
+        var hasSentSynchronized = false
+
+        if let initialThread = await orchestration.thread(id: threadID) {
+            let now = Date()
+            let bounded = try buildThreadBoundedSnapshot(thread: initialThread, compactIds: compactIds, now: now)
+            var chunkObj = bounded.objectValue ?? [:]
+            chunkObj["kind"] = .string("snapshot")
+            await send(.chunk(requestId: requestID, values: [
+                .object(chunkObj),
+                .object(["kind": .string("synchronized")]),
+            ]))
+            if let projection = bounded["projection"] {
+                emittedState = ProjectionDiffState(projection: projection)
+            }
+            hasSentSynchronized = true
+        }
+
+        let (wakeups, continuation) = AsyncStream<ThreadStreamWakeup>.makeStream()
+        let forwarder = Task {
+            for await event in stream {
+                if Task.isCancelled { break }
+                continuation.yield(.event(event))
+            }
+            continuation.finish()
+        }
+        var pendingDeltaFlush: Task<Void, Never>?
+        var lastDeltaEmitAt = Date.distantPast
+        defer {
+            pendingDeltaFlush?.cancel()
+            forwarder.cancel()
+            continuation.finish()
+        }
+
+        func emitSnapshotOrEvents(
+            for thread: AgentThreadRecord,
+            now: Date,
+            emittedState: ProjectionDiffState?,
+            hasSentSynchronized: Bool
+        ) async throws -> (ProjectionDiffState?, Bool) {
+            if !hasSentSynchronized || emittedState == nil {
+                let bounded = try buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds, now: now)
+                var chunkObj = bounded.objectValue ?? [:]
+                chunkObj["kind"] = .string("snapshot")
+                var chunks: [JSONValue] = [.object(chunkObj)]
+                if !hasSentSynchronized {
+                    chunks.append(.object(["kind": .string("synchronized")]))
+                }
+                await send(.chunk(requestId: requestID, values: chunks))
+                let nextState = bounded["projection"].map(ProjectionDiffState.init(projection:))
+                return (nextState, true)
+            }
+
+            let nextProjection = try buildV2ThreadProjection(thread: thread, now: now)
+            let nextState = ProjectionDiffState(projection: nextProjection)
+            if let previous = emittedState,
+               let domainEvents = diffProjectionEvents(
+                   from: previous,
+                   to: nextState,
+                   threadID: threadID,
+                   occurredAt: now
+               ) {
+                if !domainEvents.isEmpty {
+                    await send(.chunk(requestId: requestID, values: domainEvents))
+                }
+                return (nextState, hasSentSynchronized)
+            } else {
+                // Fallback to full snapshot when items were removed or reordered (e.g. rollback).
+                let bounded = try buildThreadBoundedSnapshot(thread: thread, compactIds: compactIds, now: now)
+                var chunkObj = bounded.objectValue ?? [:]
+                chunkObj["kind"] = .string("snapshot")
+                await send(.chunk(requestId: requestID, values: [.object(chunkObj)]))
+                return (nextState, hasSentSynchronized)
+            }
+        }
+
+        for await wakeup in wakeups {
+            if Task.isCancelled { break }
+            switch wakeup {
+            case let .event(event):
+                switch event {
+                case let .threadSnapshot(thread),
+                     let .threadCreated(thread),
+                     let .threadUpdated(thread):
+                    pendingDeltaFlush?.cancel()
+                    pendingDeltaFlush = nil
+                    lastDeltaEmitAt = Date()
+                    (emittedState, hasSentSynchronized) = try await emitSnapshotOrEvents(
+                        for: thread,
+                        now: lastDeltaEmitAt,
+                        emittedState: emittedState,
+                        hasSentSynchronized: hasSentSynchronized
+                    )
+                case .turnDelta:
+                    let now = Date()
+                    if now.timeIntervalSince(lastDeltaEmitAt) >= 0.16 {
+                        pendingDeltaFlush?.cancel()
+                        pendingDeltaFlush = nil
+                        lastDeltaEmitAt = now
+                        if let latest = await orchestration.thread(id: threadID) {
+                            (emittedState, hasSentSynchronized) = try await emitSnapshotOrEvents(
+                                for: latest,
+                                now: now,
+                                emittedState: emittedState,
+                                hasSentSynchronized: hasSentSynchronized
+                            )
+                        }
+                    } else if pendingDeltaFlush == nil {
+                        pendingDeltaFlush = Task {
+                            try? await Task.sleep(nanoseconds: 160_000_000)
+                            if !Task.isCancelled {
+                                continuation.yield(.flushDelta)
+                            }
+                        }
+                    }
+                case .turnStarted, .turnFinished, .runtimeRequestOpened, .runtimeRequestResolved, .checkpointRestored:
+                    pendingDeltaFlush?.cancel()
+                    pendingDeltaFlush = nil
+                    let now = Date()
+                    lastDeltaEmitAt = now
+                    if let latest = await orchestration.thread(id: threadID) {
+                        (emittedState, hasSentSynchronized) = try await emitSnapshotOrEvents(
+                            for: latest,
+                            now: now,
+                            emittedState: emittedState,
+                            hasSentSynchronized: hasSentSynchronized
+                        )
+                    }
+                case .threadDeleted:
+                    pendingDeltaFlush?.cancel()
+                    pendingDeltaFlush = nil
+                    if let previous = emittedState {
+                        let isoNow = ConnectAuthService.isoString(Date())
+                        let deletedEvent: JSONValue = .object([
+                            "kind": .string("event"),
+                            "sequence": .int(nextSequence()),
+                            "event": .object([
+                                "id": .string(UUID().uuidString.lowercased()),
+                                "threadId": .string(threadID.uuidString.lowercased()),
+                                "occurredAt": .string(isoNow),
+                                "type": .string("thread.deleted"),
+                                "payload": previous.threadJSON,
+                            ]),
+                        ])
+                        await send(.chunk(requestId: requestID, values: [deletedEvent]))
+                    }
+                    return
+                }
+
+            case .flushDelta:
+                pendingDeltaFlush = nil
+                let now = Date()
+                lastDeltaEmitAt = now
+                if let latest = await orchestration.thread(id: threadID) {
+                    (emittedState, hasSentSynchronized) = try await emitSnapshotOrEvents(
+                        for: latest,
+                        now: now,
+                        emittedState: emittedState,
+                        hasSentSynchronized: hasSentSynchronized
+                    )
+                }
+            }
+        }
+    }
+
+    private struct ProjectionDiffState {
+        var threadJSON: JSONValue
+        var runs: [(id: String, json: JSONValue)]
+        var runsByID: [String: JSONValue]
+        var messages: [(id: String, json: JSONValue)]
+        var messagesByID: [String: JSONValue]
+        var plans: [(id: String, json: JSONValue)]
+        var plansByID: [String: JSONValue]
+        var runtimeRequests: [(id: String, json: JSONValue)]
+        var runtimeRequestsByID: [String: JSONValue]
+        var turnItems: [(id: String, json: JSONValue)]
+        var turnItemsByID: [String: JSONValue]
+        var turnItemOrder: [String]
+
+        init(projection: JSONValue) {
+            let obj = projection.objectValue ?? [:]
+            self.threadJSON = obj["thread"] ?? .object([:])
+            let parsedRuns = Self.keyedEntries(from: obj["runs"]?.arrayValue ?? [])
+            self.runs = parsedRuns.entries
+            self.runsByID = parsedRuns.byID
+            let parsedMessages = Self.keyedEntries(from: obj["messages"]?.arrayValue ?? [])
+            self.messages = parsedMessages.entries
+            self.messagesByID = parsedMessages.byID
+            let parsedPlans = Self.keyedEntries(from: obj["plans"]?.arrayValue ?? [])
+            self.plans = parsedPlans.entries
+            self.plansByID = parsedPlans.byID
+            let parsedRequests = Self.keyedEntries(from: obj["runtimeRequests"]?.arrayValue ?? [])
+            self.runtimeRequests = parsedRequests.entries
+            self.runtimeRequestsByID = parsedRequests.byID
+            let parsedItems = Self.keyedEntries(from: obj["turnItems"]?.arrayValue ?? [])
+            self.turnItems = parsedItems.entries
+            self.turnItemsByID = parsedItems.byID
+            self.turnItemOrder = parsedItems.entries.map(\.id)
+        }
+
+        private static func keyedEntries(from array: [JSONValue]) -> (
+            entries: [(id: String, json: JSONValue)],
+            byID: [String: JSONValue]
+        ) {
+            var entries: [(id: String, json: JSONValue)] = []
+            var byID: [String: JSONValue] = [:]
+            entries.reserveCapacity(array.count)
+            for item in array {
+                guard let id = item["id"]?.stringValue else { continue }
+                entries.append((id: id, json: item))
+                byID[id] = item
+            }
+            return (entries, byID)
+        }
+    }
+
+    /// Computes incremental `OrchestrationV2ThreadStreamItem` (`kind: "event"`) diffs between two projections.
+    /// Returns `nil` when items were removed or reordered so the caller falls back to a full snapshot.
+    private func diffProjectionEvents(
+        from previous: ProjectionDiffState,
+        to next: ProjectionDiffState,
+        threadID: UUID,
+        occurredAt: Date
+    ) -> [JSONValue]? {
+        // Ensure existing turn items were only appended or updated in place (no deletions/reorders).
+        if next.turnItemOrder.count < previous.turnItemOrder.count {
+            return nil
+        }
+        for (idx, prevID) in previous.turnItemOrder.enumerated() where next.turnItemOrder[idx] != prevID {
+            return nil
+        }
+        // Also fall back to snapshot if any message/run/plan/request was removed (e.g. dequeued/rollback).
+        for (prevID, _) in previous.runs where next.runsByID[prevID] == nil { return nil }
+        for (prevID, _) in previous.messages where next.messagesByID[prevID] == nil { return nil }
+        for (prevID, _) in previous.plans where next.plansByID[prevID] == nil { return nil }
+        for (prevID, _) in previous.runtimeRequests where next.runtimeRequestsByID[prevID] == nil { return nil }
+
+        let threadIDStr = threadID.uuidString.lowercased()
+        let isoNow = ConnectAuthService.isoString(occurredAt)
+        var out: [JSONValue] = []
+
+        func makeEventItem(type: String, payload: JSONValue) -> JSONValue {
+            .object([
+                "kind": .string("event"),
+                "sequence": .int(nextSequence()),
+                "event": .object([
+                    "id": .string(UUID().uuidString.lowercased()),
+                    "threadId": .string(threadIDStr),
+                    "occurredAt": .string(isoNow),
+                    "type": .string(type),
+                    "payload": payload,
+                ]),
+            ])
+        }
+
+        if next.threadJSON != previous.threadJSON {
+            out.append(makeEventItem(type: "thread.metadata-updated", payload: next.threadJSON))
+        }
+        for (id, runJSON) in next.runs where previous.runsByID[id] != runJSON {
+            let eventType = previous.runsByID[id] == nil ? "run.created" : "run.updated"
+            out.append(makeEventItem(type: eventType, payload: runJSON))
+        }
+        for (id, msgJSON) in next.messages where previous.messagesByID[id] != msgJSON {
+            out.append(makeEventItem(type: "message.updated", payload: msgJSON))
+        }
+        for (id, planJSON) in next.plans where previous.plansByID[id] != planJSON {
+            out.append(makeEventItem(type: "plan.updated", payload: planJSON))
+        }
+        for (id, reqJSON) in next.runtimeRequests where previous.runtimeRequestsByID[id] != reqJSON {
+            out.append(makeEventItem(type: "runtime-request.updated", payload: reqJSON))
+        }
+        for (id, itemJSON) in next.turnItems where previous.turnItemsByID[id] != itemJSON {
+            out.append(makeEventItem(type: "turn-item.updated", payload: itemJSON))
+        }
+
+        return out
     }
 
     // MARK: - ServerConfig & ServerProvider Builders
@@ -1583,8 +2089,12 @@ actor EffectRPCRouter {
         return copy
     }
 
-    private func buildThreadBoundedSnapshot(thread: AgentThreadRecord, compactIds: Bool = false) throws -> JSONValue {
-        let projection = try buildV2ThreadProjection(thread: thread)
+    private func buildThreadBoundedSnapshot(
+        thread: AgentThreadRecord,
+        compactIds: Bool = false,
+        now: Date = Date()
+    ) throws -> JSONValue {
+        let projection = try buildV2ThreadProjection(thread: thread, now: now)
         var snapshot: [String: JSONValue] = [
             "snapshotSequence": .int(nextSequence()),
             "projection": projection,
@@ -1598,13 +2108,14 @@ actor EffectRPCRouter {
         return .object(snapshot)
     }
 
-    private func buildV2ThreadProjection(thread: AgentThreadRecord) throws -> JSONValue {
+    private func buildV2ThreadProjection(thread: AgentThreadRecord, now: Date = Date()) throws -> JSONValue {
         let threadID = thread.id.uuidString.lowercased()
         let projectID = (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
         let driver = Self.wireDriverKind(thread.modelSelection.provider)
         let instanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: driver)
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
         let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
+        let nowISO = ConnectAuthService.isoString(now)
         let archivedAt: JSONValue = thread.isArchived ? .string(updatedAt) : .null
         let modelJSON = wireModelSelectionJSON(thread.modelSelection, instanceID: instanceID)
         let threadTitle = thread.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Untitled Thread"
@@ -1644,10 +2155,23 @@ actor EffectRPCRouter {
 
         var runs: [JSONValue] = []
         var messages: [JSONValue] = []
+        var plans: [JSONValue] = []
         var turnItems: [JSONValue] = []
         var visibleTurnItems: [JSONValue] = []
         var runtimeRequests: [JSONValue] = []
         var ordinal = 0
+
+        func appendTurnItem(_ itemJSON: JSONValue, itemID: String) {
+            turnItems.append(itemJSON)
+            visibleTurnItems.append(.object([
+                "position": .int(ordinal),
+                "visibility": .string("local"),
+                "sourceThreadId": .string(threadID),
+                "sourceItemId": .string(itemID),
+                "item": itemJSON,
+            ]))
+            ordinal += 1
+        }
 
         for (turnIndex, turn) in thread.turns.enumerated() {
             let runID = turn.id.uuidString.lowercased()
@@ -1718,19 +2242,417 @@ actor EffectRPCRouter {
                 "text": .string(turn.userMessage),
                 "attachments": .array([]),
             ])
-            turnItems.append(userTurnItem)
-            visibleTurnItems.append(.object([
-                "position": .int(ordinal),
-                "visibility": .string("local"),
-                "sourceThreadId": .string(threadID),
-                "sourceItemId": .string(userItemID),
-                "item": userTurnItem,
-            ]))
-            ordinal += 1
+            appendTurnItem(userTurnItem, itemID: userItemID)
 
-            if !turn.assistantMarkdown.isEmpty || turn.status.isActive {
+            let markdownIndices = turn.items.indices.filter {
+                if case .markdown = turn.items[$0].kind { return true }
+                return false
+            }
+            let firstMarkdownIndex = markdownIndices.first
+            let lastMarkdownIndex = markdownIndices.last
+
+            for (itemIndex, item) in turn.items.enumerated() {
+                let itemUUID = item.id.uuidString.lowercased()
+                let itemCreatedAt = ConnectAuthService.isoString(item.createdAt)
+                let settledTime = finishedAt ?? itemCreatedAt
+
+                switch item.kind {
+                case let .thinking(text, isStreaming, _):
+                    let streamingNow = isStreaming && turn.status.isActive
+                    let itemID = "item-thinking-\(itemUUID)"
+                    let itemTime = streamingNow ? nowISO : settledTime
+                    let reasoningItem: JSONValue = .object([
+                        "id": .string(itemID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "providerThreadId": activeProviderThreadId,
+                        "providerTurnId": .null,
+                        "nativeItemRef": .null,
+                        "parentItemId": .null,
+                        "ordinal": .int(ordinal),
+                        "status": .string(streamingNow ? "running" : "completed"),
+                        "title": .null,
+                        "startedAt": .string(itemCreatedAt),
+                        "completedAt": streamingNow ? .null : .string(itemTime),
+                        "updatedAt": .string(itemTime),
+                        "type": .string("reasoning"),
+                        "text": .string(text),
+                        "streaming": .bool(streamingNow),
+                    ])
+                    appendTurnItem(reasoningItem, itemID: itemID)
+
+                case let .markdown(text):
+                    let isFirst = (itemIndex == firstMarkdownIndex)
+                    let isLast = (itemIndex == lastMarkdownIndex)
+                    let streamingNow = isLast && turn.status.isActive
+                    let asstMsgID = isFirst ? "msg-asst-\(runID)" : "msg-asst-\(runID)-\(itemUUID)"
+                    let asstItemID = isFirst ? "item-asst-\(runID)" : "item-asst-\(runID)-\(itemUUID)"
+                    let asstTime = streamingNow ? nowISO : settledTime
+                    let phase = streamingNow ? "partial_answer" : (isLast ? "final_answer" : "commentary")
+
+                    messages.append(.object([
+                        "createdBy": .string("agent"),
+                        "creationSource": .string("provider"),
+                        "id": .string(asstMsgID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "role": .string("assistant"),
+                        "text": .string(text),
+                        "attachments": .array([]),
+                        "streaming": .bool(streamingNow),
+                        "createdAt": .string(itemCreatedAt),
+                        "updatedAt": .string(asstTime),
+                    ]))
+
+                    let asstTurnItem: JSONValue = .object([
+                        "id": .string(asstItemID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "providerThreadId": activeProviderThreadId,
+                        "providerTurnId": .null,
+                        "nativeItemRef": .null,
+                        "parentItemId": .null,
+                        "ordinal": .int(ordinal),
+                        "status": .string(streamingNow ? "running" : "completed"),
+                        "title": .null,
+                        "startedAt": .string(itemCreatedAt),
+                        "completedAt": streamingNow ? .null : .string(asstTime),
+                        "updatedAt": .string(asstTime),
+                        "type": .string("assistant_message"),
+                        "phase": .string(phase),
+                        "messageId": .string(asstMsgID),
+                        "text": .string(text),
+                        "streaming": .bool(streamingNow),
+                    ])
+                    appendTurnItem(asstTurnItem, itemID: asstItemID)
+
+                case let .toolCall(_, title, kind, input, output, status, _, _):
+                    let itemID = "item-tool-\(itemUUID)"
+                    let effectiveStatus: ToolCallStatus = (!turn.status.isActive && !status.isTerminal) ? .cancelled : status
+                    let wireStatus = Self.wireTurnItemStatus(effectiveStatus)
+                    let isActiveItem = !effectiveStatus.isTerminal && turn.status.isActive
+                    let itemTime = isActiveItem ? nowISO : settledTime
+                    let formatted = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+                    let cleanTitle = formatted.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                        ?? title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                    let truncatedOutput = output.map { String($0.prefix(32_768)) }
+
+                    if formatted.isCommandTool {
+                        let cmdInput = (formatted.input?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+                            ?? (input?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty)
+                            ?? (cleanTitle ?? "command")
+                        var toolDict: [String: JSONValue] = [
+                            "id": .string(itemID),
+                            "threadId": .string(threadID),
+                            "runId": .string(runID),
+                            "nodeId": .string(nodeID),
+                            "providerThreadId": activeProviderThreadId,
+                            "providerTurnId": .null,
+                            "nativeItemRef": .null,
+                            "parentItemId": .null,
+                            "ordinal": .int(ordinal),
+                            "status": .string(wireStatus),
+                            "title": cleanTitle.map { .string($0) } ?? .null,
+                            "startedAt": .string(itemCreatedAt),
+                            "completedAt": isActiveItem ? .null : .string(itemTime),
+                            "updatedAt": .string(itemTime),
+                            "type": .string("command_execution"),
+                            "input": .string(cmdInput),
+                        ]
+                        if let truncatedOutput {
+                            toolDict["output"] = .string(truncatedOutput)
+                        }
+                        if effectiveStatus == .outputError {
+                            toolDict["outputIndicatesFailure"] = .bool(true)
+                        }
+                        appendTurnItem(.object(toolDict), itemID: itemID)
+                    } else {
+                        let toolName = cleanTitle ?? "Tool"
+                        let parsedInput: JSONValue = {
+                            if let raw = (formatted.input ?? input)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !raw.isEmpty {
+                                if let data = raw.data(using: .utf8),
+                                   let decoded = try? JSONDecoder().decode(JSONValue.self, from: data) {
+                                    return decoded
+                                }
+                                return .string(raw)
+                            }
+                            return .object([:])
+                        }()
+                        var toolDict: [String: JSONValue] = [
+                            "id": .string(itemID),
+                            "threadId": .string(threadID),
+                            "runId": .string(runID),
+                            "nodeId": .string(nodeID),
+                            "providerThreadId": activeProviderThreadId,
+                            "providerTurnId": .null,
+                            "nativeItemRef": .null,
+                            "parentItemId": .null,
+                            "ordinal": .int(ordinal),
+                            "status": .string(wireStatus),
+                            "title": cleanTitle.map { .string($0) } ?? .null,
+                            "startedAt": .string(itemCreatedAt),
+                            "completedAt": isActiveItem ? .null : .string(itemTime),
+                            "updatedAt": .string(itemTime),
+                            "type": .string("dynamic_tool"),
+                            "toolName": .string(toolName),
+                            "input": parsedInput,
+                        ]
+                        if let truncatedOutput {
+                            toolDict["output"] = .string(truncatedOutput)
+                        }
+                        appendTurnItem(.object(toolDict), itemID: itemID)
+                    }
+
+                case let .userSteerMessage(steerText, _, _, timestamp):
+                    let steerMsgID = "msg-steer-\(itemUUID)"
+                    let steerItemID = "item-steer-\(itemUUID)"
+                    let steerISO = ConnectAuthService.isoString(timestamp)
+                    messages.append(.object([
+                        "createdBy": .string("user"),
+                        "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
+                        "id": .string(steerMsgID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "role": .string("user"),
+                        "text": .string(steerText),
+                        "attachments": .array([]),
+                        "streaming": .bool(false),
+                        "createdAt": .string(steerISO),
+                        "updatedAt": .string(steerISO),
+                    ]))
+                    let steerTurnItem: JSONValue = .object([
+                        "id": .string(steerItemID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "providerThreadId": activeProviderThreadId,
+                        "providerTurnId": .null,
+                        "nativeItemRef": .null,
+                        "parentItemId": .null,
+                        "ordinal": .int(ordinal),
+                        "status": .string("completed"),
+                        "title": .null,
+                        "startedAt": .string(steerISO),
+                        "completedAt": .string(steerISO),
+                        "updatedAt": .string(steerISO),
+                        "createdBy": .string("user"),
+                        "creationSource": .string(thread.origin == .t3Connect ? "mobile" : "server"),
+                        "type": .string("user_message"),
+                        "messageId": .string(steerMsgID),
+                        "inputIntent": .string("steer"),
+                        "text": .string(steerText),
+                        "attachments": .array([]),
+                    ])
+                    appendTurnItem(steerTurnItem, itemID: steerItemID)
+
+                case let .statusNote(noteText, isError):
+                    let cleanNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleanNote.isEmpty else { continue }
+                    let itemID = "item-notice-\(itemUUID)"
+                    let noticeItem: JSONValue = .object([
+                        "id": .string(itemID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "providerThreadId": activeProviderThreadId,
+                        "providerTurnId": .null,
+                        "nativeItemRef": .null,
+                        "parentItemId": .null,
+                        "ordinal": .int(ordinal),
+                        "status": .string(isError ? "failed" : "completed"),
+                        "title": .null,
+                        "startedAt": .string(itemCreatedAt),
+                        "completedAt": .string(itemCreatedAt),
+                        "updatedAt": .string(itemCreatedAt),
+                        "type": .string("system_notice"),
+                        "message": .string(cleanNote),
+                        "level": .string(isError ? "error" : "info"),
+                    ])
+                    appendTurnItem(noticeItem, itemID: itemID)
+
+                case let .error(errorText):
+                    let cleanErr = String((errorText.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Turn error").prefix(4096))
+                    let itemID = "item-error-\(itemUUID)"
+                    let errorItem: JSONValue = .object([
+                        "id": .string(itemID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "providerThreadId": activeProviderThreadId,
+                        "providerTurnId": .null,
+                        "nativeItemRef": .null,
+                        "parentItemId": .null,
+                        "ordinal": .int(ordinal),
+                        "status": .string("failed"),
+                        "title": .null,
+                        "startedAt": .string(itemCreatedAt),
+                        "completedAt": .string(itemCreatedAt),
+                        "updatedAt": .string(itemCreatedAt),
+                        "type": .string("error"),
+                        "failure": .object([
+                            "class": .string("provider_error"),
+                            "message": .string(cleanErr),
+                            "code": .null,
+                            "retryable": .null,
+                        ]),
+                    ])
+                    appendTurnItem(errorItem, itemID: itemID)
+
+                case let .runtimeRequest(reqID, reqTitle, detail, questions, resolution):
+                    let isPending = (resolution == nil)
+                    let resolvedAtISO: JSONValue = isPending ? .null : .string(settledTime)
+                    var reqObj: [String: JSONValue] = [
+                        "id": .string(reqID),
+                        "nodeId": .string(nodeID),
+                        "providerTurnId": .null,
+                        "nativeRequestRef": .null,
+                        "kind": .string(questions.isEmpty ? "command" : "user_input"),
+                        "status": .string(isPending ? "pending" : "resolved"),
+                        "responseCapability": .object(["type": .string("message")]),
+                        "createdAt": .string(itemCreatedAt),
+                        "resolvedAt": resolvedAtISO,
+                    ]
+                    if let resolution {
+                        if let wireDecision = Self.wireApprovalDecision(resolution.decision) {
+                            reqObj["decision"] = .string(wireDecision)
+                        }
+                        if !resolution.answers.isEmpty {
+                            reqObj["answers"] = .object(resolution.answers.mapValues { .array($0.map { .string($0) }) })
+                        }
+                    }
+                    runtimeRequests.append(.object(reqObj))
+
+                    let itemID = "item-req-\(itemUUID)"
+                    let itemTime = isPending ? nowISO : settledTime
+                    if !questions.isEmpty {
+                        let mappedQuestions: [JSONValue] = questions.enumerated().map { qIdx, q in
+                            let qID = q.id.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "q-\(qIdx + 1)"
+                            let qHeader = q.header?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Question"
+                            let qPrompt = q.question.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? qHeader
+                            let opts: [JSONValue] = q.options.map { opt in
+                                let label = opt.label.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Option"
+                                let desc = opt.description?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? label
+                                var optObj: [String: JSONValue] = [
+                                    "label": .string(label),
+                                    "description": .string(desc),
+                                ]
+                                if let val = opt.id.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                                    optObj["value"] = .string(val)
+                                }
+                                return .object(optObj)
+                            }
+                            return .object([
+                                "id": .string(qID),
+                                "header": .string(qHeader),
+                                "question": .string(qPrompt),
+                                "options": .array(opts),
+                                "multiSelect": .bool(q.isMultiSelect),
+                                "allowCustomAnswer": .bool(q.allowCustomAnswer),
+                            ])
+                        }
+                        let inputReqItem: JSONValue = .object([
+                            "id": .string(itemID),
+                            "threadId": .string(threadID),
+                            "runId": .string(runID),
+                            "nodeId": .string(nodeID),
+                            "providerThreadId": activeProviderThreadId,
+                            "providerTurnId": .null,
+                            "nativeItemRef": .null,
+                            "parentItemId": .null,
+                            "ordinal": .int(ordinal),
+                            "status": .string(isPending ? "waiting" : "completed"),
+                            "title": reqTitle.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null,
+                            "startedAt": .string(itemCreatedAt),
+                            "completedAt": isPending ? .null : .string(itemTime),
+                            "updatedAt": .string(itemTime),
+                            "type": .string("user_input_request"),
+                            "requestId": .string(reqID),
+                            "questions": .array(mappedQuestions),
+                            "responseMode": .string("message"),
+                        ])
+                        appendTurnItem(inputReqItem, itemID: itemID)
+                    } else {
+                        var approvalObj: [String: JSONValue] = [
+                            "id": .string(itemID),
+                            "threadId": .string(threadID),
+                            "runId": .string(runID),
+                            "nodeId": .string(nodeID),
+                            "providerThreadId": activeProviderThreadId,
+                            "providerTurnId": .null,
+                            "nativeItemRef": .null,
+                            "parentItemId": .null,
+                            "ordinal": .int(ordinal),
+                            "status": .string(isPending ? "waiting" : "completed"),
+                            "title": reqTitle.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null,
+                            "startedAt": .string(itemCreatedAt),
+                            "completedAt": isPending ? .null : .string(itemTime),
+                            "updatedAt": .string(itemTime),
+                            "type": .string("approval_request"),
+                            "requestId": .string(reqID),
+                            "requestKind": .string("command"),
+                        ]
+                        if let cleanTitle = reqTitle.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                            approvalObj["prompt"] = .string(cleanTitle)
+                        }
+                        if let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                            approvalObj["reason"] = .string(cleanDetail)
+                        }
+                        appendTurnItem(.object(approvalObj), itemID: itemID)
+                    }
+
+                case let .subagent(_, title, role, agentType, _, status, prompt, resultText, errorMessage, _, _, _, _):
+                    let itemID = "item-subagent-\(itemUUID)"
+                    let effectiveStatus: AgentSubagentStatus = (!turn.status.isActive && status.isActive) ? .cancelled : status
+                    let wireStatus = Self.wireSubagentTurnItemStatus(effectiveStatus)
+                    let isActiveItem = effectiveStatus.isActive && turn.status.isActive
+                    let itemTime = isActiveItem ? nowISO : settledTime
+                    let displayTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                        ?? role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                        ?? "Subagent"
+                    var inputDict: [String: JSONValue] = ["title": .string(displayTitle)]
+                    if let role = role?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                        inputDict["role"] = .string(role)
+                    }
+                    if let agentType = agentType?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                        inputDict["type"] = .string(agentType)
+                    }
+                    if let prompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                        inputDict["prompt"] = .string(String(prompt.prefix(4096)))
+                    }
+                    var toolDict: [String: JSONValue] = [
+                        "id": .string(itemID),
+                        "threadId": .string(threadID),
+                        "runId": .string(runID),
+                        "nodeId": .string(nodeID),
+                        "providerThreadId": activeProviderThreadId,
+                        "providerTurnId": .null,
+                        "nativeItemRef": .null,
+                        "parentItemId": .null,
+                        "ordinal": .int(ordinal),
+                        "status": .string(wireStatus),
+                        "title": .string(displayTitle),
+                        "startedAt": .string(itemCreatedAt),
+                        "completedAt": isActiveItem ? .null : .string(itemTime),
+                        "updatedAt": .string(itemTime),
+                        "type": .string("dynamic_tool"),
+                        "toolName": .string("Subagent: \(displayTitle)"),
+                        "input": .object(inputDict),
+                    ]
+                    if let out = (errorMessage ?? resultText)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                        toolDict["output"] = .string(String(out.prefix(16_384)))
+                    }
+                    appendTurnItem(.object(toolDict), itemID: itemID)
+                }
+            }
+
+            if markdownIndices.isEmpty, !turn.assistantMarkdown.isEmpty {
                 let asstMsgID = "msg-asst-\(runID)"
-                let asstTime = finishedAt ?? startedAt
+                let asstTime = turn.status.isActive ? nowISO : (finishedAt ?? startedAt)
                 let streaming = turn.status.isActive
                 messages.append(.object([
                     "createdBy": .string("agent"),
@@ -1768,31 +2690,57 @@ actor EffectRPCRouter {
                     "text": .string(turn.assistantMarkdown),
                     "streaming": .bool(streaming),
                 ])
-                turnItems.append(asstTurnItem)
-                visibleTurnItems.append(.object([
-                    "position": .int(ordinal),
-                    "visibility": .string("local"),
-                    "sourceThreadId": .string(threadID),
-                    "sourceItemId": .string(asstItemID),
-                    "item": asstTurnItem,
-                ]))
-                ordinal += 1
+                appendTurnItem(asstTurnItem, itemID: asstItemID)
             }
 
-            for item in turn.items {
-                if case let .runtimeRequest(reqID, _, _, questions, resolution) = item.kind, resolution == nil {
-                    runtimeRequests.append(.object([
-                        "id": .string(reqID),
-                        "nodeId": .string(nodeID),
-                        "providerTurnId": .null,
-                        "nativeRequestRef": .null,
-                        "kind": .string(questions.isEmpty ? "command" : "user_input"),
-                        "status": .string("pending"),
-                        "responseCapability": .object(["type": .string("message")]),
-                        "createdAt": .string(ConnectAuthService.isoString(item.createdAt)),
-                        "resolvedAt": .null,
-                    ]))
+            if !turn.taskSteps.isEmpty {
+                let planID = "plan-\(runID)"
+                let todoItemID = "item-todo-\(runID)"
+                let stepValues: [JSONValue] = turn.taskSteps.enumerated().map { sIdx, step in
+                    let stepTitle = step.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Step \(sIdx + 1)"
+                    let stepStatus: String = switch step.status {
+                    case .done: "completed"
+                    case .inProgress: "running"
+                    case .pending, .skipped, .failed: "pending"
+                    }
+                    return .object([
+                        "id": .string("step-\(runID)-\(sIdx + 1)"),
+                        "text": .string(stepTitle),
+                        "status": .string(stepStatus),
+                    ])
                 }
+                let hasActiveStep = turn.taskSteps.contains { $0.status == .inProgress } && turn.status.isActive
+                let planTime = hasActiveStep ? nowISO : (finishedAt ?? startedAt)
+                plans.append(.object([
+                    "id": .string(planID),
+                    "threadId": .string(threadID),
+                    "runId": .string(runID),
+                    "nodeId": .string(nodeID),
+                    "status": .string(turn.status.isActive ? "active" : "completed"),
+                    "detailInTurnItem": .bool(true),
+                    "kind": .string("todo_list"),
+                    "steps": .array(stepValues),
+                ]))
+                let todoTurnItem: JSONValue = .object([
+                    "id": .string(todoItemID),
+                    "threadId": .string(threadID),
+                    "runId": .string(runID),
+                    "nodeId": .string(nodeID),
+                    "providerThreadId": activeProviderThreadId,
+                    "providerTurnId": .null,
+                    "nativeItemRef": .null,
+                    "parentItemId": .null,
+                    "ordinal": .int(ordinal),
+                    "status": .string(hasActiveStep ? "running" : (turn.status.isActive ? "running" : "completed")),
+                    "title": .null,
+                    "startedAt": .string(startedAt),
+                    "completedAt": turn.status.isActive ? .null : .string(planTime),
+                    "updatedAt": .string(planTime),
+                    "type": .string("todo_list"),
+                    "planId": .string(planID),
+                    "steps": .array(stepValues),
+                ])
+                appendTurnItem(todoTurnItem, itemID: todoItemID)
             }
         }
 
@@ -1850,7 +2798,7 @@ actor EffectRPCRouter {
             "providerTurns": .array([]),
             "runtimeRequests": .array(runtimeRequests),
             "messages": .array(messages),
-            "plans": .array([]),
+            "plans": .array(plans),
             "turnItems": .array(turnItems),
             "checkpointScopes": .array([]),
             "checkpoints": .array([]),
@@ -1859,6 +2807,42 @@ actor EffectRPCRouter {
             "visibleTurnItems": .array(visibleTurnItems),
             "updatedAt": .string(updatedAt),
         ])
+    }
+
+    private static func wireTurnItemStatus(_ status: ToolCallStatus) -> String {
+        switch status {
+        case .inputStreaming, .inputAvailable, .approvalResponded:
+            return "running"
+        case .permissionRequested, .approvalRequested:
+            return "waiting"
+        case .outputAvailable:
+            return "completed"
+        case .outputError, .outputDenied, .permissionDenied:
+            return "failed"
+        case .cancelled:
+            return "cancelled"
+        }
+    }
+
+    private static func wireSubagentTurnItemStatus(_ status: AgentSubagentStatus) -> String {
+        switch status {
+        case .pending: return "pending"
+        case .running: return "running"
+        case .waiting: return "waiting"
+        case .completed: return "completed"
+        case .failed: return "failed"
+        case .cancelled: return "cancelled"
+        }
+    }
+
+    private static func wireApprovalDecision(_ decision: RuntimeRequestDecision) -> String? {
+        switch decision {
+        case .allowOnce: return "accept"
+        case .allowAlways: return "acceptAlways"
+        case .denyOnce, .denyAlways: return "decline"
+        case .cancel: return "cancel"
+        case .submitAnswers: return nil
+        }
     }
 
     private func shellThreadJSON(_ thread: AgentThreadRecord) -> JSONValue {
@@ -1902,7 +2886,9 @@ actor EffectRPCRouter {
             let msgID = hasAssistant
                 ? "msg-asst-\(runID)"
                 : (lastTurn.clientMessageID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "msg-user-\(runID)")
-            let msgTime = ConnectAuthService.isoString(lastTurn.finishedAt ?? lastTurn.startedAt)
+            let msgTime = ConnectAuthService.isoString(
+                lastTurn.finishedAt ?? (lastTurn.status.isActive ? thread.updatedAt : lastTurn.startedAt)
+            )
             latestMessage = .object([
                 "id": .string(msgID),
                 "role": .string(role),

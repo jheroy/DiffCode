@@ -599,4 +599,46 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(c1.selectedText, "")
         XCTAssertNil(AlmaActiveSelectionRegistry.shared.activeCoordinator)
     }
+
+    @MainActor
+    func testSelectableMarkdownFirstBaselineMatchesTypographicAscender() {
+        let plainBaseline = MarkdownAttributedMeasurer.firstBaseline(
+            linkedMarkdown: "补齐 waiting_for_input 状态并确保长文本换行后对齐。\n第二行内容",
+            rawFallbackText: "补齐 waiting_for_input 状态",
+            fontSize: 12.5,
+            weight: .regular,
+            color: .primary,
+            colorScheme: .dark,
+            maxWidth: 260
+        )
+        let inlineCodeLeadBaseline = MarkdownAttributedMeasurer.firstBaseline(
+            linkedMarkdown: "`environmentId` 一致性：推送里的 deepLink 需要使用已配对的 ID。",
+            rawFallbackText: "`environmentId` 一致性",
+            fontSize: 12.5,
+            weight: .regular,
+            color: .primary,
+            colorScheme: .dark,
+            maxWidth: 260
+        )
+        let emptyBaseline = MarkdownAttributedMeasurer.firstBaseline(
+            linkedMarkdown: "",
+            rawFallbackText: "",
+            fontSize: 12.5,
+            weight: .regular,
+            color: .primary,
+            colorScheme: .dark,
+            maxWidth: 260
+        )
+
+        XCTAssertTrue(plainBaseline.isFinite)
+        XCTAssertGreaterThan(plainBaseline, 8)
+        XCTAssertLessThan(plainBaseline, 20)
+
+        XCTAssertTrue(inlineCodeLeadBaseline.isFinite)
+        XCTAssertGreaterThan(inlineCodeLeadBaseline, 8)
+        XCTAssertLessThan(inlineCodeLeadBaseline, 20)
+
+        XCTAssertTrue(emptyBaseline.isFinite)
+        XCTAssertGreaterThan(emptyBaseline, 8)
+    }
 }

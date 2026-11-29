@@ -85,6 +85,12 @@ extension AppStore {
         Task { [weak self, weak coordinator] in
             guard let self, let coordinator else { return }
             await coordinator.relayService.updateRelayConfiguration(self.settings.relayConfiguration)
+            await coordinator.relayService.setOnRelayConfigChanged { [weak self] updatedConfig in
+                guard let self else { return }
+                self.settings.relayConfiguration = updatedConfig
+                self.settings.save()
+                self.agentWorkspace.relayConfig = updatedConfig
+            }
             await coordinator.relayService.updateDirectNotifyConfigs(self.settings.directNotifyConfigs)
 
             await coordinator.orchestration.setDirectNotifyHook { [weak self, weak coordinator] payload in
@@ -758,6 +764,17 @@ extension AppStore {
                     agentWorkspace.selectRealThread(record.id)
                 }
             }
+            if !record.isRunning && (record.isSettled || record.isArchived) {
+                let projTitle = projectTitle(forThreadID: record.id)
+                Task {
+                    await coordinator.relayService.scheduleAgentActivity(
+                        threadID: record.id,
+                        projectTitle: projTitle,
+                        threadTitle: record.title,
+                        phase: nil
+                    )
+                }
+            }
             if record.origin == .subagent {
                 let transitionedToIdle = previous?.isRunning == true && !record.isRunning
                 let isNewlyCreatedCompleted = previous == nil && !record.isRunning
@@ -779,6 +796,15 @@ extension AppStore {
             if agentWorkspace.selectedThreadID == threadID {
                 agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
             }
+            Task {
+                await coordinator.relayService.scheduleAgentActivity(
+                    threadID: threadID,
+                    projectTitle: "",
+                    threadTitle: "",
+                    phase: nil,
+                    debounceSeconds: 0
+                )
+            }
         case .turnStarted(let threadID, let turn):
             coordinator.lastAgentTurnActivityAt = Date()
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
@@ -789,15 +815,18 @@ extension AppStore {
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
                 agentWorkspace.threads[idx].updatedAt = Date()
             }
+            let projTitle = self.projectTitle(forThreadID: threadID)
+            let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Thread"
+            let modelTitle = turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
             Task {
-                await coordinator.relayService.publishThreadActivityIfEnabled(
+                await coordinator.relayService.scheduleAgentActivity(
                     threadID: threadID,
-                    projectTitle: self.projectTitle(forThreadID: threadID),
-                    threadTitle: self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Thread",
+                    projectTitle: projTitle,
+                    threadTitle: threadTitle,
                     phase: .running,
                     headline: "Running turn",
                     detail: turn.userMessage,
-                    modelTitle: turn.modelSelection?.modelID ?? turn.modelSelection?.provider.displayName ?? "Agent"
+                    modelTitle: modelTitle
                 )
             }
         case .turnDelta(let threadID, let turnID, let delta):
@@ -809,6 +838,18 @@ extension AppStore {
                 agentWorkspace.threads[idx].isRunning = false
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
                 agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
+            }
+            if turn.status == .cancelled {
+                let projTitle = self.projectTitle(forThreadID: threadID)
+                let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Thread"
+                Task {
+                    await coordinator.relayService.scheduleAgentActivity(
+                        threadID: threadID,
+                        projectTitle: projTitle,
+                        threadTitle: threadTitle,
+                        phase: nil
+                    )
+                }
             }
             let finishedSelection = agentWorkspace.threads.first(where: { $0.id == threadID })?.modelSelection ?? turn.modelSelection
             schedulePostTaskQuotaRefresh(coordinator: coordinator, preferredSelection: finishedSelection)
@@ -896,6 +937,19 @@ extension AppStore {
                         agentWorkspace.threads[idx].turns[tIdx].status = nextStatus
                         agentWorkspace.threads[idx].latestTurnStatus = nextStatus
                     }
+                }
+                let updatedThread = agentWorkspace.threads[idx]
+                let projTitle = self.projectTitle(forThreadID: threadID)
+                let modelTitle = updatedThread.modelSelection.modelID ?? updatedThread.modelSelection.provider.displayName
+                Task {
+                    await coordinator.relayService.scheduleAgentActivity(
+                        threadID: threadID,
+                        projectTitle: projTitle,
+                        threadTitle: updatedThread.title,
+                        phase: isCancelled ? nil : .running,
+                        headline: isCancelled ? "" : "Running turn",
+                        modelTitle: modelTitle
+                    )
                 }
             }
         case .checkpointRestored(let threadID, _, _):
@@ -1187,20 +1241,36 @@ extension AppStore {
             return
         }
 
-        let phase: RelayAwarenessPhase = switch payload.kind {
-        case .completed: .completed
-        case .failed: .failed
-        case .approvalRequested: .waitingForApproval
+        let phase: RelayAwarenessPhase?
+        let headline: String
+        switch payload.kind {
+        case .completed:
+            if thread?.isSettled == true || thread?.isArchived == true {
+                phase = nil
+                headline = ""
+            } else {
+                phase = .completed
+                headline = "Turn completed"
+            }
+        case .failed:
+            phase = .failed
+            headline = "Turn failed"
+        case .approvalRequested:
+            phase = .waitingForApproval
+            headline = "Approval needed"
+        case .userInputRequested:
+            phase = .waitingForInput
+            headline = "Input needed"
         }
         let projTitle = projectTitle(forThreadID: payload.threadID)
         let modelTitle = thread?.modelSelection.modelID ?? thread?.modelSelection.provider.displayName ?? "Agent"
 
-        await coordinator.relayService.publishThreadActivityIfEnabled(
+        await coordinator.relayService.scheduleAgentActivity(
             threadID: payload.threadID,
             projectTitle: projTitle,
             threadTitle: payload.threadTitle,
             phase: phase,
-            headline: payload.message,
+            headline: headline,
             detail: payload.message,
             modelTitle: modelTitle
         )
@@ -1209,7 +1279,7 @@ extension AppStore {
             title: payload.threadTitle,
             preview: payload.message,
             threadID: payload.threadID,
-            deepLink: CloudRelayAndNotifyService.buildAwarenessDeepLink(
+            deepLink: CloudRelayAndNotifyService.buildDirectNotifyDeepLink(
                 environmentID: coordinator.authService.environmentID,
                 threadID: payload.threadID.uuidString.lowercased()
             )
@@ -1997,13 +2067,21 @@ extension AppStore {
             guard let self, let coordinator else { return }
             Task { [weak self] in
                 do {
+                    let targetThreadID = self?.agentWorkspace.selectedThreadID
+                    let testDeepLink = targetThreadID.map {
+                        CloudRelayAndNotifyService.buildDirectNotifyDeepLink(
+                            environmentID: coordinator.authService.environmentID,
+                            threadID: $0.uuidString.lowercased()
+                        )
+                    }
                     let req = try CloudRelayAndNotifyService.buildDirectNotifyRequest(
                         config: config,
                         event: DirectNotifyEvent(
                             kind: .completed,
                             title: "DiffCode Test Notification",
                             preview: "Test push from DiffCode Agent Workspace.",
-                            threadID: self?.agentWorkspace.selectedThreadID
+                            threadID: targetThreadID,
+                            deepLink: testDeepLink
                         )
                     )
                     let (_, resp) = try await URLSession.shared.data(for: req)
@@ -3810,6 +3888,7 @@ extension AppStore {
     private func makeConnectBridge(coordinator: AgentServicesCoordinator) -> ConnectServiceBridge {
         ConnectServiceBridge(
             orchestration: coordinator.orchestration,
+            relayService: coordinator.relayService,
             environmentLabel: Host.current().localizedName ?? "DiffCode Mac",
             serverVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
             listProjects: { @MainActor [weak self] in
@@ -4279,29 +4358,5 @@ final class AgentDetachedWindowController: NSWindowController, NSWindowDelegate 
     func windowWillClose(_ notification: Notification) {
         guard !isProgrammaticClose else { return }
         store?.handleDetachedAgentWindowClosedByUser()
-    }
-}
-
-private extension CloudRelayAndNotifyService {
-    func publishThreadActivityIfEnabled(
-        threadID: UUID,
-        projectTitle: String,
-        threadTitle: String,
-        phase: RelayAwarenessPhase,
-        headline: String,
-        detail: String?,
-        modelTitle: String
-    ) async {
-        let config = currentRelayConfiguration()
-        guard config.isEnabled else { return }
-        try? await publishAgentActivity(
-            threadID: threadID,
-            projectTitle: projectTitle,
-            threadTitle: threadTitle,
-            phase: phase,
-            headline: headline,
-            detail: detail,
-            modelTitle: modelTitle
-        )
     }
 }

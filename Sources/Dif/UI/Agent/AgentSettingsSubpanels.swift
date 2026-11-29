@@ -1906,8 +1906,31 @@ struct AgentSettingsPanel: View {
 
             AgentSettingsSectionHeader(title: L("Cloud Relay & Tunnel", "云端 Relay 与隧道"))
             VStack(alignment: .leading, spacing: 8) {
-                Toggle(L("Enable Relay / Remote Tunnel", "启用 Relay / 远程隧道"), isOn: $relayDraft.isEnabled)
-                    .font(.ui(size: 11.5))
+                let hasRelayCredential = (relayDraft.environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                let hasRelayURL = (relayDraft.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                let isCloudLinked = hasRelayCredential && hasRelayURL
+
+                HStack(spacing: 8) {
+                    Toggle(L("Enable Relay / Remote Tunnel", "启用 Relay / 远程隧道"), isOn: $relayDraft.isEnabled)
+                        .font(.ui(size: 11.5))
+                    Spacer()
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(isCloudLinked ? Color.difAdded : Color.difText3.opacity(0.45))
+                            .frame(width: 7, height: 7)
+                        Text(
+                            isCloudLinked
+                                ? (relayDraft.cloudUserId.map { L("Linked (\($0))", "已关联 (\($0))") } ?? L("Linked", "已关联"))
+                                : L("Not Linked", "未关联账号")
+                        )
+                        .font(.code(10.5, weight: .medium))
+                        .foregroundStyle(isCloudLinked ? Color.difAdded : Color.difText3)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(Color.difChip))
+                }
+
                 TextField(
                     L("Relay URL (e.g. https://relay.t3.codes)", "Relay 地址（例如 https://relay.t3.codes）"),
                     text: Binding(
@@ -1918,10 +1941,43 @@ struct AgentSettingsPanel: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.code(11))
 
+                SecureField(
+                    L("Environment Credential (auto-filled when linked from T3 Mobile)", "环境凭据 Environment Credential（手机端开启通知后自动下发）"),
+                    text: Binding(
+                        get: { relayDraft.environmentCredential ?? "" },
+                        set: { relayDraft.environmentCredential = ProviderInstanceConfig.nonEmpty($0) }
+                    )
+                )
+                .textFieldStyle(.roundedBorder)
+                .font(.code(11))
+
                 HStack(spacing: 14) {
                     Toggle(L("Publish-only", "仅发布"), isOn: $relayDraft.publishOnly)
+                    Toggle(L("Publish Activity", "推送状态"), isOn: $relayDraft.publishAgentActivity)
                     Toggle(L("Use cloudflared", "使用 cloudflared"), isOn: $relayDraft.useCloudflared)
                     Spacer()
+                    if isCloudLinked {
+                        Button {
+                            relayDraft.isEnabled = false
+                            relayDraft.environmentCredential = nil
+                            relayDraft.cloudUserId = nil
+                            relayDraft.cloudMintPublicKey = nil
+                            relayDraft.clerkAuthenticated = false
+                            settings.relayConfiguration = relayDraft
+                            settings.save()
+                            viewModel.relayConfig = relayDraft
+                            viewModel.onUpdateRelayConfig?(relayDraft)
+                        } label: {
+                            Text(L("Unlink", "解绑"))
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difRemoved)
+                                .padding(.horizontal, 10)
+                                .frame(height: UI.s(24))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Unlink cloud relay credential", "清除当前关联的云端推送凭据"))
+                    }
                     Button {
                         settings.relayConfiguration = relayDraft
                         settings.save()
@@ -1948,8 +2004,8 @@ struct AgentSettingsPanel: View {
                         .textSelection(.enabled)
                 }
 
-                Text(L("Note: T3 Mobile connects to DiffCode either directly on LAN/Tailscale (scan the QR code above) or via an active cloudflared tunnel. Cached 'Route: T3 Connect' entries from the standalone T3 Code app will show HTTP 530 tunnel_down unless T3 Code itself is running.",
-                       "说明：在同一个局域网/Tailscale 下请扫描上方二维码直连 DiffCode；若在移动端选择旧的 T3 Connect 云端主机条目且未运行原版 T3 Code 桌面端，Relay 会返回 HTTP 530 tunnel_down。开启 cloudflared 可为 DiffCode 启动公网临时隧道。"))
+                Text(L("Tip: Pair with T3 Mobile over LAN/Tailscale, then enable Notifications in T3 Mobile Settings to automatically link publish-only push notifications (click-to-open thread) without running cloudflared.",
+                       "提示：通过局域网 / Tailscale 配对连接手机端 T3 Mobile 后，直接在手机端「设置 → Notifications」开启通知，即可自动完成 publish-only 关联（支持任务完成/需输入时系统推送与点击直达对应会话），无需开启 cloudflared 公网隧道。"))
                     .font(.ui(size: 10.5))
                     .foregroundStyle(Color.difText3)
                     .fixedSize(horizontal: false, vertical: true)

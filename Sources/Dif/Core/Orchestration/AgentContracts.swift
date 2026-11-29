@@ -2298,6 +2298,7 @@ enum DirectNotifyEventKind: String, Codable, Equatable, Hashable, Sendable {
     case completed
     case failed
     case approvalRequested = "approval_requested"
+    case userInputRequested = "user_input_requested"
 }
 
 /// Zero-account direct mobile push notification channels used alongside or instead of T3 Connect Relay.
@@ -2581,28 +2582,69 @@ struct ConnectedClientDevice: Identifiable, Codable, Equatable, Hashable, Sendab
 struct RelayConfiguration: Codable, Equatable, Hashable, Sendable {
     var isEnabled: Bool
     var relayURL: String?
+    var relayIssuer: String?
     var publishOnly: Bool
     var useCloudflared: Bool
     var environmentID: String?
     var environmentCredential: String?
+    var cloudUserId: String?
+    var cloudMintPublicKey: String?
+    var publishAgentActivity: Bool
+    var liveActivitiesEnabled: Bool
+    var holdWebhooksWhileOffline: Bool
     var clerkAuthenticated: Bool
 
     init(
         isEnabled: Bool = false,
         relayURL: String? = nil,
+        relayIssuer: String? = nil,
         publishOnly: Bool = true,
         useCloudflared: Bool = false,
         environmentID: String? = nil,
         environmentCredential: String? = nil,
+        cloudUserId: String? = nil,
+        cloudMintPublicKey: String? = nil,
+        publishAgentActivity: Bool = true,
+        liveActivitiesEnabled: Bool = true,
+        holdWebhooksWhileOffline: Bool = false,
         clerkAuthenticated: Bool = false
     ) {
         self.isEnabled = isEnabled
         self.relayURL = relayURL
+        self.relayIssuer = relayIssuer
         self.publishOnly = publishOnly
         self.useCloudflared = useCloudflared
         self.environmentID = environmentID
         self.environmentCredential = environmentCredential
+        self.cloudUserId = cloudUserId
+        self.cloudMintPublicKey = cloudMintPublicKey
+        self.publishAgentActivity = publishAgentActivity
+        self.liveActivitiesEnabled = liveActivitiesEnabled
+        self.holdWebhooksWhileOffline = holdWebhooksWhileOffline
         self.clerkAuthenticated = clerkAuthenticated
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled, relayURL, relayIssuer, publishOnly, useCloudflared
+        case environmentID, environmentCredential, cloudUserId, cloudMintPublicKey
+        case publishAgentActivity, liveActivitiesEnabled, holdWebhooksWhileOffline, clerkAuthenticated
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        self.relayURL = try c.decodeIfPresent(String.self, forKey: .relayURL)
+        self.relayIssuer = try c.decodeIfPresent(String.self, forKey: .relayIssuer)
+        self.publishOnly = try c.decodeIfPresent(Bool.self, forKey: .publishOnly) ?? true
+        self.useCloudflared = try c.decodeIfPresent(Bool.self, forKey: .useCloudflared) ?? false
+        self.environmentID = try c.decodeIfPresent(String.self, forKey: .environmentID)
+        self.environmentCredential = try c.decodeIfPresent(String.self, forKey: .environmentCredential)
+        self.cloudUserId = try c.decodeIfPresent(String.self, forKey: .cloudUserId)
+        self.cloudMintPublicKey = try c.decodeIfPresent(String.self, forKey: .cloudMintPublicKey)
+        self.publishAgentActivity = try c.decodeIfPresent(Bool.self, forKey: .publishAgentActivity) ?? true
+        self.liveActivitiesEnabled = try c.decodeIfPresent(Bool.self, forKey: .liveActivitiesEnabled) ?? true
+        self.holdWebhooksWhileOffline = try c.decodeIfPresent(Bool.self, forKey: .holdWebhooksWhileOffline) ?? false
+        self.clerkAuthenticated = try c.decodeIfPresent(Bool.self, forKey: .clerkAuthenticated) ?? false
     }
 }
 

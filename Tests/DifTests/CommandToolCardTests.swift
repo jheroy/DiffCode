@@ -418,7 +418,7 @@ final class CommandToolCardTests: XCTestCase {
     }
 
     @MainActor
-    func testMinimalModeKeepsThinkingAndToolCallsUngroupedAndTracksToolDuration() {
+    func testMinimalModeFoldsCompletedStepsOnceReplyStartsAndTracksToolDuration() {
         let thinkingItem = AgentTurnItem(kind: .thinking(text: "Checking build", isStreaming: false, durationSeconds: 2.0))
         let cmdItem = AgentTurnItem(
             createdAt: Date().addingTimeInterval(-3.5),
@@ -445,6 +445,28 @@ final class CommandToolCardTests: XCTestCase {
         ))
         let replyItem = AgentTurnItem(kind: .markdown(text: "All done."))
 
+        let preReplyMinimalSegments = AlmaTimelineSegment.group(
+            [thinkingItem, cmdItem, writeItem],
+            isTurnActive: true,
+            toolDisclosureMode: .minimal
+        )
+        XCTAssertEqual(preReplyMinimalSegments.count, 3)
+        for seg in preReplyMinimalSegments {
+            if case .item = seg {} else {
+                XCTFail("Expected pre-reply steps to remain individual .item segments in minimal mode, got \(seg)")
+            }
+        }
+
+        let activeReplyMinimalSegments = AlmaTimelineSegment.group(
+            [thinkingItem, cmdItem, writeItem, replyItem],
+            isTurnActive: true,
+            toolDisclosureMode: .minimal
+        )
+        XCTAssertEqual(activeReplyMinimalSegments.count, 2)
+        if case .activityGroup = activeReplyMinimalSegments[0] {} else {
+            XCTFail("Expected preceding steps to fold into .activityGroup once reply begins in minimal mode")
+        }
+
         let collapsedSegments = AlmaTimelineSegment.group(
             [thinkingItem, cmdItem, writeItem, replyItem],
             isTurnActive: false,
@@ -455,16 +477,14 @@ final class CommandToolCardTests: XCTestCase {
             XCTFail("Expected .activityGroup in collapsed mode")
         }
 
-        let minimalSegments = AlmaTimelineSegment.group(
+        let finishedMinimalSegments = AlmaTimelineSegment.group(
             [thinkingItem, cmdItem, writeItem, replyItem],
             isTurnActive: false,
             toolDisclosureMode: .minimal
         )
-        XCTAssertEqual(minimalSegments.count, 4)
-        for seg in minimalSegments {
-            if case .item = seg {} else {
-                XCTFail("Expected individual .item segments in minimal mode, got \(seg)")
-            }
+        XCTAssertEqual(finishedMinimalSegments.count, 2)
+        if case .activityGroup = finishedMinimalSegments[0] {} else {
+            XCTFail("Expected finished steps to fold into .activityGroup in minimal mode")
         }
 
         var turn = AgentTurnRecord(

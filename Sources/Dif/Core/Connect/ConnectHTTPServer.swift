@@ -714,6 +714,30 @@ actor ConnectHTTPServer {
                     principal: principal
                 )
 
+            case ("GET", "/api/connect/link-state"):
+                let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
+                return try await rpcRouter.handleConnectLinkState(principal: principal)
+
+            case ("POST", "/api/connect/preferences"):
+                let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
+                return try await rpcRouter.handleConnectPreferences(body: req.body, principal: principal)
+
+            case ("POST", "/api/connect/live-activity-preference"):
+                let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
+                return try await rpcRouter.handleConnectLiveActivityPreference(body: req.body, principal: principal)
+
+            case ("POST", "/api/connect/link-proof"):
+                let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
+                return try await rpcRouter.handleConnectLinkProof(body: req.body, principal: principal)
+
+            case ("POST", "/api/connect/relay-config"):
+                let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
+                return try await rpcRouter.handleConnectRelayConfig(body: req.body, principal: principal)
+
+            case ("POST", "/api/connect/unlink"):
+                let principal = try await authService.authenticateHTTPRequest(headers: req.headers, method: req.method, url: requestURL)
+                return try await rpcRouter.handleConnectUnlink(principal: principal)
+
             default:
                 return ConnectHTTPResponsePayload(
                     status: 404,

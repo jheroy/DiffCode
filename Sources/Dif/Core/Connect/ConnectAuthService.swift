@@ -166,7 +166,21 @@ enum ConnectAuthConstants {
         "access:read",
         "access:write",
         "relay:write",
+        "relay:configure",
     ]
+}
+
+extension ConnectAuthService {
+    /// Upgrades persisted/renewed full-access client sessions from older builds to include `relay:configure`
+    /// without widening intentionally restricted tokens (e.g. `relay:read` or `relay:write`-only tokens).
+    nonisolated static func upgradingStandardScopesIfNeeded(_ scopes: [String]) -> [String] {
+        guard scopes.contains("access:write"),
+              scopes.contains("relay:write"),
+              !scopes.contains("relay:configure") else {
+            return scopes
+        }
+        return scopes + ["relay:configure"]
+    }
 }
 
 enum ConnectSessionMethod: String, Codable, Hashable, Sendable {
@@ -586,9 +600,10 @@ actor ConnectAuthService {
                     self.approvedDevicesByThumbprint[device.proofKeyThumbprint] = device
                 }
                 let now = Date()
-                for session in persisted.sessions ?? [] {
+                for var session in persisted.sessions ?? [] {
                     let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
                     if keepUntil > now {
+                        session.scopes = Self.upgradingStandardScopesIfNeeded(session.scopes)
                         self.sessionsByToken[session.token] = session
                     }
                 }
@@ -645,6 +660,14 @@ actor ConnectAuthService {
 
     var hostPublicKeyRawRepresentation: Data {
         hostSigningKey.publicKey.rawRepresentation
+    }
+
+    /// Exports the host Ed25519 public key in SubjectPublicKeyInfo (SPKI) PEM format for T3 Relay link proofs.
+    var hostPublicKeySPKIPEM: String {
+        let spkiPrefix = Data([0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00])
+        let der = spkiPrefix + hostSigningKey.publicKey.rawRepresentation
+        let b64 = der.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+        return "-----BEGIN PUBLIC KEY-----\n\(b64)\n-----END PUBLIC KEY-----"
     }
 
     /// Signs an Ed25519 (`EdDSA`) compact JWS/JWT with custom `typ` header and JSON payload data.
@@ -1107,12 +1130,13 @@ actor ConnectAuthService {
         let newToken = Self.randomTokenHex(byteCount: 32)
         let newExpiresAt = now.addingTimeInterval(ConnectAuthConstants.accessTokenTTL)
         let newRenewalEnd = now.addingTimeInterval(ConnectAuthConstants.slidingSessionWindow)
+        let renewedScopes = Self.upgradingStandardScopesIfNeeded(existingSession.scopes)
         let renewedSession = StoredSession(
             sessionId: existingSession.sessionId,
             token: newToken,
             subject: existingSession.subject,
             method: .dpopAccessToken,
-            scopes: existingSession.scopes,
+            scopes: renewedScopes,
             proofKeyThumbprint: thumbprint,
             issuedAt: existingSession.issuedAt,
             expiresAt: newExpiresAt,

@@ -402,7 +402,7 @@ enum AlmaTimelineSegment: Identifiable {
         }
 
         for (index, item) in items.enumerated() {
-            let canFoldStep = toolDisclosureMode != .minimal && (!isTurnActive || hasReplyAfter[index])
+            let canFoldStep = !isTurnActive || hasReplyAfter[index]
 
             if case let .subagent(
                 subID, title, role, agentType, modelID, status, prompt, resultText, errorMessage,

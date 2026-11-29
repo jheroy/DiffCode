@@ -1803,7 +1803,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             await notifyDirect(
                 thread: updatedRecord,
                 turnID: turnID,
-                kind: .approvalRequested,
+                kind: effect.pendingKindToRegister == .userInput ? .userInputRequested : .approvalRequested,
                 message: title
             )
         }

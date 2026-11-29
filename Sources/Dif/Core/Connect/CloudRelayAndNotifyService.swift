@@ -46,6 +46,7 @@ enum CloudRelayError: Error, Equatable, Sendable {
 
 actor CloudRelayAndNotifyService {
     static let relayActivityPublishTyp = "t3-env-activity+jwt"
+    static let relayLinkProofTyp = "t3-env-link+jwt"
     static let maxPreviewLength = 220
 
     private let authService: ConnectAuthService
@@ -56,9 +57,12 @@ actor CloudRelayAndNotifyService {
     private var clerkAccessToken: String?
     private var clerkUserID: String?
     private var directNotifyConfigs: [DirectNotifyConfig] = []
+    private var onRelayConfigChanged: (@MainActor @Sendable (RelayConfiguration) -> Void)?
 
     private var cloudflaredProcess: Process?
     private(set) var tunnelHostname: String?
+    private var pendingActivityTasksByThread: [UUID: Task<Void, Never>] = [:]
+    private var lastPublishedSignatureByThread: [UUID: String] = [:]
 
     init(
         authService: ConnectAuthService,
@@ -78,6 +82,10 @@ actor CloudRelayAndNotifyService {
     }
 
     // MARK: - Relay & Clerk OAuth State
+
+    func setOnRelayConfigChanged(_ handler: (@MainActor @Sendable (RelayConfiguration) -> Void)?) {
+        self.onRelayConfigChanged = handler
+    }
 
     func updateRelayConfiguration(_ config: RelayConfiguration) {
         var next = config
@@ -113,7 +121,230 @@ actor CloudRelayAndNotifyService {
         self.directNotifyConfigs = configs
     }
 
+    // MARK: - Mobile-Assisted Cloud Link Endpoints (`/api/connect/*`)
+
+    func currentLinkState() -> JSONValue {
+        let trimmedCred = environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCred = (trimmedCred?.isEmpty == false)
+        let trimmedRelay = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let linked = hasCred && (trimmedRelay?.isEmpty == false)
+        let issuer = relayConfig.relayIssuer?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? trimmedRelay.map { Self.normalizeRelayIssuer($0) }
+        var obj: [String: JSONValue] = [
+            "linked": .bool(linked),
+            "cloudUserId": relayConfig.cloudUserId.map { .string($0) } ?? .null,
+            "relayUrl": trimmedRelay.map { .string($0) } ?? .null,
+            "relayIssuer": issuer.map { .string($0) } ?? .null,
+            "managedTunnelActive": .bool(cloudflaredProcess?.isRunning == true),
+            "publishAgentActivity": .bool(relayConfig.isEnabled && relayConfig.publishAgentActivity),
+            "holdWebhooksWhileOffline": .bool(relayConfig.holdWebhooksWhileOffline),
+            "linkRevoked": .bool(false),
+            "linkableHere": .bool(true),
+        ]
+        if let tunnelHostname, !tunnelHostname.isEmpty {
+            obj["tunnelHostname"] = .string(tunnelHostname)
+        }
+        return .object(obj)
+    }
+
+    func updateCloudPreferences(publishAgentActivity: Bool, holdWebhooksWhileOffline: Bool?) async -> JSONValue {
+        relayConfig.publishAgentActivity = publishAgentActivity
+        if let holdWebhooksWhileOffline {
+            relayConfig.holdWebhooksWhileOffline = holdWebhooksWhileOffline
+        }
+        await onRelayConfigChanged?(relayConfig)
+        return currentLinkState()
+    }
+
+    func updateLiveActivityPreference(enabled: Bool) async -> JSONValue {
+        relayConfig.liveActivitiesEnabled = enabled
+        await onRelayConfigChanged?(relayConfig)
+        let hasCred = (environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        return .object(["ok": .bool(relayConfig.isEnabled && hasCred)])
+    }
+
+    func applyMobileRelayConfig(
+        relayUrl: String,
+        relayIssuer: String?,
+        cloudUserId: String,
+        environmentCredential: String,
+        cloudMintPublicKey: String,
+        endpointRuntime: JSONValue?
+    ) async -> JSONValue {
+        let normalizedURL = Self.normalizeRelayIssuer(relayUrl)
+        let normalizedIssuer = Self.normalizeRelayIssuer(relayIssuer ?? normalizedURL)
+        let cleanCred = environmentCredential.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = cloudUserId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanMint = cloudMintPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isManagedTunnel = (endpointRuntime != nil && endpointRuntime != .null)
+
+        self.environmentCredential = cleanCred.isEmpty ? nil : cleanCred
+        self.clerkUserID = cleanUser.isEmpty ? nil : cleanUser
+        self.relayConfig.isEnabled = !normalizedURL.isEmpty && !cleanCred.isEmpty
+        self.relayConfig.relayURL = normalizedURL.isEmpty ? nil : normalizedURL
+        self.relayConfig.relayIssuer = normalizedIssuer.isEmpty ? nil : normalizedIssuer
+        self.relayConfig.cloudUserId = cleanUser.isEmpty ? nil : cleanUser
+        self.relayConfig.environmentCredential = self.environmentCredential
+        self.relayConfig.cloudMintPublicKey = cleanMint.isEmpty ? nil : cleanMint
+        self.relayConfig.environmentID = authService.environmentID
+        self.relayConfig.publishOnly = !isManagedTunnel
+        self.relayConfig.publishAgentActivity = true
+        self.relayConfig.clerkAuthenticated = true
+
+        await onRelayConfigChanged?(relayConfig)
+        return .object([
+            "ok": .bool(true),
+            "endpointRuntimeStatus": .object(["status": .string("disabled")]),
+        ])
+    }
+
+    func unlinkCloudRelay() async -> JSONValue {
+        for task in pendingActivityTasksByThread.values {
+            task.cancel()
+        }
+        pendingActivityTasksByThread.removeAll()
+        lastPublishedSignatureByThread.removeAll()
+        self.environmentCredential = nil
+        self.relayConfig.isEnabled = false
+        self.relayConfig.environmentCredential = nil
+        self.relayConfig.cloudUserId = nil
+        self.relayConfig.cloudMintPublicKey = nil
+        self.relayConfig.clerkAuthenticated = false
+        await onRelayConfigChanged?(relayConfig)
+        return .object([
+            "ok": .bool(true),
+            "endpointRuntimeStatus": .object(["status": .string("disabled")]),
+        ])
+    }
+
+    /// Signs a `t3-env-link+jwt` proof binding the host Ed25519 identity to a Relay link challenge.
+    func buildEnvironmentLinkProof(
+        challenge: String,
+        relayIssuer: String,
+        endpoint: JSONValue,
+        descriptor: ConnectEnvironmentDescriptor,
+        listenPort: UInt16,
+        now: Date = Date()
+    ) async throws -> String {
+        let envID = descriptor.environmentId
+        let normalizedIssuer = Self.normalizeRelayIssuer(relayIssuer)
+        let decodedIAT = Self.decodeJWTIssuedAt(challenge)
+        let iat = decodedIAT ?? Int64(now.timeIntervalSince1970.rounded(.down))
+        let exp = iat + 300
+        let providerKind = endpoint["providerKind"]?.stringValue ?? "manual"
+        let scopes: [JSONValue] = providerKind == "cloudflare_tunnel"
+            ? [.string("agent_activity_notifications"), .string("managed_tunnels")]
+            : [.string("agent_activity_notifications")]
+
+        let publicKeyPEM = await authService.hostPublicKeySPKIPEM
+        let descriptorJSON = try JSONValue.fromEncodable(descriptor)
+        let payload: JSONValue = .object([
+            "iss": .string("t3-env:\(envID)"),
+            "aud": .string(normalizedIssuer),
+            "sub": .string(envID),
+            "jti": .string(UUID().uuidString.lowercased()),
+            "iat": .int(Int(iat)),
+            "exp": .int(Int(exp)),
+            "challenge": .string(challenge),
+            "descriptor": descriptorJSON,
+            "environmentId": .string(envID),
+            "environmentPublicKey": .string(publicKeyPEM),
+            "endpoint": endpoint,
+            "origin": .object([
+                "localHttpHost": .string("127.0.0.1"),
+                "localHttpPort": .int(Int(listenPort)),
+            ]),
+            "scopes": .array(scopes),
+        ])
+        let payloadData = try JSONEncoder().encode(payload)
+        return try await authService.signEdDSAJWT(typ: Self.relayLinkProofTyp, payloadData: payloadData)
+    }
+
+    private nonisolated static func decodeJWTIssuedAt(_ jwt: String) -> Int64? {
+        let parts = jwt.split(separator: ".")
+        guard parts.count >= 2,
+              let payloadData = ConnectBase64URL.decode(String(parts[1])),
+              let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+              let rawIAT = json["iat"] else {
+            return nil
+        }
+        if let intVal = rawIAT as? Int64, intVal > 0 { return intVal }
+        if let intVal = rawIAT as? Int, intVal > 0 { return Int64(intVal) }
+        if let dblVal = rawIAT as? Double, dblVal > 0 { return Int64(dblVal) }
+        return nil
+    }
+
     // MARK: - Ed25519 Activity Publishing to T3 Connect Relay
+
+    /// Schedules or immediately publishes a `t3-env-activity+jwt` update; `.completed` and clears (`phase == nil`)
+    /// are debounced by `debounceSeconds` (default 5s) so immediate follow-up turns or settles cancel stale alerts.
+    func scheduleAgentActivity(
+        threadID: UUID,
+        projectTitle: String,
+        threadTitle: String,
+        phase: RelayAwarenessPhase?,
+        headline: String = "",
+        detail: String? = nil,
+        modelTitle: String = "Agent",
+        debounceSeconds: TimeInterval = 5.0
+    ) {
+        pendingActivityTasksByThread.removeValue(forKey: threadID)?.cancel()
+        let needsDebounce = (phase == nil || phase == .completed) && debounceSeconds > 0
+        if needsDebounce {
+            let delayNs = UInt64((debounceSeconds * 1_000_000_000).rounded())
+            pendingActivityTasksByThread[threadID] = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, let self else { return }
+                await self.executeScheduledActivity(
+                    threadID: threadID,
+                    projectTitle: projectTitle,
+                    threadTitle: threadTitle,
+                    phase: phase,
+                    headline: headline,
+                    detail: detail,
+                    modelTitle: modelTitle
+                )
+            }
+        } else {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.executeScheduledActivity(
+                    threadID: threadID,
+                    projectTitle: projectTitle,
+                    threadTitle: threadTitle,
+                    phase: phase,
+                    headline: headline,
+                    detail: detail,
+                    modelTitle: modelTitle
+                )
+            }
+        }
+    }
+
+    private func executeScheduledActivity(
+        threadID: UUID,
+        projectTitle: String,
+        threadTitle: String,
+        phase: RelayAwarenessPhase?,
+        headline: String,
+        detail: String?,
+        modelTitle: String
+    ) async {
+        pendingActivityTasksByThread.removeValue(forKey: threadID)
+        if let phase {
+            try? await publishAgentActivity(
+                threadID: threadID,
+                projectTitle: projectTitle,
+                threadTitle: threadTitle,
+                phase: phase,
+                headline: headline,
+                detail: detail,
+                modelTitle: modelTitle
+            )
+        } else {
+            try? await clearAgentActivity(threadID: threadID)
+        }
+    }
 
     /// Signs a `RELAY_ACTIVITY_PUBLISH_TYP` (`t3-env-activity+jwt`) JWT and POSTs it to `/v1/environments/:id/threads/:threadId/agent-activity`.
     func publishAgentActivity(
@@ -127,6 +358,7 @@ actor CloudRelayAndNotifyService {
         now: Date = Date()
     ) async throws {
         guard relayConfig.isEnabled,
+              relayConfig.publishAgentActivity,
               let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawRelayURL.isEmpty else {
             throw CloudRelayError.relayNotConfigured
@@ -138,7 +370,9 @@ actor CloudRelayAndNotifyService {
         let normalizedRelayURL = Self.normalizeRelayIssuer(rawRelayURL)
         let envID = relayConfig.environmentID ?? authService.environmentID
         let threadIDString = threadID.uuidString.lowercased()
-        let truncatedDetail = detail.map { Self.truncatePreview($0, limit: 160) }
+        let sanitizedDetail: String? = (phase == .failed)
+            ? "The agent run failed."
+            : detail.map { Self.truncatePreview($0, limit: 160) }
 
         let state = RelayActivityPayload(
             environmentId: envID,
@@ -147,11 +381,16 @@ actor CloudRelayAndNotifyService {
             threadTitle: threadTitle,
             phase: phase.rawValue,
             headline: headline,
-            detail: truncatedDetail,
+            detail: sanitizedDetail,
             modelTitle: modelTitle,
             updatedAt: ConnectAuthService.isoString(now),
             deepLink: Self.buildAwarenessDeepLink(environmentID: envID, threadID: threadIDString)
         )
+
+        let signature = "\(phase.rawValue)|\(headline)|\(sanitizedDetail ?? "")|\(threadTitle)"
+        if lastPublishedSignatureByThread[threadID] == signature {
+            return
+        }
 
         let jwt = try await buildSignedActivityJWT(
             environmentID: envID,
@@ -171,7 +410,7 @@ actor CloudRelayAndNotifyService {
         request.setValue("Bearer \(environmentCredential)", forHTTPHeaderField: "Authorization")
 
         struct PublishBody: Codable {
-            var state: RelayActivityPayload
+            var state: RelayActivityPayload?
             var proof: String
         }
         request.httpBody = try JSONEncoder().encode(PublishBody(state: state, proof: jwt))
@@ -180,6 +419,58 @@ actor CloudRelayAndNotifyService {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
+        lastPublishedSignatureByThread[threadID] = signature
+    }
+
+    /// Sends a tombstone (`state: null`) to Relay to clear any active Live Activity or card for `threadID`.
+    func clearAgentActivity(threadID: UUID, now: Date = Date()) async throws {
+        guard relayConfig.isEnabled,
+              relayConfig.publishAgentActivity,
+              let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawRelayURL.isEmpty else {
+            throw CloudRelayError.relayNotConfigured
+        }
+        guard let environmentCredential, !environmentCredential.isEmpty else {
+            throw CloudRelayError.missingEnvironmentCredential
+        }
+        if lastPublishedSignatureByThread[threadID] == nil {
+            return
+        }
+
+        let normalizedRelayURL = Self.normalizeRelayIssuer(rawRelayURL)
+        let envID = relayConfig.environmentID ?? authService.environmentID
+        let threadIDString = threadID.uuidString.lowercased()
+        let jwt = try await buildSignedActivityJWT(
+            environmentID: envID,
+            relayIssuer: normalizedRelayURL,
+            threadID: threadIDString,
+            state: nil,
+            now: now
+        )
+        guard let postURL = URL(string: "\(normalizedRelayURL)/v1/environments/\(envID)/threads/\(threadIDString)/agent-activity") else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+        var request = URLRequest(url: postURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(environmentCredential)", forHTTPHeaderField: "Authorization")
+
+        struct ClearBody: Encodable {
+            var state: RelayActivityPayload?
+            var proof: String
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encodeNil(forKey: .state)
+                try container.encode(proof, forKey: .proof)
+            }
+            private enum CodingKeys: String, CodingKey { case state, proof }
+        }
+        request.httpBody = try JSONEncoder().encode(ClearBody(state: nil, proof: jwt))
+        let (_, response) = try await urlSession.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            throw CloudRelayError.httpFailure(status: http.statusCode)
+        }
+        lastPublishedSignatureByThread.removeValue(forKey: threadID)
     }
 
     nonisolated static func buildAwarenessDeepLink(environmentID: String, threadID: String) -> String {
@@ -188,14 +479,20 @@ actor CloudRelayAndNotifyService {
         return "/threads/\(encodedEnv)/\(encodedThread)"
     }
 
+    nonisolated static func buildDirectNotifyDeepLink(environmentID: String, threadID: String) -> String {
+        let encodedEnv = environmentID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? environmentID
+        let encodedThread = threadID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? threadID
+        return "t3code://threads/\(encodedEnv)/\(encodedThread)"
+    }
+
     func buildSignedActivityJWT(
         environmentID: String,
         relayIssuer: String,
         threadID: String,
-        state: RelayActivityPayload,
+        state: RelayActivityPayload?,
         now: Date = Date()
     ) async throws -> String {
-        struct Claims: Codable {
+        struct Claims: Encodable {
             var iss: String
             var aud: String
             var sub: String
@@ -204,7 +501,27 @@ actor CloudRelayAndNotifyService {
             var exp: Int64
             var environmentId: String
             var threadId: String
-            var state: RelayActivityPayload
+            var state: RelayActivityPayload?
+
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: CodingKeys.self)
+                try c.encode(iss, forKey: .iss)
+                try c.encode(aud, forKey: .aud)
+                try c.encode(sub, forKey: .sub)
+                try c.encode(jti, forKey: .jti)
+                try c.encode(iat, forKey: .iat)
+                try c.encode(exp, forKey: .exp)
+                try c.encode(environmentId, forKey: .environmentId)
+                try c.encode(threadId, forKey: .threadId)
+                if let state {
+                    try c.encode(state, forKey: .state)
+                } else {
+                    try c.encodeNil(forKey: .state)
+                }
+            }
+            private enum CodingKeys: String, CodingKey {
+                case iss, aud, sub, jti, iat, exp, environmentId, threadId, state
+            }
         }
         let iat = Int64(now.timeIntervalSince1970.rounded(.down))
         let claims = Claims(
@@ -377,6 +694,7 @@ actor CloudRelayAndNotifyService {
             case .completed where !config.notifyOnCompletion: continue
             case .failed where !config.notifyOnFailure: continue
             case .approvalRequested where !config.notifyOnApproval: continue
+            case .userInputRequested where !config.notifyOnApproval: continue
             default: break
             }
             guard let request = try? Self.buildDirectNotifyRequest(config: config, event: event) else {
@@ -473,7 +791,7 @@ actor CloudRelayAndNotifyService {
         request.setValue(event.title, forHTTPHeaderField: "Title")
         let priority: String
         switch event.kind {
-        case .approvalRequested: priority = "4"
+        case .approvalRequested, .userInputRequested: priority = "4"
         case .failed: priority = "4"
         case .completed: priority = "3"
         }
