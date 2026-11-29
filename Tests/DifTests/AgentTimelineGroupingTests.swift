@@ -578,4 +578,121 @@ final class AgentTimelineGroupingTests: XCTestCase {
         }
         XCTAssertEqual(postSteps.count, 2)
     }
+
+    func testAlmaDotIndicatorPhaseResolvesByTurnAndThreadState() {
+        let waitingTurn = AgentTurnRecord(userMessage: "hi", status: .running)
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: waitingTurn), .circleOrbit)
+
+        let thinkingTurn = AgentTurnRecord(
+            userMessage: "hi",
+            items: [AgentTurnItem(kind: .thinking(text: "analyzing", isStreaming: true, durationSeconds: nil))],
+            status: .running
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: thinkingTurn), .particleSphere)
+
+        let toolTurn = AgentTurnRecord(
+            userMessage: "hi",
+            items: [
+                AgentTurnItem(kind: .thinking(text: "analyzing", isStreaming: false, durationSeconds: 0.9)),
+                AgentTurnItem(kind: .toolCall(
+                    id: "tc-1",
+                    title: "Read file",
+                    kind: "read",
+                    input: nil,
+                    output: nil,
+                    status: .inputAvailable,
+                    segmentKey: nil,
+                    durationMs: nil
+                ))
+            ],
+            status: .running
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: toolTurn), .triangleMorph)
+
+        let subagentTurn = AgentTurnRecord(
+            userMessage: "hi",
+            items: [
+                AgentTurnItem(kind: .subagent(
+                    id: "sub-1",
+                    title: "Worker",
+                    role: nil,
+                    agentType: nil,
+                    modelID: nil,
+                    status: .running,
+                    prompt: nil,
+                    resultText: nil,
+                    errorMessage: nil,
+                    childThreadID: nil,
+                    childSessionID: nil,
+                    usage: nil,
+                    durationMs: nil
+                ))
+            ],
+            status: .running
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: subagentTurn), .triangleMorph)
+
+        let streamingReplyTurn = AgentTurnRecord(
+            userMessage: "hi",
+            items: [AgentTurnItem(kind: .thinking(text: "done", isStreaming: false, durationSeconds: 1.0))],
+            assistantMarkdown: "Here is the answer",
+            thinkingText: "done",
+            status: .running
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: streamingReplyTurn), .circleOrbit)
+
+        let thread = AgentThreadRecord(
+            title: "Test",
+            modelSelection: ModelSelection(provider: .codex, modelID: nil),
+            turns: [toolTurn],
+            isRunning: true
+        )
+        XCTAssertEqual(AlmaDotIndicatorPhase.resolve(for: thread), .triangleMorph)
+    }
+
+    func testAlmaDotMatrixLayoutMorphsAndStaysBounded() {
+        for phase in AlmaDotIndicatorPhase.allCases {
+            let samples = AlmaDotMatrixLayout.samples(from: phase, to: phase, morphProgress: 1.0, time: 1.25)
+            XCTAssertEqual(samples.count, AlmaDotMatrixLayout.dotCount)
+            for s in samples {
+                XCTAssertTrue(s.x.isFinite && s.y.isFinite)
+                XCTAssertGreaterThanOrEqual(s.x, -1.25)
+                XCTAssertLessThanOrEqual(s.x, 1.25)
+                XCTAssertGreaterThanOrEqual(s.y, -1.25)
+                XCTAssertLessThanOrEqual(s.y, 1.25)
+                XCTAssertGreaterThan(s.radiusScale, 0)
+                XCTAssertGreaterThan(s.opacity, 0)
+                XCTAssertLessThanOrEqual(s.opacity, 1.0)
+            }
+        }
+
+        let start = AlmaDotMatrixLayout.samples(from: .circleOrbit, to: .triangleMorph, morphProgress: 0.0, time: 0.5)
+        let mid = AlmaDotMatrixLayout.samples(from: .circleOrbit, to: .triangleMorph, morphProgress: 0.5, time: 0.5)
+        let end = AlmaDotMatrixLayout.samples(from: .circleOrbit, to: .triangleMorph, morphProgress: 1.0, time: 0.5)
+        XCTAssertEqual(mid[0].x, (start[0].x + end[0].x) * 0.5, accuracy: 1e-6)
+        XCTAssertEqual(mid[0].y, (start[0].y + end[0].y) * 0.5, accuracy: 1e-6)
+    }
+
+    func testAlmaComposerFlowStatePrecedence() {
+        XCTAssertEqual(
+            AlmaComposerFlowState.resolve(isRunning: true, pendingInputKind: .approval, isFocused: true, isDropTargeted: true),
+            .dropTargeted
+        )
+        XCTAssertEqual(
+            AlmaComposerFlowState.resolve(isRunning: true, pendingInputKind: .question, isFocused: true, isDropTargeted: false),
+            .waitingInput
+        )
+        XCTAssertEqual(
+            AlmaComposerFlowState.resolve(isRunning: true, pendingInputKind: nil, isFocused: false, isDropTargeted: false),
+            .running
+        )
+        XCTAssertEqual(
+            AlmaComposerFlowState.resolve(isRunning: false, pendingInputKind: nil, isFocused: true, isDropTargeted: false),
+            .focused
+        )
+        XCTAssertEqual(
+            AlmaComposerFlowState.resolve(isRunning: false, pendingInputKind: nil, isFocused: false, isDropTargeted: false),
+            .idle
+        )
+    }
 }

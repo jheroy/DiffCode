@@ -628,10 +628,14 @@ struct AlmaThreadTurnView: View, Equatable {
 
                 if turn.status.isActive && turn.items.isEmpty && turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     HStack(spacing: 7) {
-                        AlmaWorkingDotGrid()
-                        Text(L("Waiting for response…", "等待响应…"))
-                            .font(.ui(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.difText3)
+                        AlmaWorkingDotGrid(phase: .circleOrbit, size: 13)
+                        AlmaShimmerText(
+                            text: L("Waiting for response…", "等待响应…"),
+                            isActive: true,
+                            font: .ui(size: 11.5, weight: .medium),
+                            activeColor: .difText3,
+                            inactiveColor: .difText3
+                        )
                     }
                     .padding(.vertical, 2)
                 }
@@ -1604,7 +1608,6 @@ struct AlmaThinkingBlockView: View {
 
     @State private var expanded = false
     @State private var userPinnedOpen = false
-    @State private var shimmerPhase: CGFloat = -0.6
     @State private var autoCollapseTask: Task<Void, Never>?
     @State private var revealTask: Task<Void, Never>?
     @State private var revealedCount: Int = 0
@@ -1660,24 +1663,21 @@ struct AlmaThinkingBlockView: View {
                 userPinnedOpen = expanded
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "brain")
-                        .font(.ui(size: 10.5, weight: .semibold))
-                        .foregroundStyle(visuallyStreaming ? Color.difAccent : Color.difText3)
+                    if visuallyStreaming {
+                        AlmaWorkingDotGrid(phase: .particleSphere, size: 13)
+                    } else {
+                        Image(systemName: "brain")
+                            .font(.ui(size: 10.5, weight: .semibold))
+                            .foregroundStyle(Color.difText3)
+                    }
 
-                    Text(headerTitle)
-                        .font(.ui(size: 11.5, weight: .medium))
-                        .foregroundStyle(visuallyStreaming ? Color.difText : Color.difText2)
-                        .overlay {
-                            if visuallyStreaming {
-                                LinearGradient(
-                                    colors: [.clear, Color.white.opacity(0.55), .clear],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                                .offset(x: shimmerPhase * 120)
-                                .mask(Text(headerTitle).font(.ui(size: 11.5, weight: .medium)))
-                            }
-                        }
+                    AlmaShimmerText(
+                        text: headerTitle,
+                        isActive: visuallyStreaming,
+                        font: .ui(size: 11.5, weight: .medium),
+                        activeColor: .difText,
+                        inactiveColor: .difText2
+                    )
 
                     AlmaCollapsibleChevron(isExpanded: expanded)
                 }
@@ -1698,7 +1698,6 @@ struct AlmaThinkingBlockView: View {
                     userPinnedOpen = false
                 }
                 if visuallyStreaming {
-                    startShimmer()
                     scheduleRevealIfNeeded()
                 }
             }
@@ -1727,11 +1726,6 @@ struct AlmaThinkingBlockView: View {
             .onChange(of: shouldFinishImmediately) { _, finish in
                 if finish {
                     finishRevealImmediately()
-                }
-            }
-            .onChange(of: visuallyStreaming) { _, active in
-                if active {
-                    startShimmer()
                 }
             }
             .onChange(of: shouldStayOpen) { _, keepOpen in
@@ -1856,13 +1850,6 @@ struct AlmaThinkingBlockView: View {
         guard let itemID else { return }
         AlmaThinkingRevealCache.shared.trimIfNeeded()
         AlmaThinkingRevealCache.shared.countsByID[itemID] = count
-    }
-
-    private func startShimmer() {
-        shimmerPhase = -0.6
-        withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
-            shimmerPhase = 0.8
-        }
     }
 }
 
@@ -2309,24 +2296,23 @@ private struct AlmaToolEntryRow: View {
 /// Visual badge matching Alma tool-call status states.
 struct AlmaToolStatusBadge: View {
     let status: ToolCallStatus
-    @State private var pulse = false
 
     var body: some View {
         switch status {
         case .inputStreaming, .inputAvailable:
             HStack(spacing: 4) {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 6, height: 6)
-                    .opacity(pulse ? 0.35 : 1.0)
-                    .onAppear {
-                        withAnimation(.easeInOut(duration: 0.8).repeatForever(autoreverses: true)) {
-                            pulse = true
-                        }
-                    }
-                Text(status == .inputStreaming ? L("Pending", "准备中") : L("Running", "运行中"))
-                    .font(.ui(size: 10, weight: .medium))
-                    .foregroundStyle(Color.orange)
+                AlmaWorkingDotGrid(
+                    phase: status == .inputStreaming ? .circleOrbit : .triangleMorph,
+                    size: 11.5,
+                    tint: .orange
+                )
+                AlmaShimmerText(
+                    text: status == .inputStreaming ? L("Pending", "准备中") : L("Running", "运行中"),
+                    isActive: true,
+                    font: .ui(size: 10, weight: .medium),
+                    activeColor: .orange,
+                    inactiveColor: .orange
+                )
             }
 
         case .outputAvailable, .approvalResponded:
@@ -3876,36 +3862,418 @@ private struct AlmaUserMessageEntryModifier<S: Shape>: ViewModifier {
     }
 }
 
-// MARK: - Shared Indicators & Formatting
+// MARK: - Shared Indicators, Morphing Dot Matrix & Formatting
 
-/// Animated 2x2 dot grid matching Alma's active working indicator.
-struct AlmaWorkingDotGrid: View {
-    @State private var tick = 0
+/// Semantic animation shapes for Alma's dot-matrix indicator across agent execution states.
+enum AlmaDotIndicatorPhase: String, CaseIterable, Equatable, Hashable, Sendable {
+    /// Dotted ring chase used while waiting for response or streaming plain output.
+    case circleOrbit
+    /// 3D Fibonacci particle sphere used while reasoning / thinking.
+    case particleSphere
+    /// Morphing & rotating dotted triangle used while running tools or coordinating subagents.
+    case triangleMorph
 
-    var body: some View {
-        let activeIndex = tick % 4
-        VStack(spacing: 2) {
-            HStack(spacing: 2) {
-                dot(activeIndex == 0)
-                dot(activeIndex == 1)
-            }
-            HStack(spacing: 2) {
-                dot(activeIndex == 3)
-                dot(activeIndex == 2)
+    /// Resolves the indicator shape from the active state of a thread.
+    static func resolve(for thread: AgentThreadRecord) -> AlmaDotIndicatorPhase {
+        guard let activeTurn = thread.turns.last(where: { $0.status.isActive }) ?? thread.turns.last else {
+            return .circleOrbit
+        }
+        return resolve(for: activeTurn)
+    }
+
+    /// Resolves the indicator shape from an individual turn's live items and streams.
+    static func resolve(for turn: AgentTurnRecord) -> AlmaDotIndicatorPhase {
+        guard turn.status.isActive else { return .circleOrbit }
+
+        for item in turn.items.reversed() {
+            switch item.kind {
+            case let .subagent(_, _, _, _, _, status, _, _, _, _, _, _, _):
+                if status.isActive { return .triangleMorph }
+            case let .toolCall(_, _, _, _, _, status, _, _):
+                if status == .inputStreaming || status == .inputAvailable {
+                    return .triangleMorph
+                }
+            case let .thinking(_, isStreaming, _):
+                if isStreaming { return .particleSphere }
+            default:
+                break
             }
         }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(240))
-                tick = (tick + 1) % 4
+
+        let hasMarkdownStream = !turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || turn.items.contains {
+                if case .markdown = $0.kind { return true }
+                return false
             }
+        if !turn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !hasMarkdownStream {
+            return .particleSphere
+        }
+        return .circleOrbit
+    }
+}
+
+/// Pure, deterministic dot-matrix geometry generator supporting smooth morphing between Alma phases.
+enum AlmaDotMatrixLayout {
+    struct DotSample: Equatable, Sendable {
+        var x: Double
+        var y: Double
+        var radiusScale: Double
+        var opacity: Double
+    }
+
+    static let dotCount = 18
+
+    private static let spherePoints: [(x: Double, y: Double, z: Double)] = {
+        let count = dotCount
+        let goldenAngle = Double.pi * (3.0 - sqrt(5.0))
+        return (0..<count).map { idx in
+            let y = 1.0 - (Double(idx) / Double(max(1, count - 1))) * 2.0
+            let radius = sqrt(max(0.0, 1.0 - y * y))
+            let theta = goldenAngle * Double(idx)
+            let x = cos(theta) * radius
+            let z = sin(theta) * radius
+            return (x, y, z)
+        }
+    }()
+
+    /// Evaluates all dot samples for `to` phase, smoothly interpolating from `from` when `morphProgress < 1`.
+    static func samples(
+        from: AlmaDotIndicatorPhase,
+        to: AlmaDotIndicatorPhase,
+        morphProgress: Double,
+        time: TimeInterval
+    ) -> [DotSample] {
+        let clamped = max(0.0, min(1.0, morphProgress))
+        if from == to || clamped >= 0.999 {
+            return (0..<dotCount).map { sample(index: $0, phase: to, time: time) }
+        }
+        let eased = clamped * clamped * (3.0 - 2.0 * clamped)
+        return (0..<dotCount).map { idx in
+            let a = sample(index: idx, phase: from, time: time)
+            let b = sample(index: idx, phase: to, time: time)
+            return DotSample(
+                x: a.x + (b.x - a.x) * eased,
+                y: a.y + (b.y - a.y) * eased,
+                radiusScale: a.radiusScale + (b.radiusScale - a.radiusScale) * eased,
+                opacity: a.opacity + (b.opacity - a.opacity) * eased
+            )
         }
     }
 
-    private func dot(_ lit: Bool) -> some View {
-        Circle()
-            .fill(lit ? Color.difAccent : Color.difText3.opacity(0.35))
-            .frame(width: 2.5, height: 2.5)
+    static func sample(index: Int, phase: AlmaDotIndicatorPhase, time: TimeInterval) -> DotSample {
+        let i = ((index % dotCount) + dotCount) % dotCount
+        switch phase {
+        case .circleOrbit:
+            let fraction = Double(i) / Double(dotCount)
+            let angle = fraction * (.pi * 2.0) - .pi * 0.5
+            let wave = 0.5 + 0.5 * cos(angle - time * 3.8)
+            let radius = 0.80 + 0.08 * wave
+            return DotSample(
+                x: cos(angle) * radius,
+                y: sin(angle) * radius,
+                radiusScale: 0.52 + 0.78 * pow(wave, 1.5),
+                opacity: 0.24 + 0.76 * pow(wave, 1.35)
+            )
+
+        case .particleSphere:
+            let base = spherePoints[i]
+            let yaw = time * 0.92
+            let pitch = 0.44 + 0.34 * sin(time * 0.62)
+
+            let cosY = cos(yaw), sinY = sin(yaw)
+            let x1 = base.x * cosY + base.z * sinY
+            let z1 = -base.x * sinY + base.z * cosY
+
+            let cosP = cos(pitch), sinP = sin(pitch)
+            let y2 = base.y * cosP - z1 * sinP
+            let z2 = base.y * sinP + z1 * cosP
+
+            let breath = 0.84 + 0.14 * sin(time * 2.3 + Double(i) * 1.41)
+            let depth = max(0.0, min(1.0, (z2 + 1.0) * 0.5))
+            return DotSample(
+                x: x1 * 0.88 * breath,
+                y: y2 * 0.88 * breath,
+                radiusScale: 0.42 + 0.96 * depth,
+                opacity: 0.16 + 0.84 * depth
+            )
+
+        case .triangleMorph:
+            // 18 dots distributed evenly along 3 edges of an equilateral triangle with morphing inversion & edge chase.
+            let perEdge = dotCount / 3
+            let edge = i / perEdge
+            let localT = Double(i % perEdge) / Double(perEdge)
+
+            let morph = 0.5 - 0.5 * cos(time * 1.85)
+            let rotation = time * 0.72 + morph * (.pi / 3.0)
+            let triRadius = 0.90 - 0.08 * sin(time * 2.4)
+
+            let v0Angle = -Double.pi * 0.5 + Double(edge) * (2.0 * .pi / 3.0) + rotation
+            let v1Angle = -Double.pi * 0.5 + Double((edge + 1) % 3) * (2.0 * .pi / 3.0) + rotation
+
+            let ax = cos(v0Angle) * triRadius, ay = sin(v0Angle) * triRadius
+            let bx = cos(v1Angle) * triRadius, by = sin(v1Angle) * triRadius
+
+            // Gentle outward bow at edge midpoint during morph peak so the triangle visibly breathes.
+            let midAngle = (v0Angle + v1Angle) * 0.5
+            let bow = 0.14 * morph * sin(localT * .pi)
+            let px = ax + (bx - ax) * localT + cos(midAngle) * bow
+            let py = ay + (by - ay) * localT + sin(midAngle) * bow
+
+            let perimeterPhase = Double(i) / Double(dotCount)
+            let chase = pow(0.5 + 0.5 * cos((perimeterPhase - time * 0.75) * .pi * 2.0), 2.0)
+            let isVertex = (i % perEdge == 0)
+            return DotSample(
+                x: px,
+                y: py,
+                radiusScale: (isVertex ? 0.78 : 0.54) + 0.68 * chase,
+                opacity: 0.28 + 0.72 * chase
+            )
+        }
+    }
+}
+
+/// Morphing multi-dot Alma indicator supporting circle orbit, thinking particle sphere, and triangle morph.
+struct AlmaWorkingDotGrid: View {
+    var phase: AlmaDotIndicatorPhase = .circleOrbit
+    var size: CGFloat = 13
+    var tint: Color? = nil
+
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @State private var fromPhase: AlmaDotIndicatorPhase
+    @State private var toPhase: AlmaDotIndicatorPhase
+    @State private var phaseChangedAt: TimeInterval = 0
+
+    init(
+        phase: AlmaDotIndicatorPhase = .circleOrbit,
+        size: CGFloat = 13,
+        tint: Color? = nil
+    ) {
+        self.phase = phase
+        self.size = size
+        self.tint = tint
+        _fromPhase = State(initialValue: phase)
+        _toPhase = State(initialValue: phase)
+    }
+
+    private var resolvedTint: Color {
+        tint ?? .difAccent
+    }
+
+    var body: some View {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let now = reduceMotion ? 0.35 : context.date.timeIntervalSinceReferenceDate
+            let morphDuration = 0.38
+            let progress = reduceMotion
+                ? 1.0
+                : min(1.0, max(0.0, (now - phaseChangedAt) / morphDuration))
+            let samples = AlmaDotMatrixLayout.samples(
+                from: fromPhase,
+                to: toPhase,
+                morphProgress: progress,
+                time: now
+            )
+
+            Canvas(rendersAsynchronously: true) { ctx, canvasSize in
+                let center = CGPoint(x: canvasSize.width * 0.5, y: canvasSize.height * 0.5)
+                let scale = min(canvasSize.width, canvasSize.height) * 0.42
+                let baseRadius = max(0.85, min(canvasSize.width, canvasSize.height) * 0.082)
+
+                for sample in samples {
+                    let r = baseRadius * sample.radiusScale
+                    let rect = CGRect(
+                        x: center.x + sample.x * scale - r,
+                        y: center.y + sample.y * scale - r,
+                        width: r * 2.0,
+                        height: r * 2.0
+                    )
+                    ctx.fill(
+                        Path(ellipseIn: rect),
+                        with: .color(resolvedTint.opacity(sample.opacity))
+                    )
+                }
+            }
+        }
+        .frame(width: UI.s(size), height: UI.s(size))
+        .onChange(of: phase) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            fromPhase = toPhase
+            toPhase = newValue
+            phaseChangedAt = Date.timeIntervalSinceReferenceDate
+        }
+    }
+}
+
+/// Reusable horizontal light-sweep shimmer overlay for active Alma status labels.
+struct AlmaShimmerText: View {
+    let text: String
+    let isActive: Bool
+    var font: Font = .ui(size: 11.5, weight: .medium)
+    var activeColor: Color = .difText
+    var inactiveColor: Color = .difText2
+
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @State private var shimmerPhase: CGFloat = -0.7
+
+    var body: some View {
+        let shouldAnimate = isActive && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !isSnapshotRender
+        Text(text)
+            .font(font)
+            .foregroundStyle(isActive ? activeColor : inactiveColor)
+            .overlay {
+                if shouldAnimate {
+                    LinearGradient(
+                        colors: [.clear, Color.white.opacity(0.62), .clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .offset(x: shimmerPhase * 120)
+                    .mask(Text(text).font(font))
+                }
+            }
+            .onAppear {
+                if shouldAnimate {
+                    startShimmer()
+                }
+            }
+            .onChange(of: shouldAnimate) { _, active in
+                if active {
+                    startShimmer()
+                } else {
+                    shimmerPhase = -0.7
+                }
+            }
+    }
+
+    private func startShimmer() {
+        shimmerPhase = -0.7
+        withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
+            shimmerPhase = 0.85
+        }
+    }
+}
+
+/// Visual state driving the flowing perimeter animation on Alma's composer wells.
+enum AlmaComposerFlowState: Equatable, Sendable {
+    case idle
+    case focused
+    case dropTargeted
+    case running
+    case waitingInput
+
+    static func resolve(
+        isRunning: Bool,
+        pendingInputKind: AgentThreadPendingInputKind?,
+        isFocused: Bool,
+        isDropTargeted: Bool
+    ) -> AlmaComposerFlowState {
+        if isDropTargeted { return .dropTargeted }
+        if pendingInputKind != nil { return .waitingInput }
+        if isRunning { return .running }
+        if isFocused { return .focused }
+        return .idle
+    }
+}
+
+/// Animated flowing light-ribbon border + subtle rim glow for active Alma composers.
+private struct AlmaComposerFlowBorderModifier: ViewModifier {
+    let state: AlmaComposerFlowState
+    let cornerRadius: CGFloat
+    var idleBorderColor: Color = .clear
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+
+    private var dark: Bool { colorScheme == .dark }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
+        let isFlowing = (state == .running || state == .waitingInput)
+
+        content
+            .overlay {
+                switch state {
+                case .idle:
+                    shape.strokeBorder(idleBorderColor, lineWidth: 1)
+                case .focused:
+                    shape.strokeBorder(Color.difAccent.opacity(0.62), lineWidth: 1)
+                case .dropTargeted:
+                    shape.strokeBorder(Color.difAccent, lineWidth: 1.5)
+                case .running, .waitingInput:
+                    let accent: Color = state == .waitingInput ? .orange : .difAccent
+                    let secondary: Color = state == .waitingInput
+                        ? Color(NSColor(hex: 0xFF7A45))
+                        : Color(NSColor(hex: dark ? 0x7A9EFF : 0x4F6EF7))
+                    let speed: Double = state == .waitingInput ? 1.45 : 2.15
+
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+                        let t = reduceMotion ? 0.8 : context.date.timeIntervalSinceReferenceDate
+                        let angle = Angle.radians(t * speed)
+                        let sheenOffset = sin(t * 1.4) * 0.45
+
+                        let flowingGradient = AngularGradient(
+                            gradient: Gradient(stops: [
+                                .init(color: accent.opacity(0.08), location: 0.00),
+                                .init(color: accent.opacity(0.24), location: 0.14),
+                                .init(color: secondary.opacity(0.82), location: 0.28),
+                                .init(color: Color.white.opacity(dark ? 0.72 : 0.90), location: 0.35),
+                                .init(color: accent.opacity(0.88), location: 0.44),
+                                .init(color: accent.opacity(0.16), location: 0.64),
+                                .init(color: accent.opacity(0.08), location: 1.00),
+                            ]),
+                            center: .center,
+                            angle: angle
+                        )
+
+                        ZStack {
+                            // Subtle travelling background shimmer inside the well.
+                            shape
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            .clear,
+                                            accent.opacity(dark ? 0.055 : 0.045),
+                                            secondary.opacity(dark ? 0.045 : 0.035),
+                                            .clear,
+                                        ],
+                                        startPoint: UnitPoint(x: 0.1 + sheenOffset, y: 0.0),
+                                        endPoint: UnitPoint(x: 0.9 + sheenOffset, y: 1.0)
+                                    )
+                                )
+                                .allowsHitTesting(false)
+
+                            // Soft halo along the flowing border.
+                            shape
+                                .strokeBorder(flowingGradient, lineWidth: 2.2)
+                                .blur(radius: 3.0)
+                                .opacity(dark ? 0.46 : 0.34)
+                                .allowsHitTesting(false)
+
+                            // Crisp animated rim.
+                            shape
+                                .strokeBorder(flowingGradient, lineWidth: 1.25)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .animation(.almaEaseOut(duration: 0.22), value: isFlowing)
+    }
+}
+
+extension View {
+    func almaComposerFlowBorder(
+        state: AlmaComposerFlowState,
+        cornerRadius: CGFloat = 10,
+        idleBorderColor: Color = .clear
+    ) -> some View {
+        modifier(AlmaComposerFlowBorderModifier(
+            state: state,
+            cornerRadius: cornerRadius,
+            idleBorderColor: idleBorderColor
+        ))
     }
 }
 
@@ -3977,7 +4345,7 @@ struct AlmaSubagentGroupView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
                     if liveCount > 0 {
-                        AlmaWorkingDotGrid()
+                        AlmaWorkingDotGrid(phase: .triangleMorph, size: 13, tint: .indigo)
                     } else {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
                             .font(.ui(size: 11, weight: .semibold))
@@ -4064,8 +4432,7 @@ struct AlmaSubagentCardView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
                     if entry.status.isActive {
-                        AlmaWorkingDotGrid()
-                            .frame(width: UI.s(13), height: UI.s(13))
+                        AlmaWorkingDotGrid(phase: .triangleMorph, size: 13, tint: .indigo)
                     } else {
                         Image(systemName: entry.status == .completed
                             ? "checkmark.circle.fill"

@@ -615,7 +615,7 @@ struct AgentStandaloneWindowView: View {
                     if let pendingInput = item.pendingInputKind {
                         AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                     } else if item.isRunning {
-                        AlmaWorkingDotGrid()
+                        AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: item))
                     } else if hasUnsent {
                         Image(systemName: "square.and.pencil")
                             .font(.ui(size: 10.5, weight: .semibold))
@@ -878,8 +878,8 @@ struct AgentStandaloneWindowView: View {
         return HStack(spacing: 6) {
             if let pendingInput = thread?.pendingInputKind {
                 AlmaPendingInputStatusIcon(kind: pendingInput, size: 12)
-            } else if thread?.isRunning == true {
-                AlmaWorkingDotGrid()
+            } else if let thread, thread.isRunning {
+                AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: thread))
             } else if thread == nil && viewModel.activeDraft?.hasUserContent == true {
                 Image(systemName: "square.and.pencil")
                     .font(.ui(size: 12, weight: .semibold))

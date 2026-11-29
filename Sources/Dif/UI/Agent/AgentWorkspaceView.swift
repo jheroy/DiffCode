@@ -2356,8 +2356,8 @@ struct AgentThreadSwitcherMenu: View {
             HStack(spacing: 5) {
                 if let pendingInput = currentThread?.pendingInputKind {
                     AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
-                } else if currentThread?.isRunning == true {
-                    AlmaWorkingDotGrid()
+                } else if let currentThread, currentThread.isRunning {
+                    AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: currentThread))
                 } else if currentThread?.hasUnread == true {
                     Circle()
                         .fill(Color.difAccent)
@@ -5393,14 +5393,14 @@ struct AgentComposerPanel: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .glassRecessed(cornerRadius: 10)
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isDropTargeted
-                            ? Color.difAccent
-                            : (composerFocused ? Color.difAccent.opacity(0.65) : Color.clear),
-                        lineWidth: isDropTargeted ? 1.5 : 1
-                    )
+            .almaComposerFlowBorder(
+                state: AlmaComposerFlowState.resolve(
+                    isRunning: isRunning,
+                    pendingInputKind: thread?.pendingInputKind,
+                    isFocused: composerFocused,
+                    isDropTargeted: isDropTargeted
+                ),
+                cornerRadius: 10
             )
 
             HStack(spacing: 6) {
@@ -6779,8 +6779,7 @@ private struct AgentSideChatFloatingOrb: View {
                 Group {
                     switch status {
                     case .working:
-                        AlmaWorkingDotGrid()
-                            .scaleEffect(1.18)
+                        AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: sideThread), size: 16)
                     case .waitingInput(let kind):
                         AlmaPendingInputStatusIcon(kind: kind, size: 15)
                     case .completed:
@@ -6958,7 +6957,7 @@ struct AgentSideChatDrawer: View {
                 Group {
                     switch status {
                     case .working:
-                        AlmaWorkingDotGrid()
+                        AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: sideThread))
                     case .waitingInput(let kind):
                         AlmaPendingInputStatusIcon(kind: kind, size: 11)
                     case .completed:
@@ -7098,14 +7097,15 @@ struct AgentSideChatDrawer: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .glassRecessed(cornerRadius: 11)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(
-                            isSideDropTargeted
-                                ? Color.difAccent
-                                : (sideComposerFocused ? Color.difAccent.opacity(0.65) : Color.difHairline.opacity(0.7)),
-                            lineWidth: isSideDropTargeted ? 1.5 : 1
-                        )
+                .almaComposerFlowBorder(
+                    state: AlmaComposerFlowState.resolve(
+                        isRunning: isRunning,
+                        pendingInputKind: sideThread.pendingInputKind,
+                        isFocused: sideComposerFocused,
+                        isDropTargeted: isSideDropTargeted
+                    ),
+                    cornerRadius: 11,
+                    idleBorderColor: Color.difHairline.opacity(0.7)
                 )
 
                 if isRunning {
@@ -8817,7 +8817,7 @@ struct AgentSubagentHeaderBanner: View {
                             } label: {
                                 HStack(spacing: 4) {
                                     if sibling.status.isActive {
-                                        AlmaWorkingDotGrid()
+                                        AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
                                     } else {
                                         Image(systemName: sibling.status == .completed
                                             ? "checkmark.circle.fill"
@@ -8872,7 +8872,7 @@ struct AgentParentSubagentsStrip: View {
                     } label: {
                         HStack(spacing: 5) {
                             if entry.status.isActive {
-                                AlmaWorkingDotGrid()
+                                AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
                             } else {
                                 Image(systemName: entry.status == .completed
                                     ? "checkmark.circle.fill"
@@ -8913,7 +8913,7 @@ struct AgentSubagentFooterBar: View {
             ?? subagentThread.modelSelection.provider.displayName
         return HStack(spacing: 8) {
             if status.isActive {
-                AlmaWorkingDotGrid()
+                AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
             } else {
                 Image(systemName: status == .completed
                     ? "checkmark.circle.fill"

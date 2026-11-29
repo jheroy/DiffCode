@@ -1306,7 +1306,7 @@ private struct SidebarActiveThreadRow: View {
         if let pendingInput = current.pendingInputKind {
             AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
         } else if current.isRunning {
-            AlmaWorkingDotGrid()
+            AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: current))
         } else if store.agentWorkspace.hasUnsentInput(for: current.id) {
             Image(systemName: "square.and.pencil")
                 .font(.ui(size: 10.5, weight: .semibold))
@@ -1619,7 +1619,7 @@ private struct SidebarSettledThreadRow: View {
                         if let pendingInput = thread.pendingInputKind {
                             AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                         } else if thread.isRunning {
-                            AlmaWorkingDotGrid()
+                            AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: thread))
                         } else if let name = fallbackProjectName {
                             ProjectAvatar(
                                 name: name,
