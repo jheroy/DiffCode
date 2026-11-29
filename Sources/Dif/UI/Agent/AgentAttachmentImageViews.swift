@@ -674,10 +674,103 @@ struct AgentAttachmentImageContentView: View {
     }
 }
 
-// MARK: - Composer Attachment Strip (t3code style: 64x64 visual image tiles + file chips)
+// MARK: - Composer Liquid Glass Surface & Attachment Strip
 
+/// Shared Liquid Glass surface roles for the floating composer panel and floating attachment tray.
+enum ComposerLiquidGlassRole: Sendable {
+    case composer
+    case attachmentTray
+}
+
+private struct ComposerLiquidGlassPanelModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+
+    let role: ComposerLiquidGlassRole
+    let cornerRadius: CGFloat
+
+    private var dark: Bool { colorScheme == .dark }
+
+    private var tint: Color {
+        switch role {
+        case .composer:
+            return dark
+                ? Color(NSColor(hex: 0x161922, alpha: 0.44))
+                : Color(NSColor(hex: 0xF8FAFE, alpha: 0.68))
+        case .attachmentTray:
+            return dark
+                ? Color(NSColor(hex: 0x1A1E28, alpha: 0.50))
+                : Color(NSColor(hex: 0xFFFFFF, alpha: 0.74))
+        }
+    }
+
+    private var fallbackFill: Color {
+        switch role {
+        case .composer:
+            return dark
+                ? Color(NSColor(hex: 0x161922, alpha: 0.86))
+                : Color(NSColor(hex: 0xF8FAFE, alpha: 0.92))
+        case .attachmentTray:
+            return dark
+                ? Color(NSColor(hex: 0x1A1E28, alpha: 0.88))
+                : Color(NSColor(hex: 0xFFFFFF, alpha: 0.94))
+        }
+    }
+
+    @ViewBuilder
+    private func glassBackdrop(shape: RoundedRectangle) -> some View {
+        if #available(macOS 26.0, *), !isSnapshotRender {
+            shape
+                .fill(Color.clear)
+                .glassEffect(.regular.tint(tint), in: shape)
+        } else if !isSnapshotRender {
+            shape
+                .fill(.ultraThinMaterial)
+                .overlay(shape.fill(tint))
+        } else {
+            shape.fill(fallbackFill)
+        }
+    }
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let shadowRadius: CGFloat = role == .composer ? 14 : 11
+        let shadowY: CGFloat = role == .composer ? 5 : 4
+
+        content
+            .background(glassBackdrop(shape: shape))
+            .clipShape(shape)
+            .overlay(
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(dark ? 0.22 : 0.76),
+                            Color.white.opacity(dark ? 0.07 : 0.24)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+            )
+            .shadow(color: Color.black.opacity(dark ? 0.34 : 0.12), radius: shadowRadius, y: shadowY)
+    }
+}
+
+extension View {
+    /// Applies a floating Liquid Glass panel surface (macOS 26+ `.glassEffect`, `.ultraThinMaterial` fallback on earlier macOS).
+    func composerLiquidGlassPanel(
+        role: ComposerLiquidGlassRole = .composer,
+        cornerRadius: CGFloat = 16
+    ) -> some View {
+        modifier(ComposerLiquidGlassPanelModifier(role: role, cornerRadius: cornerRadius))
+    }
+}
+
+/// Floating Liquid Glass attachment tray rendered above the composer input panel without pushing conversation layout.
 struct AgentComposerAttachmentStrip: View {
     let attachments: [ChatAttachment]
+    var compact: Bool = false
     var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     let onRemove: (UUID) -> Void
 
@@ -690,54 +783,76 @@ struct AgentComposerAttachmentStrip: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: compact ? 5 : 6) {
             if !imageAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(imageAttachments) { item in
-                            ComposerImageTile(
-                                attachment: item,
-                                onPreview: {
-                                    onPreviewImage?(imageAttachments, item.id)
-                                },
-                                onRemove: {
-                                    onRemove(item.id)
-                                }
-                            )
-                        }
+                ViewThatFits(in: .horizontal) {
+                    imageRowContent
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        imageRowContent
                     }
-                    .padding(.vertical, 2)
                 }
             }
 
             if !fileAttachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(fileAttachments) { item in
-                            HStack(spacing: 4) {
-                                Image(systemName: fileSymbol(for: item.kind))
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difAccent)
-                                Text(item.name)
-                                    .font(.code(10))
-                                    .foregroundStyle(Color.difText)
-                                    .lineLimit(1)
-                                Button {
-                                    onRemove(item.id)
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.ui(size: 8.5, weight: .bold))
-                                        .foregroundStyle(Color.difText3)
-                                }
-                                .buttonStyle(.plain)
-                                .difHelp(L("Remove attachment \(item.name)", "移除附件 \(item.name)"))
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3.5)
-                            .background(Capsule().fill(Color.difChip))
-                        }
+                ViewThatFits(in: .horizontal) {
+                    fileRowContent
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        fileRowContent
                     }
                 }
+            }
+        }
+        .padding(.horizontal, compact ? 8 : 10)
+        .padding(.vertical, compact ? 6 : 8)
+        .composerLiquidGlassPanel(role: .attachmentTray, cornerRadius: compact ? 12 : 14)
+    }
+
+    private var imageRowContent: some View {
+        HStack(spacing: 8) {
+            ForEach(imageAttachments) { item in
+                ComposerImageTile(
+                    attachment: item,
+                    onPreview: {
+                        onPreviewImage?(imageAttachments, item.id)
+                    },
+                    onRemove: {
+                        onRemove(item.id)
+                    }
+                )
+            }
+        }
+        .padding(.vertical, 1)
+    }
+
+    private var fileRowContent: some View {
+        HStack(spacing: 5) {
+            ForEach(fileAttachments) { item in
+                HStack(spacing: 4) {
+                    Image(systemName: fileSymbol(for: item.kind))
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                    Text(item.name)
+                        .font(.code(10))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                    Button {
+                        onRemove(item.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.ui(size: 8.5, weight: .bold))
+                            .foregroundStyle(Color.difText3)
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Remove attachment \(item.name)", "移除附件 \(item.name)"))
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(Color.difChip))
+                .overlay(Capsule().strokeBorder(Color.difHairline.opacity(0.8), lineWidth: 0.7))
             }
         }
     }

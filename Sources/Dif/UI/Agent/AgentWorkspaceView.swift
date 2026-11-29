@@ -1252,8 +1252,18 @@ struct AgentWorkspaceView: View {
     @State private var schedulesInitialTab: SchedulesAndSkillsSheet.Tab = .schedules
     @State private var showChangedFilesPopover = false
     @State private var composerDockHeight: CGFloat = 120
+    @State private var queuedStripHeight: CGFloat = 0
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
+
+    private var hasQueuedStrip: Bool {
+        guard let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent else { return false }
+        return true
+    }
+
+    private var totalBottomDockInset: CGFloat {
+        composerDockHeight + (hasQueuedStrip && queuedStripHeight > 0 ? queuedStripHeight + 6 : 0)
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -1270,7 +1280,7 @@ struct AgentWorkspaceView: View {
                     viewModel: viewModel,
                     thread: thread,
                     containerSize: geo.size,
-                    composerDockHeight: composerDockHeight
+                    composerDockHeight: totalBottomDockInset
                 )
             }
             .overlay {
@@ -1329,44 +1339,59 @@ struct AgentWorkspaceView: View {
                 Rectangle().fill(Color.difHairline).frame(height: 1)
             }
 
-            AgentTimelineScrollView(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
-
-            if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
-                AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
-                    .padding(.top, 4)
-            }
-
-            Rectangle().fill(Color.difHairline).frame(height: 1)
-
-            if let thread, thread.origin == .subagent {
-                AgentSubagentFooterBar(
-                    viewModel: viewModel,
-                    subagentThread: thread
-                )
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
-                    if abs(newHeight - composerDockHeight) > 0.5 {
-                        composerDockHeight = newHeight
-                    }
-                }
-            } else {
-                AgentComposerPanel(
+            ZStack(alignment: .bottom) {
+                AgentTimelineScrollView(
                     viewModel: viewModel,
                     thread: thread,
                     containerWidth: availableWidth,
-                    onOpenPersonasManager: {
-                        if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                            onOpenSettingsTab("agent")
-                        } else {
-                            schedulesInitialTab = .personas
-                            showSchedulesSkillsSheet = true
-                        }
-                    }
+                    bottomOverlayInset: totalBottomDockInset
                 )
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
-                    if abs(newHeight - composerDockHeight) > 0.5 {
-                        composerDockHeight = newHeight
+
+                // Floating bottom dock: queued messages + composer (leaving room above for task overlays).
+                VStack(spacing: 6) {
+                    if let thread, !thread.queuedMessages.isEmpty, thread.origin != .subagent {
+                        AgentQueuedMessagesStrip(viewModel: viewModel, thread: thread, containerWidth: availableWidth)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                                if abs(newHeight - queuedStripHeight) > 0.5 {
+                                    queuedStripHeight = newHeight
+                                }
+                            }
+                            .onDisappear {
+                                queuedStripHeight = 0
+                            }
+                    }
+
+                    if let thread, thread.origin == .subagent {
+                        AgentSubagentFooterBar(
+                            viewModel: viewModel,
+                            subagentThread: thread
+                        )
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                            if abs(newHeight - composerDockHeight) > 0.5 {
+                                composerDockHeight = newHeight
+                            }
+                        }
+                    } else {
+                        AgentComposerPanel(
+                            viewModel: viewModel,
+                            thread: thread,
+                            containerWidth: availableWidth,
+                            onComposerDockHeightChange: { newHeight in
+                                if abs(newHeight - composerDockHeight) > 0.5 {
+                                    composerDockHeight = newHeight
+                                }
+                            },
+                            onOpenPersonasManager: {
+                                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
+                                    onOpenSettingsTab("agent")
+                                } else {
+                                    schedulesInitialTab = .personas
+                                    showSchedulesSkillsSheet = true
+                                }
+                            }
+                        )
                     }
                 }
             }
@@ -3322,6 +3347,7 @@ struct AgentTimelineScrollView: View {
     var containerWidth: CGFloat? = nil
     var horizontalPadding: CGFloat? = nil
     var verticalPadding: CGFloat = 14
+    var bottomOverlayInset: CGFloat = 0
     var emptyTitle: String = L("Ready to Assist", "准备就绪")
     var emptyDetail: String = L(
         "Ask about this diff, edit code in a worktree, or type @file / /skill to inject context.",
@@ -3728,7 +3754,7 @@ struct AgentTimelineScrollView: View {
                                 }
 
                                 Color.clear
-                                    .frame(height: 16)
+                                    .frame(height: 16 + max(0, bottomOverlayInset))
                                     .id("workspace-timeline-bottom")
                             }
                             .padding(.leading, insets.leading)
@@ -3842,7 +3868,7 @@ struct AgentTimelineScrollView: View {
                                     .glassCapsule()
                                 }
                                 .buttonStyle(.plain)
-                                .padding(.bottom, 10)
+                                .padding(.bottom, 10 + max(0, bottomOverlayInset))
                                 .difHelp(L("Jump to latest message and resume auto-follow", "回到底部并恢复自动跟随最新消息"))
                                 .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.94)))
                                 .zIndex(15)
@@ -3850,11 +3876,15 @@ struct AgentTimelineScrollView: View {
                         }
                         .animation(.almaEaseOut(duration: 0.2), value: isNearBottom)
 
-                        if viewportSize.height > 72 {
+                        let minimapViewportSize = CGSize(
+                            width: viewportSize.width,
+                            height: max(0, viewportSize.height - max(0, bottomOverlayInset))
+                        )
+                        if minimapViewportSize.height > 72 {
                             AgentTimelineTurnMinimapOverlay(
                                 turns: thread.turns,
                                 activeTurnIndex: activeTurnIndex,
-                                viewportSize: viewportSize,
+                                viewportSize: minimapViewportSize,
                                 onJumpToTurn: { index in
                                     guard thread.turns.indices.contains(index) else { return }
                                     dampedScroller.stop()
@@ -3989,6 +4019,24 @@ struct AgentTimelineScrollView: View {
                             }
                         }
                     }
+                    .onChange(of: bottomOverlayInset) { oldInset, newInset in
+                        guard abs(newInset - oldInset) > 0.5,
+                              isNearBottom,
+                              !dampedScroller.hasRecentUserScrollInput else { return }
+                        Task { @MainActor in
+                            await Task.yield()
+                            guard isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+                            if newInset > oldInset {
+                                if dampedScroller.isAttached {
+                                    dampedScroller.snapToBottom()
+                                } else {
+                                    proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                                }
+                            } else {
+                                dampedScroller.clampToBoundsIfOvershot()
+                            }
+                        }
+                    }
                 }
             } else {
                 let isClosedEmpty = (thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession)
@@ -4006,6 +4054,7 @@ struct AgentTimelineScrollView: View {
                                 "可在左侧选择会话、按 ⌘N，或在下方直接输入开始新会话。")
                             : emptyDetail)
                 )
+                .padding(.bottom, max(0, bottomOverlayInset))
             }
         }
         .clipped()
@@ -5213,6 +5262,7 @@ struct AgentComposerPanel: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let thread: AgentThreadRecord?
     var containerWidth: CGFloat? = nil
+    var onComposerDockHeightChange: ((CGFloat) -> Void)? = nil
     var onOpenPersonasManager: (() -> Void)? = nil
 
     private struct MentionFileItem: Identifiable {
@@ -5284,155 +5334,171 @@ struct AgentComposerPanel: View {
             ).map(MentionFileItem.init)
         }()
 
-        let composerInsets = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(
-            for: Double(containerWidth.flatMap { $0 > 1 ? $0 : nil } ?? 1000)
-        )
-        let composerModeMax = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
         let safeComposerContainer = containerWidth.flatMap { $0 > 1 ? $0 : nil }
+        let composerModeMax = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
         let targetComposerWidth: CGFloat? = {
             if let safeComposerContainer {
                 return composerModeMax.map { min(safeComposerContainer, $0) } ?? safeComposerContainer
             }
             return composerModeMax
         }()
+        let composerInsets = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(
+            for: Double(targetComposerWidth ?? safeComposerContainer ?? 1000)
+        )
+        let activeComposerSelection = thread?.modelSelection ?? viewModel.selectedModelSelection
+        let activeComposerInstance = viewModel.activeInstance(for: activeComposerSelection)
+        let hasActiveQuota = activeComposerInstance.map {
+            !(viewModel.quotaByInstanceID[$0.id]?.items.isEmpty ?? true)
+                || viewModel.refreshingQuotaInstanceIDs.contains($0.id)
+        } ?? false
+        let showWorkspaceControls = !viewModel.projectsSnapshot.isEmpty || thread != nil || hasActiveQuota
 
-        return VStack(alignment: .leading, spacing: 7) {
-            if !displayedSlashItems.isEmpty {
-                slashAutocompletePopup(
-                    items: displayedSlashItems,
-                    provider: activeProvider,
-                    selectedIndex: min(selectedSlashIndex, max(0, displayedSlashItems.count - 1))
-                )
-            } else if !displayedMentionItems.isEmpty {
-                mentionAutocompletePopup(
-                    items: displayedMentionItems,
-                    selectedIndex: min(selectedMentionIndex, max(0, displayedMentionItems.count - 1))
-                )
-            }
-
-            let activeComposerSelection = thread?.modelSelection ?? viewModel.selectedModelSelection
-            let activeComposerInstance = viewModel.activeInstance(for: activeComposerSelection)
-            let hasActiveQuota = activeComposerInstance.map {
-                !(viewModel.quotaByInstanceID[$0.id]?.items.isEmpty ?? true)
-                    || viewModel.refreshingQuotaInstanceIDs.contains($0.id)
-            } ?? false
-            if !viewModel.projectsSnapshot.isEmpty || thread != nil || hasActiveQuota {
-                AgentComposerWorkspaceControls(
-                    viewModel: viewModel,
-                    thread: thread,
-                    isRunning: isRunning
-                )
-            }
-
-            if !viewModel.pendingAttachments.isEmpty {
-                AgentComposerAttachmentStrip(
-                    attachments: viewModel.pendingAttachments,
-                    onPreviewImage: { images, selectedID in
-                        viewModel.presentImagePreview(images, selectedID: selectedID)
-                    },
-                    onRemove: { id in
-                        viewModel.pendingAttachments.removeAll { $0.id == id }
-                    }
-                )
-            }
-
-            AlmaComposerEditor(
-                text: $viewModel.draftText,
-                placeholder: isRunning
-                    ? L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…")
-                    : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）"),
-                focusToken: viewModel.composerFocusToken,
-                minHeight: UI.s(42),
-                maxHeight: UI.s(144),
-                onIdealHeightChange: { newHeight in
-                    editorHeight = newHeight
-                },
-                onSubmit: {
-                    guard canSend else { return }
-                    let dispatchMode = isRunning ? viewModel.activeTurnSendPreference.dispatchMode : .startImmediately
-                    dispatchComposerMessage(mode: dispatchMode)
-                },
-                onCancel: {
-                    if !displayedSlashItems.isEmpty {
-                        slashPopupDismissed = true
-                    } else if !displayedMentionItems.isEmpty {
-                        mentionPopupDismissed = true
-                    }
-                },
-                onFocusChange: { composerFocused = $0 },
-                onPasteAttachments: { outcome in
-                    let items = outcome.attachments
-                    guard !items.isEmpty else { return false }
-                    viewModel.pendingAttachments.append(contentsOf: items)
-                    return outcome.shouldConsumePaste
-                },
-                onKeyCommand: { keyCode in
-                    if !displayedSlashItems.isEmpty {
-                        return handleAutocompleteKeyCommand(
-                            keyCode: keyCode,
-                            items: displayedSlashItems,
-                            selectedIndex: $selectedSlashIndex,
-                            onSelect: applySlashCommandSelection,
-                            onDismiss: { slashPopupDismissed = true }
-                        )
-                    }
-                    if !displayedMentionItems.isEmpty {
-                        return handleAutocompleteKeyCommand(
-                            keyCode: keyCode,
-                            items: displayedMentionItems,
-                            selectedIndex: $selectedMentionIndex,
-                            onSelect: { applyMentionSelection($0.path) },
-                            onDismiss: { mentionPopupDismissed = true }
-                        )
-                    }
-                    return false
+        return GlassGroup(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                if !displayedSlashItems.isEmpty {
+                    slashAutocompletePopup(
+                        items: displayedSlashItems,
+                        provider: activeProvider,
+                        selectedIndex: min(selectedSlashIndex, max(0, displayedSlashItems.count - 1))
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if !displayedMentionItems.isEmpty {
+                    mentionAutocompletePopup(
+                        items: displayedMentionItems,
+                        selectedIndex: min(selectedMentionIndex, max(0, displayedMentionItems.count - 1))
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
-            )
-            .frame(height: editorHeight)
-            .animation(.almaEaseOut(duration: 0.18), value: editorHeight)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .glassRecessed(cornerRadius: 10)
-            .almaComposerFlowBorder(
-                state: AlmaComposerFlowState.resolve(
-                    isRunning: isRunning,
-                    pendingInputKind: thread?.pendingInputKind,
-                    isFocused: composerFocused,
-                    isDropTargeted: isDropTargeted
-                ),
-                cornerRadius: 10
-            )
 
-            HStack(spacing: 6) {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        providerAndModelMenu
-                        if !AgentModelDisplayHelpers.reasoningChoices(
-                            for: activeDescriptor,
-                            provider: effectiveModelSelection.provider
-                        ).isEmpty {
-                            thinkingStrengthMenu
+                if !viewModel.pendingAttachments.isEmpty {
+                    AgentComposerAttachmentStrip(
+                        attachments: viewModel.pendingAttachments,
+                        onPreviewImage: { images, selectedID in
+                            viewModel.presentImagePreview(images, selectedID: selectedID)
+                        },
+                        onRemove: { id in
+                            viewModel.pendingAttachments.removeAll { $0.id == id }
                         }
-                        personaPickerMenu
-                        runtimeModeMenu
-                        interactionModeToggle
-                        attachmentButtons
-                    }
+                    )
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+
+                VStack(alignment: .leading, spacing: 7) {
+                    if showWorkspaceControls {
+                        AgentComposerWorkspaceControls(
+                            viewModel: viewModel,
+                            thread: thread,
+                            isRunning: isRunning
+                        )
+                    }
+
+                    AlmaComposerEditor(
+                        text: $viewModel.draftText,
+                        placeholder: isRunning
+                            ? L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…")
+                            : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）"),
+                        focusToken: viewModel.composerFocusToken,
+                        minHeight: UI.s(42),
+                        maxHeight: UI.s(144),
+                        onIdealHeightChange: { newHeight in
+                            editorHeight = newHeight
+                        },
+                        onSubmit: {
+                            guard canSend else { return }
+                            let dispatchMode = isRunning ? viewModel.activeTurnSendPreference.dispatchMode : .startImmediately
+                            dispatchComposerMessage(mode: dispatchMode)
+                        },
+                        onCancel: {
+                            if !displayedSlashItems.isEmpty {
+                                slashPopupDismissed = true
+                            } else if !displayedMentionItems.isEmpty {
+                                mentionPopupDismissed = true
+                            }
+                        },
+                        onFocusChange: { composerFocused = $0 },
+                        onPasteAttachments: { outcome in
+                            let items = outcome.attachments
+                            guard !items.isEmpty else { return false }
+                            viewModel.pendingAttachments.append(contentsOf: items)
+                            return outcome.shouldConsumePaste
+                        },
+                        onKeyCommand: { keyCode in
+                            if !displayedSlashItems.isEmpty {
+                                return handleAutocompleteKeyCommand(
+                                    keyCode: keyCode,
+                                    items: displayedSlashItems,
+                                    selectedIndex: $selectedSlashIndex,
+                                    onSelect: applySlashCommandSelection,
+                                    onDismiss: { slashPopupDismissed = true }
+                                )
+                            }
+                            if !displayedMentionItems.isEmpty {
+                                return handleAutocompleteKeyCommand(
+                                    keyCode: keyCode,
+                                    items: displayedMentionItems,
+                                    selectedIndex: $selectedMentionIndex,
+                                    onSelect: { applyMentionSelection($0.path) },
+                                    onDismiss: { mentionPopupDismissed = true }
+                                )
+                            }
+                            return false
+                        }
+                    )
+                    .frame(height: editorHeight)
+                    .animation(.almaEaseOut(duration: 0.18), value: editorHeight)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .glassRecessed(cornerRadius: 10)
+
+                    HStack(spacing: 6) {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 5) {
+                                providerAndModelMenu
+                                if !AgentModelDisplayHelpers.reasoningChoices(
+                                    for: activeDescriptor,
+                                    provider: effectiveModelSelection.provider
+                                ).isEmpty {
+                                    thinkingStrengthMenu
+                                }
+                                personaPickerMenu
+                                runtimeModeMenu
+                                interactionModeToggle
+                                attachmentButtons
+                            }
+                        }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .layoutPriority(-1)
+
+                        Spacer(minLength: 4)
+
+                        contextMeterIconButton
+
+                        actionButtons(isRunning: isRunning, canSend: canSend)
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .layoutPriority(-1)
-
-                Spacer(minLength: 4)
-
-                contextMeterIconButton
-
-                actionButtons(isRunning: isRunning, canSend: canSend)
+                .composerLiquidGlassPanel(role: .composer, cornerRadius: 16)
+                .almaComposerFlowBorder(
+                    state: AlmaComposerFlowState.resolve(
+                        isRunning: isRunning,
+                        pendingInputKind: thread?.pendingInputKind,
+                        isFocused: composerFocused,
+                        isDropTargeted: isDropTargeted
+                    ),
+                    cornerRadius: 16
+                )
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    onComposerDockHeightChange?(newHeight + 10)
+                }
             }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .animation(.almaEaseOut(duration: 0.20), value: viewModel.pendingAttachments.isEmpty)
         }
         .padding(.leading, CGFloat(composerInsets.leading))
         .padding(.trailing, CGFloat(composerInsets.trailing))
-        .padding(.vertical, 9)
+        .padding(.bottom, 10)
         .frame(
             width: targetComposerWidth,
             alignment: .leading
@@ -5693,11 +5759,7 @@ struct AgentComposerPanel: View {
                 }
             }
         }
-        .glassRecessed(cornerRadius: 10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.difHairline, lineWidth: 1)
-        )
+        .composerLiquidGlassPanel(role: .attachmentTray, cornerRadius: 12)
     }
 
     // MARK: Model & Thinking Menus (Item 1)
@@ -6871,6 +6933,7 @@ struct AgentSideChatDrawer: View {
     @State private var sideComposerFocused = false
     @State private var isSideDropTargeted = false
     @State private var sideEditorHeight: CGFloat = UI.s(34)
+    @State private var sideComposerDockHeight: CGFloat = 68
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -6884,31 +6947,64 @@ struct AgentSideChatDrawer: View {
 
             Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1)
 
-            AgentTimelineScrollView(
-                viewModel: viewModel,
-                thread: sideThread,
-                horizontalPadding: 12,
-                verticalPadding: 10,
-                emptyTitle: L("Focused Side Chat", "专注旁聊"),
-                emptyDetail: L(
-                    "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
-                    "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
-                ),
-                onAskSelectionOverride: { quote in
-                    let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
-                    guard !formatted.isEmpty else { return }
-                    if sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        sideDraftText = formatted
-                    } else {
-                        sideDraftText += "\n\n" + formatted
+            ZStack(alignment: .bottom) {
+                AgentTimelineScrollView(
+                    viewModel: viewModel,
+                    thread: sideThread,
+                    horizontalPadding: 12,
+                    verticalPadding: 10,
+                    bottomOverlayInset: sideComposerDockHeight,
+                    emptyTitle: L("Focused Side Chat", "专注旁聊"),
+                    emptyDetail: L(
+                        "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
+                        "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
+                    ),
+                    onAskSelectionOverride: { quote in
+                        let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
+                        guard !formatted.isEmpty else { return }
+                        if sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            sideDraftText = formatted
+                        } else {
+                            sideDraftText += "\n\n" + formatted
+                        }
+                        sideFocusToken += 1
                     }
-                    sideFocusToken += 1
+                )
+
+                GlassGroup(spacing: 6) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !sidePendingAttachments.isEmpty {
+                            AgentComposerAttachmentStrip(
+                                attachments: sidePendingAttachments,
+                                compact: true,
+                                onPreviewImage: { images, selectedID in
+                                    viewModel.presentImagePreview(images, selectedID: selectedID)
+                                },
+                                onRemove: { id in
+                                    sidePendingAttachments.removeAll { $0.id == id }
+                                }
+                            )
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+
+                        sideComposerBar
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                                let dock = newHeight + 9
+                                if abs(dock - sideComposerDockHeight) > 0.5 {
+                                    sideComposerDockHeight = dock
+                                }
+                            }
+                    }
+                    .animation(.almaEaseOut(duration: 0.20), value: sidePendingAttachments.isEmpty)
                 }
-            )
-
-            Rectangle().fill(Color.difHairline.opacity(0.65)).frame(height: 1)
-
-            sideComposerBar
+                .padding(.horizontal, 10)
+                .padding(.bottom, 9)
+                .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isSideDropTargeted) { providers in
+                    AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
+                        sidePendingAttachments.append(contentsOf: dropped)
+                    }
+                }
+            }
         }
         .background(floatingGlassBackground)
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -7050,100 +7146,81 @@ struct AgentSideChatDrawer: View {
         let isRunning = sideThread.isRunning
         let canSend = !trimmed.isEmpty || !sidePendingAttachments.isEmpty
 
-        return VStack(alignment: .leading, spacing: 6) {
-            if !sidePendingAttachments.isEmpty {
-                AgentComposerAttachmentStrip(
-                    attachments: sidePendingAttachments,
-                    onPreviewImage: { images, selectedID in
-                        viewModel.presentImagePreview(images, selectedID: selectedID)
-                    },
-                    onRemove: { id in
-                        sidePendingAttachments.removeAll { $0.id == id }
+        return HStack(alignment: .bottom, spacing: 7) {
+            AlmaComposerEditor(
+                text: $sideDraftText,
+                placeholder: L("Ask in side chat…", "在旁聊中追问…"),
+                focusToken: sideFocusToken,
+                minHeight: UI.s(34),
+                maxHeight: UI.s(96),
+                onIdealHeightChange: { newHeight in
+                    sideEditorHeight = newHeight
+                },
+                onSubmit: {
+                    guard canSend else { return }
+                    sendSideMessage()
+                },
+                onCancel: {},
+                onFocusChange: { focused in
+                    sideComposerFocused = focused
+                    viewModel.isSideChatComposerFocused = focused
+                    if focused {
+                        viewModel.onUserInteraction?()
                     }
-                )
-            }
-
-            HStack(alignment: .bottom, spacing: 7) {
-                AlmaComposerEditor(
-                    text: $sideDraftText,
-                    placeholder: L("Ask in side chat…", "在旁聊中追问…"),
-                    focusToken: sideFocusToken,
-                    minHeight: UI.s(34),
-                    maxHeight: UI.s(96),
-                    onIdealHeightChange: { newHeight in
-                        sideEditorHeight = newHeight
-                    },
-                    onSubmit: {
-                        guard canSend else { return }
-                        sendSideMessage()
-                    },
-                    onCancel: {},
-                    onFocusChange: { focused in
-                        sideComposerFocused = focused
-                        viewModel.isSideChatComposerFocused = focused
-                        if focused {
-                            viewModel.onUserInteraction?()
-                        }
-                    },
-                    onPasteAttachments: { outcome in
-                        let items = outcome.attachments
-                        guard !items.isEmpty else { return false }
-                        sidePendingAttachments.append(contentsOf: items)
-                        return outcome.shouldConsumePaste
-                    }
-                )
-                .frame(height: sideEditorHeight)
-                .animation(.almaEaseOut(duration: 0.18), value: sideEditorHeight)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .glassRecessed(cornerRadius: 11)
-                .almaComposerFlowBorder(
-                    state: AlmaComposerFlowState.resolve(
-                        isRunning: isRunning,
-                        pendingInputKind: sideThread.pendingInputKind,
-                        isFocused: sideComposerFocused,
-                        isDropTargeted: isSideDropTargeted
-                    ),
-                    cornerRadius: 11,
-                    idleBorderColor: Color.difHairline.opacity(0.7)
-                )
-
-                if isRunning {
-                    Button {
-                        viewModel.onInterruptRun?(sideThread.id)
-                    } label: {
-                        Image(systemName: "stop.fill")
-                            .font(.ui(size: 10))
-                            .foregroundStyle(Color.difRemoved)
-                            .frame(width: UI.s(28), height: UI.s(28))
-                            .liquidGlassControl(.destructive, in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .difHelp(L("Stop side chat turn", "停止旁聊当前输出"))
-                } else {
-                    Button {
-                        sendSideMessage()
-                    } label: {
-                        Image(systemName: "paperplane.fill")
-                            .font(.ui(size: 10))
-                            .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
-                            .frame(width: UI.s(28), height: UI.s(28))
-                            .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .opacity(canSend ? 1 : 0.55)
-                    .difHelp(L("Send message in side chat", "发送旁聊消息"))
+                },
+                onPasteAttachments: { outcome in
+                    let items = outcome.attachments
+                    guard !items.isEmpty else { return false }
+                    sidePendingAttachments.append(contentsOf: items)
+                    return outcome.shouldConsumePaste
                 }
+            )
+            .frame(height: sideEditorHeight)
+            .animation(.almaEaseOut(duration: 0.18), value: sideEditorHeight)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .glassRecessed(cornerRadius: 10)
+
+            if isRunning {
+                Button {
+                    viewModel.onInterruptRun?(sideThread.id)
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.ui(size: 10))
+                        .foregroundStyle(Color.difRemoved)
+                        .frame(width: UI.s(28), height: UI.s(28))
+                        .liquidGlassControl(.destructive, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Stop side chat turn", "停止旁聊当前输出"))
+            } else {
+                Button {
+                    sendSideMessage()
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.ui(size: 10))
+                        .foregroundStyle(canSend ? Color.difAccent : Color.difText3)
+                        .frame(width: UI.s(28), height: UI.s(28))
+                        .liquidGlassControl(canSend ? .accent : .neutral, in: Capsule(), interactive: canSend)
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .opacity(canSend ? 1 : 0.55)
+                .difHelp(L("Send message in side chat", "发送旁聊消息"))
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.vertical, 9)
-        .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isSideDropTargeted) { providers in
-            AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
-                sidePendingAttachments.append(contentsOf: dropped)
-            }
-        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 8)
+        .composerLiquidGlassPanel(role: .composer, cornerRadius: 14)
+        .almaComposerFlowBorder(
+            state: AlmaComposerFlowState.resolve(
+                isRunning: isRunning,
+                pendingInputKind: sideThread.pendingInputKind,
+                isFocused: sideComposerFocused,
+                isDropTargeted: isSideDropTargeted
+            ),
+            cornerRadius: 14
+        )
     }
 
     private func sendSideMessage() {
