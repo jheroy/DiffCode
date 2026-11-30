@@ -424,6 +424,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.updatedAt = Date()
             }
 
+        case .updateThreadMetadata(let threadID, let title, let updateBranch, let branch, let updateWorktreePath, let worktreePath):
+            return try await updateThread(id: threadID) { record in
+                if let trimmed = title?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                    record.title = trimmed
+                    record.hasCustomTitle = true
+                    record.titleNeedsRefinement = false
+                }
+                if updateBranch {
+                    let trimmedBranch = branch?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    record.branch = (trimmedBranch?.isEmpty == false) ? trimmedBranch : nil
+                }
+                if updateWorktreePath {
+                    let trimmedPath = worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    record.worktreePath = (trimmedPath?.isEmpty == false) ? trimmedPath : nil
+                }
+                record.updatedAt = Date()
+            }
+
         case .switchProvider(let threadID, let modelSelection):
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
 

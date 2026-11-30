@@ -172,15 +172,18 @@ enum ConnectAuthConstants {
 }
 
 extension ConnectAuthService {
-    /// Upgrades persisted/renewed full-access client sessions from older builds to include `relay:configure`
-    /// without widening intentionally restricted tokens (e.g. `relay:read` or `relay:write`-only tokens).
+    /// Upgrades persisted/renewed full-access client sessions from older builds to include newer standard
+    /// scopes (`relay:configure`, `source-control:write`, `filesystem:read`) without widening restricted tokens.
     nonisolated static func upgradingStandardScopesIfNeeded(_ scopes: [String]) -> [String] {
         guard scopes.contains("access:write"),
-              scopes.contains("relay:write"),
-              !scopes.contains("relay:configure") else {
+              scopes.contains("relay:write") else {
             return scopes
         }
-        return scopes + ["relay:configure"]
+        var upgraded = scopes
+        for required in ["relay:configure", "source-control:write", "filesystem:read"] where !upgraded.contains(required) {
+            upgraded.append(required)
+        }
+        return upgraded
     }
 }
 

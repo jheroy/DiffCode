@@ -3005,6 +3005,546 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(threads.first?["status"]?.stringValue, "idle")
         XCTAssertEqual(threads.first?["activeRunId"], .null)
     }
+
+    // MARK: - VCS, Git Stacked Action, Review, Workspace Entries & Server Capabilities
+
+    private func invokeUnaryRPC(
+        _ router: EffectRPCRouter,
+        id: Int,
+        tag: String,
+        payload: JSONValue,
+        principal: ConnectAuthenticatedPrincipal
+    ) async throws -> EffectRPCExit {
+        let collector = ConnectRPCTestCollector()
+        await router.handleRPCMessage(
+            .request(id: .int(id), tag: tag, payload: payload, headers: []),
+            principal: principal,
+            send: { msg in await collector.append(msg) },
+            registerStreamTask: { reqId, task in await collector.register(id: reqId, task: task) },
+            cancelStreamTask: { reqId in await collector.cancel(id: reqId) }
+        )
+        let messages = await collector.snapshotMessages()
+        XCTAssertEqual(messages.count, 1, "Expected 1 response for \(tag), got \(messages)")
+        guard case let .exit(_, exit) = messages[0] else {
+            throw NSError(domain: "ConnectProtocolTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Expected Exit for \(tag)"])
+        }
+        return exit
+    }
+
+    private func createTempGitRepo(prefix: String) async throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let env: [String: String] = [
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Dif Test",
+            "GIT_AUTHOR_EMAIL": "dif-test@example.com",
+            "GIT_COMMITTER_NAME": "Dif Test",
+            "GIT_COMMITTER_EMAIL": "dif-test@example.com",
+        ]
+        _ = try await Git.run(["init", "-b", "main"], in: root, environment: env)
+        try Data("print(\"hello\")\n".utf8).write(to: root.appendingPathComponent("main.swift"))
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent("Sources/App", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        try Data("struct AppConfig {}\n".utf8).write(to: root.appendingPathComponent("Sources/App/Config.swift"))
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: root.appendingPathComponent("Sources/App/logo.png"))
+        _ = try await Git.run(["add", "."], in: root, environment: env)
+        _ = try await Git.run(["commit", "-m", "chore: initial commit"], in: root, environment: env)
+        return root
+    }
+
+    func testVCSAndGitAndReviewRPCsAgainstRealRepository() async throws {
+        let repo = try await createTempGitRepo(prefix: "dif-vcs-rpc")
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        // Create a secondary branch so vcs.listRefs returns multiple refs
+        _ = try await Git.run(["branch", "feature/mobile-git"], in: repo)
+
+        let auth = ConnectAuthService(environmentID: "env-vcs-1", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                generateCommitMessage: { _, _, _ in
+                    "feat: update main from mobile test"
+                }
+            )
+        )
+        let fullPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-vcs",
+            subject: "iphone-vcs",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-vcs",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let readOnlyPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-ro",
+            subject: "iphone-ro",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read"],
+            proofKeyThumbprint: "tp-ro",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // 0. Scope check rejects write RPC without source-control:write
+        let deniedExit = try await invokeUnaryRPC(
+            router,
+            id: 100,
+            tag: "vcs.createRef",
+            payload: .object(["cwd": .string(repo.path), "refName": .string("denied-branch")]),
+            principal: readOnlyPrincipal
+        )
+        guard case .failure = deniedExit else {
+            return XCTFail("Expected insufficientScope failure for vcs.createRef")
+        }
+
+        // 1. vcs.listRefs returns branches with main marked current
+        let listExit = try await invokeUnaryRPC(
+            router,
+            id: 101,
+            tag: "vcs.listRefs",
+            payload: .object(["cwd": .string(repo.path), "refKind": .string("local"), "limit": .int(50)]),
+            principal: fullPrincipal
+        )
+        guard case let .success(listVal) = listExit else {
+            return XCTFail("Expected success from vcs.listRefs, got \(listExit)")
+        }
+        XCTAssertEqual(listVal["isRepo"]?.boolValue, true)
+        let refs = listVal["refs"]?.arrayValue ?? []
+        XCTAssertEqual(refs.count, 2)
+        XCTAssertTrue(refs.contains(where: { $0["name"]?.stringValue == "main" && $0["current"]?.boolValue == true }))
+        XCTAssertTrue(refs.contains(where: { $0["name"]?.stringValue == "feature/mobile-git" }))
+
+        // 2. subscribeVcsStatus & subscribeVcsBranch emit initial snapshots and stay open
+        let streamCollector = ConnectRPCTestCollector()
+        let statusReqID: EffectRPCRequestID = .int(102)
+        let branchReqID: EffectRPCRequestID = .int(103)
+        await router.handleRPCMessage(
+            .request(id: statusReqID, tag: "subscribeVcsStatus", payload: .object(["cwd": .string(repo.path)]), headers: []),
+            principal: fullPrincipal,
+            send: { msg in await streamCollector.append(msg) },
+            registerStreamTask: { id, task in await streamCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await streamCollector.cancel(id: id) }
+        )
+        await router.handleRPCMessage(
+            .request(id: branchReqID, tag: "subscribeVcsBranch", payload: .object(["cwd": .string(repo.path)]), headers: []),
+            principal: fullPrincipal,
+            send: { msg in await streamCollector.append(msg) },
+            registerStreamTask: { id, task in await streamCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await streamCollector.cancel(id: id) }
+        )
+        for _ in 0..<50 {
+            if await streamCollector.count() >= 2 { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let initialMsgs = await streamCollector.snapshotMessages()
+        XCTAssertGreaterThanOrEqual(initialMsgs.count, 2)
+        XCTAssertTrue(initialMsgs.contains { msg in
+            if case let .chunk(id, vals) = msg, id == statusReqID {
+                return vals.first?["_tag"]?.stringValue == "snapshot"
+                    && vals.first?["local"]?["isRepo"]?.boolValue == true
+                    && vals.first?["local"]?["refName"]?.stringValue == "main"
+            }
+            return false
+        })
+        XCTAssertTrue(initialMsgs.contains { msg in
+            if case let .chunk(id, vals) = msg, id == branchReqID {
+                return vals.first?["isRepo"]?.boolValue == true
+                    && vals.first?["refName"]?.stringValue == "main"
+            }
+            return false
+        })
+
+        // 3. vcs.createRef + vcs.switchRef updates branch subscription
+        let createExit = try await invokeUnaryRPC(
+            router,
+            id: 104,
+            tag: "vcs.createRef",
+            payload: .object(["cwd": .string(repo.path), "refName": .string("feat/work"), "switchRef": .bool(true)]),
+            principal: fullPrincipal
+        )
+        guard case let .success(createVal) = createExit else {
+            return XCTFail("Expected success from vcs.createRef")
+        }
+        XCTAssertEqual(createVal["refName"]?.stringValue, "feat/work")
+
+        // Wait briefly for branch update broadcast
+        for _ in 0..<30 {
+            let msgs = await streamCollector.snapshotMessages()
+            if msgs.contains(where: { msg in
+                if case let .chunk(id, vals) = msg, id == branchReqID {
+                    return vals.contains(where: { $0["refName"]?.stringValue == "feat/work" })
+                }
+                return false
+            }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
+        // Interrupt open VCS streams
+        await router.handleRPCMessage(
+            .interrupt(requestId: statusReqID),
+            principal: fullPrincipal,
+            send: { msg in await streamCollector.append(msg) },
+            registerStreamTask: { id, task in await streamCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await streamCollector.cancel(id: id) }
+        )
+        await router.handleRPCMessage(
+            .interrupt(requestId: branchReqID),
+            principal: fullPrincipal,
+            send: { msg in await streamCollector.append(msg) },
+            registerStreamTask: { id, task in await streamCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await streamCollector.cancel(id: id) }
+        )
+
+        // 4. Modify working tree, inspect review RPCs, then run streaming git.runStackedAction commit
+        try Data("print(\"hello\")\nprint(\"world\")\n".utf8).write(to: repo.appendingPathComponent("main.swift"))
+
+        let previewExit = try await invokeUnaryRPC(
+            router,
+            id: 105,
+            tag: "review.getDiffPreview",
+            payload: .object(["cwd": .string(repo.path), "sourceKind": .string("working-tree")]),
+            principal: fullPrincipal
+        )
+        guard case let .success(previewVal) = previewExit else {
+            return XCTFail("Expected success from review.getDiffPreview")
+        }
+        let sources = previewVal["sources"]?.arrayValue ?? []
+        XCTAssertEqual(sources.first?["kind"]?.stringValue, "working-tree")
+        XCTAssertFalse((sources.first?["files"]?.arrayValue ?? []).isEmpty)
+
+        let fileContentsExit = try await invokeUnaryRPC(
+            router,
+            id: 106,
+            tag: "review.getDiffFileContents",
+            payload: .object([
+                "cwd": .string(repo.path),
+                "oldPath": .string("main.swift"),
+                "newPath": .string("main.swift"),
+                "sourceKind": .string("working-tree"),
+                "changeType": .string("change"),
+            ]),
+            principal: fullPrincipal
+        )
+        guard case let .success(contentsVal) = fileContentsExit else {
+            return XCTFail("Expected success from review.getDiffFileContents")
+        }
+        XCTAssertTrue(contentsVal["newContents"]?.stringValue?.contains("world") == true)
+
+        // Streaming git.runStackedAction commit
+        let gitCollector = ConnectRPCTestCollector()
+        let actionReqID: EffectRPCRequestID = .int(107)
+        await router.handleRPCMessage(
+            .request(
+                id: actionReqID,
+                tag: "git.runStackedAction",
+                payload: .object([
+                    "actionId": .string("act-commit-1"),
+                    "cwd": .string(repo.path),
+                    "action": .string("commit"),
+                ]),
+                headers: []
+            ),
+            principal: fullPrincipal,
+            send: { msg in await gitCollector.append(msg) },
+            registerStreamTask: { id, task in await gitCollector.register(id: id, task: task) },
+            cancelStreamTask: { id in await gitCollector.cancel(id: id) }
+        )
+        if let task = await gitCollector.task(for: actionReqID) {
+            await task.value
+        }
+        let gitMsgs = await gitCollector.snapshotMessages()
+        let progressKinds: [String] = gitMsgs.flatMap { msg -> [String] in
+            if case let .chunk(_, vals) = msg {
+                return vals.compactMap { $0["kind"]?.stringValue }
+            }
+            return []
+        }
+        XCTAssertTrue(progressKinds.contains("action_started"))
+        XCTAssertTrue(progressKinds.contains("action_finished"))
+
+        // 5. review.getBranchCommits against baseRef=main shows the newly created commit on feat/work
+        let commitsExit = try await invokeUnaryRPC(
+            router,
+            id: 108,
+            tag: "review.getBranchCommits",
+            payload: .object(["cwd": .string(repo.path), "baseRef": .string("main")]),
+            principal: fullPrincipal
+        )
+        guard case let .success(commitsVal) = commitsExit else {
+            return XCTFail("Expected success from review.getBranchCommits")
+        }
+        XCTAssertEqual(commitsVal["commits"]?.arrayValue?.count, 1)
+        XCTAssertEqual(commitsVal["commits"]?.arrayValue?.first?["subject"]?.stringValue, "feat: update main from mobile test")
+
+        // 6. vcs.createWorktree + vcs.removeWorktree
+        let wtCreateExit = try await invokeUnaryRPC(
+            router,
+            id: 109,
+            tag: "vcs.createWorktree",
+            payload: .object([
+                "cwd": .string(repo.path),
+                "refName": .string("main"),
+                "newRefName": .string("wt-mobile"),
+            ]),
+            principal: fullPrincipal
+        )
+        guard case let .success(wtVal) = wtCreateExit,
+              let wtPath = wtVal["worktree"]?["path"]?.stringValue else {
+            return XCTFail("Expected success from vcs.createWorktree")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wtPath))
+        let wtRemoveExit = try await invokeUnaryRPC(
+            router,
+            id: 110,
+            tag: "vcs.removeWorktree",
+            payload: .object(["cwd": .string(repo.path), "path": .string(wtPath), "force": .bool(true)]),
+            principal: fullPrincipal
+        )
+        guard case .success = wtRemoveExit else {
+            return XCTFail("Expected success from vcs.removeWorktree")
+        }
+    }
+
+    func testProjectsAndFilesystemEntriesRPCs() async throws {
+        let repo = try await createTempGitRepo(prefix: "dif-entries-rpc")
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        let auth = ConnectAuthService(environmentID: "env-proj-1", persistToDisk: false)
+        let router = EffectRPCRouter(authService: auth, bridge: ConnectServiceBridge())
+        let fsPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-fs",
+            subject: "iphone-fs",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-fs",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let deniedPrincipal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-no-fs",
+            subject: "iphone-no-fs",
+            method: .dpopAccessToken,
+            scopes: ["orchestration:read"],
+            proofKeyThumbprint: "tp-no-fs",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // 0. Requires filesystem:read
+        let deniedExit = try await invokeUnaryRPC(
+            router,
+            id: 200,
+            tag: "projects.searchEntries",
+            payload: .object(["cwd": .string(repo.path), "query": .string("Config")]),
+            principal: deniedPrincipal
+        )
+        guard case .failure = deniedExit else {
+            return XCTFail("Expected insufficientScope failure for projects.searchEntries")
+        }
+
+        // 1. projects.searchEntries with @ prefix and imageOnly filter
+        let searchExit = try await invokeUnaryRPC(
+            router,
+            id: 201,
+            tag: "projects.searchEntries",
+            payload: .object(["cwd": .string(repo.path), "query": .string("@Config"), "limit": .int(20)]),
+            principal: fsPrincipal
+        )
+        guard case let .success(searchVal) = searchExit else {
+            return XCTFail("Expected success from projects.searchEntries")
+        }
+        let entries = searchVal["entries"]?.arrayValue ?? []
+        XCTAssertTrue(entries.contains(where: { $0["path"]?.stringValue == "Sources/App/Config.swift" && $0["kind"]?.stringValue == "file" }))
+
+        let imageSearchExit = try await invokeUnaryRPC(
+            router,
+            id: 202,
+            tag: "projects.searchEntries",
+            payload: .object(["cwd": .string(repo.path), "query": .string("logo"), "imageOnly": .bool(true)]),
+            principal: fsPrincipal
+        )
+        guard case let .success(imageVal) = imageSearchExit else {
+            return XCTFail("Expected success from imageOnly searchEntries")
+        }
+        XCTAssertEqual(imageVal["entries"]?.arrayValue?.first?["path"]?.stringValue, "Sources/App/logo.png")
+
+        // 2. projects.listEntries, projects.readFile, projects.searchContents, filesystem.getMetadata
+        let listExit = try await invokeUnaryRPC(
+            router,
+            id: 203,
+            tag: "projects.listEntries",
+            payload: .object(["cwd": .string(repo.path), "directoryPath": .string("Sources/App")]),
+            principal: fsPrincipal
+        )
+        guard case let .success(listVal) = listExit else {
+            return XCTFail("Expected success from projects.listEntries")
+        }
+        let listedEntries: [JSONValue] = listVal["entries"]?.arrayValue ?? []
+        XCTAssertTrue(listedEntries.contains(where: { $0["path"]?.stringValue == "Sources/App/Config.swift" }))
+
+        let readExit = try await invokeUnaryRPC(
+            router,
+            id: 204,
+            tag: "projects.readFile",
+            payload: .object(["cwd": .string(repo.path), "relativePath": .string("main.swift")]),
+            principal: fsPrincipal
+        )
+        guard case let .success(readVal) = readExit else {
+            return XCTFail("Expected success from projects.readFile")
+        }
+        XCTAssertEqual(readVal["exists"]?.boolValue, true)
+        XCTAssertTrue(readVal["contents"]?.stringValue?.contains("hello") == true)
+
+        let grepExit = try await invokeUnaryRPC(
+            router,
+            id: 205,
+            tag: "projects.searchContents",
+            payload: .object(["cwd": .string(repo.path), "query": .string("AppConfig")]),
+            principal: fsPrincipal
+        )
+        guard case let .success(grepVal) = grepExit else {
+            return XCTFail("Expected success from projects.searchContents")
+        }
+        XCTAssertEqual(grepVal["matches"]?.arrayValue?.first?["path"]?.stringValue, "Sources/App/Config.swift")
+
+        let metaExit = try await invokeUnaryRPC(
+            router,
+            id: 206,
+            tag: "filesystem.getMetadata",
+            payload: .object([
+                "paths": .array([
+                    .string(repo.path),
+                    .string(repo.appendingPathComponent("main.swift").path),
+                    .string(repo.appendingPathComponent("missing.txt").path),
+                ]),
+            ]),
+            principal: fsPrincipal
+        )
+        guard case let .success(metaVal) = metaExit else {
+            return XCTFail("Expected success from filesystem.getMetadata")
+        }
+        let metaEntries = metaVal["entries"]?.arrayValue ?? []
+        XCTAssertEqual(metaEntries.count, 3)
+        XCTAssertEqual(metaEntries[0]["kind"]?.stringValue, "directory")
+        XCTAssertEqual(metaEntries[1]["kind"]?.stringValue, "file")
+        XCTAssertEqual(metaEntries[2], .null)
+    }
+
+    func testServerConfigSlashCommandsSkillsWorkspaceSnapshotsAndThreadMetadata() async throws {
+        // 1. Legacy scope upgrade preserves restriction while ensuring mobile scopes
+        XCTAssertEqual(ConnectAuthService.upgradingStandardScopesIfNeeded(["relay:read"]), ["relay:read"])
+        let upgraded = ConnectAuthService.upgradingStandardScopesIfNeeded(["access:write", "relay:write"])
+        XCTAssertTrue(upgraded.contains("relay:configure"))
+        XCTAssertTrue(upgraded.contains("source-control:write"))
+        XCTAssertTrue(upgraded.contains("filesystem:read"))
+
+        // 2. server.getConfig & server.refreshProviders include slashCommands, skills & workspaceSnapshots
+        let storeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-srv-cfg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+        let store = ThreadStore(directoryURL: storeRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: storeRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+
+        let threadID = UUID()
+        try await store.save(AgentThreadRecord(
+            id: threadID,
+            title: "Mobile Branch Thread",
+            repoRootPath: "/tmp/dif-ws",
+            branch: "main"
+        ))
+
+        let auth = ConnectAuthService(environmentID: "env-srv-1", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                orchestration: engine,
+                listProviders: {
+                    [ProviderHealthStatus(provider: .claude, instanceID: "claude-main", isInstalled: true, isAuthenticated: true, transportKind: .cliStreamJson)]
+                },
+                listProviderSlashCommands: { _, _, _ in
+                    [ProviderSlashCommandDescriptor(name: "/review", description: "Run review")]
+                },
+                listSkills: { _ in
+                    [SkillDefinition(
+                        name: "tdd",
+                        description: "Test-driven development",
+                        source: .workspaceLocal,
+                        directoryPath: "/tmp/dif-ws/.agents/skills/tdd",
+                        skillFilePath: "/tmp/dif-ws/.agents/skills/tdd/SKILL.md",
+                        isEnabled: true
+                    )]
+                }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-srv",
+            subject: "iphone-srv",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-srv",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let refreshExit = try await invokeUnaryRPC(
+            router,
+            id: 300,
+            tag: "server.refreshProviders",
+            payload: .object([
+                "instanceId": .string("claude-main"),
+                "cwd": .string("/tmp/dif-ws"),
+                "workspaceSnapshotsOnDemand": .bool(true),
+                "machineCatalog": .bool(true),
+            ]),
+            principal: principal
+        )
+        guard case let .success(refreshVal) = refreshExit else {
+            return XCTFail("Expected success from server.refreshProviders")
+        }
+        guard let provider = refreshVal["providers"]?.arrayValue?.first else {
+            return XCTFail("Expected refreshed provider")
+        }
+        XCTAssertEqual(provider["slashCommands"]?.arrayValue?.first?["name"]?.stringValue, "review")
+        XCTAssertEqual(provider["skills"]?.arrayValue?.first?["name"]?.stringValue, "tdd")
+        XCTAssertFalse((provider["catalogDigest"]?.stringValue ?? "").isEmpty)
+        let snapshots = provider["workspaceSnapshots"]?.arrayValue ?? []
+        guard let snapshot = snapshots.first(where: { $0["cwd"]?.stringValue == "/tmp/dif-ws" }) else {
+            return XCTFail("Expected workspaceSnapshot for /tmp/dif-ws")
+        }
+        XCTAssertEqual(snapshot["slashCommands"]?.arrayValue?.first?["name"]?.stringValue, "review")
+        XCTAssertEqual(snapshot["skills"]?.arrayValue?.first?["name"]?.stringValue, "tdd")
+
+        // 3. thread.metadata.update persists branch & worktreePath and shell snapshot exposes branch
+        let metaUpdateExit = try await invokeUnaryRPC(
+            router,
+            id: 301,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("thread.metadata.update"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(threadID.uuidString.lowercased()),
+                "branch": .string("feat/mobile-ready"),
+                "worktreePath": .string("/tmp/dif-ws-wt"),
+            ]),
+            principal: principal
+        )
+        guard case .success = metaUpdateExit else {
+            return XCTFail("Expected success from thread.metadata.update, got \(metaUpdateExit)")
+        }
+        let updatedThread = await engine.thread(id: threadID)
+        XCTAssertEqual(updatedThread?.branch, "feat/mobile-ready")
+        XCTAssertEqual(updatedThread?.worktreePath, "/tmp/dif-ws-wt")
+
+        let shellResp = try await router.handleOrchestrationShell(
+            headers: [EffectRPCRouter.orchestrationProtocolHeader: "\(EffectRPCRouter.orchestrationProtocolVersion)"],
+            principal: principal
+        )
+        let shellJSON = try JSONDecoder().decode(JSONValue.self, from: shellResp.body)
+        XCTAssertEqual(shellJSON["threads"]?.arrayValue?.first?["branch"]?.stringValue, "feat/mobile-ready")
+    }
 }
 
 private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {

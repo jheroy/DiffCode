@@ -3235,7 +3235,7 @@ extension AppStore {
         let slashTokens: [String] = prompt
             .split(whereSeparator: \.isWhitespace)
             .compactMap { token -> String? in
-                guard token.hasPrefix("/"), token.count > 1 else { return nil }
+                guard (token.hasPrefix("/") || token.hasPrefix("$")), token.count > 1 else { return nil }
                 return String(token.dropFirst()).lowercased()
             }
 
@@ -3942,6 +3942,51 @@ extension AppStore {
             },
             listProviders: {
                 await ProviderRegistry.shared.probeAllHealth()
+            },
+            listProviderSlashCommands: { status, cwd, forceRefresh in
+                guard status.isInstalled, !AppEnvironment.isAppStore else { return [] }
+                let cfg = await ProviderRegistry.shared.config(for: status.provider, instanceID: status.instanceID)
+                let trimmedCwd = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let cwdURL = (trimmedCwd?.isEmpty == false ? trimmedCwd : nil)
+                    .map { URL(fileURLWithPath: $0, isDirectory: true) }
+                return await ProviderRegistry.shared.listSlashCommands(
+                    for: status.provider,
+                    config: cfg,
+                    cwd: cwdURL,
+                    forceRefresh: forceRefresh
+                )
+            },
+            listSkills: { [weak self] cwd in
+                let disabled: Set<String> = await MainActor.run { [weak self] in
+                    Set(self?.settings.disabledSkillIDs ?? [])
+                }
+                let trimmedRepo = cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let repoPath = (trimmedRepo?.isEmpty == false) ? trimmedRepo : nil
+                let all = await SkillRegistry.shared.listSkills(repoRootPath: repoPath)
+                return all.map { skill in
+                    var copy = skill
+                    copy.isEnabled = !disabled.contains(skill.id)
+                    return copy
+                }
+            },
+            generateCommitMessage: { [weak self] cwd, diff, summary in
+                let selection: ModelSelection? = await MainActor.run { [weak self] in
+                    self?.settings.aiTaskModelSelection(for: .commit)
+                }
+                let payload = AICommitGenerator.CheckedDiffPayload(
+                    summary: summary,
+                    diff: String(diff.prefix(AICommitGenerator.defaultMaxTotalBytes)),
+                    fileCount: max(1, summary.split(separator: "\n").count),
+                    truncated: diff.utf8.count > AICommitGenerator.defaultMaxTotalBytes
+                )
+                return try? await AICommitGenerator.generate(
+                    from: payload,
+                    format: "conventional",
+                    provider: selection?.provider.legacyAgentProvider ?? .agy,
+                    model: selection?.modelID,
+                    modelSelection: selection,
+                    workingDirectory: cwd
+                )
             },
             getTurnDiff: { threadID, fromTurnCount, toTurnCount in
                 await Self.computeTurnDiff(

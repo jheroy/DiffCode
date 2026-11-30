@@ -1710,6 +1710,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var projectID: UUID?
     var repoRootPath: String?
     var worktreePath: String?
+    var branch: String?
     var providerSessionID: String?
     var providerInstanceID: String?
     var modelSelection: ModelSelection
@@ -1939,6 +1940,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case projectID
         case repoRootPath
         case worktreePath
+        case branch
         case providerSessionID
         case providerInstanceID
         case modelSelection
@@ -1973,6 +1975,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         projectID: UUID? = nil,
         repoRootPath: String? = nil,
         worktreePath: String? = nil,
+        branch: String? = nil,
         providerSessionID: String? = nil,
         providerInstanceID: String? = nil,
         modelSelection: ModelSelection = ModelSelection(),
@@ -2005,6 +2008,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.projectID = projectID
         self.repoRootPath = repoRootPath
         self.worktreePath = worktreePath
+        self.branch = branch
         self.providerSessionID = providerSessionID
         self.providerInstanceID = providerInstanceID
         self.modelSelection = modelSelection
@@ -2040,6 +2044,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         projectID = try container.decodeIfPresent(UUID.self, forKey: .projectID)
         repoRootPath = try container.decodeIfPresent(String.self, forKey: .repoRootPath)
         worktreePath = try container.decodeIfPresent(String.self, forKey: .worktreePath)
+        branch = try container.decodeIfPresent(String.self, forKey: .branch)
         providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)
         providerInstanceID = try container.decodeIfPresent(String.self, forKey: .providerInstanceID)
         modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection) ?? ModelSelection()
@@ -2228,6 +2233,14 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
     case setThreadSettled(threadID: UUID, settled: Bool)
     case setThreadPersona(threadID: UUID, personaID: String?)
     case setThreadWorktree(threadID: UUID, projectID: UUID?, repoRootPath: String?, worktreePath: String?)
+    case updateThreadMetadata(
+        threadID: UUID,
+        title: String?,
+        updateBranch: Bool,
+        branch: String?,
+        updateWorktreePath: Bool,
+        worktreePath: String?
+    )
     case switchProvider(threadID: UUID, modelSelection: ModelSelection)
     case dispatchMessage(
         threadID: UUID,
