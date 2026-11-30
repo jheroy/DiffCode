@@ -463,10 +463,7 @@ struct SidebarView: View {
     }
 
     static func openThread(_ threadID: UUID, in project: Project?, store: AppStore) {
-        if let project, store.selectedProjectID != project.id {
-            let inReplaceMode = store.settings.agentLayoutMode == .replaceViewer
-            store.select(project, reconcileAgentPane: false, syncViewerImmediately: !inReplaceMode)
-        }
+        _ = project
         if let onSelect = store.agentWorkspace.onSelectThread {
             onSelect(threadID)
         } else {
@@ -1082,9 +1079,6 @@ private struct SidebarDraftThreadRow: View {
 
         HStack(spacing: 6) {
             Button {
-                if store.selectedProjectID != project.id {
-                    store.select(project)
-                }
                 store.agentWorkspace.onSelectDraft?(draft.id)
                 store.openAgentWorkspace()
             } label: {
@@ -1148,9 +1142,6 @@ private struct SidebarDraftThreadRow: View {
         .help(draft.sidebarPreviewTitle)
         .contextMenu {
             Button {
-                if store.selectedProjectID != project.id {
-                    store.select(project)
-                }
                 store.agentWorkspace.onSelectDraft?(draft.id)
                 store.openAgentWorkspace()
             } label: {
@@ -1319,9 +1310,6 @@ private struct SidebarActiveThreadRow: View {
             }
 
             Button {
-                if store.selectedProjectID != project.id {
-                    store.select(project)
-                }
                 store.agentWorkspace.onForkThread?(thread.id)
                 store.openAgentWorkspace()
             } label: {

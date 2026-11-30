@@ -426,4 +426,118 @@ final class AgentImageAttachmentTests: XCTestCase {
         XCTAssertEqual(textView.string, "前缀 ")
         XCTAssertTrue(attachments.isEmpty)
     }
+
+    @MainActor
+    func testComposerSelectAllCutCopyPasteAndUndoPreservesImagesAndText() throws {
+        _ = NSApplication.shared
+        let sourceDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-composer-cut-src-\(UUID().uuidString)", isDirectory: true)
+        let destDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-composer-cut-dst-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: destDir)
+        }
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let imgURL = sourceDir.appendingPathComponent("diagram.png")
+        try makeSamplePNGData(width: 24, height: 18).write(to: imgURL)
+        let persisted = AgentAttachmentImageStore.persistFileURLAttachments([imgURL], storageDirectory: sourceDir)
+        XCTAssertEqual(persisted.count, 1)
+
+        let textView = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 280, height: 80))
+        textView.allowsUndo = true
+        var attachments = persisted
+        let binding = Binding(get: { attachments }, set: { attachments = $0 })
+        textView.attachmentsProvider = { attachments }
+        textView.onClearAttachmentsWithUndo = { tv in
+            AlmaComposerAttachmentUndo.clearAllWithUndo(target: tv, undoManager: tv.undoManager, attachments: binding)
+        }
+        textView.onPasteAttachments = { outcome, tv in
+            AlmaComposerAttachmentUndo.applyPasteOutcome(outcome, textView: tv, attachments: binding)
+        }
+
+        textView.setProgrammaticSerializedText("请分析这张架构图")
+        // Partial selection should NOT include attachments
+        textView.setSelectedRange(NSRange(location: 0, length: 2))
+        XCTAssertFalse(textView.isEntireComposerSelectedForAttachments())
+
+        // Select all -> Cut should copy BOTH text & image, clear BOTH, and support single-step Undo/Redo
+        textView.selectAll(nil)
+        XCTAssertTrue(textView.isEntireComposerSelectedForAttachments())
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        XCTAssertTrue(textView.performCut(to: pb))
+        XCTAssertEqual(textView.string, "")
+        XCTAssertTrue(attachments.isEmpty)
+        XCTAssertEqual(pb.string(forType: .string), "请分析这张架构图")
+        XCTAssertTrue(AgentAttachmentImageStore.canExtractAttachments(from: pb))
+
+        // Undo restores BOTH text and original attachment
+        textView.undoManager?.undo()
+        XCTAssertEqual(textView.string, "请分析这张架构图")
+        XCTAssertEqual(attachments.map(\.id), persisted.map(\.id))
+
+        // Redo clears BOTH again
+        textView.undoManager?.redo()
+        XCTAssertEqual(textView.string, "")
+        XCTAssertTrue(attachments.isEmpty)
+
+        // Paste restores BOTH text and a new persisted image copy
+        XCTAssertTrue(textView.performPaste(from: pb, destinationDirectory: destDir))
+        XCTAssertEqual(textView.string, "请分析这张架构图")
+        XCTAssertEqual(attachments.count, 1)
+        XCTAssertEqual(attachments.first?.name, "diagram.png")
+    }
+
+    @MainActor
+    func testComposerEmptyTextWithImageSelectAllCopyAndCut() throws {
+        _ = NSApplication.shared
+        let sourceDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-composer-imgonly-src-\(UUID().uuidString)", isDirectory: true)
+        let destDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-composer-imgonly-dst-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: destDir)
+        }
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
+
+        let imgURL = sourceDir.appendingPathComponent("only.png")
+        try makeSamplePNGData(width: 20, height: 20).write(to: imgURL)
+        let persisted = AgentAttachmentImageStore.persistFileURLAttachments([imgURL], storageDirectory: sourceDir)
+        XCTAssertEqual(persisted.count, 1)
+
+        let textView = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 240, height: 80))
+        textView.allowsUndo = true
+        var attachments = persisted
+        let binding = Binding(get: { attachments }, set: { attachments = $0 })
+        textView.attachmentsProvider = { attachments }
+        textView.onClearAttachmentsWithUndo = { tv in
+            AlmaComposerAttachmentUndo.clearAllWithUndo(target: tv, undoManager: tv.undoManager, attachments: binding)
+        }
+        textView.onPasteAttachments = { outcome, tv in
+            AlmaComposerAttachmentUndo.applyPasteOutcome(outcome, textView: tv, attachments: binding)
+        }
+
+        XCTAssertFalse(textView.isEntireComposerSelectedForAttachments())
+        textView.selectAll(nil)
+        XCTAssertTrue(textView.isEntireComposerSelectedForAttachments())
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        XCTAssertTrue(textView.performCut(to: pb))
+        XCTAssertTrue(attachments.isEmpty)
+        XCTAssertTrue(AgentAttachmentImageStore.canExtractAttachments(from: pb))
+
+        XCTAssertTrue(textView.performPaste(from: pb, destinationDirectory: destDir))
+        XCTAssertEqual(textView.string, "")
+        XCTAssertEqual(attachments.count, 1)
+        XCTAssertEqual(attachments.first?.name, "only.png")
+    }
 }

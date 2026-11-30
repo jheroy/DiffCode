@@ -1252,7 +1252,12 @@ final class AgentWorkspaceViewModel {
     }
 
     var activeRepoOrWorktreeRoot: String? {
-        selectedThread?.worktreePath ?? selectedThread?.repoRootPath ?? activeWorktreePath ?? activeRepoRootPath
+        selectedThread?.worktreePath
+            ?? selectedThread?.repoRootPath
+            ?? activeDraft?.worktreePath
+            ?? activeDraft?.repoRootPath
+            ?? activeWorktreePath
+            ?? activeRepoRootPath
     }
 
     var activePersona: AgentPersonaDefinition? {
@@ -7410,6 +7415,7 @@ struct AgentComposerPanel: View {
 
                     AlmaComposerEditor(
                         text: $viewModel.draftText,
+                        attachments: $viewModel.pendingAttachments,
                         placeholder: isRunning
                             ? L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…")
                             : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）"),
@@ -9333,6 +9339,7 @@ struct AgentSideChatDrawer: View {
         return HStack(alignment: .bottom, spacing: 7) {
             AlmaComposerEditor(
                 text: $sideDraftText,
+                attachments: $sidePendingAttachments,
                 placeholder: L("Ask in side chat…", "在旁聊中追问…"),
                 focusToken: sideFocusToken,
                 undoResetToken: sideUndoResetToken,
@@ -9536,6 +9543,36 @@ enum AlmaComposerAttachmentUndo {
             }
         }
     }
+
+    static func clearAllWithUndo(
+        target: AnyObject,
+        undoManager: UndoManager?,
+        attachments: Binding<[ChatAttachment]>
+    ) {
+        let snapshot = attachments.wrappedValue
+        guard !snapshot.isEmpty else { return }
+        attachments.wrappedValue = []
+        registerSnapshotRestore(snapshot, target: target, undoManager: undoManager, attachments: attachments)
+    }
+
+    private static func registerSnapshotRestore(
+        _ snapshot: [ChatAttachment],
+        target: AnyObject,
+        undoManager: UndoManager?,
+        attachments: Binding<[ChatAttachment]>
+    ) {
+        guard let undoManager else { return }
+        undoManager.registerUndo(withTarget: target) { nextTarget in
+            MainActor.assumeIsolated {
+                attachments.wrappedValue = snapshot
+                undoManager.registerUndo(withTarget: nextTarget) { redoTarget in
+                    MainActor.assumeIsolated {
+                        clearAllWithUndo(target: redoTarget, undoManager: undoManager, attachments: attachments)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Inline attachment cell rendering a pasted `SessionReference` as a special-colored capsule with its session name.
@@ -9661,6 +9698,7 @@ final class SessionReferenceTextAttachment: NSTextAttachment {
 /// Multi-line composer matching `AgentFollowUpEditor` so `AppDelegate` responder and `hasMarkedText()` guards work natively.
 struct AlmaComposerEditor: NSViewRepresentable {
     @Binding var text: String
+    var attachments: Binding<[ChatAttachment]> = .constant([])
     var placeholder: String
     var focusToken: Int
     var undoResetToken: Int = 0
@@ -9685,10 +9723,13 @@ struct AlmaComposerEditor: NSViewRepresentable {
         var onCancel: (() -> Void)?
         var onFocusChange: ((Bool) -> Void)?
         var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome, NSTextView) -> Bool)?
+        var attachmentsProvider: (() -> [ChatAttachment])?
+        var onClearAttachmentsWithUndo: ((NSTextView) -> Void)?
         var onClickCitation: ((AssistantCitation) -> Void)?
         var onClickThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)?
         var onKeyCommand: ((UInt16) -> Bool)?
 
+        var emptyTextAttachmentsSelected = false
         private var lastMeasuredWidth: CGFloat = -1
         private var lastMeasuredText: String?
         private var lastReportedHeight: CGFloat = -1
@@ -9754,6 +9795,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
 
         func setProgrammaticSerializedText(_ newValue: String) {
+            emptyTextAttachmentsSelected = false
             guard serializedSessionText() != newValue else { return }
             clearUndoHistory()
             textStorage?.setAttributedString(attributedString(fromSerialized: newValue))
@@ -9821,7 +9863,35 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 || pasteboard.availableType(from: [.string]) != nil
         }
 
+        func isEntireComposerSelectedForAttachments() -> Bool {
+            let attachments = attachmentsProvider?() ?? []
+            guard !attachments.isEmpty else { return false }
+            let len = textStorage?.length ?? 0
+            let sel = selectedRange()
+            if len > 0 {
+                return sel.location == 0 && sel.length == len
+            }
+            return emptyTextAttachmentsSelected
+        }
+
+        override func selectAll(_ sender: Any?) {
+            super.selectAll(sender)
+            let len = textStorage?.length ?? 0
+            let hasAttachments = !(attachmentsProvider?().isEmpty ?? true)
+            emptyTextAttachmentsSelected = (len == 0 && hasAttachments)
+        }
+
         override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+            if item.action == #selector(copy(_:)) {
+                if isEntireComposerSelectedForAttachments() {
+                    return true
+                }
+            }
+            if item.action == #selector(cut(_:)) {
+                if isEntireComposerSelectedForAttachments() {
+                    return isEditable
+                }
+            }
             if item.action == #selector(paste(_:)) || item.action == #selector(pasteAsPlainText(_:)) {
                 if canPaste(from: .general) {
                     return true
@@ -9877,7 +9947,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
 
         @discardableResult
-        private func writeSelectionSessionCopyIfNeeded() -> Bool {
+        private func writeSelectionSessionCopyIfNeeded(to pasteboard: NSPasteboard = .general) -> Bool {
             let sel = selectedRange()
             guard sel.length > 0 else { return false }
             let serialized = serializedSessionText(in: sel)
@@ -9886,7 +9956,6 @@ struct AlmaComposerEditor: NSViewRepresentable {
             )
             guard serialized != plain else { return false }
 
-            let pb = NSPasteboard.general
             let item = NSPasteboardItem()
             if let serializedData = serialized.data(using: .utf8) {
                 item.setData(serializedData, forType: AgentSnapshotClipboard.composerTextPasteboardType)
@@ -9902,25 +9971,74 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 }
             }
             item.setString(plain, forType: .string)
-            pb.clearContents()
-            return pb.writeObjects([item])
+            pasteboard.clearContents()
+            return pasteboard.writeObjects([item])
         }
 
-        override func copy(_ sender: Any?) {
-            if writeSelectionSessionCopyIfNeeded() {
-                return
+        @discardableResult
+        func performCopy(to pasteboard: NSPasteboard = .general) -> Bool {
+            if isEntireComposerSelectedForAttachments(),
+               let attachments = attachmentsProvider?(),
+               !attachments.isEmpty {
+                let serialized = serializedSessionText()
+                AgentSnapshotClipboard.copyUserMessage(
+                    text: serialized,
+                    attachments: attachments,
+                    pasteboard: pasteboard
+                )
+                return true
             }
-            super.copy(sender)
+            return writeSelectionSessionCopyIfNeeded(to: pasteboard)
         }
 
-        override func cut(_ sender: Any?) {
-            if writeSelectionSessionCopyIfNeeded() {
+        @discardableResult
+        func performCut(to pasteboard: NSPasteboard = .general) -> Bool {
+            guard isEditable else { return false }
+            if isEntireComposerSelectedForAttachments(),
+               let attachments = attachmentsProvider?(),
+               !attachments.isEmpty {
+                let serialized = serializedSessionText()
+                AgentSnapshotClipboard.copyUserMessage(
+                    text: serialized,
+                    attachments: attachments,
+                    pasteboard: pasteboard
+                )
+                breakUndoCoalescing()
+                let manager = undoManager
+                manager?.beginUndoGrouping()
+                let fullRange = NSRange(location: 0, length: textStorage?.length ?? 0)
+                if fullRange.length > 0, shouldChangeText(in: fullRange, replacementString: "") {
+                    textStorage?.replaceCharacters(in: fullRange, with: "")
+                    setSelectedRange(NSRange(location: 0, length: 0))
+                    didChangeText()
+                }
+                onClearAttachmentsWithUndo?(self)
+                emptyTextAttachmentsSelected = false
+                manager?.endUndoGrouping()
+                breakUndoCoalescing()
+                return true
+            }
+            if writeSelectionSessionCopyIfNeeded(to: pasteboard) {
                 let sel = selectedRange()
                 if shouldChangeText(in: sel, replacementString: "") {
                     textStorage?.replaceCharacters(in: sel, with: "")
                     setSelectedRange(NSRange(location: sel.location, length: 0))
                     didChangeText()
                 }
+                return true
+            }
+            return false
+        }
+
+        override func copy(_ sender: Any?) {
+            if performCopy(to: .general) {
+                return
+            }
+            super.copy(sender)
+        }
+
+        override func cut(_ sender: Any?) {
+            if performCut(to: .general) {
                 return
             }
             super.cut(sender)
@@ -9930,36 +10048,52 @@ struct AlmaComposerEditor: NSViewRepresentable {
             super.pasteAsPlainText(sender)
         }
 
-        override func paste(_ sender: Any?) {
-            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
+        @discardableResult
+        func performPaste(
+            from pasteboard: NSPasteboard = .general,
+            destinationDirectory: URL? = nil,
+            fallbackPlainText: (() -> Void)? = nil
+        ) -> Bool {
+            emptyTextAttachmentsSelected = false
+            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(
+                from: pasteboard,
+                destinationDirectory: destinationDirectory
+            )
             if !outcome.attachments.isEmpty {
-                _ = handleAttachmentOutcome(outcome) {
-                    if !self.tryPasteSessionReference() {
-                        self.performSuperPasteAsPlainText(sender)
+                return handleAttachmentOutcome(outcome) {
+                    if !self.tryPasteSessionReference(from: pasteboard) {
+                        if let fallbackPlainText {
+                            fallbackPlainText()
+                        } else if let plain = pasteboard.string(forType: .string), !plain.isEmpty {
+                            self.insertAttributedWithUndo(self.attributedString(fromSerialized: plain))
+                        }
                     }
                 }
-                return
             }
-            if tryPasteSessionReference() {
-                return
+            if tryPasteSessionReference(from: pasteboard) {
+                return true
             }
-            super.pasteAsPlainText(sender)
+            if let fallbackPlainText {
+                fallbackPlainText()
+                return true
+            }
+            if let plain = pasteboard.string(forType: .string), !plain.isEmpty {
+                insertAttributedWithUndo(attributedString(fromSerialized: plain))
+                return true
+            }
+            return false
+        }
+
+        override func paste(_ sender: Any?) {
+            _ = performPaste(from: .general) {
+                self.performSuperPasteAsPlainText(sender)
+            }
         }
 
         override func pasteAsPlainText(_ sender: Any?) {
-            let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(from: .general)
-            if !outcome.attachments.isEmpty {
-                _ = handleAttachmentOutcome(outcome) {
-                    if !self.tryPasteSessionReference() {
-                        self.performSuperPasteAsPlainText(sender)
-                    }
-                }
-                return
+            _ = performPaste(from: .general) {
+                self.performSuperPasteAsPlainText(sender)
             }
-            if tryPasteSessionReference() {
-                return
-            }
-            super.pasteAsPlainText(sender)
         }
 
         override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -9978,6 +10112,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
 
         override func mouseDown(with event: NSEvent) {
+            emptyTextAttachmentsSelected = false
             if event.clickCount == 1,
                let storage = textStorage,
                let layoutManager,
@@ -10016,6 +10151,9 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         override func keyDown(with event: NSEvent) {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if !flags.contains(.command) {
+                emptyTextAttachmentsSelected = false
+            }
             let activeModifiers = flags.intersection([.command, .control, .option, .shift])
             if !hasMarkedText(), activeModifiers.isEmpty, onKeyCommand?(event.keyCode) == true {
                 return
@@ -10057,6 +10195,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         override func resignFirstResponder() -> Bool {
             let accepted = super.resignFirstResponder()
             if accepted {
+                emptyTextAttachmentsSelected = false
                 onFocusChange?(false)
                 needsDisplay = true
             }
@@ -10074,6 +10213,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSTextView else { return }
             let tv = view as? TextView
+            tv?.emptyTextAttachmentsSelected = false
             let serialized = tv?.serializedSessionText() ?? view.string
             if !view.hasMarkedText(), parent.text != serialized {
                 parent.text = serialized
@@ -10116,7 +10256,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.registerForDraggedTypes([.fileURL, .png, .tiff])
         scroll.documentView = view
-        configure(view)
+        configure(view, coordinator: context.coordinator)
         view.setProgrammaticSerializedText(text)
         return scroll
     }
@@ -10132,7 +10272,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
             }
         }
         if !view.hasMarkedText() {
-            configure(view)
+            configure(view, coordinator: context.coordinator)
             if view.serializedSessionText() != text {
                 view.setProgrammaticSerializedText(text)
                 view.recomputeIdealHeight(force: true)
@@ -10146,7 +10286,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
     }
 
-    private func configure(_ view: TextView) {
+    private func configure(_ view: TextView, coordinator: Coordinator) {
         view.editorFontScale = UI.scale
         let font = NSFont.systemFont(ofSize: 12 * UI.scale)
         if view.font != font { view.font = font }
@@ -10161,6 +10301,17 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.onCancel = onCancel
         view.onFocusChange = onFocusChange
         view.onPasteAttachments = onPasteAttachments
+        view.attachmentsProvider = { [weak coordinator] in
+            coordinator?.parent.attachments.wrappedValue ?? []
+        }
+        view.onClearAttachmentsWithUndo = { [weak coordinator] tv in
+            guard let binding = coordinator?.parent.attachments else { return }
+            AlmaComposerAttachmentUndo.clearAllWithUndo(
+                target: tv,
+                undoManager: tv.undoManager,
+                attachments: binding
+            )
+        }
         view.onClickCitation = onClickCitation
         view.onClickThreadReference = onClickThreadReference
         view.onKeyCommand = onKeyCommand

@@ -1753,6 +1753,7 @@ extension AppStore {
                 self.openAgentWorkspace(autoCollapseListIfNeeded: true)
             }
             self.refreshAgentWorkspaceFiles()
+            self.syncSlashCommandsAndSkillsForCurrentWorkspace(forceRefreshProviders: false)
         }
 
         agentWorkspace.onDiscardDraft = { [weak self] draftID in

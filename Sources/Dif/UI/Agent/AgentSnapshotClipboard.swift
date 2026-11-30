@@ -54,10 +54,12 @@ enum AgentSnapshotClipboard {
         attachments: [ChatAttachment],
         pasteboard: NSPasteboard = .general
     ) {
-        let plainText = SessionReferenceCodec.plainDisplayString(from: text)
-        let hasSessionTokens = plainText != text
+        let plainText = AssistantCitationCodec.plainDisplayString(
+            from: SessionReferenceCodec.plainDisplayString(from: text)
+        )
+        let hasInlineTokens = plainText != text
 
-        guard !attachments.isEmpty || hasSessionTokens else {
+        guard !attachments.isEmpty || hasInlineTokens else {
             copyText(text, pasteboard: pasteboard)
             return
         }
@@ -71,7 +73,7 @@ enum AgentSnapshotClipboard {
         if !attachments.isEmpty, let payloadData = try? JSONEncoder().encode(payload) {
             item.setData(payloadData, forType: AgentAttachmentImageStore.userMessagePayloadPasteboardType)
         }
-        if hasSessionTokens, let rawData = text.data(using: .utf8) {
+        if hasInlineTokens, let rawData = text.data(using: .utf8) {
             item.setData(rawData, forType: composerTextPasteboardType)
         }
         if !trimmedPlain.isEmpty {

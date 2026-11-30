@@ -3806,10 +3806,60 @@ struct MermaidFullscreenPreviewSheet: View {
     let onOpenInBrowser: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var zoom: CGFloat = 1.15
+    @State private var zoom: CGFloat
     @State private var showSource = false
+    @State private var viewportSize: CGSize = .zero
+
+    init(
+        diagram: MermaidDiagram,
+        sourceCode: String,
+        onCopy: @escaping () -> Void,
+        onOpenInBrowser: @escaping () -> Void
+    ) {
+        self.diagram = diagram
+        self.sourceCode = sourceCode
+        self.onCopy = onCopy
+        self.onOpenInBrowser = onOpenInBrowser
+        let (sheetSize, initialZoom) = Self.preferredLayout(for: diagram)
+        _ = sheetSize
+        _zoom = State(initialValue: initialZoom)
+    }
+
+    private static func preferredLayout(for diagram: MermaidDiagram) -> (size: CGSize, initialZoom: CGFloat) {
+        let content = MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0)
+        let visible = (NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let maxW = max(900, floor(visible.width * 0.94))
+        let maxH = max(560, floor(visible.height * 0.88))
+        let idealW = min(maxW, max(820, ceil(content.width * 1.15) + 80))
+
+        let naturalWidth = max(1, content.width)
+        let availableWidth = max(320, idealW - 56)
+        let initialZoom: CGFloat
+        if naturalWidth * 1.15 <= availableWidth {
+            initialZoom = 1.15
+        } else if naturalWidth <= availableWidth {
+            initialZoom = 1.0
+        } else {
+            initialZoom = max(0.65, min(1.0, availableWidth / naturalWidth))
+        }
+
+        let idealH = min(maxH, max(480, ceil(content.height * initialZoom) + 124))
+        return (CGSize(width: idealW, height: idealH), initialZoom)
+    }
+
+    private static func preferredSheetSize(for diagram: MermaidDiagram) -> CGSize {
+        preferredLayout(for: diagram).size
+    }
+
+    private func fitZoomToViewport() {
+        let naturalWidth = max(1, MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0).width)
+        let usableWidth = max(320, (viewportSize.width > 60 ? viewportSize.width : Self.preferredSheetSize(for: diagram).width) - 44)
+        zoom = max(0.35, min(2.0, usableWidth / naturalWidth))
+    }
 
     var body: some View {
+        let sheetSize = Self.preferredSheetSize(for: diagram)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -3818,13 +3868,15 @@ struct MermaidFullscreenPreviewSheet: View {
                 Text("mermaid · \(diagram.kindBadge)")
                     .font(.code(12, weight: .semibold))
                     .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Spacer()
 
                 if !showSource {
                     HStack(spacing: 4) {
                         Button {
-                            zoom = max(0.5, (zoom - 0.15))
+                            zoom = max(0.35, (zoom - 0.15))
                         } label: {
                             Image(systemName: "minus.magnifyingglass")
                                 .font(.ui(size: 11, weight: .semibold))
@@ -3836,6 +3888,7 @@ struct MermaidFullscreenPreviewSheet: View {
                         Text("\(Int((zoom * 100).rounded()))%")
                             .font(.code(11))
                             .foregroundStyle(Color.difText2)
+                            .lineLimit(1)
                             .frame(minWidth: 40)
 
                         Button {
@@ -3853,12 +3906,28 @@ struct MermaidFullscreenPreviewSheet: View {
                         } label: {
                             Text("100%")
                                 .font(.code(10.5, weight: .medium))
+                                .lineLimit(1)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 3)
                                 .almaGlassChip()
                         }
                         .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
                         .difHelp(L("Reset diagram zoom to 100%", "重置缩放为 100%"))
+
+                        Button {
+                            fitZoomToViewport()
+                        } label: {
+                            Text(L("Fit", "适应"))
+                                .font(.ui(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 3)
+                                .almaGlassChip()
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .difHelp(L("Fit diagram width to preview window", "按弹窗宽度自适应缩放"))
                     }
                     .foregroundStyle(Color.difText2)
                 }
@@ -3871,7 +3940,9 @@ struct MermaidFullscreenPreviewSheet: View {
                             .font(.ui(size: 10.5, weight: .semibold))
                         Text(showSource ? L("Diagram", "图表") : L("Source", "源码"))
                             .font(.ui(size: 11, weight: .medium))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(Color.difText2)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -3886,7 +3957,9 @@ struct MermaidFullscreenPreviewSheet: View {
                             .font(.ui(size: 10.5, weight: .semibold))
                         Text(L("Open in Browser", "在浏览器打开"))
                             .font(.ui(size: 11, weight: .medium))
+                            .lineLimit(1)
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(Color.difAccent)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
@@ -3929,17 +4002,42 @@ struct MermaidFullscreenPreviewSheet: View {
                         .foregroundStyle(Color.difText)
                         .textSelection(.enabled)
                         .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(
+                            minWidth: max(0, viewportSize.width),
+                            maxWidth: .infinity,
+                            minHeight: max(0, viewportSize.height),
+                            alignment: .topLeading
+                        )
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.difWindow)
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+                    viewportSize = newSize
+                }
             } else {
                 ScrollView([.horizontal, .vertical]) {
                     MermaidDiagramView(diagram: diagram, zoomScale: zoom)
                         .padding(20)
+                        .frame(
+                            minWidth: max(0, viewportSize.width),
+                            minHeight: max(0, viewportSize.height),
+                            alignment: .center
+                        )
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.difWindow)
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+                    viewportSize = newSize
+                }
             }
         }
-        .frame(minWidth: 680, minHeight: 460)
+        .frame(
+            minWidth: sheetSize.width,
+            idealWidth: sheetSize.width,
+            maxWidth: .infinity,
+            minHeight: sheetSize.height,
+            idealHeight: sheetSize.height,
+            maxHeight: .infinity
+        )
     }
 }

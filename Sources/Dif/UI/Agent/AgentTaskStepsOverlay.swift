@@ -171,19 +171,9 @@ struct AgentTaskStepsOverlay: View {
                     }
                 }
             }
-
-            GeometryReader { barGeo in
-                let fillWidth = max(0, barGeo.size.width * CGFloat(summary.progressFraction))
-                ZStack(alignment: .leading) {
-                    Rectangle()
-                        .fill(Color.difHairline.opacity(0.32))
-                    Rectangle()
-                        .fill(accentColor.opacity(0.85))
-                        .frame(width: fillWidth)
-                        .animation(.almaEaseOut(duration: 0.24), value: summary.progressFraction)
-                }
-            }
-            .frame(height: 2)
+        }
+        .background {
+            progressFillBackground(summary: summary)
         }
         .modifier(FloatingTaskGlassModifier(
             shape: shape,
@@ -191,6 +181,34 @@ struct AgentTaskStepsOverlay: View {
             isDark: dark,
             isSnapshotRender: isSnapshotRender
         ))
+    }
+
+    private func progressFillBackground(summary: AgentTaskStepsSummary) -> some View {
+        let fraction = CGFloat(summary.progressFraction)
+        let fillColor: Color = summary.hasFailure ? .difRemoved : .difAdded
+
+        return GeometryReader { geo in
+            let fillWidth = max(0, geo.size.width * fraction)
+            LinearGradient(
+                colors: [
+                    fillColor.opacity(dark ? 0.14 : 0.10),
+                    fillColor.opacity(dark ? 0.24 : 0.18),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .overlay(alignment: .trailing) {
+                if fraction > 0 && fraction < 1 {
+                    Rectangle()
+                        .fill(fillColor.opacity(dark ? 0.36 : 0.26))
+                        .frame(width: 1)
+                }
+            }
+            .frame(width: fillWidth, height: geo.size.height)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+            .animation(.almaEaseOut(duration: 0.24), value: summary.progressFraction)
+        }
+        .allowsHitTesting(false)
     }
 
     private func headerRow(summary: AgentTaskStepsSummary, accentColor: Color) -> some View {
