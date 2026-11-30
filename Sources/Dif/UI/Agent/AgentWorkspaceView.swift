@@ -161,6 +161,7 @@ final class AgentWorkspaceViewModel {
     var newThreadProjectPickerPresented: Bool = false
     var newThreadProjectPickerFocusToken: Int = 0
     var recentSentTurnIDs: Set<UUID> = []
+    @ObservationIgnored var lastOptimisticBubbleTurnID: UUID? = nil
     var scrollToBottomOnSendToken: Int = 0
     var availableProviders: [ProviderHealthStatus] = []
     var providerInstances: [ProviderInstanceConfig] = []
@@ -285,6 +286,11 @@ final class AgentWorkspaceViewModel {
             try? await Task.sleep(for: .seconds(2.5))
             self?.recentSentTurnIDs.remove(turnID)
         }
+    }
+
+    func consumeLastOptimisticBubbleTurnID() -> UUID? {
+        defer { lastOptimisticBubbleTurnID = nil }
+        return lastOptimisticBubbleTurnID
     }
 
     func acknowledgeActiveThreadInteraction() {
@@ -1441,6 +1447,7 @@ struct AgentWorkspaceView: View {
     @State private var queuedStripHeight: CGFloat = 0
     @State private var attachmentStripHeight: CGFloat = 0
     @State private var taskStepsOverlayHeight: CGFloat = 0
+    @State private var sendFlightCoordinator = AgentMessageFlightCoordinator()
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -1616,7 +1623,12 @@ struct AgentWorkspaceView: View {
                         )
                     }
                 }
+
+                AgentMessageFlightOverlay(coordinator: sendFlightCoordinator)
+                    .zIndex(30)
             }
+            .coordinateSpace(name: AgentMessageFlightSpace.name)
+            .environment(\.agentMessageFlightCoordinator, sendFlightCoordinator)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
         .simultaneousGesture(
@@ -4387,7 +4399,7 @@ struct AgentTimelineScrollView: View {
                             )
                         }
                         .id(thread.id)
-                        .defaultScrollAnchor(.bottom)
+                        .defaultScrollAnchor(.top)
                         .clipped()
                         .mask {
                             timelineScrollMask(isPinningActiveTraceFooter: isPinningActiveTraceFooter)
@@ -6268,6 +6280,7 @@ struct AgentComposerPanel: View {
         var id: String { path }
     }
 
+    @Environment(\.agentMessageFlightCoordinator) private var sendFlightCoordinator
     @State private var showContextPopover = false
     @State private var composerFocused = false
     @State private var isDropTargeted = false
@@ -6458,6 +6471,9 @@ struct AgentComposerPanel: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .glassRecessed(cornerRadius: 10)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
+                        sendFlightCoordinator?.updateComposerEditorRect(rect)
+                    }
 
                     HStack(spacing: 6) {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -7377,11 +7393,35 @@ struct AgentComposerPanel: View {
 
     // MARK: Actions
 
+    private var resolvedMaxBubbleWidth: CGFloat {
+        let safeContainer = containerWidth.flatMap { $0 > 1 ? $0 : nil }
+        let modeMax = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+        let targetWidth: CGFloat? = {
+            if let safeContainer {
+                return modeMax.map { min(safeContainer, $0) } ?? safeContainer
+            }
+            return modeMax
+        }()
+        let insets = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(
+            for: Double(targetWidth ?? safeContainer ?? 1000)
+        )
+        let markdownWidth = max(120, (targetWidth ?? 1000) - CGFloat(insets.leading) - CGFloat(insets.trailing))
+        return min(640, max(120, markdownWidth - 36))
+    }
+
     private func dispatchComposerMessage(mode: MessageDispatchMode) {
         let message = viewModel.draftText
         let attachments = viewModel.pendingAttachments
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
             return
+        }
+        let isQueueing = (thread?.isRunning == true && mode == .queueAfterActive)
+        if !isQueueing {
+            sendFlightCoordinator?.beginOutgoingFlight(
+                text: message,
+                attachments: attachments,
+                maxBubbleWidth: resolvedMaxBubbleWidth
+            )
         }
         sendButtonPulse = true
         Task { @MainActor in
@@ -7394,6 +7434,9 @@ struct AgentComposerPanel: View {
             viewModel.clearUnsentInput(for: targetThreadID)
         }
         viewModel.onSendMessage?(targetThreadID, message, attachments, mode)
+        if !isQueueing {
+            sendFlightCoordinator?.bindOptimisticTurnID(viewModel.consumeLastOptimisticBubbleTurnID())
+        }
         withAnimation(.almaEaseOut(duration: 0.18)) {
             viewModel.draftText = ""
             viewModel.pendingAttachments = []
@@ -7952,6 +7995,7 @@ struct AgentSideChatDrawer: View {
     @State private var sideComposerDockHeight: CGFloat = 68
     @State private var sideAttachmentStripHeight: CGFloat = 0
     @State private var sideTaskStepsOverlayHeight: CGFloat = 0
+    @State private var sideFlightCoordinator = AgentMessageFlightCoordinator()
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -8043,7 +8087,12 @@ struct AgentSideChatDrawer: View {
                         sidePendingAttachments.append(contentsOf: dropped)
                     }
                 }
+
+                AgentMessageFlightOverlay(coordinator: sideFlightCoordinator)
+                    .zIndex(30)
             }
+            .coordinateSpace(name: AgentMessageFlightSpace.name)
+            .environment(\.agentMessageFlightCoordinator, sideFlightCoordinator)
         }
         .overlay(alignment: .bottom) {
             AgentTaskStepsOverlay(
@@ -8213,6 +8262,9 @@ struct AgentSideChatDrawer: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .glassRecessed(cornerRadius: 10)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
+                sideFlightCoordinator.updateComposerEditorRect(rect)
+            }
 
             if isRunning {
                 Button {
@@ -8260,6 +8312,7 @@ struct AgentSideChatDrawer: View {
         let text = sideDraftText
         let attachments = sidePendingAttachments
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else { return }
+        sideFlightCoordinator.beginOutgoingFlight(text: text, attachments: attachments)
         sideDraftText = ""
         sidePendingAttachments = []
         sideUndoResetToken += 1
@@ -8269,6 +8322,7 @@ struct AgentSideChatDrawer: View {
             attachments,
             sideThread.isRunning ? .steerActive : .startImmediately
         )
+        sideFlightCoordinator.bindOptimisticTurnID(viewModel.consumeLastOptimisticBubbleTurnID())
     }
 }
 

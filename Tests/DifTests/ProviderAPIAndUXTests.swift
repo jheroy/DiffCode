@@ -2977,4 +2977,29 @@ extension ProviderAPIAndUXTests {
         XCTAssertTrue(summary.contains("1"))
         XCTAssertTrue(summary.contains("第一行需求 第二行补充"))
     }
+
+    @MainActor
+    func testMessageSendFlightCoordinatorLifecycle() async throws {
+        let coordinator = AgentMessageFlightCoordinator()
+        let composerRect = CGRect(x: 24, y: 620, width: 520, height: 42)
+        coordinator.updateComposerEditorRect(composerRect)
+
+        coordinator.beginOutgoingFlight(text: "你好，测试发送动画", attachments: [], maxBubbleWidth: 480)
+        let flight = try XCTUnwrap(coordinator.activeFlight)
+        XCTAssertFalse(flight.isLaunched)
+        XCTAssertEqual(flight.sourceRect, composerRect)
+
+        let turnID = UUID()
+        coordinator.bindOptimisticTurnID(turnID)
+        XCTAssertTrue(coordinator.hiddenTurnIDs.contains(turnID))
+        XCTAssertTrue(coordinator.flightHandledTurnIDs.contains(turnID))
+
+        let targetRect = CGRect(x: 420, y: 90, width: 120, height: 34)
+        coordinator.reportTargetRect(targetRect, for: turnID)
+        XCTAssertEqual(coordinator.activeFlight?.targetRect, targetRect)
+
+        coordinator.finishFlight(id: flight.id, turnID: turnID)
+        XCTAssertFalse(coordinator.hiddenTurnIDs.contains(turnID))
+        XCTAssertNil(coordinator.activeFlight)
+    }
 }

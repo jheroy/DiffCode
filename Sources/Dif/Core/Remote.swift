@@ -38,9 +38,50 @@ enum PullMode: Equatable, Sendable {
 extension Git {
     /// The repository's own directory: `.git`, or a linked worktree's directory inside the main one.
     static func gitDirectory(in dir: URL) async -> URL? {
+        if let local = resolveLocalGitDirectories(in: dir) {
+            return local.gitDir
+        }
         guard let out = try? await runString(["rev-parse", "--absolute-git-dir"], in: dir) else { return nil }
         let path = out.trimmingCharacters(in: .whitespacesAndNewlines)
         return path.isEmpty ? nil : URL(fileURLWithPath: path)
+    }
+
+    /// Synchronously resolves a repository's git directory (`gitDir`) and shared common directory (`commonDir`)
+    /// from `.git` (directory or linked-worktree `gitdir:` pointer file) without spawning a `git` subprocess.
+    nonisolated static func resolveLocalGitDirectories(in dir: URL) -> (gitDir: URL, commonDir: URL)? {
+        let fm = FileManager.default
+        let dotGit = dir.appendingPathComponent(".git")
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: dotGit.path, isDirectory: &isDir) else { return nil }
+        if isDir.boolValue {
+            let standardized = dotGit.standardizedFileURL
+            return (standardized, standardized)
+        }
+        guard let raw = try? String(contentsOf: dotGit, encoding: .utf8) else { return nil }
+        let gitDirLine = raw
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { $0.lowercased().hasPrefix("gitdir:") }
+        guard let gitDirLine else { return nil }
+        let rawPath = String(gitDirLine.dropFirst("gitdir:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawPath.isEmpty else { return nil }
+        let gitDir = URL(fileURLWithPath: rawPath, relativeTo: dir).standardizedFileURL
+        var gitDirIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: gitDir.path, isDirectory: &gitDirIsDir), gitDirIsDir.boolValue else { return nil }
+
+        let commondirFile = gitDir.appendingPathComponent("commondir")
+        var commonDir = gitDir
+        if let rawCommon = try? String(contentsOf: commondirFile, encoding: .utf8) {
+            let trimmed = rawCommon.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                let candidate = URL(fileURLWithPath: trimmed, relativeTo: gitDir).standardizedFileURL
+                var commonIsDir: ObjCBool = false
+                if fm.fileExists(atPath: candidate.path, isDirectory: &commonIsDir), commonIsDir.boolValue {
+                    commonDir = candidate
+                }
+            }
+        }
+        return (gitDir, commonDir)
     }
 
     /// What git is in the middle of, from the marker files it keeps in its directory.

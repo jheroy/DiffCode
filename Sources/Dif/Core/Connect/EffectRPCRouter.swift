@@ -466,6 +466,7 @@ struct ConnectServiceBridge: Sendable {
     var listProviderSlashCommands: (@Sendable (_ status: ProviderHealthStatus, _ cwd: String?, _ forceRefresh: Bool) async -> [ProviderSlashCommandDescriptor])?
     var listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])?
     var generateCommitMessage: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)?
+    var onRepoMutated: (@Sendable (_ cwd: String) async -> Void)?
     var getTurnDiff: @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var getFullThreadDiff: @Sendable (_ threadID: UUID, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var forceStopThread: @Sendable (_ threadID: UUID) async throws -> Void
@@ -488,6 +489,7 @@ struct ConnectServiceBridge: Sendable {
         listProviderSlashCommands: (@Sendable (_ status: ProviderHealthStatus, _ cwd: String?, _ forceRefresh: Bool) async -> [ProviderSlashCommandDescriptor])? = nil,
         listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])? = nil,
         generateCommitMessage: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)? = nil,
+        onRepoMutated: (@Sendable (_ cwd: String) async -> Void)? = nil,
         getTurnDiff: @escaping @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult = { id, from, to in
             ConnectTurnDiffResult(threadId: id.uuidString.lowercased(), fromTurnCount: from, toTurnCount: to, diff: "")
         },
@@ -513,6 +515,7 @@ struct ConnectServiceBridge: Sendable {
         self.listProviderSlashCommands = listProviderSlashCommands
         self.listSkills = listSkills
         self.generateCommitMessage = generateCommitMessage
+        self.onRepoMutated = onRepoMutated
         self.getTurnDiff = getTurnDiff
         self.getFullThreadDiff = getFullThreadDiff
         self.forceStopThread = forceStopThread
@@ -559,7 +562,10 @@ actor EffectRPCRouter {
     init(authService: ConnectAuthService, bridge: ConnectServiceBridge = ConnectServiceBridge()) {
         self.authService = authService
         self.bridge = bridge
-        self.vcsService = ConnectVCSService(generateCommitMessageHook: bridge.generateCommitMessage)
+        self.vcsService = ConnectVCSService(
+            generateCommitMessageHook: bridge.generateCommitMessage,
+            onRepoMutated: bridge.onRepoMutated
+        )
     }
 
     private func resolveTerminalManager() async -> ConnectTerminalManager {

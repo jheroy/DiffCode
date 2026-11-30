@@ -367,10 +367,37 @@ final class AppStore {
         return window.occlusionState.contains(.visible) && !NSApp.isHidden
     }
 
-    /// Refreshes deferred while the window was hidden run now.
+    /// Refreshes deferred while the window was hidden run now, plus any visible project whose git metadata
+    /// updated while occluded or coalesced.
     func windowBecameVisible() {
-        for project in projects where project.needsRefreshWhenVisible {
-            project.refresh()
+        for project in projects {
+            if project.needsRefreshWhenVisible {
+                project.refresh()
+            } else if !project.isDormant, !project.needsAccess, project.hasNewerGitMetadataThanLastRefresh() {
+                project.refresh()
+            }
+        }
+    }
+
+    /// Immediately refreshes projects/worktrees matching `rawPath` after an external or Connect RPC git mutation.
+    func refreshProjectsMatchingWorkspacePath(_ rawPath: String) {
+        let target = CanonicalPathCache.resolve(rawPath)
+        var touchedParentIDs: Set<UUID> = []
+        for project in projects where !project.needsAccess {
+            let projectPath = CanonicalPathCache.resolve(project.url.path)
+            if projectPath == target {
+                project.refresh(allowDormant: true)
+                if project.worktreeOf == nil {
+                    syncWorktrees(of: project, force: true)
+                } else if let parentID = project.worktreeOf {
+                    touchedParentIDs.insert(parentID)
+                }
+            }
+        }
+        for parentID in touchedParentIDs {
+            if let parent = project(parentID) {
+                syncWorktrees(of: parent, force: true)
+            }
         }
     }
 
@@ -1071,6 +1098,14 @@ final class AppStore {
 
     private func projectDidRefresh(_ project: Project) {
         syncWorktrees(of: project)
+        if project.worktreeOf == nil {
+            for worktree in projects where worktree.worktreeOf == project.id
+                && worktree.isDormant
+                && !worktree.needsAccess
+                && worktree.hasNewerGitMetadataThanLastRefresh() {
+                worktree.refresh(allowDormant: true)
+            }
+        }
         if mergeSession?.project.id == project.id {
             mergeSession?.refreshFromProjectStatus()
         }

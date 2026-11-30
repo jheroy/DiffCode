@@ -2273,6 +2273,7 @@ extension AppStore {
         draftContext: AgentDraftThread? = nil,
         sideChatDraft: PendingSideChatDraft? = nil
     ) {
+        agentWorkspace.lastOptimisticBubbleTurnID = nil
         let extracted = AgentPromptContextEnvelope.extract(from: text)
         let displayText = extracted.userMessage
         let now = Date()
@@ -2417,6 +2418,7 @@ extension AppStore {
             agentWorkspace.selectedThreadID = threadID
         }
 
+        agentWorkspace.lastOptimisticBubbleTurnID = turnID
         agentWorkspace.markRecentSentTurn(turnID)
         agentWorkspace.scrollToBottomOnSendToken += 1
     }
@@ -3987,6 +3989,9 @@ extension AppStore {
                     modelSelection: selection,
                     workingDirectory: cwd
                 )
+            },
+            onRepoMutated: { @MainActor [weak self] cwd in
+                self?.refreshProjectsMatchingWorkspacePath(cwd)
             },
             getTurnDiff: { threadID, fromTurnCount, toTurnCount in
                 await Self.computeTurnDiff(

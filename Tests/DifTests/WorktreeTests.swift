@@ -435,4 +435,49 @@ final class WorktreeTests: XCTestCase {
         XCTAssertEqual(Worktree.countPorcelainV1ZChanges(payload), 4)
         XCTAssertEqual(Worktree.countPorcelainV1ZChanges(Data()), 0)
     }
+
+    func testResolveLocalGitDirectoriesForMainRepoAndLinkedWorktree() async throws {
+        let mainDirs = try XCTUnwrap(Git.resolveLocalGitDirectories(in: repo))
+        XCTAssertEqual(canonical(mainDirs.gitDir.path), canonical(repo.appendingPathComponent(".git").path))
+        XCTAssertEqual(canonical(mainDirs.commonDir.path), canonical(repo.appendingPathComponent(".git").path))
+
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "dirs-wt")
+        try await Git.addWorktree(in: repo, at: destination, branch: "dirs-wt", createBranch: true)
+
+        let wtDirs = try XCTUnwrap(Git.resolveLocalGitDirectories(in: destination))
+        XCTAssertNotEqual(canonical(wtDirs.gitDir.path), canonical(wtDirs.commonDir.path))
+        XCTAssertEqual(canonical(wtDirs.commonDir.path), canonical(repo.appendingPathComponent(".git").path))
+        XCTAssertTrue(wtDirs.gitDir.path.contains("/worktrees/"))
+    }
+
+    func testFileWatcherDetectsCommitInsideLinkedWorktree() async throws {
+        let destination = Git.defaultWorktreeURL(for: repo, branch: "watch-commit-wt")
+        try await Git.addWorktree(in: repo, at: destination, branch: "watch-commit-wt", createBranch: true)
+        try Data("staged change\n".utf8).write(to: destination.appendingPathComponent("staged.txt"))
+        try git(destination, "add", "staged.txt")
+
+        let wtDirs = try XCTUnwrap(Git.resolveLocalGitDirectories(in: destination))
+        let expectation = expectation(description: "FileWatcher reports git state change on external worktree commit")
+        let lock = NSLock()
+        var fulfilled = false
+
+        let watcher = FileWatcher(
+            root: destination,
+            extraGitRoots: [wtDirs.gitDir, wtDirs.commonDir.appendingPathComponent("refs")]
+        ) { _, gitStateChanged in
+            guard gitStateChanged else { return }
+            lock.lock()
+            defer { lock.unlock() }
+            if !fulfilled {
+                fulfilled = true
+                expectation.fulfill()
+            }
+        }
+        defer { watcher.stop() }
+
+        try await Task.sleep(for: .milliseconds(350))
+        try git(destination, "commit", "-q", "-m", "Commit from external terminal")
+
+        await fulfillment(of: [expectation], timeout: 5.0)
+    }
 }

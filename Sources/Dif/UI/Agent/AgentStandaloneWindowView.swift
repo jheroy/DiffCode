@@ -32,6 +32,7 @@ struct AgentStandaloneWindowView: View {
     @State private var queuedStripHeight: CGFloat = 0
     @State private var attachmentStripHeight: CGFloat = 0
     @State private var taskStepsOverlayHeight: CGFloat = 0
+    @State private var sendFlightCoordinator = AgentMessageFlightCoordinator()
 
     private var thread: AgentThreadRecord? { viewModel.selectedThread }
 
@@ -938,7 +939,12 @@ struct AgentStandaloneWindowView: View {
                         )
                     }
                 }
+
+                AgentMessageFlightOverlay(coordinator: sendFlightCoordinator)
+                    .zIndex(30)
             }
+            .coordinateSpace(name: AgentMessageFlightSpace.name)
+            .environment(\.agentMessageFlightCoordinator, sendFlightCoordinator)
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
     }

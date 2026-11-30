@@ -1033,8 +1033,17 @@ final class Project: Identifiable {
 
     func startWatching() {
         guard watcher == nil, !needsAccess, !isDormant else { return }
+        var extraGitRoots: [URL] = []
+        if let dirs = Git.resolveLocalGitDirectories(in: url) {
+            if gitDirectory == nil { gitDirectory = dirs.gitDir }
+            extraGitRoots.append(dirs.gitDir)
+            extraGitRoots.append(dirs.commonDir.appendingPathComponent("refs"))
+        } else if let gitDirectory {
+            extraGitRoots.append(gitDirectory)
+        }
         watcher = FileWatcher(
             root: url,
+            extraGitRoots: extraGitRoots,
             onFileEvents: { events in
                 guard AppEnvironment.hasLSP, !events.isEmpty else { return }
                 let lspEvents = events.map { event -> LSPFileEvent in
@@ -1071,6 +1080,26 @@ final class Project: Identifiable {
 
     @ObservationIgnored var logStale = false
 
+    /// Returns whether this project's git index or HEAD changed since its last status refresh.
+    func hasNewerGitMetadataThanLastRefresh() -> Bool {
+        guard lastRefresh > .distantPast else { return false }
+        let dirs = Git.resolveLocalGitDirectories(in: url)
+        guard let gitDir = gitDirectory ?? dirs?.gitDir else { return false }
+        let fm = FileManager.default
+        let candidates = [
+            gitDir.appendingPathComponent("index").path,
+            gitDir.appendingPathComponent("HEAD").path,
+            gitDir.appendingPathComponent("logs/HEAD").path,
+        ]
+        for path in candidates {
+            if let mtime = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date,
+               mtime > lastRefresh {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Coalesces bursts of file events (a build can produce thousands) into at most ~1 refresh/second.
     func scheduleRefresh() {
         guard !refreshScheduled else { return }
@@ -1087,8 +1116,8 @@ final class Project: Identifiable {
         }
     }
 
-    func refresh() {
-        guard !needsAccess, !isDormant else { return }
+    func refresh(allowDormant: Bool = false) {
+        guard !needsAccess, allowDormant || !isDormant else { return }
         if refreshTask != nil {
             refreshQueued = true
             return

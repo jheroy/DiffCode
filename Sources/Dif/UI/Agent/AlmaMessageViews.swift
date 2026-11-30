@@ -1574,6 +1574,7 @@ struct AlmaThreadTurnView: View, Equatable {
             { callback(turn.id) }
         }
         return AlmaUserBubbleBlock(
+            turnID: turn.id,
             text: turn.userMessage,
             fullPrompt: turn.fullPrompt,
             attachments: turn.attachments,
@@ -1605,6 +1606,7 @@ struct AlmaThreadTurnView: View, Equatable {
 
 /// Shared right-aligned Liquid Glass user message bubble used for both turn prompts and mid-turn steer messages.
 private struct AlmaUserBubbleBlock: View {
+    var turnID: UUID? = nil
     let text: String
     var fullPrompt: String? = nil
     var attachments: [ChatAttachment] = []
@@ -1617,6 +1619,7 @@ private struct AlmaUserBubbleBlock: View {
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
     @State private var hovering = false
     @State private var showFullPrompt = false
     @State private var copiedPrompt = false
@@ -1637,64 +1640,67 @@ private struct AlmaUserBubbleBlock: View {
             topTrailingRadius: imageAttachments.isEmpty ? 12 : 6,
             style: .continuous
         )
+        let maxBubbleWidth = envMaxWidth.map { min(640, max(120, $0 - 36)) } ?? 640
+        let isHiddenForFlight = turnID.map { flightCoordinator?.hiddenTurnIDs.contains($0) ?? false } ?? false
+        let handledByFlight = turnID.map { flightCoordinator?.flightHandledTurnIDs.contains($0) ?? false } ?? false
 
         VStack(alignment: .trailing, spacing: 5) {
-            if !imageAttachments.isEmpty {
+            if !imageAttachments.isEmpty || showTextBubble {
                 HStack {
                     Spacer(minLength: 36)
-                    AgentMessageImageGallery(
-                        attachments: imageAttachments,
-                        tightBottomCorner: showTextBubble,
-                        onPreviewImage: { selectedID in
-                            onPreviewImage?(imageAttachments, selectedID)
-                        }
-                    )
-                }
-            }
-
-            if showTextBubble {
-                HStack {
-                    Spacer(minLength: 36)
-                    VStack(alignment: .leading, spacing: 0) {
-                        if !fileAttachments.isEmpty {
-                            attachmentStrip(fileAttachments)
-                                .padding(.bottom, hasText ? 7 : 0)
+                    VStack(alignment: .trailing, spacing: 5) {
+                        if !imageAttachments.isEmpty {
+                            AgentMessageImageGallery(
+                                attachments: imageAttachments,
+                                tightBottomCorner: showTextBubble,
+                                onPreviewImage: { selectedID in
+                                    onPreviewImage?(imageAttachments, selectedID)
+                                }
+                            )
                         }
 
-                        if hasText {
-                            userMessageTextView(trimmedText)
-                                .font(.ui(size: 12.5))
-                                .foregroundStyle(Color.difText)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        if showTextBubble {
+                            VStack(alignment: .leading, spacing: 0) {
+                                AlmaUserBubbleCoreBody(
+                                    trimmedText: trimmedText,
+                                    fileAttachments: fileAttachments,
+                                    isDark: colorScheme == .dark
+                                )
 
-                        if hasExpandablePrompt {
-                            AlmaCollapsibleContent(
-                                isExpanded: showFullPrompt,
-                                fillWidth: false
-                            ) {
-                                if let full = fullPrompt {
-                                    ScrollView {
-                                        Text(full)
-                                            .font(.code(10.5))
-                                            .foregroundStyle(Color.difText2)
-                                            .textSelection(.enabled)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                if hasExpandablePrompt {
+                                    AlmaCollapsibleContent(
+                                        isExpanded: showFullPrompt,
+                                        fillWidth: false
+                                    ) {
+                                        if let full = fullPrompt {
+                                            ScrollView {
+                                                Text(full)
+                                                    .font(.code(10.5))
+                                                    .foregroundStyle(Color.difText2)
+                                                    .textSelection(.enabled)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                            }
+                                            .frame(maxHeight: 180)
+                                            .padding(7)
+                                            .almaGlassWell(.codeWell, cornerRadius: 7)
+                                            .padding(.top, (hasText || !fileAttachments.isEmpty) ? 7 : 0)
+                                        }
                                     }
-                                    .frame(maxHeight: 180)
-                                    .padding(7)
-                                    .almaGlassWell(.codeWell, cornerRadius: 7)
-                                    .padding(.top, (hasText || !fileAttachments.isEmpty) ? 7 : 0)
                                 }
                             }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .almaGlassPanel(.userBubble, customShape: bubbleShape)
+                            .modifier(AlmaUserMessageEntryModifier(shouldAnimate: animateEntry && !handledByFlight, bubbleShape: bubbleShape))
+                            .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .almaGlassPanel(.userBubble, customShape: bubbleShape)
-                    .modifier(AlmaUserMessageEntryModifier(shouldAnimate: animateEntry, bubbleShape: bubbleShape))
-                    .frame(maxWidth: envMaxWidth.map { min(640, max(120, $0 - 36)) } ?? 640, alignment: .trailing)
+                    .opacity(isHiddenForFlight ? 0 : 1)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
+                        if let turnID {
+                            flightCoordinator?.reportTargetRect(rect, for: turnID)
+                        }
+                    }
                 }
             }
 
@@ -1777,6 +1783,8 @@ private struct AlmaUserBubbleBlock: View {
                     .help(formatFullDateTime(timestamp))
             }
             .frame(height: UI.s(20))
+            .opacity(isHiddenForFlight ? 0 : 1)
+            .animation(.easeOut(duration: 0.16), value: isHiddenForFlight)
         }
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.12)) {
@@ -1792,6 +1800,29 @@ private struct AlmaUserBubbleBlock: View {
             copiedPrompt = false
         }
     }
+}
+
+/// Shared inner text + file-attachment layout reused by both `AlmaUserBubbleBlock` and the send-flight overlay bubble.
+private struct AlmaUserBubbleCoreBody: View {
+    let trimmedText: String
+    let fileAttachments: [ChatAttachment]
+    let isDark: Bool
+
+    var body: some View {
+        let hasText = !trimmedText.isEmpty
+        if !fileAttachments.isEmpty {
+            attachmentStrip(fileAttachments)
+                .padding(.bottom, hasText ? 7 : 0)
+        }
+
+        if hasText {
+            userMessageTextView(trimmedText)
+                .font(.ui(size: 12.5))
+                .foregroundStyle(Color.difText)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 
     @ViewBuilder
     private func userMessageTextView(_ rawText: String) -> some View {
@@ -1803,7 +1834,7 @@ private struct AlmaUserBubbleBlock: View {
         if !hasSession {
             Text(rawText)
         } else {
-            Text(Self.attributedUserMessage(segments: segments, isDark: colorScheme == .dark))
+            Text(Self.attributedUserMessage(segments: segments, isDark: isDark))
         }
     }
 
@@ -1867,6 +1898,74 @@ private struct AlmaUserBubbleBlock: View {
             return "\(attachment.name):\(start)"
         }
         return attachment.name
+    }
+}
+
+/// Visual twin of `AlmaUserBubbleBlock` flown from the composer into the timeline on send.
+private struct AlmaUserBubbleFlightPreview: View {
+    let text: String
+    let attachments: [ChatAttachment]
+    let maxBubbleWidth: CGFloat
+    let sheenProgress: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let imageAttachments = attachments.filter { $0.kind == .image }
+        let fileAttachments = attachments.filter { $0.kind != .image }
+        let trimmedText = T3ComposerContextCodec
+            .displayTextForDesktop(text, hasAttachments: !attachments.isEmpty)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasText = !trimmedText.isEmpty
+        let showTextBubble = hasText || !fileAttachments.isEmpty
+        let bubbleShape = UnevenRoundedRectangle(
+            topLeadingRadius: 12,
+            bottomLeadingRadius: 12,
+            bottomTrailingRadius: 12,
+            topTrailingRadius: imageAttachments.isEmpty ? 12 : 6,
+            style: .continuous
+        )
+
+        VStack(alignment: .trailing, spacing: 5) {
+            if !imageAttachments.isEmpty {
+                AgentMessageImageGallery(
+                    attachments: imageAttachments,
+                    tightBottomCorner: showTextBubble,
+                    onPreviewImage: { _ in }
+                )
+            }
+
+            if showTextBubble {
+                VStack(alignment: .leading, spacing: 0) {
+                    AlmaUserBubbleCoreBody(
+                        trimmedText: trimmedText,
+                        fileAttachments: fileAttachments,
+                        isDark: colorScheme == .dark
+                    )
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .almaGlassPanel(.userBubble, customShape: bubbleShape)
+                .overlay {
+                    if sheenProgress < 1.35 {
+                        GeometryReader { geo in
+                            LinearGradient(
+                                colors: [.clear, Color.white.opacity(0.32), .clear],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            .frame(width: max(44, geo.size.width * 0.42), height: geo.size.height * 1.6)
+                            .rotationEffect(.degrees(-12))
+                            .offset(x: sheenProgress * geo.size.width, y: -geo.size.height * 0.25)
+                            .allowsHitTesting(false)
+                        }
+                        .clipShape(bubbleShape)
+                        .allowsHitTesting(false)
+                    }
+                }
+                .frame(maxWidth: maxBubbleWidth, alignment: .trailing)
+            }
+        }
     }
 }
 
@@ -5448,5 +5547,218 @@ struct AlmaSubagentCardView: View {
             .padding(.vertical, 1.5)
             .background(Capsule().fill(tint.opacity(0.13)))
             .lineLimit(1)
+    }
+}
+
+// MARK: - iMessage-Style Composer Send Flight Animation
+
+enum AgentMessageFlightSpace {
+    static let name = "agentSendFlightSpace"
+}
+
+/// Coordinates the iMessage-style upward launch of an outgoing user bubble from the composer into the timeline.
+@MainActor
+@Observable
+final class AgentMessageFlightCoordinator {
+    struct Flight: Identifiable {
+        let id: UUID
+        let text: String
+        let attachments: [ChatAttachment]
+        let maxBubbleWidth: CGFloat
+        let sourceRect: CGRect
+        var targetTurnID: UUID?
+        var targetRect: CGRect?
+        var isLaunched: Bool = false
+        var isFadingOutFallback: Bool = false
+        var sheenProgress: CGFloat = -1.1
+    }
+
+    var activeFlight: Flight?
+    var hiddenTurnIDs: Set<UUID> = []
+    var flightHandledTurnIDs: Set<UUID> = []
+    @ObservationIgnored private var composerEditorRect: CGRect = .zero
+    @ObservationIgnored private var cleanupTask: Task<Void, Never>?
+    @ObservationIgnored private var fallbackTask: Task<Void, Never>?
+
+    func updateComposerEditorRect(_ rect: CGRect) {
+        guard rect.width > 1, rect.height > 1 else { return }
+        composerEditorRect = rect
+    }
+
+    func beginOutgoingFlight(text: String, attachments: [ChatAttachment], maxBubbleWidth: CGFloat? = nil) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard composerEditorRect.width > 1, composerEditorRect.height > 1 else { return }
+        fallbackTask?.cancel()
+        fallbackTask = nil
+        cleanupTask?.cancel()
+        cleanupTask = nil
+        hiddenTurnIDs.removeAll()
+        let resolvedMaxWidth = maxBubbleWidth ?? max(120, composerEditorRect.width - 24)
+        activeFlight = Flight(
+            id: UUID(),
+            text: text,
+            attachments: attachments,
+            maxBubbleWidth: max(120, min(640, resolvedMaxWidth)),
+            sourceRect: composerEditorRect
+        )
+    }
+
+    func bindOptimisticTurnID(_ turnID: UUID?) {
+        guard var flight = activeFlight else { return }
+        if let turnID {
+            flight.targetTurnID = turnID
+            activeFlight = flight
+            hiddenTurnIDs.insert(turnID)
+            flightHandledTurnIDs.insert(turnID)
+
+            let flightID = flight.id
+            fallbackTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(160))
+                guard let self, self.activeFlight?.id == flightID, self.activeFlight?.isLaunched == false else { return }
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                    self.activeFlight?.isLaunched = true
+                    self.activeFlight?.isFadingOutFallback = true
+                }
+                try? await Task.sleep(for: .milliseconds(260))
+                guard self.activeFlight?.id == flightID else { return }
+                self.finishFlight(id: flightID, turnID: turnID)
+            }
+            cleanupTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(700))
+                guard let self else { return }
+                self.hiddenTurnIDs.remove(turnID)
+                if self.activeFlight?.id == flightID {
+                    self.activeFlight = nil
+                }
+            }
+        } else {
+            // Steer/non-turn optimistic send: quick upward swoosh-and-dissolve out of the composer.
+            let flightID = flight.id
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, self.activeFlight?.id == flightID else { return }
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                    self.activeFlight?.isLaunched = true
+                    self.activeFlight?.isFadingOutFallback = true
+                }
+                withAnimation(.easeOut(duration: 0.36)) {
+                    self.activeFlight?.sheenProgress = 1.45
+                }
+                try? await Task.sleep(for: .milliseconds(290))
+                guard self.activeFlight?.id == flightID else { return }
+                self.finishFlight(id: flightID, turnID: nil)
+            }
+        }
+    }
+
+    func reportTargetRect(_ rect: CGRect, for turnID: UUID) {
+        guard rect.width > 1, rect.height > 1 else { return }
+        guard var flight = activeFlight, flight.targetTurnID == turnID else { return }
+
+        if !flight.isLaunched {
+            fallbackTask?.cancel()
+            fallbackTask = nil
+            flight.targetRect = rect
+            activeFlight = flight
+
+            let distance = hypot(rect.midX - flight.sourceRect.midX, rect.midY - flight.sourceRect.midY)
+            let response = min(0.44, max(0.32, 0.30 + Double(distance) / 2600.0))
+            let flightID = flight.id
+
+            Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, self.activeFlight?.id == flightID else { return }
+                withAnimation(.spring(response: response, dampingFraction: 0.82, blendDuration: 0.06)) {
+                    self.activeFlight?.isLaunched = true
+                }
+                withAnimation(.easeOut(duration: response + 0.24).delay(0.03)) {
+                    self.activeFlight?.sheenProgress = 1.45
+                }
+                self.cleanupTask?.cancel()
+                self.cleanupTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(Int((response * 1000.0) + 70.0)))
+                    guard let self else { return }
+                    self.finishFlight(id: flightID, turnID: turnID)
+                }
+            }
+        } else if let prev = flight.targetRect,
+                  abs(rect.midX - prev.midX) > 0.5 || abs(rect.midY - prev.midY) > 0.5 {
+            withAnimation(.easeOut(duration: 0.12)) {
+                self.activeFlight?.targetRect = rect
+            }
+        }
+    }
+
+    func finishFlight(id: UUID, turnID: UUID?) {
+        if let turnID {
+            hiddenTurnIDs.remove(turnID)
+        }
+        if activeFlight?.id == id {
+            activeFlight = nil
+        }
+        fallbackTask?.cancel()
+        fallbackTask = nil
+        cleanupTask?.cancel()
+        cleanupTask = nil
+    }
+}
+
+private struct AgentMessageFlightCoordinatorKey: EnvironmentKey {
+    static let defaultValue: AgentMessageFlightCoordinator? = nil
+}
+
+extension EnvironmentValues {
+    var agentMessageFlightCoordinator: AgentMessageFlightCoordinator? {
+        get { self[AgentMessageFlightCoordinatorKey.self] }
+        set { self[AgentMessageFlightCoordinatorKey.self] = newValue }
+    }
+}
+
+/// Overlay layer rendering the flying Liquid Glass user bubble across the shared timeline/composer coordinate space.
+struct AgentMessageFlightOverlay: View {
+    let coordinator: AgentMessageFlightCoordinator
+    @State private var bubbleSize: CGSize = .zero
+
+    var body: some View {
+        GeometryReader { _ in
+            if let flight = coordinator.activeFlight {
+                let effectiveTarget: CGRect = flight.targetRect ?? {
+                    let w = bubbleSize.width > 1 ? bubbleSize.width : min(flight.maxBubbleWidth, max(120, flight.sourceRect.width * 0.6))
+                    let h = bubbleSize.height > 1 ? bubbleSize.height : 36
+                    return CGRect(
+                        x: flight.sourceRect.maxX - w,
+                        y: max(16, flight.sourceRect.minY - 76 - h),
+                        width: w,
+                        height: h
+                    )
+                }()
+                let bw = bubbleSize.width > 1 ? bubbleSize.width : effectiveTarget.width
+                let startCenterX = min(effectiveTarget.midX, flight.sourceRect.minX + bw * 0.5 + 10)
+                let startCenterY = flight.sourceRect.midY
+                let currentX = flight.isLaunched ? effectiveTarget.midX : startCenterX
+                let currentY = flight.isLaunched ? effectiveTarget.midY : startCenterY
+                let scale: CGFloat = flight.isLaunched ? 1.0 : 0.86
+                let alpha: Double = flight.isFadingOutFallback ? 0.0 : (flight.isLaunched ? 1.0 : 0.94)
+                let shadowOpacity: Double = flight.isLaunched ? 0.0 : 0.22
+
+                AlmaUserBubbleFlightPreview(
+                    text: flight.text,
+                    attachments: flight.attachments,
+                    maxBubbleWidth: flight.maxBubbleWidth,
+                    sheenProgress: flight.sheenProgress
+                )
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+                    if newSize.width > 1 && newSize.height > 1 {
+                        bubbleSize = newSize
+                    }
+                }
+                .shadow(color: Color.black.opacity(shadowOpacity), radius: 14, y: 6)
+                .scaleEffect(scale, anchor: .center)
+                .opacity(alpha)
+                .position(x: currentX, y: currentY)
+            }
+        }
+        .allowsHitTesting(false)
+        .clipped()
     }
 }

@@ -82,11 +82,14 @@ actor ConnectVCSService {
     private var branchObserversByCwd: [String: [UUID: BranchObserver]] = [:]
     private var pollTasksByCwd: [String: Task<Void, Never>] = [:]
     private let generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)?
+    private let onRepoMutated: (@Sendable (_ cwd: String) async -> Void)?
 
     init(
-        generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)? = nil
+        generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)? = nil,
+        onRepoMutated: (@Sendable (_ cwd: String) async -> Void)? = nil
     ) {
         self.generateCommitMessageHook = generateCommitMessageHook
+        self.onRepoMutated = onRepoMutated
     }
 
     // MARK: - Path & Repo Helpers
@@ -827,8 +830,11 @@ actor ConnectVCSService {
         }
     }
 
-    private func broadcastUpdate(for rawCwd: String, refreshRemote: Bool) async {
+    private func broadcastUpdate(for rawCwd: String, refreshRemote: Bool, notifyHost: Bool = false) async {
         let cwd = Self.canonicalCwd(rawCwd)
+        if notifyHost {
+            await onRepoMutated?(cwd)
+        }
         let hasStatus = !(statusObserversByCwd[cwd]?.isEmpty ?? true)
         let hasBranch = !(branchObserversByCwd[cwd]?.isEmpty ?? true)
         guard hasStatus || hasBranch else { return }
@@ -940,7 +946,7 @@ actor ConnectVCSService {
             environment: Self.nonInteractiveGitEnv
         ))?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
 
-        await broadcastUpdate(for: canonical, refreshRemote: false)
+        await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
 
         let status = (beforeSHA != nil && beforeSHA == afterSHA) ? "skipped_up_to_date" : "pulled"
         return .object([
@@ -992,7 +998,7 @@ actor ConnectVCSService {
             throw Self.mapGitError(error, operation: "vcs.switchRef", command: "git checkout \(refName)", cwd: canonical)
         }
         let newBranch = await Self.currentBranchName(in: dir)
-        await broadcastUpdate(for: canonical, refreshRemote: false)
+        await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
         return .object([
             "refName": newBranch.map { .string($0) } ?? .null,
         ])
@@ -1018,7 +1024,7 @@ actor ConnectVCSService {
         } catch {
             throw Self.mapGitError(error, operation: "vcs.createRef", command: "git branch \(refName)", cwd: canonical)
         }
-        await broadcastUpdate(for: canonical, refreshRemote: false)
+        await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
         return .object(["refName": .string(refName)])
     }
 
@@ -1056,7 +1062,7 @@ actor ConnectVCSService {
         } catch {
             throw Self.mapGitError(error, operation: "vcs.createWorktree", command: "git worktree add", cwd: canonical)
         }
-        await broadcastUpdate(for: canonical, refreshRemote: false)
+        await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
         return .object([
             "worktree": .object([
                 "path": .string(targetURL.path),
@@ -1099,7 +1105,7 @@ actor ConnectVCSService {
         } catch {
             throw Self.mapGitError(error, operation: "vcs.removeWorktree", command: "git worktree remove", cwd: canonical)
         }
-        await broadcastUpdate(for: canonical, refreshRemote: false)
+        await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
         return .null
     }
 
@@ -1116,7 +1122,7 @@ actor ConnectVCSService {
         } catch {
             throw Self.mapGitError(error, operation: "vcs.init", command: "git init", cwd: canonical)
         }
-        await broadcastUpdate(for: canonical, refreshRemote: false)
+        await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
         return .null
     }
 
@@ -1250,6 +1256,7 @@ actor ConnectVCSService {
                     commitResult = cObj
                 }
             } catch {
+                await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
                 let mapped = Self.mapGitError(error, operation: "runStackedAction", command: "git commit", cwd: canonical)
                 await emit(progressEvent(["kind": .string("action_failed"), "phase": .string("commit"), "message": .string(error.localizedDescription)]))
                 throw mapped
@@ -1304,7 +1311,7 @@ actor ConnectVCSService {
                     ]
                 }
             } catch {
-                await broadcastUpdate(for: canonical, refreshRemote: false)
+                await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
                 let mapped = Self.mapGitError(error, operation: "runStackedAction", command: "git push", cwd: canonical)
                 await emit(progressEvent(["kind": .string("action_failed"), "phase": .string("push"), "message": .string(error.localizedDescription)]))
                 throw mapped
@@ -1316,7 +1323,7 @@ actor ConnectVCSService {
         if wantsPR, let branch = currentBranch {
             await emit(progressEvent(["kind": .string("phase_started"), "phase": .string("pr"), "label": .string("Preparing PR...")]))
             guard let ghPath = Self.resolveExecutable("gh") else {
-                await broadcastUpdate(for: canonical, refreshRemote: false)
+                await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
                 let msg = "GitHub CLI (gh) is required to create a pull request."
                 await emit(progressEvent(["kind": .string("action_failed"), "phase": .string("pr"), "message": .string(msg)]))
                 throw ConnectVCSError.gitManager(operation: "runStackedAction", cwd: canonical, detail: msg)
@@ -1354,7 +1361,7 @@ actor ConnectVCSService {
                         prResult = ["status": .string("created")]
                     }
                 } catch {
-                    await broadcastUpdate(for: canonical, refreshRemote: false)
+                    await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
                     let msg = error.localizedDescription
                     await emit(progressEvent(["kind": .string("action_failed"), "phase": .string("pr"), "message": .string(msg)]))
                     throw ConnectVCSError.gitManager(operation: "runStackedAction", cwd: canonical, detail: msg)
@@ -1362,7 +1369,7 @@ actor ConnectVCSService {
             }
         }
 
-        await broadcastUpdate(for: canonical, refreshRemote: false)
+        await broadcastUpdate(for: canonical, refreshRemote: false, notifyHost: true)
 
         let toastTitle: String = {
             if prResult["status"]?.stringValue == "created" { return "Created PR" }

@@ -23,14 +23,51 @@ final class FileWatcher {
     private let callback: @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void
     private let fileEventsCallback: (@Sendable (_ events: [FileEvent]) -> Void)?
     private let queue = DispatchQueue(label: "dif.filewatcher", qos: .utility)
-    private let root: String
+    private let watchRoots: [String]
+    private let gitRootPrefixes: [String]
 
     init(
         root: URL,
+        extraGitRoots: [URL] = [],
         onFileEvents: (@Sendable (_ events: [FileEvent]) -> Void)? = nil,
         callback: @escaping @Sendable (_ paths: [String], _ gitStateChanged: Bool) -> Void
     ) {
-        self.root = root.path
+        let fm = FileManager.default
+        let primary = root.standardizedFileURL
+        let primaryPath = primary.path
+        let primaryRealPath = primary.resolvingSymlinksInPath().path
+
+        var roots: [String] = [primaryPath]
+        var seenRoots: Set<String> = [primaryPath, primaryRealPath]
+        var gitPrefixes: [String] = []
+        var seenGitPrefixes: Set<String> = []
+
+        for extra in extraGitRoots {
+            let std = extra.standardizedFileURL
+            let stdPath = std.path
+            let realPath = std.resolvingSymlinksInPath().path
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: realPath, isDirectory: &isDir), isDir.boolValue else { continue }
+
+            for candidate in [stdPath, realPath] where !candidate.isEmpty {
+                let normalized = candidate.hasSuffix("/") ? String(candidate.dropLast()) : candidate
+                if seenGitPrefixes.insert(normalized).inserted {
+                    gitPrefixes.append(normalized)
+                }
+            }
+
+            let coveredByPrimary = stdPath == primaryPath
+                || stdPath.hasPrefix(primaryPath + "/")
+                || realPath == primaryRealPath
+                || realPath.hasPrefix(primaryRealPath + "/")
+            if !coveredByPrimary, seenRoots.insert(realPath).inserted {
+                seenRoots.insert(stdPath)
+                roots.append(realPath)
+            }
+        }
+
+        self.watchRoots = roots
+        self.gitRootPrefixes = gitPrefixes
         self.fileEventsCallback = onFileEvents
         self.callback = callback
         start()
@@ -49,7 +86,7 @@ final class FileWatcher {
             let pathSlice = Array(list.prefix(count))
             let flagBuffer = UnsafeBufferPointer(start: eventFlags, count: pathSlice.count)
             watcher.handle(pathSlice, flags: Array(flagBuffer))
-        }, &context, [root] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags) else { return }
+        }, &context, watchRoots as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags) else { return }
         self.stream = stream
         FSEventStreamSetDispatchQueue(stream, queue)
         FSEventStreamStart(stream)
@@ -70,11 +107,12 @@ final class FileWatcher {
         let fm = FileManager.default
         let trackEvents = fileEventsCallback != nil
         for (index, path) in paths.enumerated() {
-            if let range = path.range(of: "/.git/") {
-                let inner = path[range.upperBound...]
+            if let inner = gitInnerPath(for: path) {
                 if inner.hasSuffix(".lock") { continue }
                 let name = (path as NSString).lastPathComponent
-                if ["HEAD", "index", "ORIG_HEAD", "MERGE_HEAD", "FETCH_HEAD", "packed-refs"].contains(name) || inner.hasPrefix("refs/") {
+                if ["HEAD", "index", "ORIG_HEAD", "MERGE_HEAD", "FETCH_HEAD", "packed-refs"].contains(name)
+                    || inner.hasPrefix("refs/")
+                    || inner == "refs" {
                     gitState = true
                 }
                 continue
@@ -100,5 +138,24 @@ final class FileWatcher {
             fileEventsCallback?(fileEvents)
         }
         if !relevant.isEmpty || gitState { callback(relevant, gitState) }
+    }
+
+    private func gitInnerPath(for path: String) -> Substring? {
+        if let range = path.range(of: "/.git/") {
+            return path[range.upperBound...]
+        }
+        for prefix in gitRootPrefixes {
+            if path == prefix {
+                return prefix.hasSuffix("/refs") ? Substring("refs") : Substring("")
+            }
+            if path.hasPrefix(prefix + "/") {
+                let tail = path[path.index(path.startIndex, offsetBy: prefix.count + 1)...]
+                if prefix.hasSuffix("/refs") {
+                    return Substring("refs/" + tail)
+                }
+                return tail
+            }
+        }
+        return nil
     }
 }
