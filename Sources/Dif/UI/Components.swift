@@ -1865,7 +1865,7 @@ private struct GlassCapsule: ViewModifier {
             content
                 .clipShape(Capsule())
                 .glassEffect(.regular.tint(glassTint), in: Capsule())
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.42 : 0.14), radius: 14, y: 5)
+                .overlay(Capsule().strokeBorder(Color.difIslandBorder, lineWidth: 0.75))
         } else {
             content
                 .background(Capsule().fill(Color.difElevated).shadow(color: .black.opacity(0.3), radius: 12, y: 4))
@@ -2247,6 +2247,33 @@ private struct DelayedHoverTooltipModifier: ViewModifier {
     }
 }
 
+private struct DelayedHoverTooltipPillView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let text: String
+
+    var body: some View {
+        let dark = colorScheme == .dark
+        Text(text)
+            .font(.ui(size: 11, weight: .medium))
+            .foregroundStyle(Color.difText)
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: 280)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                Capsule()
+                    .fill(dark ? Color(NSColor(hex: 0x242730, alpha: 0.94)) : Color(NSColor(hex: 0xFFFFFF, alpha: 0.96)))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(dark ? Color.white.opacity(0.16) : Color.black.opacity(0.10), lineWidth: 0.75)
+            )
+            .padding(2)
+    }
+}
+
 @MainActor
 private final class DelayedHoverTooltipPresenter {
     static let shared = DelayedHoverTooltipPresenter()
@@ -2257,19 +2284,9 @@ private final class DelayedHoverTooltipPresenter {
     func show(text: String, anchorScreenRect: NSRect, ownerID: UUID, parentWindow: NSWindow) {
         currentOwnerID = ownerID
 
-        let hosting = NSHostingView(
-            rootView: Text(text)
-                .font(.ui(size: 11, weight: .medium))
-                .foregroundStyle(Color.difText)
-                .lineLimit(2)
-                .multilineTextAlignment(.center)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 280)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .glassCapsule()
-                .padding(6)
-        )
+        let hosting = NSHostingView(rootView: DelayedHoverTooltipPillView(text: text))
+        hosting.wantsLayer = true
+        hosting.layer?.backgroundColor = NSColor.clear.cgColor
         let fitting = hosting.fittingSize
         let size = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
 
@@ -2287,7 +2304,7 @@ private final class DelayedHoverTooltipPresenter {
             created.level = .statusBar
             created.backgroundColor = .clear
             created.isOpaque = false
-            created.hasShadow = false
+            created.hasShadow = true
             created.ignoresMouseEvents = true
             created.hidesOnDeactivate = true
             created.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
@@ -2308,6 +2325,7 @@ private final class DelayedHoverTooltipPresenter {
             : anchorScreenRect.maxY + 2
 
         targetPanel.setFrameOrigin(NSPoint(x: round(clampedX), y: round(finalY)))
+        targetPanel.invalidateShadow()
         targetPanel.alphaValue = 0
         targetPanel.orderFront(nil)
         NSAnimationContext.runAnimationGroup { ctx in

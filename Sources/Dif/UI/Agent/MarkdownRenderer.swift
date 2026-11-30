@@ -1543,6 +1543,7 @@ struct MarkdownTableView: View {
                                 fontSize: fontSize
                             )
                             .frame(minWidth: max(0, effectiveTableWidth), alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1778,7 +1779,7 @@ struct MarkdownTableGridContent: View {
     var columnWidths: [CGFloat]? = nil
 
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
             GridRow {
                 ForEach(Array(headers.enumerated()), id: \.offset) { col, header in
                     let colWidth = columnWidths.flatMap { col < $0.count ? $0[col] : nil }
@@ -1787,7 +1788,8 @@ struct MarkdownTableGridContent: View {
                         repoRootPath: repoRootPath,
                         fontSize: fontSize * 0.92,
                         weight: .semibold,
-                        color: .difText
+                        color: .difText,
+                        textAlignment: swiftTextAlignment(for: col)
                     )
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10)
@@ -1798,11 +1800,12 @@ struct MarkdownTableGridContent: View {
                     )
                     .frame(
                         maxWidth: colWidth == nil ? .infinity : nil,
+                        maxHeight: .infinity,
                         alignment: swiftAlignment(for: col)
                     )
-                    .background(Color.difText.opacity(0.06))
                 }
             }
+            .background(Color.difText.opacity(0.06))
 
             Rectangle()
                 .fill(Color.difHairline)
@@ -1817,7 +1820,8 @@ struct MarkdownTableGridContent: View {
                             repoRootPath: repoRootPath,
                             fontSize: fontSize * 0.9,
                             weight: .regular,
-                            color: .difText
+                            color: .difText,
+                            textAlignment: swiftTextAlignment(for: col)
                         )
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 10)
@@ -1828,11 +1832,12 @@ struct MarkdownTableGridContent: View {
                         )
                         .frame(
                             maxWidth: colWidth == nil ? .infinity : nil,
+                            maxHeight: .infinity,
                             alignment: swiftAlignment(for: col)
                         )
-                        .background(rowIndex.isMultiple(of: 2) ? Color.clear : Color.difText.opacity(0.032))
                     }
                 }
+                .background(rowIndex.isMultiple(of: 2) ? Color.clear : Color.difText.opacity(0.032))
 
                 if rowIndex + 1 < rows.count {
                     Rectangle()
@@ -1841,9 +1846,20 @@ struct MarkdownTableGridContent: View {
                 }
             }
         }
+        // Use native SwiftUI Text layout inside Grid cells so row heights never desync from AppKit NSTextView bounds.
+        .environment(\.almaMarkdownSelectionCoordinator, nil)
     }
 
     private func swiftAlignment(for column: Int) -> Alignment {
+        let align = column < alignments.count ? alignments[column] : .leading
+        switch align {
+        case .leading: return .topLeading
+        case .center: return .top
+        case .trailing: return .topTrailing
+        }
+    }
+
+    private func swiftTextAlignment(for column: Int) -> TextAlignment {
         let align = column < alignments.count ? alignments[column] : .leading
         switch align {
         case .leading: return .leading
@@ -2419,16 +2435,21 @@ struct AlmaInlineMarkdownText: View {
     var fontSize: CGFloat = 12.5
     var weight: Font.Weight = .regular
     var color: Color = .difText
+    var textAlignment: TextAlignment = .leading
 
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
 
     var body: some View {
         let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: text)
         let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
+        let horizontalAlignment: Alignment = switch textAlignment {
+        case .leading: .leading
+        case .center: .center
+        case .trailing: .trailing
+        }
         if let selectionCoordinator {
             let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
             let baseline = MarkdownAttributedMeasurer.firstBaseline(
@@ -2459,16 +2480,18 @@ struct AlmaInlineMarkdownText: View {
                 .font(.ui(size: fontSize, weight: weight))
                 .foregroundStyle(color)
                 .tint(Color.difAccent)
+                .multilineTextAlignment(textAlignment)
                 .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: isSnapshotRender)
+                .frame(maxWidth: .infinity, alignment: horizontalAlignment)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
             Text(text)
                 .font(.ui(size: fontSize, weight: weight))
                 .foregroundStyle(color)
+                .multilineTextAlignment(textAlignment)
                 .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .fixedSize(horizontal: false, vertical: isSnapshotRender)
+                .frame(maxWidth: .infinity, alignment: horizontalAlignment)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -3113,6 +3136,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         tv.onOpenURL = onOpenURL
         tv.isEditable = false
         tv.isSelectable = true
+        tv.clipsToBounds = true
         tv.drawsBackground = false
         tv.isRichText = true
         tv.importsGraphics = false
@@ -3159,8 +3183,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         if signatureChanged || maxWidthChanged {
             nsView.lastAppliedEnvMaxWidth = envMaxWidth
             if let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager {
-                let targetWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
-                    ?? (nsView.bounds.width > 1 ? nsView.bounds.width : nil)
+                let targetWidth = (nsView.bounds.width > 1 ? nsView.bounds.width : nil)
+                    ?? envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
                 if let targetWidth {
                     textContainer.containerSize = NSSize(
                         width: max(1, targetWidth - nsView.textContainerInset.width * 2),

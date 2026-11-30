@@ -5087,7 +5087,7 @@ enum AlmaGlassPanelRole: CaseIterable, Sendable {
 enum AlmaGlassWellRole: CaseIterable, Sendable {
     case toolRow
     case toolRunningRow
-    case toolSuccessRow
+    case toolErrorRow
     case toolInput
     case toolOutput
     case toolErrorOutput
@@ -5105,14 +5105,14 @@ enum AlmaGlassWellRole: CaseIterable, Sendable {
             )
         case .toolRunningRow:
             return (
-                fill: isDark ? Color(NSColor(hex: 0xF5B82E, alpha: 0.14)) : Color(NSColor(hex: 0xEAB308, alpha: 0.12)),
-                border: Color.orange.opacity(isDark ? 0.34 : 0.28),
+                fill: isDark ? Color(NSColor(hex: 0xF5B82E, alpha: 0.075)) : Color(NSColor(hex: 0xEAB308, alpha: 0.065)),
+                border: Color.orange.opacity(isDark ? 0.26 : 0.22),
                 usesMaterial: false
             )
-        case .toolSuccessRow:
+        case .toolErrorRow:
             return (
-                fill: Color.difAdded.opacity(isDark ? 0.12 : 0.10),
-                border: Color.difAdded.opacity(isDark ? 0.28 : 0.22),
+                fill: Color.difRemoved.opacity(isDark ? 0.085 : 0.065),
+                border: Color.difRemoved.opacity(isDark ? 0.28 : 0.24),
                 usesMaterial: false
             )
         case .toolInput:
@@ -5160,14 +5160,12 @@ extension ToolCallStatus {
     func almaRowBackgroundTint(isDark: Bool) -> Color {
         switch self {
         case .outputError, .outputDenied, .permissionDenied:
-            return Color.difRemoved.opacity(isDark ? 0.16 : 0.11)
+            return Color.difRemoved.opacity(isDark ? 0.085 : 0.065)
         case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested:
             return isDark
-                ? Color(NSColor(hex: 0xF5B82E, alpha: 0.15))
-                : Color(NSColor(hex: 0xEAB308, alpha: 0.13))
-        case .outputAvailable, .approvalResponded:
-            return Color.difAdded.opacity(isDark ? 0.12 : 0.10)
-        case .cancelled:
+                ? Color(NSColor(hex: 0xF5B82E, alpha: 0.075))
+                : Color(NSColor(hex: 0xEAB308, alpha: 0.065))
+        case .outputAvailable, .approvalResponded, .cancelled:
             return .clear
         }
     }
@@ -5175,12 +5173,10 @@ extension ToolCallStatus {
     var almaWellRole: AlmaGlassWellRole {
         switch self {
         case .outputError, .outputDenied, .permissionDenied:
-            return .toolErrorOutput
+            return .toolErrorRow
         case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested:
             return .toolRunningRow
-        case .outputAvailable, .approvalResponded:
-            return .toolSuccessRow
-        case .cancelled:
+        case .outputAvailable, .approvalResponded, .cancelled:
             return .toolRow
         }
     }
@@ -5212,7 +5208,6 @@ private struct AlmaGlassPanelModifier<S: InsettableShape>: ViewModifier {
                         lineWidth: 0.85
                     )
                 )
-                .shadow(color: Color.black.opacity(dark ? 0.22 : 0.06), radius: 5, y: 2)
         } else {
             content
                 .background(shape.fill(spec.fallbackFill))
