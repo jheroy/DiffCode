@@ -99,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         items += runningAgents.map { thread in
             DialogRequest.Item(title: thread.title, detail: thread.modelSelection.provider.displayName,
-                               symbol: "bubble.left.and.sparkles")
+                               symbol: "bubble.left.and.text.bubble.right")
         }
         let totalCount = busy.count + runningAgents.count
         let title: String

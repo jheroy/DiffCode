@@ -340,15 +340,16 @@ private struct ViewerHeader: View {
                     .help(L("Time to load, diff and highlight this file", "加载、比较并高亮这个文件所用的时间"))
             }
             if viewer.request != nil || AppEnvironment.hasTerminal || !AppEnvironment.isAppStore {
+                let tooltipDelay: Duration = .seconds(2)
                 HStack(spacing: 6) {
                     if viewer.request != nil {
                         if (viewer.isTextDocument || viewer.isSpreadsheet), shed < .buttons {
-                            IconButton(symbol: "arrow.left", help: L("Previous file (⇧⌘[)", "上一个文件 (⇧⌘[)")) { store.stepFile(-1) }
-                            IconButton(symbol: "arrow.right", help: L("Next file (⇧⌘])", "下一个文件 (⇧⌘])")) { store.stepFile(1) }
+                            IconButton(symbol: "arrow.left", help: L("Previous file (⇧⌘[)", "上一个文件 (⇧⌘[)"), hoverTooltipDelay: tooltipDelay) { store.stepFile(-1) }
+                            IconButton(symbol: "arrow.right", help: L("Next file (⇧⌘])", "下一个文件 (⇧⌘])"), hoverTooltipDelay: tooltipDelay) { store.stepFile(1) }
                         }
                         if viewer.isTextDocument, let doc = viewer.document, !doc.isPlainFile, shed < .buttons {
-                            IconButton(symbol: "arrow.up", help: L("Previous Difference (⇧F7)", "上一处差异 (⇧F7)")) { viewer.stepDifference(-1) }
-                            IconButton(symbol: "arrow.down", help: L("Next Difference (F7)", "下一处差异 (F7)")) { viewer.stepDifference(1) }
+                            IconButton(symbol: "arrow.up", help: L("Previous Difference (⇧F7)", "上一处差异 (⇧F7)"), hoverTooltipDelay: tooltipDelay) { viewer.stepDifference(-1) }
+                            IconButton(symbol: "arrow.down", help: L("Next Difference (F7)", "下一处差异 (F7)"), hoverTooltipDelay: tooltipDelay) { viewer.stepDifference(1) }
                             if shed < .toggles {
                                 Divider().frame(height: 14)
                                 if !doc.isAddedOnly {
@@ -371,6 +372,7 @@ private struct ViewerHeader: View {
                                         equalWidth: false,
                                         trackPadding: 2,
                                         spacing: 2,
+                                        hoverTooltipDelay: tooltipDelay,
                                         onSelect: { wantsUnified in
                                             if store.settings.unified != wantsUnified {
                                                 viewer.toggleUnified()
@@ -379,7 +381,8 @@ private struct ViewerHeader: View {
                                     )
                                     IconButton(symbol: "rectangle.split.1x2",
                                                help: L("Toggle inline line diff", "显示/隐藏底部行内对比"),
-                                               isActive: store.settings.showLineDiffBar) {
+                                               isActive: store.settings.showLineDiffBar,
+                                               hoverTooltipDelay: tooltipDelay) {
                                         store.settings.showLineDiffBar.toggle()
                                         store.settings.save()
                                         if store.settings.showLineDiffBar {
@@ -387,20 +390,21 @@ private struct ViewerHeader: View {
                                         }
                                     }
                                 }
-                                IconButton(symbol: "space", help: L("Ignore Whitespace (⌥⌘W)", "忽略空白差异 (⌥⌘W)"), isActive: store.settings.ignoreWhitespace) {
+                                IconButton(symbol: "space", help: L("Ignore Whitespace (⌥⌘W)", "忽略空白差异 (⌥⌘W)"), isActive: store.settings.ignoreWhitespace, hoverTooltipDelay: tooltipDelay) {
                                     viewer.toggleWhitespace()
                                 }
-                                IconButton(symbol: "text.bubble", help: L("Ignore Comment Changes", "忽略注释变更"), isActive: store.settings.ignoreComments) {
+                                IconButton(symbol: "text.bubble", help: L("Ignore Comment Changes", "忽略注释变更"), isActive: store.settings.ignoreComments, hoverTooltipDelay: tooltipDelay) {
                                     viewer.toggleIgnoreComments()
                                 }
                                 if !doc.isAddedOnly {
                                     IconButton(symbol: "rectangle.compress.vertical",
                                                help: L("Collapse Unchanged Lines", "折叠未变更行"),
-                                               isActive: store.settings.collapseUnchanged) {
+                                               isActive: store.settings.collapseUnchanged,
+                                               hoverTooltipDelay: tooltipDelay) {
                                         viewer.toggleCollapseUnchanged()
                                     }
                                 }
-                                SemanticOptionsMenu(viewer: viewer)
+                                SemanticOptionsMenu(viewer: viewer, hoverTooltipDelay: tooltipDelay)
                             }
                             Divider().frame(height: 14)
                         } else if (viewer.isTextDocument || (viewer.isSpreadsheet && viewer.request?.isDirectFile == true)), shed < .buttons {
@@ -409,7 +413,7 @@ private struct ViewerHeader: View {
                         if viewer.isTextDocument, shed < .buttons {
                             let available = viewer.annotating || viewer.canAnnotate
                             IconButton(symbol: "person.text.rectangle", help: L("Annotate with Git Blame", "逐行追溯 (Blame)：每行最后由谁在何时修改"),
-                                       isActive: viewer.annotating, size: 12.5) {
+                                       isActive: viewer.annotating, size: 12.5, hoverTooltipDelay: tooltipDelay) {
                                 viewer.toggleAnnotate()
                             }
                             .disabled(!available)
@@ -421,7 +425,7 @@ private struct ViewerHeader: View {
                             }
                         }
                         if !viewer.isSpreadsheet {
-                            IconButton(symbol: "magnifyingglass", help: L("Find in File (⌃⇧⌘F)", "在文件中查找 (⌃⇧⌘F)"), isActive: viewer.findVisible) {
+                            IconButton(symbol: "magnifyingglass", help: L("Find in File (⌃⇧⌘F)", "在文件中查找 (⌃⇧⌘F)"), isActive: viewer.findVisible, hoverTooltipDelay: tooltipDelay) {
                                 if viewer.findVisible { viewer.hideFind() } else { viewer.showFind() }
                             }
                         }
@@ -433,7 +437,8 @@ private struct ViewerHeader: View {
                                     help: canOpen
                                         ? L("Open File Content", "直接打开当前文件内容")
                                         : L("This file is not in the working tree", "这个文件不在当前工作区里"),
-                                    size: 12.5
+                                    size: 12.5,
+                                    hoverTooltipDelay: tooltipDelay
                                 ) {
                                     store.openCurrentFile()
                                 }
@@ -444,7 +449,8 @@ private struct ViewerHeader: View {
                                     IconButton(
                                         symbol: "arrow.left.arrow.right",
                                         help: L("Show Diff (⌘D)", "查看差异 (⌘D)"),
-                                        size: 12
+                                        size: 12,
+                                        hoverTooltipDelay: tooltipDelay
                                     ) {
                                         store.showDiffForCurrentFile()
                                     }
@@ -455,7 +461,8 @@ private struct ViewerHeader: View {
                                     help: canOpenDefault
                                         ? L("Open with Default App", "使用默认程序打开")
                                         : L("File not found on disk", "磁盘上找不到该文件"),
-                                    size: 12.5
+                                    size: 12.5,
+                                    hoverTooltipDelay: tooltipDelay
                                 ) {
                                     store.openCurrentFileWithDefaultApp()
                                 }
@@ -468,30 +475,10 @@ private struct ViewerHeader: View {
                         }
                     }
                     if AppEnvironment.hasTerminal {
-                        TerminalToggle(project: project)
+                        TerminalToggle(project: project, hoverTooltipDelay: tooltipDelay)
                     }
                     if !AppEnvironment.isAppStore {
-                        if store.settings.agentLayoutMode == .replaceViewer && !store.agentPaneVisible {
-                            Button {
-                                store.openAgentWorkspace()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "sparkles")
-                                        .font(.ui(size: 11, weight: .semibold))
-                                    if shed < .buttons {
-                                        Text(L("Back to Agent", "返回 Agent"))
-                                            .font(.ui(size: 11, weight: .semibold))
-                                    }
-                                }
-                                .foregroundStyle(Color.difAccent)
-                                .padding(.horizontal, 8)
-                                .frame(height: UI.s(22))
-                                .liquidGlassControl(.accent, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .help(L("Return to Agent conversation", "返回 Agent 对话视图"))
-                        }
-                        AgentPaneToggle()
+                        AgentPaneToggle(hoverTooltipDelay: tooltipDelay)
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -517,12 +504,13 @@ private struct ViewerHeader: View {
 /// Shows and hides the terminals. Lights up while they are shown, and carries a dot when one rings while they are hidden.
 private struct TerminalToggle: View {
     let project: Project
+    var hoverTooltipDelay: Duration? = nil
     @Environment(AppStore.self) private var store
 
     var body: some View {
         let terminals = store.terminals
         IconButton(symbol: "terminal", help: terminals.isVisible ? L("Hide Terminal (⌥F12)", "隐藏终端 (⌥F12)") : L("Show Terminal (⌥F12)", "显示终端 (⌥F12)"),
-                   isActive: terminals.isVisible, size: 12.5) {
+                   isActive: terminals.isVisible, size: 12.5, hoverTooltipDelay: hoverTooltipDelay) {
             terminals.toggle()
         }
         .overlay(alignment: .topTrailing) {
@@ -535,6 +523,7 @@ private struct TerminalToggle: View {
 
 /// Shows and hides the Alma-inspired multi-turn Agent Workspace pane (Direct edition only), with quick layout switching.
 private struct AgentPaneToggle: View {
+    var hoverTooltipDelay: Duration? = nil
     @Environment(AppStore.self) private var store
 
     private var layoutLabel: String {
@@ -550,15 +539,23 @@ private struct AgentPaneToggle: View {
         let hasRunning = threads.contains(where: \.isRunning)
         let hasWaiting = threads.contains(where: { $0.latestTurnStatus == .waitingApproval })
         let hasUnread = threads.contains(where: \.hasUnread)
+        let isReturnToAgentInReplaceMode = store.settings.agentLayoutMode == .replaceViewer && !store.agentPaneVisible
         IconButton(
-            symbol: "bubble.left.and.sparkles",
-            help: store.agentPaneVisible
-                ? L("Hide Agent Workspace (⌥⌘I) · Layout: \(layoutLabel) (Right-click to switch)", "隐藏 Agent 工作区 (⌥⌘I) · 布局：\(layoutLabel)（右键切换布局）")
-                : L("Show Agent Workspace (⌥⌘I) · Layout: \(layoutLabel) (Right-click to switch)", "显示 Agent 工作区 (⌥⌘I) · 布局：\(layoutLabel)（右键切换布局）"),
-            isActive: store.agentPaneVisible,
-            size: 12.5
+            symbol: isReturnToAgentInReplaceMode ? "sparkles" : "bubble.left.and.text.bubble.right",
+            help: isReturnToAgentInReplaceMode
+                ? L("Return to Agent conversation (⌥⌘I) · Layout: \(layoutLabel) (Right-click to switch)", "返回 Agent 对话视图 (⌥⌘I) · 布局：\(layoutLabel)（右键切换布局）")
+                : (store.agentPaneVisible
+                    ? L("Hide Agent Workspace (⌥⌘I) · Layout: \(layoutLabel) (Right-click to switch)", "隐藏 Agent 工作区 (⌥⌘I) · 布局：\(layoutLabel)（右键切换布局）")
+                    : L("Show Agent Workspace (⌥⌘I) · Layout: \(layoutLabel) (Right-click to switch)", "显示 Agent 工作区 (⌥⌘I) · 布局：\(layoutLabel)（右键切换布局）")),
+            isActive: store.agentPaneVisible || isReturnToAgentInReplaceMode,
+            size: 12.5,
+            hoverTooltipDelay: hoverTooltipDelay
         ) {
-            store.toggleAgentPane()
+            if isReturnToAgentInReplaceMode {
+                store.openAgentWorkspace()
+            } else {
+                store.toggleAgentPane()
+            }
         }
         .contextMenu {
             Button {
@@ -1016,6 +1013,7 @@ private struct VimStatusBar: View {
 /// Compact menu in `ViewerHeader` exposing all Stage 1 SemanticDiff toggles and fold actions.
 private struct SemanticOptionsMenu: View {
     let viewer: ViewerModel
+    var hoverTooltipDelay: Duration? = nil
     @Environment(AppStore.self) private var store
     @State private var hovered = false
 
@@ -1081,7 +1079,21 @@ private struct SemanticOptionsMenu: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .onHover { hovered = $0 }
-        .difHelp(L("Semantic Diff Options", "语义 Diff 选项"))
+        .modifier(SemanticTooltipBridge(text: L("Semantic Diff Options", "语义 Diff 选项"), delay: hoverTooltipDelay))
+    }
+}
+
+private struct SemanticTooltipBridge: ViewModifier {
+    let text: String
+    let delay: Duration?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let delay {
+            content.delayedHoverTooltip(text, delay: delay)
+        } else {
+            content.difHelp(text)
+        }
     }
 }
 

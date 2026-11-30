@@ -231,7 +231,7 @@ extension AppStore {
         }
     }
 
-    private func afterHistoryChanged(_ project: Project) {
+    func afterHistoryChanged(_ project: Project) {
         project.invalidateFiles()
         project.logStale = true
         project.refresh()

@@ -127,7 +127,7 @@ extension AppStore {
                        key: "9", modifiers: .command) { [weak self] in self?.toggleTab(.log) },
             AppCommand(id: "view.terminal", title: L("Terminal", "终端"), symbol: "terminal", group: .view,
                        key: "t", modifiers: .command) { [weak self] in self?.terminals.toggle() },
-            AppCommand(id: "view.agent", title: L("Toggle Agent Workspace", "显示/隐藏 Agent 工作区"), symbol: "bubble.left.and.sparkles",
+            AppCommand(id: "view.agent", title: L("Toggle Agent Workspace", "显示/隐藏 Agent 工作区"), symbol: "bubble.left.and.text.bubble.right",
                        group: .view, key: "i", modifiers: [.command, .option], separatorBefore: true) { [weak self] in self?.toggleAgentPane() },
             AppCommand(id: "agent.newThread", title: L("New Agent Thread", "新建 Agent 会话"), symbol: "plus.bubble",
                        group: .view, key: AppEnvironment.isAppStore ? "" : "n", modifiers: AppEnvironment.isAppStore ? [] : .command) { [weak self] in

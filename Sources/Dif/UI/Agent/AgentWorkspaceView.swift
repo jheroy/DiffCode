@@ -241,7 +241,47 @@ final class AgentWorkspaceViewModel {
     var onRewindThread: ((UUID, UUID) -> Void)?
     var onRollbackTurnFiles: ((UUID, UUID, Bool) -> Void)?
     var onOpenTurnChangedFileDiff: ((TurnChangedFile) -> Void)?
+    var onAICommitChangedFiles: ((UUID, [TurnChangedFile]) -> Void)?
+    var onGenerateChangedFilesCommitMessage: ((UUID, [TurnChangedFile]) -> Void)?
+    var onReviewChangedFiles: ((UUID, [TurnChangedFile]) -> Void)?
+    var onCommitChangedFilesWithMessage: ((UUID, [TurnChangedFile], String) -> Void)?
+    var onCancelChangedFilesAIReview: ((UUID) -> Void)?
+    var onCancelChangedFilesCommitMessage: ((UUID) -> Void)?
+    var onCancelChangedFilesAICommit: ((UUID) -> Void)?
+    var onOpenReviewReportFile: ((URL) -> Void)?
     var onOpenSideChat: ((UUID, String) -> Void)?
+
+    // Changed-files AI background workflow state (per thread) & result modal overlay
+    var changedFilesAIStateByThreadID: [UUID: AgentChangedFilesAITaskState] = [:]
+    var activeChangedFilesAIOverlay: AgentChangedFilesAIResultOverlayTarget? = nil
+    var standaloneToastMessage: String? = nil
+    @ObservationIgnored private var standaloneToastTask: Task<Void, Never>?
+
+    func changedFilesAIState(for threadID: UUID) -> AgentChangedFilesAITaskState {
+        changedFilesAIStateByThreadID[threadID] ?? AgentChangedFilesAITaskState()
+    }
+
+    func updateChangedFilesAIState(for threadID: UUID, _ mutate: (inout AgentChangedFilesAITaskState) -> Void) {
+        var state = changedFilesAIStateByThreadID[threadID] ?? AgentChangedFilesAITaskState()
+        mutate(&state)
+        if state.isIdle {
+            changedFilesAIStateByThreadID.removeValue(forKey: threadID)
+        } else {
+            changedFilesAIStateByThreadID[threadID] = state
+        }
+    }
+
+    func showStandaloneToast(_ message: String, duration: TimeInterval = 3.0) {
+        standaloneToastTask?.cancel()
+        standaloneToastMessage = message
+        standaloneToastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            if self?.standaloneToastMessage == message {
+                self?.standaloneToastMessage = nil
+            }
+        }
+    }
     var onBringBackSideChat: ((UUID) -> Void)?
     var onOpenSubagentThread: ((UUID) -> Void)?
 
@@ -1630,6 +1670,13 @@ struct AgentWorkspaceView: View {
                     .transition(.opacity.animation(.easeOut(duration: 0.14)))
                 }
             }
+            .overlay {
+                if viewModel.layoutMode != .detachedWindow,
+                   let overlayTarget = viewModel.activeChangedFilesAIOverlay {
+                    changedFilesAIOverlayView(for: overlayTarget)
+                        .transition(.opacity.animation(.easeOut(duration: 0.14)))
+                }
+            }
         }
         .background(Color.clear)
         .background(
@@ -1763,11 +1810,61 @@ struct AgentWorkspaceView: View {
             if !changedFiles.isEmpty {
                 AgentChangedFilesPopoverButton(
                     files: changedFiles,
+                    aiState: thread.map { viewModel.changedFilesAIState(for: $0.id) } ?? AgentChangedFilesAITaskState(),
                     isPresented: $showChangedFilesPopover,
                     onOpenDiff: { file in
                         viewModel.onOpenTurnChangedFileDiff?(file)
+                    },
+                    onAICommit: thread.map { currentThread in
+                        { viewModel.onAICommitChangedFiles?(currentThread.id, changedFiles) }
+                    },
+                    onGenerateCommitMessage: thread.map { currentThread in
+                        { viewModel.onGenerateChangedFilesCommitMessage?(currentThread.id, changedFiles) }
+                    },
+                    onReview: thread.map { currentThread in
+                        { viewModel.onReviewChangedFiles?(currentThread.id, changedFiles) }
+                    },
+                    onOpenReviewResult: thread.map { currentThread in
+                        { viewModel.activeChangedFilesAIOverlay = .review(threadID: currentThread.id) }
+                    },
+                    onOpenCommitMessageEditor: thread.map { currentThread in
+                        { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
                     }
                 )
+            }
+
+            if let thread {
+                let aiState = viewModel.changedFilesAIState(for: thread.id)
+                if !aiState.isIdle {
+                    AgentChangedFilesAIStatusBadges(
+                        threadID: thread.id,
+                        state: aiState,
+                        onOpenReviewResult: {
+                            viewModel.activeChangedFilesAIOverlay = .review(threadID: thread.id)
+                        },
+                        onOpenCommitMessageEditor: {
+                            viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: thread.id)
+                        },
+                        onCancelReview: {
+                            viewModel.onCancelChangedFilesAIReview?(thread.id)
+                        },
+                        onCancelCommitMessage: {
+                            viewModel.onCancelChangedFilesCommitMessage?(thread.id)
+                        },
+                        onCancelAICommit: {
+                            viewModel.onCancelChangedFilesAICommit?(thread.id)
+                        },
+                        onDismissReviewState: {
+                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.review = .idle }
+                        },
+                        onDismissCommitMessageState: {
+                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.commitMessage = .idle }
+                        },
+                        onDismissAICommitState: {
+                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.aiCommit = .idle }
+                        }
+                    )
+                }
             }
 
             Spacer(minLength: 4)
@@ -3107,13 +3204,108 @@ struct AgentChatWidthSwitcher: View {
     }
 }
 
+/// Shared overlay builder rendering the review-result or commit-message modal for `target`.
+@MainActor
+@ViewBuilder
+func makeAgentChangedFilesAIOverlay(
+    viewModel: AgentWorkspaceViewModel,
+    target: AgentChangedFilesAIResultOverlayTarget
+) -> some View {
+    let targetThread = viewModel.threads.first(where: { $0.id == target.threadID })
+    let state = viewModel.changedFilesAIState(for: target.threadID)
+    let files = targetThread.map { TurnChangedFile.mergeOrdered($0.turns.flatMap(\.changedFiles)) } ?? []
+
+    switch target {
+    case .review(let threadID):
+        if case let .completed(markdown, fileURL, filePaths, modelLabel, _) = state.review {
+            AgentChangedFilesReviewResultOverlay(
+                threadTitle: targetThread?.title ?? "",
+                repoRootPath: targetThread?.worktreePath ?? targetThread?.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+                markdown: markdown,
+                fileURL: fileURL,
+                filePaths: filePaths,
+                modelLabel: modelLabel,
+                onDismiss: { viewModel.activeChangedFilesAIOverlay = nil },
+                onRerunReview: {
+                    viewModel.onReviewChangedFiles?(threadID, files)
+                },
+                onOpenReportFile: viewModel.onOpenReviewReportFile,
+                onOpenURL: viewModel.onOpenLink
+            )
+        }
+
+    case .commitMessage(let threadID):
+        if case let .completed(message, filePaths, finishedAt) = state.commitMessage {
+            AgentChangedFilesCommitMessageOverlay(
+                threadTitle: targetThread?.title ?? "",
+                initialMessage: message,
+                filePaths: filePaths,
+                isCommitting: state.isCommittingDraft,
+                onMessageChange: { updated in
+                    viewModel.updateChangedFilesAIState(for: threadID) { s in
+                        if case .completed = s.commitMessage {
+                            s.commitMessage = .completed(message: updated, filePaths: filePaths, finishedAt: finishedAt)
+                        }
+                    }
+                },
+                onRegenerate: {
+                    viewModel.onGenerateChangedFilesCommitMessage?(threadID, files)
+                },
+                onCommit: { finalMessage in
+                    viewModel.onCommitChangedFilesWithMessage?(threadID, files, finalMessage)
+                },
+                onDismiss: { viewModel.activeChangedFilesAIOverlay = nil }
+            )
+        }
+    }
+}
+
+extension AgentWorkspaceView {
+    @ViewBuilder
+    fileprivate func changedFilesAIOverlayView(for target: AgentChangedFilesAIResultOverlayTarget) -> some View {
+        makeAgentChangedFilesAIOverlay(viewModel: viewModel, target: target)
+    }
+}
+
 // MARK: - Session Changed Files Strip & List
 
-/// Header popover trigger summarizing all files modified in the active thread.
+/// Header popover trigger summarizing all files modified in the active thread with Liquid Glass styling
+/// and quick AI Commit / Generate Commit Message / AI Review actions.
 struct AgentChangedFilesPopoverButton: View {
     let files: [TurnChangedFile]
+    var aiState: AgentChangedFilesAITaskState = AgentChangedFilesAITaskState()
     @Binding var isPresented: Bool
     let onOpenDiff: (TurnChangedFile) -> Void
+    var onAICommit: (() -> Void)? = nil
+    var onGenerateCommitMessage: (() -> Void)? = nil
+    var onReview: (() -> Void)? = nil
+    var onOpenReviewResult: (() -> Void)? = nil
+    var onOpenCommitMessageEditor: (() -> Void)? = nil
+
+    private var isReviewRunning: Bool {
+        if case .running = aiState.review { return true }
+        return false
+    }
+
+    private var isReviewReady: Bool {
+        if case .completed = aiState.review { return true }
+        return false
+    }
+
+    private var isDraftRunning: Bool {
+        if case .running = aiState.commitMessage { return true }
+        return false
+    }
+
+    private var isDraftReady: Bool {
+        if case .completed = aiState.commitMessage { return true }
+        return false
+    }
+
+    private var isAICommitRunning: Bool {
+        if case .running = aiState.aiCommit { return true }
+        return false
+    }
 
     var body: some View {
         let totalAdded = files.reduce(0) { $0 + $1.additions }
@@ -3138,39 +3330,155 @@ struct AgentChangedFilesPopoverButton: View {
         .fixedSize()
         .help(L("Modified files across this thread (+\(totalAdded) -\(totalDeleted))", "本会话已修改文件 (+\(totalAdded) -\(totalDeleted))"))
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 6) {
-                    Text(L("Changed Files (\(files.count))", "本会话已改文件 (\(files.count))"))
-                        .font(.ui(size: 11.5, weight: .semibold))
-                        .foregroundStyle(Color.difText)
-                    Spacer()
-                    if totalAdded > 0 {
-                        Text("+\(totalAdded)")
-                            .font(.code(10, weight: .semibold))
-                            .foregroundStyle(Color.difAdded)
-                    }
-                    if totalDeleted > 0 {
-                        Text("-\(totalDeleted)")
-                            .font(.code(10, weight: .semibold))
-                            .foregroundStyle(Color.difRemoved)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
+            popoverContent(totalAdded: totalAdded, totalDeleted: totalDeleted)
+                .modifier(LiquidGlassPopoverSurfaceModifier())
+        }
+    }
 
-                Rectangle().fill(Color.difHairline).frame(height: 1)
-
-                ScrollView {
-                    AgentChangedFilesListView(files: files) { file in
-                        isPresented = false
-                        onOpenDiff(file)
-                    }
-                    .padding(8)
+    private func popoverContent(totalAdded: Int, totalDeleted: Int) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(L("Changed Files (\(files.count))", "本会话已改文件 (\(files.count))"))
+                    .font(.ui(size: 11.5, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                Spacer()
+                if totalAdded > 0 {
+                    Text("+\(totalAdded)")
+                        .font(.code(10, weight: .semibold))
+                        .foregroundStyle(Color.difAdded)
                 }
-                .frame(maxHeight: 280)
+                if totalDeleted > 0 {
+                    Text("-\(totalDeleted)")
+                        .font(.code(10, weight: .semibold))
+                        .foregroundStyle(Color.difRemoved)
+                }
             }
-            .frame(width: 340)
-            .background(Color.difWindow)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Rectangle().fill(Color.difHairline.opacity(0.75)).frame(height: 1)
+
+            ScrollView {
+                AgentChangedFilesListView(files: files) { file in
+                    isPresented = false
+                    onOpenDiff(file)
+                }
+                .padding(8)
+            }
+            .frame(maxHeight: 260)
+
+            if !AppEnvironment.isAppStore, (onAICommit != nil || onGenerateCommitMessage != nil || onReview != nil) {
+                Rectangle().fill(Color.difHairline.opacity(0.75)).frame(height: 1)
+
+                HStack(spacing: 6) {
+                    if let onAICommit {
+                        Button {
+                            isPresented = false
+                            onAICommit()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isAICommitRunning {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.55)
+                                        .frame(width: 10, height: 10)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.ui(size: 10, weight: .semibold))
+                                }
+                                Text(L("AI Commit", "AI 提交"))
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundStyle(Color.difAccent)
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isAICommitRunning)
+                        .help(L("Generate a commit message and commit these files automatically", "自动生成提交信息并提交本会话修改的文件"))
+                    }
+
+                    if let onGenerateCommitMessage {
+                        Button {
+                            isPresented = false
+                            if isDraftReady, let onOpenCommitMessageEditor {
+                                onOpenCommitMessageEditor()
+                            } else {
+                                onGenerateCommitMessage()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isDraftRunning {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.55)
+                                        .frame(width: 10, height: 10)
+                                } else {
+                                    Image(systemName: isDraftReady ? "text.badge.checkmark" : "text.badge.plus")
+                                        .font(.ui(size: 10, weight: .semibold))
+                                }
+                                Text(isDraftReady ? L("View Commit Msg", "查看提交信息") : L("Commit Msg", "生成提交信息"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(isDraftReady ? Color.difAdded : Color.difText)
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isDraftRunning)
+                        .help(L("Generate commit message in background; click badge when ready to edit and commit", "后台生成提交信息，完成后可查看编辑并提交"))
+                    }
+
+                    if let onReview {
+                        Button {
+                            isPresented = false
+                            if isReviewReady, let onOpenReviewResult {
+                                onOpenReviewResult()
+                            } else {
+                                onReview()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isReviewRunning {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .scaleEffect(0.55)
+                                        .frame(width: 10, height: 10)
+                                } else {
+                                    Image(systemName: isReviewReady ? "checkmark.shield.fill" : "checkmark.shield")
+                                        .font(.ui(size: 10, weight: .semibold))
+                                }
+                                Text(isReviewReady ? L("View Review", "查看审查") : L("Review", "审查"))
+                                    .font(.ui(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(isReviewReady ? Color.difAdded : Color.difText)
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(24))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isReviewRunning)
+                        .help(L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(width: 364)
+        .popupPanel(cornerRadius: 14)
+    }
+}
+
+private struct LiquidGlassPopoverSurfaceModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.presentationBackground(.clear)
+        } else {
+            content
         }
     }
 }
@@ -5011,7 +5319,7 @@ struct AgentTimelineScrollView: View {
                 let isClosedEmpty = (thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession)
                 let isPendingNewWorktree = (thread == nil && viewModel.activeDraft?.createNewWorktree == true)
                 EmptyListState(
-                    symbol: isPendingNewWorktree ? "arrow.triangle.branch" : (isClosedEmpty ? "bubble.left" : "bubble.left.and.sparkles"),
+                    symbol: isPendingNewWorktree ? "arrow.triangle.branch" : (isClosedEmpty ? "bubble.left" : "bubble.left.and.text.bubble.right"),
                     title: isPendingNewWorktree
                         ? L("New Worktree Thread", "新建 Worktree 会话")
                         : (isClosedEmpty ? L("No Active Thread", "无打开会话") : emptyTitle),
@@ -5411,9 +5719,14 @@ struct AgentTimelineScrollView: View {
             }
             return nil
         })
+        let previousTurn: AgentTurnRecord? = (turnNumber >= 2 && (turnNumber - 2) < thread.turns.count)
+            ? thread.turns[turnNumber - 2]
+            : nil
+        let resolvedHandover = turn.handover ?? TurnHandoverInfo.inferHistoricalSwitch(previous: previousTurn, current: turn)
         AlmaThreadTurnView(
             turn: turn,
             turnNumber: turnNumber,
+            handover: resolvedHandover,
             repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
             animateEntry: viewModel.recentSentTurnIDs.contains(turn.id),
             animatedSteerItemIDs: animatedSteers,

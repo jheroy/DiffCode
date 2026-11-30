@@ -1384,6 +1384,95 @@ enum AgentTurnStatus: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Classifies a mid-thread context/model handover divider rendered ahead of a user turn.
+enum TurnHandoverKind: String, Codable, Equatable, Hashable, Sendable {
+    /// Same underlying provider session continued, but model or reasoning effort changed.
+    case modelSwitch
+    /// Underlying provider session was newly created/rebuilt (not resumed from the previous session), even if the model stayed the same.
+    case sessionRebuilt
+    /// Underlying provider session was rebuilt AND provider/model/effort also changed.
+    case providerAndModelSwitch
+}
+
+/// Structured handover metadata persisted on a turn when switching models or rebuilding the underlying session mid-thread.
+struct TurnHandoverInfo: Codable, Equatable, Hashable, Sendable {
+    var kind: TurnHandoverKind
+    var fromProvider: T3ProviderKind?
+    var fromModelID: String?
+    var fromReasoningEffort: String?
+    var toProvider: T3ProviderKind?
+    var toModelID: String?
+    var toReasoningEffort: String?
+    /// Optional machine-readable reason when a new underlying session was created (e.g. `provider_switch`, `worktree_changed`, `fork`, `rollback`, `rewind`, `session_recreated`).
+    var reason: String?
+
+    static func normalizedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Computes handover metadata between a previous turn and the current turn.
+    /// Returns `nil` when there is no model/effort change and the underlying session continued without rebuild.
+    static func resolve(
+        previousModel: ModelSelection?,
+        currentModel: ModelSelection?,
+        sessionWasRecreated: Bool,
+        rebuildReason: String? = nil
+    ) -> TurnHandoverInfo? {
+        let prevProvider = previousModel?.provider
+        let currProvider = currentModel?.provider
+        let prevModel = normalizedNonEmpty(previousModel?.modelID)
+        let currModel = normalizedNonEmpty(currentModel?.modelID)
+        let prevEffort = normalizedNonEmpty(previousModel?.reasoningEffort)
+        let currEffort = normalizedNonEmpty(currentModel?.reasoningEffort)
+
+        let providerChanged = prevProvider != nil && currProvider != nil && prevProvider != currProvider
+        let instanceChanged = previousModel != nil && currentModel != nil && previousModel?.instanceID != currentModel?.instanceID
+        let modelChanged = prevModel != currModel && (prevModel != nil || currModel != nil)
+        let effortChanged = prevEffort != currEffort && (prevEffort != nil || currEffort != nil)
+        let selectionChanged = providerChanged || instanceChanged || modelChanged || effortChanged
+
+        let effectiveRecreated = sessionWasRecreated || providerChanged || instanceChanged
+        guard effectiveRecreated || selectionChanged else { return nil }
+
+        let kind: TurnHandoverKind
+        if effectiveRecreated && selectionChanged {
+            kind = .providerAndModelSwitch
+        } else if effectiveRecreated {
+            kind = .sessionRebuilt
+        } else {
+            kind = .modelSwitch
+        }
+
+        return TurnHandoverInfo(
+            kind: kind,
+            fromProvider: prevProvider,
+            fromModelID: prevModel,
+            fromReasoningEffort: prevEffort,
+            toProvider: currProvider,
+            toModelID: currModel,
+            toReasoningEffort: currEffort,
+            reason: effectiveRecreated ? (normalizedNonEmpty(rebuildReason) ?? (providerChanged ? "provider_switch" : "session_recreated")) : nil
+        )
+    }
+
+    /// Fallback inference for legacy persisted turns that predate `TurnHandoverInfo`.
+    static func inferHistoricalSwitch(previous: AgentTurnRecord?, current: AgentTurnRecord) -> TurnHandoverInfo? {
+        guard let previous else { return nil }
+        let prevSession = normalizedNonEmpty(previous.providerSessionID)
+        let currSession = normalizedNonEmpty(current.providerSessionID)
+        let sessionChanged = prevSession != nil && currSession != nil && prevSession != currSession
+        return resolve(
+            previousModel: previous.modelSelection,
+            currentModel: current.modelSelection,
+            sessionWasRecreated: sessionChanged,
+            rebuildReason: sessionChanged ? "session_recreated" : nil
+        )
+    }
+}
+
 /// Persisted record of one user -> agent turn with timeline items, metrics, and rollback checkpoint.
 struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: UUID
@@ -1395,6 +1484,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var interactionMode: InteractionMode
     var runtimeMode: RuntimeMode
     var modelSelection: ModelSelection?
+    var providerSessionID: String?
+    var handover: TurnHandoverInfo?
     var items: [AgentTurnItem]
     var assistantMarkdown: String
     var thinkingText: String
@@ -1418,6 +1509,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case interactionMode
         case runtimeMode
         case modelSelection
+        case providerSessionID
+        case handover
         case items
         case assistantMarkdown
         case thinkingText
@@ -1442,6 +1535,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         interactionMode: InteractionMode = .default,
         runtimeMode: RuntimeMode = .approvalRequired,
         modelSelection: ModelSelection? = nil,
+        providerSessionID: String? = nil,
+        handover: TurnHandoverInfo? = nil,
         items: [AgentTurnItem] = [],
         assistantMarkdown: String = "",
         thinkingText: String = "",
@@ -1464,6 +1559,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.interactionMode = interactionMode
         self.runtimeMode = runtimeMode
         self.modelSelection = modelSelection
+        self.providerSessionID = providerSessionID
+        self.handover = handover
         self.items = items
         self.assistantMarkdown = assistantMarkdown
         self.thinkingText = thinkingText
@@ -1489,6 +1586,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         interactionMode = try container.decodeIfPresent(InteractionMode.self, forKey: .interactionMode) ?? .default
         runtimeMode = try container.decodeIfPresent(RuntimeMode.self, forKey: .runtimeMode) ?? .approvalRequired
         modelSelection = try container.decodeIfPresent(ModelSelection.self, forKey: .modelSelection)
+        providerSessionID = try container.decodeIfPresent(String.self, forKey: .providerSessionID)
+        handover = try container.decodeIfPresent(TurnHandoverInfo.self, forKey: .handover)
         items = try container.decodeIfPresent([AgentTurnItem].self, forKey: .items) ?? []
         assistantMarkdown = try container.decodeIfPresent(String.self, forKey: .assistantMarkdown) ?? ""
         thinkingText = try container.decodeIfPresent(String.self, forKey: .thinkingText) ?? ""
@@ -1736,6 +1835,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var hasCustomTitle: Bool
     var titleNeedsRefinement: Bool
     var questionDraftsByRequestID: [String: RuntimeRequestDraft]
+    /// Non-nil when the underlying provider session was explicitly cleared and the next turn will create a fresh session.
+    var pendingSessionRebuildReason: String?
 
     var isChildThread: Bool { origin.isChildThread }
 
@@ -1966,6 +2067,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case hasCustomTitle
         case titleNeedsRefinement
         case questionDraftsByRequestID
+        case pendingSessionRebuildReason
     }
 
     init(
@@ -2000,7 +2102,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         personaID: String? = nil,
         hasCustomTitle: Bool = false,
         titleNeedsRefinement: Bool = false,
-        questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:]
+        questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:],
+        pendingSessionRebuildReason: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -2034,6 +2137,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.hasCustomTitle = hasCustomTitle
         self.titleNeedsRefinement = titleNeedsRefinement
         self.questionDraftsByRequestID = questionDraftsByRequestID
+        self.pendingSessionRebuildReason = pendingSessionRebuildReason
     }
 
     init(from decoder: Decoder) throws {
@@ -2070,6 +2174,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         hasCustomTitle = try container.decodeIfPresent(Bool.self, forKey: .hasCustomTitle) ?? false
         titleNeedsRefinement = try container.decodeIfPresent(Bool.self, forKey: .titleNeedsRefinement) ?? false
         questionDraftsByRequestID = try container.decodeIfPresent([String: RuntimeRequestDraft].self, forKey: .questionDraftsByRequestID) ?? [:]
+        pendingSessionRebuildReason = try container.decodeIfPresent(String.self, forKey: .pendingSessionRebuildReason)
     }
 }
 

@@ -1330,6 +1330,7 @@ struct IconButton: View {
     var help: String
     var isActive = false
     var size: CGFloat = 13
+    var hoverTooltipDelay: Duration? = nil
     var action: () -> Void
     @State private var hovering = false
 
@@ -1343,7 +1344,7 @@ struct IconButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .help(help)
+        .modifier(OptionalDelayedHoverTooltipModifier(text: help, delay: hoverTooltipDelay))
     }
 }
 
@@ -1975,6 +1976,7 @@ struct GlassSegmentedControl<Value: Hashable, OptionLabel: View>: View {
     var trackPadding: CGFloat = 2.5
     var spacing: CGFloat = 2
     var externalNamespace: Namespace.ID? = nil
+    var hoverTooltipDelay: Duration? = nil
     let onSelect: (Value) -> Void
 
     @Namespace private var localNamespace
@@ -2005,7 +2007,7 @@ struct GlassSegmentedControl<Value: Hashable, OptionLabel: View>: View {
                         hoveredValue = nil
                     }
                 }
-                .difHelp(option.help)
+                .modifier(OptionalDelayedHoverTooltipModifier(text: option.help, delay: hoverTooltipDelay, useDifHelpFallback: true))
                 .matchedGeometryEffect(id: option.value, in: activeNamespace, isSource: true)
             }
         }
@@ -2132,6 +2134,184 @@ extension View {
                 .help(trimmed)
                 .background(DifControlToolTipBridge(text: trimmed))
         }
+    }
+
+    /// Shows a non-activating floating description pill after hovering continuously for `delay`.
+    @ViewBuilder
+    func delayedHoverTooltip(_ text: String?, delay: Duration = .seconds(2)) -> some View {
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            self
+        } else {
+            self.modifier(DelayedHoverTooltipModifier(text: trimmed, delay: delay))
+        }
+    }
+}
+
+private struct OptionalDelayedHoverTooltipModifier: ViewModifier {
+    let text: String?
+    let delay: Duration?
+    var useDifHelpFallback: Bool = false
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let delay {
+            content.delayedHoverTooltip(text, delay: delay)
+        } else if useDifHelpFallback {
+            content.difHelp(text)
+        } else if let text, !text.isEmpty {
+            content.help(text)
+        } else {
+            content
+        }
+    }
+}
+
+private struct DelayedHoverTooltipModifier: ViewModifier {
+    let text: String
+    let delay: Duration
+
+    @State private var ownerID = UUID()
+    @State private var anchorBox = AnchorBox()
+    @State private var hoverTask: Task<Void, Never>?
+
+    private final class AnchorBox {
+        weak var view: NSView?
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .background(DelayedHoverTooltipAnchorView(box: anchorBox))
+            .onHover { hovering in
+                hoverTask?.cancel()
+                hoverTask = nil
+                if hovering {
+                    let currentOwner = ownerID
+                    let currentText = text
+                    let currentDelay = delay
+                    let box = anchorBox
+                    hoverTask = Task { @MainActor in
+                        try? await Task.sleep(for: currentDelay)
+                        guard !Task.isCancelled else { return }
+                        guard let view = box.view, let window = view.window, window.isVisible else { return }
+                        let rectInWindow = view.convert(view.bounds, to: nil)
+                        let screenRect = window.convertToScreen(rectInWindow)
+                        DelayedHoverTooltipPresenter.shared.show(
+                            text: currentText,
+                            anchorScreenRect: screenRect,
+                            ownerID: currentOwner,
+                            parentWindow: window
+                        )
+                    }
+                } else {
+                    DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                }
+            }
+            .simultaneousGesture(
+                TapGesture().onEnded {
+                    hoverTask?.cancel()
+                    hoverTask = nil
+                    DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+                }
+            )
+            .onDisappear {
+                hoverTask?.cancel()
+                hoverTask = nil
+                DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
+            }
+    }
+
+    private struct DelayedHoverTooltipAnchorView: NSViewRepresentable {
+        let box: AnchorBox
+
+        func makeNSView(context: Context) -> AnchorNSView {
+            let view = AnchorNSView()
+            box.view = view
+            return view
+        }
+
+        func updateNSView(_ nsView: AnchorNSView, context: Context) {
+            box.view = nsView
+        }
+
+        final class AnchorNSView: NSView {
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
+    }
+}
+
+@MainActor
+private final class DelayedHoverTooltipPresenter {
+    static let shared = DelayedHoverTooltipPresenter()
+
+    private var panel: NSPanel?
+    private var currentOwnerID: UUID?
+
+    func show(text: String, anchorScreenRect: NSRect, ownerID: UUID, parentWindow: NSWindow) {
+        currentOwnerID = ownerID
+
+        let hosting = NSHostingView(
+            rootView: Text(text)
+                .font(.ui(size: 11, weight: .medium))
+                .foregroundStyle(Color.difText)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 280)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .glassCapsule()
+                .padding(6)
+        )
+        let fitting = hosting.fittingSize
+        let size = NSSize(width: ceil(fitting.width), height: ceil(fitting.height))
+
+        let targetPanel: NSPanel
+        if let existing = panel {
+            targetPanel = existing
+        } else {
+            let created = NSPanel(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            created.isFloatingPanel = true
+            created.level = .statusBar
+            created.backgroundColor = .clear
+            created.isOpaque = false
+            created.hasShadow = false
+            created.ignoresMouseEvents = true
+            created.hidesOnDeactivate = true
+            created.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle]
+            panel = created
+            targetPanel = created
+        }
+
+        targetPanel.contentView = hosting
+        targetPanel.setContentSize(size)
+
+        let screenFrame = (parentWindow.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let preferredX = anchorScreenRect.midX - size.width / 2
+        let clampedX = min(max(preferredX, screenFrame.minX + 6), screenFrame.maxX - size.width - 6)
+        let preferredY = anchorScreenRect.minY - size.height - 2
+        let finalY: CGFloat = preferredY >= screenFrame.minY + 6
+            ? preferredY
+            : anchorScreenRect.maxY + 2
+
+        targetPanel.setFrameOrigin(NSPoint(x: round(clampedX), y: round(finalY)))
+        targetPanel.alphaValue = 0
+        targetPanel.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            targetPanel.animator().alphaValue = 1
+        }
+    }
+
+    func hide(ownerID: UUID? = nil) {
+        if let ownerID, currentOwnerID != ownerID { return }
+        currentOwnerID = nil
+        panel?.orderOut(nil)
     }
 }
 

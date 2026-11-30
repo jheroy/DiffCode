@@ -1284,7 +1284,7 @@ private struct SidebarActiveThreadRow: View {
             Button {
                 openThread()
             } label: {
-                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.sparkles")
+                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.text.bubble.right")
             }
 
             Button {
@@ -1735,7 +1735,7 @@ private struct SidebarSettledThreadRow: View {
             Button {
                 openThread()
             } label: {
-                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.sparkles")
+                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.text.bubble.right")
             }
 
             Button {

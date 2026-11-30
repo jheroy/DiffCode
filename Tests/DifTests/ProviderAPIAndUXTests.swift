@@ -3002,4 +3002,84 @@ extension ProviderAPIAndUXTests {
         XCTAssertFalse(coordinator.hiddenTurnIDs.contains(turnID))
         XCTAssertNil(coordinator.activeFlight)
     }
+
+    @MainActor
+    func testMessageSendFlightFallsBackToContainerSizeWhenComposerRectUnmeasured() throws {
+        let coordinator = AgentMessageFlightCoordinator()
+        coordinator.updateContainerSize(CGSize(width: 720, height: 640))
+
+        coordinator.beginOutgoingFlight(text: "容器兜底坐标测试", attachments: [], maxBubbleWidth: 480)
+        let flight = try XCTUnwrap(coordinator.activeFlight)
+        XCTAssertFalse(flight.isLaunched)
+        XCTAssertGreaterThan(flight.sourceRect.width, 100)
+        XCTAssertGreaterThan(flight.sourceRect.minY, 400)
+        coordinator.finishFlight(id: flight.id, turnID: nil)
+    }
+
+    func testActiveElapsedTimerFormatting() {
+        XCTAssertEqual(AlmaActiveElapsedTimerPill.formatElapsed(seconds: 0), "0s")
+        XCTAssertEqual(AlmaActiveElapsedTimerPill.formatElapsed(seconds: 42), "42s")
+        XCTAssertEqual(AlmaActiveElapsedTimerPill.formatElapsed(seconds: 65), "1m 05s")
+        XCTAssertEqual(AlmaActiveElapsedTimerPill.formatElapsed(seconds: 3661), "1h 01m 01s")
+    }
+
+    func testTurnHandoverResolutionAndHistoricalInference() {
+        let m1 = ModelSelection(provider: .codex, modelID: "gpt-5.3", reasoningEffort: "medium")
+        let m2 = ModelSelection(provider: .codex, modelID: "gpt-5.4", reasoningEffort: "medium")
+        let m1High = ModelSelection(provider: .codex, modelID: "gpt-5.3", reasoningEffort: "high")
+        let claude = ModelSelection(provider: .claude, modelID: "claude-sonnet-4-5", reasoningEffort: nil)
+
+        // Same model & resumed session -> no handover
+        XCTAssertNil(TurnHandoverInfo.resolve(previousModel: m1, currentModel: m1, sessionWasRecreated: false))
+
+        // Mid-thread model switch -> .modelSwitch
+        let modelSwitch = TurnHandoverInfo.resolve(previousModel: m1, currentModel: m2, sessionWasRecreated: false)
+        XCTAssertEqual(modelSwitch?.kind, .modelSwitch)
+        XCTAssertEqual(modelSwitch?.fromModelID, "gpt-5.3")
+        XCTAssertEqual(modelSwitch?.toModelID, "gpt-5.4")
+
+        // Same model but reasoning effort changed -> .modelSwitch
+        let effortSwitch = TurnHandoverInfo.resolve(previousModel: m1, currentModel: m1High, sessionWasRecreated: false)
+        XCTAssertEqual(effortSwitch?.kind, .modelSwitch)
+        XCTAssertEqual(effortSwitch?.fromReasoningEffort, "medium")
+        XCTAssertEqual(effortSwitch?.toReasoningEffort, "high")
+
+        // Rebuilt session even with identical model -> .sessionRebuilt
+        let rebuiltSameModel = TurnHandoverInfo.resolve(
+            previousModel: m1,
+            currentModel: m1,
+            sessionWasRecreated: true,
+            rebuildReason: "session_recreated"
+        )
+        XCTAssertEqual(rebuiltSameModel?.kind, .sessionRebuilt)
+        XCTAssertEqual(rebuiltSameModel?.reason, "session_recreated")
+
+        // Provider switch + model switch -> .providerAndModelSwitch
+        let providerSwitch = TurnHandoverInfo.resolve(
+            previousModel: m1,
+            currentModel: claude,
+            sessionWasRecreated: true,
+            rebuildReason: "provider_switch"
+        )
+        XCTAssertEqual(providerSwitch?.kind, .providerAndModelSwitch)
+        XCTAssertEqual(providerSwitch?.fromProvider, .codex)
+        XCTAssertEqual(providerSwitch?.toProvider, .claude)
+
+        // Legacy turn historical inference by session ID change (same model)
+        let prevTurn = AgentTurnRecord(userMessage: "first", modelSelection: m1, providerSessionID: "sess-1", status: .completed)
+        let currTurn = AgentTurnRecord(userMessage: "second", modelSelection: m1, providerSessionID: "sess-2", status: .completed)
+        let inferred = TurnHandoverInfo.inferHistoricalSwitch(previous: prevTurn, current: currTurn)
+        XCTAssertEqual(inferred?.kind, .sessionRebuilt)
+    }
+
+    func testChangedFilesAITaskStateIdleTracking() {
+        var state = AgentChangedFilesAITaskState()
+        XCTAssertTrue(state.isIdle)
+        state.review = .running(startedAt: Date())
+        XCTAssertFalse(state.isIdle)
+        state.review = .completed(markdown: "# OK", fileURL: nil, filePaths: ["a.swift"], modelLabel: "gpt-5", finishedAt: Date())
+        XCTAssertFalse(state.isIdle)
+        state.review = .idle
+        XCTAssertTrue(state.isIdle)
+    }
 }

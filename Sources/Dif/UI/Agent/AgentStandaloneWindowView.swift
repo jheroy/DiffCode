@@ -733,7 +733,7 @@ struct AgentStandaloneWindowView: View {
                     viewModel.onMarkThreadRead?(item.id)
                 }
             } label: {
-                Label(L("Select Thread", "切换到此会话"), systemImage: "bubble.left.and.sparkles")
+                Label(L("Select Thread", "切换到此会话"), systemImage: "bubble.left.and.text.bubble.right")
             }
 
             Button {
@@ -871,6 +871,27 @@ struct AgentStandaloneWindowView: View {
                     .transition(.opacity.animation(.easeOut(duration: 0.14)))
                 }
             }
+            .overlay {
+                if viewModel.layoutMode == .detachedWindow,
+                   let overlayTarget = viewModel.activeChangedFilesAIOverlay {
+                    makeAgentChangedFilesAIOverlay(viewModel: viewModel, target: overlayTarget)
+                        .clipShape(RoundedRectangle(cornerRadius: IslandStyle.cornerRadius, style: .continuous))
+                        .transition(.opacity.animation(.easeOut(duration: 0.14)))
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let message = viewModel.standaloneToastMessage {
+                    Text(message)
+                        .font(.ui(size: 12, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .glassCapsule()
+                        .padding(.bottom, 18)
+                        .allowsHitTesting(false)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
         }
         .background(
             AgentSurfaceClickMonitorBridge {
@@ -1001,11 +1022,61 @@ struct AgentStandaloneWindowView: View {
             if !changedFiles.isEmpty {
                 AgentChangedFilesPopoverButton(
                     files: changedFiles,
+                    aiState: thread.map { viewModel.changedFilesAIState(for: $0.id) } ?? AgentChangedFilesAITaskState(),
                     isPresented: $showChangedFilesPopover,
                     onOpenDiff: { file in
                         viewModel.onOpenTurnChangedFileDiff?(file)
+                    },
+                    onAICommit: thread.map { currentThread in
+                        { viewModel.onAICommitChangedFiles?(currentThread.id, changedFiles) }
+                    },
+                    onGenerateCommitMessage: thread.map { currentThread in
+                        { viewModel.onGenerateChangedFilesCommitMessage?(currentThread.id, changedFiles) }
+                    },
+                    onReview: thread.map { currentThread in
+                        { viewModel.onReviewChangedFiles?(currentThread.id, changedFiles) }
+                    },
+                    onOpenReviewResult: thread.map { currentThread in
+                        { viewModel.activeChangedFilesAIOverlay = .review(threadID: currentThread.id) }
+                    },
+                    onOpenCommitMessageEditor: thread.map { currentThread in
+                        { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
                     }
                 )
+            }
+
+            if let thread {
+                let aiState = viewModel.changedFilesAIState(for: thread.id)
+                if !aiState.isIdle {
+                    AgentChangedFilesAIStatusBadges(
+                        threadID: thread.id,
+                        state: aiState,
+                        onOpenReviewResult: {
+                            viewModel.activeChangedFilesAIOverlay = .review(threadID: thread.id)
+                        },
+                        onOpenCommitMessageEditor: {
+                            viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: thread.id)
+                        },
+                        onCancelReview: {
+                            viewModel.onCancelChangedFilesAIReview?(thread.id)
+                        },
+                        onCancelCommitMessage: {
+                            viewModel.onCancelChangedFilesCommitMessage?(thread.id)
+                        },
+                        onCancelAICommit: {
+                            viewModel.onCancelChangedFilesAICommit?(thread.id)
+                        },
+                        onDismissReviewState: {
+                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.review = .idle }
+                        },
+                        onDismissCommitMessageState: {
+                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.commitMessage = .idle }
+                        },
+                        onDismissAICommitState: {
+                            viewModel.updateChangedFilesAIState(for: thread.id) { $0.aiCommit = .idle }
+                        }
+                    )
+                }
             }
 
             Spacer(minLength: 6)
