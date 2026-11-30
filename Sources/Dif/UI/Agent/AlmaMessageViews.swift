@@ -4648,10 +4648,14 @@ struct AlmaMessageTraceFooter: View {
         return nil
     }
 
-    private var cacheDisplayValue: String? {
+    static func formatCacheHitPercentage(_ hitRate: Double) -> String {
+        String(format: "%.2f%%", hitRate * 100)
+    }
+
+    var cacheDisplayValue: String? {
         guard let trace else { return nil }
         if let hitRate = trace.cacheHitRate, (trace.cachedInputTokens ?? 0) > 0 {
-            return "\(Int((hitRate * 100).rounded()))%"
+            return Self.formatCacheHitPercentage(hitRate)
         }
         if let cached = trace.cachedInputTokens, cached > 0 {
             return formatTokenCount(cached)
@@ -4730,7 +4734,7 @@ struct AlmaMessageTraceFooter: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 135), alignment: .leading)], spacing: 6) {
                             if let v = trace.inputTokens { detailCell("Input Tokens", formatTokenCount(v)) }
                             if let v = trace.cachedInputTokens {
-                                let pct = trace.cacheHitRate.map { String(format: " (%.0f%%)", $0 * 100) } ?? ""
+                                let pct = trace.cacheHitRate.map { " (\(Self.formatCacheHitPercentage($0)))" } ?? ""
                                 detailCell("Cached Input", "\(formatTokenCount(v))\(pct)")
                             }
                             if !trace.resolvedInputIncludesCachedTokens,

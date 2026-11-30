@@ -2972,6 +2972,24 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(inclusive.totalInputTokensForCacheRate, 9_000)
         XCTAssertEqual(try XCTUnwrap(inclusive.cacheHitRate), 6_000.0 / 9_000.0, accuracy: 0.0001)
 
+        // Trace footer formats cache hit percentage to two decimal places.
+        let disjointFooter = AlmaMessageTraceFooter(
+            status: .completed,
+            trace: disjoint,
+            startedAt: Date(),
+            finishedAt: Date()
+        )
+        XCTAssertEqual(disjointFooter.cacheDisplayValue, "64.57%")
+        let inclusiveFooter = AlmaMessageTraceFooter(
+            status: .completed,
+            trace: inclusive,
+            startedAt: Date(),
+            finishedAt: Date()
+        )
+        XCTAssertEqual(inclusiveFooter.cacheDisplayValue, "66.67%")
+        XCTAssertEqual(AlmaMessageTraceFooter.formatCacheHitPercentage(0.5), "50.00%")
+        XCTAssertEqual(AlmaMessageTraceFooter.formatCacheHitPercentage(1.0), "100.00%")
+
         // Adaptive horizontal insets stay generous when wide and compact cleanly when narrow.
         let wideInsets = AgentChatWidthMode.comfortable.resolvedHorizontalInsets(for: 1000)
         XCTAssertEqual(wideInsets.leading, 96)
