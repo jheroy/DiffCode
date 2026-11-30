@@ -174,6 +174,7 @@ final class AppStore {
         case secondaryWindowOrSheet
         case popup
         case imagePreview
+        case subagentPreview
         case projectPicker
         case mergeSession
         case agentSession
@@ -2111,6 +2112,7 @@ final class AppStore {
            effectiveKeyWindow === detachedWindow {
             switch agentWorkspace.closeActiveSession() {
             case .closedImagePreview: return .imagePreview
+            case .closedSubagentPreview: return .subagentPreview
             case .closedProjectPicker: return .projectPicker
             case .closedSideChat, .closedDraft, .closedThread: return .agentSession
             case .none: return .none
@@ -2129,18 +2131,28 @@ final class AppStore {
             return .imagePreview
         }
 
+        if !AppEnvironment.isAppStore,
+           agentWorkspace.layoutMode != .detachedWindow,
+           agentWorkspace.activeSubagentPreview != nil {
+            agentWorkspace.activeSubagentPreview = nil
+            return .subagentPreview
+        }
+
         if mergeSession != nil {
             requestCloseMergeSession()
             return .mergeSession
         }
 
         if !AppEnvironment.isAppStore,
+           agentWorkspace.layoutMode != .detachedWindow,
            agentPaneVisible,
            settings.agentLayoutMode == .replaceViewer {
             let outcome = agentWorkspace.closeActiveSession()
             switch outcome {
             case .closedImagePreview:
                 return .imagePreview
+            case .closedSubagentPreview:
+                return .subagentPreview
             case .closedProjectPicker:
                 return .projectPicker
             case .closedSideChat:
@@ -2174,6 +2186,8 @@ final class AppStore {
                 switch agentWorkspace.closeActiveSession() {
                 case .closedImagePreview:
                     return .imagePreview
+                case .closedSubagentPreview:
+                    return .subagentPreview
                 case .closedProjectPicker:
                     return .projectPicker
                 case .closedSideChat, .closedDraft, .closedThread:
@@ -2193,6 +2207,8 @@ final class AppStore {
             switch agentWorkspace.closeActiveSession() {
             case .closedImagePreview:
                 return .imagePreview
+            case .closedSubagentPreview:
+                return .subagentPreview
             case .closedProjectPicker:
                 return .projectPicker
             case .closedSideChat, .closedDraft, .closedThread:

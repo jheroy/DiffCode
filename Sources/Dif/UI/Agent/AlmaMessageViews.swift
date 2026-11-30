@@ -716,6 +716,8 @@ struct AlmaThreadTurnView: View, Equatable {
     var onOpenSelectionInSideChat: ((String) -> Void)? = nil
     var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     var onOpenSubagent: ((UUID?, String) -> Void)? = nil
+    var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var hoveringAssistantTurn = false
@@ -1123,7 +1125,9 @@ struct AlmaThreadTurnView: View, Equatable {
         case .subagentGroup(_, let entries):
             AlmaSubagentGroupView(
                 entries: entries,
-                onOpenSubagent: onOpenSubagent
+                onOpenSubagent: onOpenSubagent,
+                onPreviewSubagentSession: onPreviewSubagentSession,
+                onPreviewSubagentResult: onPreviewSubagentResult
             )
 
         case .item(let item):
@@ -1322,7 +1326,9 @@ struct AlmaThreadTurnView: View, Equatable {
                     usage: usage,
                     durationMs: durationMs
                 ),
-                onOpenSubagent: onOpenSubagent
+                onOpenSubagent: onOpenSubagent,
+                onPreviewSubagentSession: onPreviewSubagentSession,
+                onPreviewSubagentResult: onPreviewSubagentResult
             )
 
         case let .error(message):
@@ -5352,10 +5358,17 @@ private func formatTokenCount(_ count: Int) -> String {
 struct AlmaSubagentGroupView: View {
     let entries: [AlmaTimelineSegment.SubagentEntry]
     var onOpenSubagent: ((UUID?, String) -> Void)? = nil
+    var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
 
     var body: some View {
         if entries.count == 1, let entry = entries.first {
-            AlmaSubagentCardView(entry: entry, onOpenSubagent: onOpenSubagent)
+            AlmaSubagentCardView(
+                entry: entry,
+                onOpenSubagent: onOpenSubagent,
+                onPreviewSubagentSession: onPreviewSubagentSession,
+                onPreviewSubagentResult: onPreviewSubagentResult
+            )
         } else {
             let liveCount = entries.filter(\.status.isActive).count
             let settledCount = entries.filter(\.status.isTerminal).count
@@ -5379,14 +5392,19 @@ struct AlmaSubagentGroupView: View {
 
                     Text(liveCount > 0
                         ? L("Running \(liveCount)", "运行中 \(liveCount)")
-                        : L("Click to inspect", "点击查看明细"))
+                        : L("Click to preview", "点击预览详情"))
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText3)
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(entries) { entry in
-                        AlmaSubagentCardView(entry: entry, onOpenSubagent: onOpenSubagent)
+                        AlmaSubagentCardView(
+                            entry: entry,
+                            onOpenSubagent: onOpenSubagent,
+                            onPreviewSubagentSession: onPreviewSubagentSession,
+                            onPreviewSubagentResult: onPreviewSubagentResult
+                        )
                     }
                 }
             }
@@ -5397,11 +5415,17 @@ struct AlmaSubagentGroupView: View {
 }
 
 /// Interactive Liquid Glass card representing an individual native provider subagent / swarm worker.
+/// Clicking the title row or its trailing blank space previews the subagent session; clicking the
+/// reply snippet below previews the returned result rendered as Markdown.
 struct AlmaSubagentCardView: View {
     let entry: AlmaTimelineSegment.SubagentEntry
     var onOpenSubagent: ((UUID?, String) -> Void)? = nil
+    var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
 
-    @State private var isHovering = false
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHoveringHeader = false
+    @State private var isHoveringResult = false
 
     private var statusColor: Color {
         switch entry.status {
@@ -5442,11 +5466,23 @@ struct AlmaSubagentCardView: View {
     }
 
     var body: some View {
-        let canOpen = onOpenSubagent != nil && (entry.childThreadID != nil || !(entry.childSessionID ?? "").isEmpty)
-        return Button {
-            onOpenSubagent?(entry.childThreadID, entry.subagentID)
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
+        let hasReplyPreview = !(previewText ?? "").isEmpty
+        let hasPreviewableContent = entry.childThreadID != nil
+            || !(entry.childSessionID ?? "").isEmpty
+            || hasReplyPreview
+        let canOpenSession = (onPreviewSubagentSession != nil && hasPreviewableContent)
+            || (onOpenSubagent != nil && (entry.childThreadID != nil || !(entry.childSessionID ?? "").isEmpty))
+        let canPreviewResult = hasReplyPreview && (onPreviewSubagentResult != nil || canOpenSession)
+        let dark = colorScheme == .dark
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                if let onPreviewSubagentSession {
+                    onPreviewSubagentSession(entry)
+                } else {
+                    onOpenSubagent?(entry.childThreadID, entry.subagentID)
+                }
+            } label: {
                 HStack(spacing: 7) {
                     if entry.status.isActive {
                         AlmaWorkingDotGrid(phase: .triangleMorph, size: 13, tint: .indigo)
@@ -5501,42 +5537,98 @@ struct AlmaSubagentCardView: View {
                         .padding(.vertical, 2)
                         .background(Capsule().fill(statusColor.opacity(0.14)))
 
-                    if canOpen {
+                    if canOpenSession {
                         HStack(spacing: 2) {
-                            Text(L("Inspect", "详情"))
+                            Text(L("Preview", "预览"))
                                 .font(.ui(size: 10.5, weight: .medium))
                             Image(systemName: "chevron.right")
                                 .font(.ui(size: 9.5, weight: .bold))
                         }
-                        .foregroundStyle(isHovering ? Color.difAccent : Color.difText2)
+                        .foregroundStyle(isHoveringHeader ? Color.difAccent : Color.difText2)
                     }
                 }
-
-                if let previewText, !previewText.isEmpty {
-                    Text(previewText)
-                        .font(.ui(size: 11))
-                        .foregroundStyle(entry.status == .failed ? Color.difRemoved : Color.difText2)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
-                        .multilineTextAlignment(.leading)
-                }
+                .padding(.horizontal, 11)
+                .padding(.top, 9)
+                .padding(.bottom, hasReplyPreview ? 6 : 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .almaGlassPanel(entry.status.isActive ? .subagentRunning : .subagent, cornerRadius: 11)
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(isHovering && canOpen ? Color.difAccent.opacity(0.45) : Color.clear, lineWidth: 1)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .buttonStyle(.plain)
+            .disabled(!canOpenSession)
+            .onHover { hovering in
+                isHoveringHeader = hovering
+            }
+            .difHelp(canOpenSession
+                ? L("Preview subagent conversation", "点击预览 Subagent 完整会话")
+                : (entry.childSessionID ?? entry.subagentID))
+
+            if let previewText, !previewText.isEmpty {
+                Button {
+                    if let onPreviewSubagentResult {
+                        onPreviewSubagentResult(entry)
+                    } else if let onPreviewSubagentSession {
+                        onPreviewSubagentSession(entry)
+                    } else {
+                        onOpenSubagent?(entry.childThreadID, entry.subagentID)
+                    }
+                } label: {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(previewText)
+                            .font(.ui(size: 11))
+                            .foregroundStyle(entry.status == .failed ? Color.difRemoved : Color.difText2)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if canPreviewResult && isHoveringResult {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.ui(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.top, 1)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(
+                                isHoveringResult && canPreviewResult
+                                    ? Color.difAccent.opacity(dark ? 0.13 : 0.08)
+                                    : Color.primary.opacity(dark ? 0.035 : 0.025)
+                            )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(
+                                isHoveringResult && canPreviewResult
+                                    ? Color.difAccent.opacity(0.36)
+                                    : Color.clear,
+                                lineWidth: 0.75
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(!canPreviewResult)
+                .padding(.horizontal, 6)
+                .padding(.bottom, 6)
+                .onHover { hovering in
+                    isHoveringResult = hovering
+                }
+                .difHelp(L("Preview returned result (Markdown)", "点击弹窗预览返回结果（Markdown 渲染）"))
+            }
         }
-        .buttonStyle(.plain)
-        .disabled(!canOpen)
-        .onHover { hovering in
-            isHovering = hovering
-        }
-        .difHelp(canOpen ? L("Open subagent conversation inspector", "点击查看 Subagent 会话详情") : (entry.childSessionID ?? entry.subagentID))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .almaGlassPanel(entry.status.isActive ? .subagentRunning : .subagent, cornerRadius: 11)
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(
+                    isHoveringHeader && canOpenSession ? Color.difAccent.opacity(0.45) : Color.clear,
+                    lineWidth: 1
+                )
+                .allowsHitTesting(false)
+        )
     }
 
     private func badgePill(_ text: String, tint: Color) -> some View {

@@ -856,6 +856,21 @@ struct AgentStandaloneWindowView: View {
                     )
                 }
             }
+            .overlay {
+                if viewModel.layoutMode == .detachedWindow,
+                   let subagentTarget = viewModel.activeSubagentPreview {
+                    AgentSubagentPreviewOverlay(
+                        viewModel: viewModel,
+                        target: subagentTarget,
+                        onDismiss: { viewModel.activeSubagentPreview = nil },
+                        onOpenFullThread: { childThreadID in
+                            viewModel.openFullSubagentThread(childThreadID)
+                        }
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: IslandStyle.cornerRadius, style: .continuous))
+                    .transition(.opacity.animation(.easeOut(duration: 0.14)))
+                }
+            }
         }
         .background(
             AgentSurfaceClickMonitorBridge {
@@ -875,7 +890,8 @@ struct AgentStandaloneWindowView: View {
             } else if let thread, !thread.subagentEntries.isEmpty {
                 AgentParentSubagentsStrip(
                     viewModel: viewModel,
-                    entries: thread.subagentEntries
+                    entries: thread.subagentEntries,
+                    parentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
             }

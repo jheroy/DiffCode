@@ -984,4 +984,127 @@ final class AgentTimelineGroupingTests: XCTestCase {
         vm.selectRealThread(thread.id)
         XCTAssertEqual(vm.composerUndoResetToken, tokenAfterFirst)
     }
+
+    @MainActor
+    func testSubagentPreviewPresentationsAndFullOpenResolution() {
+        let parentID = UUID()
+        let childID = UUID()
+        let childThread = AgentThreadRecord(
+            id: childID,
+            title: "Worktree 状态流研究员",
+            origin: .subagent,
+            parentThreadID: parentID,
+            subagentMetadata: AgentSubagentMetadata(
+                providerSubagentID: "sub-flow",
+                agentType: "research",
+                role: "Worktree 状态流研究员",
+                modelID: "gemini-4-hydrogen-tiered-high",
+                status: .completed,
+                resultText: "### 结论\n\n已完成分析。"
+            )
+        )
+        let parentThread = AgentThreadRecord(
+            id: parentID,
+            title: "Main Thread",
+            origin: .chat,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "investigate",
+                    items: [
+                        AgentTurnItem(kind: .subagent(
+                            id: "sub-flow",
+                            title: "Worktree 状态流研究员",
+                            role: "research",
+                            agentType: "research",
+                            modelID: "gemini-4-hydrogen-tiered-high",
+                            status: .completed,
+                            prompt: "check worktree flow",
+                            resultText: "### 结论\n\n已完成分析。",
+                            errorMessage: nil,
+                            childThreadID: nil,
+                            childSessionID: "sess-1",
+                            usage: nil,
+                            durationMs: 420
+                        ))
+                    ],
+                    assistantMarkdown: "done",
+                    status: .completed
+                )
+            ]
+        )
+
+        let vm = AgentWorkspaceViewModel()
+        vm.threads = [parentThread, childThread]
+        var openedFullID: UUID?
+        vm.onOpenSubagentThread = { openedFullID = $0 }
+
+        guard let topEntry = parentThread.subagentEntries.first else {
+            return XCTFail("Expected parentThread.subagentEntries to contain sub-flow")
+        }
+        vm.presentSubagentSessionPreview(from: topEntry, parentThread: parentThread)
+        XCTAssertEqual(vm.activeSubagentPreview?.mode, .session)
+        XCTAssertEqual(vm.activeSubagentPreview?.childThreadID, childID)
+        XCTAssertEqual(vm.activeSubagentPreview?.subagentID, "sub-flow")
+
+        let cardEntry = AlmaTimelineSegment.SubagentEntry(
+            itemID: UUID(),
+            subagentID: "sub-flow",
+            title: "Worktree 状态流研究员",
+            role: "research",
+            agentType: "research",
+            modelID: "gemini-4-hydrogen-tiered-high",
+            status: .completed,
+            prompt: "check worktree flow",
+            resultText: "### 结论\n\n已完成分析。",
+            errorMessage: nil,
+            childThreadID: nil,
+            childSessionID: "sess-1",
+            usage: nil,
+            durationMs: 420
+        )
+        vm.presentSubagentResultPreview(from: cardEntry, parentThread: parentThread)
+        XCTAssertEqual(vm.activeSubagentPreview?.mode, .result)
+        XCTAssertEqual(vm.activeSubagentPreview?.resultText, "### 结论\n\n已完成分析。")
+
+        vm.presentSubagentSessionPreview(from: cardEntry, parentThread: parentThread)
+        XCTAssertEqual(vm.activeSubagentPreview?.mode, .session)
+
+        vm.openFullSubagentThread(childID)
+        XCTAssertNil(vm.activeSubagentPreview)
+        XCTAssertEqual(openedFullID, childID)
+    }
+
+    @MainActor
+    func testSubagentPreviewDismissPriorityInCloseActiveSession() {
+        let vm = AgentWorkspaceViewModel()
+        vm.activeSubagentPreview = AgentSubagentPreviewTarget(
+            mode: .result,
+            parentThreadID: nil,
+            subagentID: "sub-1",
+            childThreadID: nil,
+            childSessionID: nil,
+            title: "Researcher",
+            role: "research",
+            agentType: "research",
+            modelID: nil,
+            status: .completed,
+            prompt: nil,
+            resultText: "**Result**",
+            errorMessage: nil,
+            usage: nil,
+            durationMs: nil,
+            repoRootPath: nil
+        )
+        vm.activeImagePreview = AgentImageLightboxTarget(
+            attachments: [ChatAttachment(kind: .image, name: "shot.png", path: "/tmp/shot.png")],
+            initialIndex: 0
+        )
+
+        XCTAssertEqual(vm.closeActiveSession(), .closedImagePreview)
+        XCTAssertNil(vm.activeImagePreview)
+        XCTAssertNotNil(vm.activeSubagentPreview)
+
+        XCTAssertEqual(vm.closeActiveSession(), .closedSubagentPreview)
+        XCTAssertNil(vm.activeSubagentPreview)
+    }
 }

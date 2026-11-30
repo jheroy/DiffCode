@@ -109,6 +109,7 @@ final class AgentWorkspaceViewModel {
     enum AgentCloseOutcome: Equatable {
         case none
         case closedImagePreview
+        case closedSubagentPreview
         case closedProjectPicker
         case closedSideChat
         case closedDraft
@@ -158,6 +159,7 @@ final class AgentWorkspaceViewModel {
     var schedulesSheetToken: Int = 0
     var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
     var activeImagePreview: AgentImageLightboxTarget? = nil
+    var activeSubagentPreview: AgentSubagentPreviewTarget? = nil
     var newThreadProjectPickerPresented: Bool = false
     var newThreadProjectPickerFocusToken: Int = 0
     var recentSentTurnIDs: Set<UUID> = []
@@ -664,6 +666,7 @@ final class AgentWorkspaceViewModel {
             syncActiveDraftContent()
         }
         if hasClosedActiveSession { hasClosedActiveSession = false }
+        if activeSubagentPreview != nil { activeSubagentPreview = nil }
         if activeDraftID != nil { activeDraftID = nil }
         if pendingDraft != nil { pendingDraft = nil }
         if selectedThreadID != threadID { selectedThreadID = threadID }
@@ -719,6 +722,10 @@ final class AgentWorkspaceViewModel {
         if activeImagePreview != nil {
             activeImagePreview = nil
             return .closedImagePreview
+        }
+        if activeSubagentPreview != nil {
+            activeSubagentPreview = nil
+            return .closedSubagentPreview
         }
         if newThreadProjectPickerPresented {
             newThreadProjectPickerPresented = false
@@ -1019,6 +1026,99 @@ final class AgentWorkspaceViewModel {
         guard !images.isEmpty else { return }
         let idx = images.firstIndex(where: { $0.id == selectedID }) ?? 0
         activeImagePreview = AgentImageLightboxTarget(attachments: images, initialIndex: idx)
+    }
+
+    func resolveSubagentThreadID(
+        parentThreadID: UUID?,
+        subagentID: String,
+        childThreadID: UUID?
+    ) -> UUID? {
+        if let childThreadID {
+            return childThreadID
+        }
+        return threads.first(where: {
+            $0.origin == .subagent
+                && (parentThreadID == nil || $0.parentThreadID == parentThreadID)
+                && $0.subagentMetadata?.providerSubagentID == subagentID
+        })?.id
+    }
+
+    func presentSubagentSessionPreview(
+        from entry: AgentThreadRecord.SubagentEntry,
+        parentThread: AgentThreadRecord?
+    ) {
+        let resolvedChildID = resolveSubagentThreadID(
+            parentThreadID: parentThread?.id,
+            subagentID: entry.id,
+            childThreadID: entry.childThreadID
+        )
+        activeSubagentPreview = AgentSubagentPreviewTarget(
+            mode: .session,
+            parentThreadID: parentThread?.id,
+            subagentID: entry.id,
+            childThreadID: resolvedChildID,
+            childSessionID: entry.childSessionID,
+            title: entry.title,
+            role: entry.role,
+            agentType: entry.agentType,
+            modelID: entry.modelID,
+            status: entry.status,
+            prompt: entry.prompt,
+            resultText: entry.resultText,
+            errorMessage: entry.errorMessage,
+            usage: entry.usage,
+            durationMs: entry.durationMs,
+            repoRootPath: parentThread?.worktreePath ?? parentThread?.repoRootPath ?? activeRepoOrWorktreeRoot
+        )
+    }
+
+    func presentSubagentSessionPreview(
+        from entry: AlmaTimelineSegment.SubagentEntry,
+        parentThread: AgentThreadRecord?
+    ) {
+        presentSubagentPreview(mode: .session, from: entry, parentThread: parentThread)
+    }
+
+    func presentSubagentResultPreview(
+        from entry: AlmaTimelineSegment.SubagentEntry,
+        parentThread: AgentThreadRecord?
+    ) {
+        presentSubagentPreview(mode: .result, from: entry, parentThread: parentThread)
+    }
+
+    private func presentSubagentPreview(
+        mode: AgentSubagentPreviewTarget.Mode,
+        from entry: AlmaTimelineSegment.SubagentEntry,
+        parentThread: AgentThreadRecord?
+    ) {
+        let resolvedChildID = resolveSubagentThreadID(
+            parentThreadID: parentThread?.id,
+            subagentID: entry.subagentID,
+            childThreadID: entry.childThreadID
+        )
+        activeSubagentPreview = AgentSubagentPreviewTarget(
+            mode: mode,
+            parentThreadID: parentThread?.id,
+            subagentID: entry.subagentID,
+            childThreadID: resolvedChildID,
+            childSessionID: entry.childSessionID,
+            title: entry.title,
+            role: entry.role,
+            agentType: entry.agentType,
+            modelID: entry.modelID,
+            status: entry.status,
+            prompt: entry.prompt,
+            resultText: entry.resultText,
+            errorMessage: entry.errorMessage,
+            usage: entry.usage,
+            durationMs: entry.durationMs,
+            repoRootPath: parentThread?.worktreePath ?? parentThread?.repoRootPath ?? activeRepoOrWorktreeRoot
+        )
+    }
+
+    func openFullSubagentThread(_ childThreadID: UUID) {
+        activeSubagentPreview = nil
+        onOpenSubagentThread?(childThreadID)
     }
 
     var activeRepoOrWorktreeRoot: String? {
@@ -1516,6 +1616,20 @@ struct AgentWorkspaceView: View {
                     )
                 }
             }
+            .overlay {
+                if viewModel.layoutMode != .detachedWindow,
+                   let subagentTarget = viewModel.activeSubagentPreview {
+                    AgentSubagentPreviewOverlay(
+                        viewModel: viewModel,
+                        target: subagentTarget,
+                        onDismiss: { viewModel.activeSubagentPreview = nil },
+                        onOpenFullThread: { childThreadID in
+                            viewModel.openFullSubagentThread(childThreadID)
+                        }
+                    )
+                    .transition(.opacity.animation(.easeOut(duration: 0.14)))
+                }
+            }
         }
         .background(Color.clear)
         .background(
@@ -1558,7 +1672,8 @@ struct AgentWorkspaceView: View {
             } else if let thread, !thread.subagentEntries.isEmpty {
                 AgentParentSubagentsStrip(
                     viewModel: viewModel,
-                    entries: thread.subagentEntries
+                    entries: thread.subagentEntries,
+                    parentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
             }
@@ -3652,6 +3767,7 @@ struct AgentTimelineScrollView: View {
         "Ask about this diff, edit code in a worktree, or type @file / /skill to inject context.",
         "可针对当前 diff 提问、在 worktree 中协同修改代码，或输入 @file / /skill 快速注入上下文。"
     )
+    var ignoreChatWidthMax: Bool = false
     var onAskSelectionOverride: ((String) -> Void)? = nil
 
     static func formatSelectionQuote(_ raw: String) -> String {
@@ -4271,7 +4387,7 @@ struct AgentTimelineScrollView: View {
     private var currentMarkdownMaxWidth: CGFloat? {
         let resolvedViewportWidth = (containerWidth.flatMap { $0 > 1 ? $0 : nil })
             ?? (viewportSize.width > 1 ? viewportSize.width : nil)
-        let modeMaxWidth = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+        let modeMaxWidth = ignoreChatWidthMax ? nil : viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
         let targetColumnWidth: CGFloat? = {
             if let resolvedViewportWidth {
                 if let modeMaxWidth {
@@ -4350,7 +4466,7 @@ struct AgentTimelineScrollView: View {
                 } else {
                 let resolvedViewportWidth = (containerWidth.flatMap { $0 > 1 ? $0 : nil })
                     ?? (viewportSize.width > 1 ? viewportSize.width : nil)
-                let modeMaxWidth = viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+                let modeMaxWidth = ignoreChatWidthMax ? nil : viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
                 let targetColumnWidth: CGFloat? = {
                     if let resolvedViewportWidth {
                         if let modeMaxWidth {
@@ -5160,15 +5276,19 @@ struct AgentTimelineScrollView: View {
                 viewModel.presentImagePreview(images, selectedID: selectedID)
             },
             onOpenSubagent: { childThreadID, subagentID in
-                if let childThreadID {
-                    viewModel.onOpenSubagentThread?(childThreadID)
-                } else if let match = viewModel.threads.first(where: {
-                    $0.origin == .subagent
-                        && $0.parentThreadID == thread.id
-                        && $0.subagentMetadata?.providerSubagentID == subagentID
-                }) {
-                    viewModel.onOpenSubagentThread?(match.id)
+                if let resolved = viewModel.resolveSubagentThreadID(
+                    parentThreadID: thread.id,
+                    subagentID: subagentID,
+                    childThreadID: childThreadID
+                ) {
+                    viewModel.onOpenSubagentThread?(resolved)
                 }
+            },
+            onPreviewSubagentSession: { entry in
+                viewModel.presentSubagentSessionPreview(from: entry, parentThread: thread)
+            },
+            onPreviewSubagentResult: { entry in
+                viewModel.presentSubagentResultPreview(from: entry, parentThread: thread)
             }
         )
         .equatable()
@@ -10421,8 +10541,10 @@ struct AgentSubagentHeaderBanner: View {
 struct AgentParentSubagentsStrip: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
     let entries: [AgentThreadRecord.SubagentEntry]
+    var parentThread: AgentThreadRecord? = nil
 
     var body: some View {
+        let resolvedParent = parentThread ?? viewModel.selectedThread
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 6) {
                 HStack(spacing: 4) {
@@ -10435,10 +10557,18 @@ struct AgentParentSubagentsStrip: View {
                 }
 
                 ForEach(entries) { entry in
+                    let resolvedCID = viewModel.resolveSubagentThreadID(
+                        parentThreadID: resolvedParent?.id,
+                        subagentID: entry.id,
+                        childThreadID: entry.childThreadID
+                    )
+                    let canPreview = resolvedCID != nil
+                        || !(entry.childSessionID ?? "").isEmpty
+                        || !(entry.prompt ?? "").isEmpty
+                        || !(entry.resultText ?? "").isEmpty
+                        || !(entry.errorMessage ?? "").isEmpty
                     Button {
-                        if let cid = entry.childThreadID {
-                            viewModel.onOpenSubagentThread?(cid)
-                        }
+                        viewModel.presentSubagentSessionPreview(from: entry, parentThread: resolvedParent)
                     } label: {
                         HStack(spacing: 5) {
                             if entry.status.isActive {
@@ -10460,8 +10590,8 @@ struct AgentParentSubagentsStrip: View {
                         .liquidGlassControl(entry.status.isActive ? .accent : .neutral, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .disabled(entry.childThreadID == nil)
-                    .help(entry.role ?? entry.title)
+                    .disabled(!canPreview)
+                    .difHelp(entry.role.map { "\($0) · \(entry.title)" } ?? entry.title)
                 }
             }
             .padding(.horizontal, 10)
