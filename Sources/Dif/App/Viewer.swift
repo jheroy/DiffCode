@@ -269,6 +269,7 @@ final class ViewerModel: CodeCanvasDelegate {
         didSet {
             syncVimSettings()
             syncStickyLinesSettings()
+            syncMarkdownPreviewSettings()
         }
     }
     @ObservationIgnored var onExit: (() -> Void)?
@@ -357,6 +358,10 @@ final class ViewerModel: CodeCanvasDelegate {
     var excelSheetSelectToken: Int = 0
     /// Per-file spreadsheet UI sessions (sheet selection, search, pinned rows, visible columns) preserved across reloads.
     @ObservationIgnored var excelSessions: [String: ExcelViewerState] = [:]
+    /// Whether directly opened Markdown files render as rich Markdown instead of plain text.
+    var isMarkdownRendered = false
+    /// Cached joined text for rendered Markdown preview, keyed by `(docID, diffRevision)`.
+    @ObservationIgnored private var cachedRenderedMarkdown: (docID: ObjectIdentifier, revision: Int, text: String)?
 
     var canvasMode: CodeCanvasView.Mode { settings.unified ? .unified : .sideBySide }
 
@@ -368,6 +373,64 @@ final class ViewerModel: CodeCanvasDelegate {
     var isSpreadsheet: Bool {
         if let doc = document, case .spreadsheet = doc.content { return true }
         return false
+    }
+
+    /// True when the viewer is showing a directly opened Markdown file (not a diff).
+    var isDirectMarkdownDocument: Bool {
+        guard let request, request.isDirectFile,
+              let doc = document, case .text = doc.content,
+              doc.isPlainFile, doc.language.family == .markdown else { return false }
+        return true
+    }
+
+    /// True when the current directly opened Markdown file is displayed in rendered preview mode.
+    var isShowingRenderedMarkdown: Bool {
+        isDirectMarkdownDocument && isMarkdownRendered
+    }
+
+    func syncMarkdownPreviewSettings() {
+        guard let settings else { return }
+        if isMarkdownRendered != settings.renderMarkdownPreview {
+            isMarkdownRendered = settings.renderMarkdownPreview
+        }
+    }
+
+    func setMarkdownRendered(_ enabled: Bool) {
+        if enabled {
+            if editor?.isDirty == true {
+                saveEdits()
+            }
+            selectionOverlay = nil
+            annotationHover = nil
+            if findVisible {
+                hideFind()
+            }
+        }
+        isMarkdownRendered = enabled
+        if let settings, settings.renderMarkdownPreview != enabled {
+            settings.renderMarkdownPreview = enabled
+            settings.save()
+        }
+        if !enabled && isDirectMarkdownDocument {
+            focusCanvas()
+        }
+    }
+
+    func toggleMarkdownRendered() {
+        setMarkdownRendered(!isMarkdownRendered)
+    }
+
+    /// Returns the joined plain text of `doc.right` cached per `(doc, diffRevision)` so SwiftUI re-renders avoid re-joining large files.
+    func renderedMarkdownSource(for doc: DiffDocument) -> String {
+        let docID = ObjectIdentifier(doc)
+        if let cached = cachedRenderedMarkdown,
+           cached.docID == docID,
+           cached.revision == diffRevision {
+            return cached.text
+        }
+        let joined = doc.right.lines.joined(separator: "\n")
+        cachedRenderedMarkdown = (docID, diffRevision, joined)
+        return joined
     }
 
     func excelSessionKey(for fileURL: URL? = nil) -> String {
@@ -713,6 +776,7 @@ final class ViewerModel: CodeCanvasDelegate {
         request = nil
         endEditing()
         document = nil
+        cachedRenderedMarkdown = nil
         activeLineDiffLocation = nil
         lineDiffSnapshot = nil
         expandedFoldSegments = []
@@ -1268,6 +1332,9 @@ final class ViewerModel: CodeCanvasDelegate {
             return
         }
         guard isTextDocument else { return }
+        if isShowingRenderedMarkdown {
+            setMarkdownRendered(false)
+        }
         findOrigin = currentCaretPosition()
         if let selected = container?.canvas.selectedText(), !selected.isEmpty, !selected.contains("\n") {
             findQuery = selected

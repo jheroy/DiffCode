@@ -1970,7 +1970,7 @@ struct AgentWorkspaceView: View {
                 .difHelp(
                     thread.isSettled
                         ? L("Reopen Thread (Mark Active)", "重新标记为待处理")
-                        : L("Settle Thread (Done for Now)", "标记为已沉淀")
+                        : L("Settle Thread (Done for Now)", "标记为已收尾")
                 )
 
                 AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
@@ -2803,7 +2803,7 @@ struct AgentThreadContextMenuItems: View {
             viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
         } label: {
             Label(
-                thread.isSettled ? L("Reopen as Active", "重新标记为待处理") : L("Mark Settled", "标记为已沉淀"),
+                thread.isSettled ? L("Reopen as Active", "重新标记为待处理") : L("Mark Settled", "标记为已收尾"),
                 systemImage: thread.isSettled ? "arrow.uturn.backward.circle" : "checkmark.circle"
             )
         }
@@ -2897,12 +2897,12 @@ struct AgentThreadSwitcherMenu: View {
             if !settled.isEmpty {
                 let primarySettled = Array(settled.prefix(6))
                 let extraSettled = Array(settled.dropFirst(6))
-                Section(L("Settled", "已沉淀")) {
+                Section(L("Settled", "已收尾")) {
                     ForEach(primarySettled) { item in
                         threadMenuRow(item)
                     }
                     if !extraSettled.isEmpty {
-                        Menu(L("Older Settled (\(extraSettled.count))…", "更多已沉淀 (\(extraSettled.count))…")) {
+                        Menu(L("Older Settled (\(extraSettled.count))…", "更多已收尾 (\(extraSettled.count))…")) {
                             ForEach(extraSettled) { item in
                                 threadMenuRow(item)
                             }
@@ -3044,7 +3044,7 @@ struct AgentThreadActionsMenu: View {
                 viewModel.onSetThreadSettled?(thread.id, !thread.isSettled)
             } label: {
                 Label(
-                    thread.isSettled ? L("Reopen as Active", "重新标记为待处理") : L("Mark Settled", "标记为已沉淀"),
+                    thread.isSettled ? L("Reopen as Active", "重新标记为待处理") : L("Mark Settled", "标记为已收尾"),
                     systemImage: thread.isSettled ? "arrow.uturn.backward.circle" : "checkmark.circle"
                 )
             }

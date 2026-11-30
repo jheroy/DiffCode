@@ -50,7 +50,7 @@ struct ViewerPanel: View {
             if viewer.showsConflicts, let request = viewer.request, request.root == project.url {
                 ConflictBar(project: project, path: request.path)
             }
-            if viewer.findVisible && !viewer.isSpreadsheet { FindBar() }
+            if viewer.findVisible && !viewer.isSpreadsheet && !viewer.isShowingRenderedMarkdown { FindBar() }
             if let doc = viewer.document, case .text = doc.content, !doc.isPlainFile, !doc.isAddedOnly {
                 PaneTitles(left: doc.leftTitle, right: doc.rightTitle, unified: store.settings.unified)
             }
@@ -64,11 +64,12 @@ struct ViewerPanel: View {
                     onDetach: { viewer.detach($0) }
                 )
                 overlay(viewer)
-                if let hover = viewer.annotationHover {
+                if !viewer.isShowingRenderedMarkdown, let hover = viewer.annotationHover {
                     AnnotationCard(hover: hover, lineHeight: (store.settings.fontSize * 1.5).rounded())
                 }
                 if !AppEnvironment.isAppStore,
                    store.mergeSession == nil,
+                   !viewer.isShowingRenderedMarkdown,
                    (viewer.selectionOverlay != nil || quickAskDraftTarget != nil) {
                     SelectionQuickAskOverlay(
                         selection: viewer.selectionOverlay,
@@ -109,7 +110,7 @@ struct ViewerPanel: View {
                     }
                 )
             }
-            if viewer.vimModeEnabled && viewer.isTextDocument {
+            if viewer.vimModeEnabled && viewer.isTextDocument && !viewer.isShowingRenderedMarkdown {
                 VimStatusBar(viewer: viewer)
             }
         }
@@ -156,7 +157,17 @@ struct ViewerPanel: View {
                 EmptyListState(symbol: "doc.questionmark", title: title, detail: detail)
             case .text:
                 let _ = viewer.diffRevision
-                if let note = doc.note {
+                if viewer.isShowingRenderedMarkdown {
+                    MarkdownFilePreviewView(
+                        markdown: viewer.renderedMarkdownSource(for: doc),
+                        repoRootPath: viewer.request?.root.path,
+                        fontSize: max(12.5, CGFloat(store.settings.fontSize) + 0.5),
+                        note: doc.note,
+                        onOpenURL: { url in
+                            handleMarkdownPreviewURL(url, request: viewer.request)
+                        }
+                    )
+                } else if let note = doc.note {
                     VStack {
                         Text(note)
                             .font(.ui(size: 11.5, weight: .medium))
@@ -171,6 +182,24 @@ struct ViewerPanel: View {
                 }
             }
         }
+    }
+
+    private func handleMarkdownPreviewURL(_ url: URL, request: DiffRequest?) -> OpenURLAction.Result {
+        if url.scheme == nil, url.path.isEmpty {
+            return .handled
+        }
+        if let fileDir = request?.fileURL.deletingLastPathComponent(),
+           url.scheme == nil,
+           let localTarget = ExternalOpenParser.parseChatLink(url, rootURL: fileDir),
+           FileManager.default.fileExists(atPath: localTarget.fileURL.path) {
+            store.openTargetsFromAgentChat([localTarget], repoRootHint: project.url.path)
+            return .handled
+        }
+        if let target = ExternalOpenParser.parseChatLink(url, rootURL: request?.root ?? project.url) {
+            store.openTargetsFromAgentChat([target], repoRootHint: project.url.path)
+            return .handled
+        }
+        return .systemAction
     }
 }
 
@@ -411,22 +440,35 @@ private struct ViewerHeader: View {
                             Divider().frame(height: 14)
                         }
                         if viewer.isTextDocument, shed < .buttons {
-                            let available = viewer.annotating || viewer.canAnnotate
+                            let available = (viewer.annotating || viewer.canAnnotate) && !viewer.isShowingRenderedMarkdown
                             IconButton(symbol: "person.text.rectangle", help: L("Annotate with Git Blame", "逐行追溯 (Blame)：每行最后由谁在何时修改"),
-                                       isActive: viewer.annotating, size: 12.5, hoverTooltipDelay: tooltipDelay) {
+                                       isActive: viewer.annotating && !viewer.isShowingRenderedMarkdown, size: 12.5, hoverTooltipDelay: tooltipDelay) {
                                 viewer.toggleAnnotate()
                             }
                             .disabled(!available)
                             .opacity(available ? 1 : 0.35)
                             .overlay(alignment: .bottomTrailing) {
-                                if viewer.isBlaming {
+                                if viewer.isBlaming && !viewer.isShowingRenderedMarkdown {
                                     ProgressView().controlSize(.mini).scaleEffect(0.5).offset(x: 3, y: 3).allowsHitTesting(false)
                                 }
                             }
                         }
                         if !viewer.isSpreadsheet {
-                            IconButton(symbol: "magnifyingglass", help: L("Find in File (⌃⇧⌘F)", "在文件中查找 (⌃⇧⌘F)"), isActive: viewer.findVisible, hoverTooltipDelay: tooltipDelay) {
-                                if viewer.findVisible { viewer.hideFind() } else { viewer.showFind() }
+                            IconButton(symbol: "magnifyingglass", help: L("Find in File (⌃⇧⌘F)", "在文件中查找 (⌃⇧⌘F)"), isActive: viewer.findVisible && !viewer.isShowingRenderedMarkdown, hoverTooltipDelay: tooltipDelay) {
+                                if viewer.findVisible && !viewer.isShowingRenderedMarkdown { viewer.hideFind() } else { viewer.showFind() }
+                            }
+                        }
+                        if viewer.isDirectMarkdownDocument {
+                            IconButton(
+                                symbol: "doc.richtext",
+                                help: viewer.isMarkdownRendered
+                                    ? L("Show Plain Text", "切换为纯文本显示")
+                                    : L("Render Markdown", "切换为 Markdown 渲染显示"),
+                                isActive: viewer.isMarkdownRendered,
+                                size: 12.5,
+                                hoverTooltipDelay: tooltipDelay
+                            ) {
+                                viewer.toggleMarkdownRendered()
                             }
                         }
                         if shed < .buttons {
@@ -811,6 +853,80 @@ private struct ViewerEmptyState: View {
             }
         }
         .padding(.vertical, 8)
+    }
+}
+
+/// Rendered Markdown preview overlay for directly opened `.md` / `.markdown` / `.mdx` files.
+private struct MarkdownFilePreviewView: View {
+    let markdown: String
+    let repoRootPath: String?
+    let fontSize: CGFloat
+    let note: String?
+    let onOpenURL: (URL) -> OpenURLAction.Result
+
+    var body: some View {
+        GeometryReader { geo in
+            let horizontalPadding: CGFloat = geo.size.width < 560 ? 18 : 28
+            let contentWidth = min(920, max(240, geo.size.width - horizontalPadding * 2))
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let note, !note.isEmpty {
+                        Text(note)
+                            .font(.ui(size: 11.5, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.difElevated))
+                            .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
+                    }
+
+                    if markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        EmptyListState(
+                            symbol: "doc.richtext",
+                            title: L("Empty Markdown File", "Markdown 文件内容为空"),
+                            detail: L("Switch to plain text to start writing.", "可点击右上角按钮切换回纯文本进行编辑。")
+                        )
+                        .frame(maxWidth: .infinity, minHeight: max(180, geo.size.height - 96))
+                    } else {
+                        AlmaMarkdownView(
+                            markdown: markdown,
+                            repoRootPath: repoRootPath,
+                            fontSize: fontSize,
+                            isStreaming: false,
+                            useLazyLayout: true,
+                            onOpenURL: onOpenURL
+                        )
+                        .environment(\.almaMarkdownMaxWidth, contentWidth)
+                    }
+                }
+                .frame(maxWidth: 920, alignment: .leading)
+                .padding(.horizontal, horizontalPadding)
+                .padding(.vertical, 22)
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .task(id: PrewarmKey(markdown: markdown, repoRootPath: repoRootPath, width: Int(contentWidth))) {
+                let source = markdown
+                let root = repoRootPath
+                let width = contentWidth
+                await Task.detached(priority: .utility) {
+                    MarkdownBlockCache.shared.prewarm(
+                        markdowns: [source],
+                        repoRootPath: root,
+                        mermaidAvailableWidth: width
+                    )
+                }.value
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.difWindow)
+    }
+
+    private struct PrewarmKey: Hashable {
+        let markdown: String
+        let repoRootPath: String?
+        let width: Int
     }
 }
 

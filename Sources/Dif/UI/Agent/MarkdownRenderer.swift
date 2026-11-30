@@ -1160,6 +1160,7 @@ struct AlmaMarkdownView: View, Equatable {
     var repoRootPath: String? = nil
     var fontSize: CGFloat = 12.5
     var isStreaming: Bool = false
+    var useLazyLayout: Bool = false
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onAskSelection: ((String) -> Void)? = nil
     var onCiteSelection: ((String, String?, String?) -> Void)? = nil
@@ -1172,6 +1173,7 @@ struct AlmaMarkdownView: View, Equatable {
             && lhs.repoRootPath == rhs.repoRootPath
             && lhs.fontSize == rhs.fontSize
             && lhs.isStreaming == rhs.isStreaming
+            && lhs.useLazyLayout == rhs.useLazyLayout
     }
 
     private var selectionEnabled: Bool {
@@ -1195,16 +1197,27 @@ struct AlmaMarkdownView: View, Equatable {
             return (prefix, [])
         }()
 
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
-                MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
-                    .equatable()
-            }
-            ForEach(Array(tailBlocks.enumerated()), id: \.offset) { index, block in
-                MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
-                    .equatable()
-                    .id("tail-\(prefixBlocks.count + index)")
-                    .modifier(AlmaStreamingTailRevealModifier(isStreaming: isStreaming))
+        Group {
+            if useLazyLayout && !isStreaming && tailBlocks.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 9) {
+                    ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
+                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                            .equatable()
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 9) {
+                    ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
+                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                            .equatable()
+                    }
+                    ForEach(Array(tailBlocks.enumerated()), id: \.offset) { index, block in
+                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                            .equatable()
+                            .id("tail-\(prefixBlocks.count + index)")
+                            .modifier(AlmaStreamingTailRevealModifier(isStreaming: isStreaming))
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1501,18 +1514,21 @@ struct MarkdownTableView: View {
                 )
                 .frame(width: snapshotTableWidth, alignment: .leading)
             } else {
-                Color.clear
-                    .frame(height: 0)
-                    .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
-                        if abs(tableViewportWidth - newWidth) > 0.5 {
-                            tableViewportWidth = newWidth
+                let hasKnownMaxWidth = (envMaxWidth ?? 0) > 1
+                if !hasKnownMaxWidth {
+                    Color.clear
+                        .frame(height: 0)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                            if abs(tableViewportWidth - newWidth) > 0.5 {
+                                tableViewportWidth = newWidth
+                            }
                         }
-                    }
+                }
 
                 let effectiveTableWidth: CGFloat = {
                     if let env = envMaxWidth, env > 1 {
-                        return tableViewportWidth > 1 ? min(tableViewportWidth, env) : env
+                        return env
                     }
                     return tableViewportWidth > 1 ? tableViewportWidth : 0
                 }()
@@ -2161,14 +2177,16 @@ private struct MarkdownCodeBlockView: View {
         .almaGlassPanel(panelRole, cornerRadius: 10)
 
         Group {
-            Color.clear
-                .frame(height: 0)
-                .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
-                    if abs(mermaidViewportWidth - newWidth) > 0.5 {
-                        mermaidViewportWidth = newWidth
+            if (envMaxWidth ?? 0) <= 1 {
+                Color.clear
+                    .frame(height: 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { newWidth in
+                        if abs(mermaidViewportWidth - newWidth) > 0.5 {
+                            mermaidViewportWidth = newWidth
+                        }
                     }
-                }
+            }
 
             if let boundedMermaidCardWidth {
                 if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {

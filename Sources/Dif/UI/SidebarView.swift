@@ -1264,7 +1264,7 @@ private struct SidebarActiveThreadRow: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 8)
-                .help(L("Settle Thread", "标记为已沉淀"))
+                .help(L("Settle Thread", "标记为已收尾"))
             }
         }
         .frame(maxHeight: .infinity)
@@ -1306,7 +1306,7 @@ private struct SidebarActiveThreadRow: View {
             Button {
                 store.agentWorkspace.onSetThreadSettled?(thread.id, true)
             } label: {
-                Label(L("Mark Settled", "标记为已沉淀"), systemImage: "checkmark.circle")
+                Label(L("Mark Settled", "标记为已收尾"), systemImage: "checkmark.circle")
             }
 
             Button {
@@ -1415,7 +1415,7 @@ private struct SidebarSettledThreadsPanel: View {
 
         VStack(spacing: 0) {
             HStack(spacing: 6) {
-                SectionLabel(text: L("Settled", "已沉淀"))
+                SectionLabel(text: L("Settled", "已收尾"))
 
                 Text("\(allSettled.count)")
                     .font(.ui(size: 10, weight: .semibold, design: .rounded))
@@ -1452,7 +1452,7 @@ private struct SidebarSettledThreadsPanel: View {
 
                 IconButton(
                     symbol: "magnifyingglass",
-                    help: L("Filter Settled Threads", "筛选已沉淀会话"),
+                    help: L("Filter Settled Threads", "筛选已收尾会话"),
                     isActive: showSearch || !searchText.isEmpty,
                     size: 11
                 ) {
@@ -1472,14 +1472,14 @@ private struct SidebarSettledThreadsPanel: View {
             .padding(.bottom, 4)
 
             if showSearch || !searchText.isEmpty {
-                FilterField(text: $searchText, placeholder: L("Filter settled", "筛选已沉淀"))
+                FilterField(text: $searchText, placeholder: L("Filter settled", "筛选已收尾"))
             }
 
             if items.isEmpty {
                 VStack(spacing: 4) {
                     Spacer(minLength: 6)
                     Text(allSettled.isEmpty
-                        ? L("No settled threads", "暂无已沉淀会话")
+                        ? L("No settled threads", "暂无已收尾会话")
                         : L("No matching threads", "没有匹配的会话"))
                         .font(.ui(size: 11))
                         .foregroundStyle(Color.difText3)
@@ -1590,7 +1590,7 @@ private struct SidebarSettledThreadsPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .difHelp(isCollapsed ? L("Expand settled threads in \(group.title)", "展开 \(group.title) 的已沉淀会话") : L("Collapse settled threads in \(group.title)", "折叠 \(group.title) 的已沉淀会话"))
+        .difHelp(isCollapsed ? L("Expand settled threads in \(group.title)", "展开 \(group.title) 的已收尾会话") : L("Collapse settled threads in \(group.title)", "折叠 \(group.title) 的已收尾会话"))
     }
 
     private func subtitle(for thread: AgentThreadRecord, owner: Project?, omitRootProjectName: Bool) -> String {

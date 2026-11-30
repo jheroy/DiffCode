@@ -604,7 +604,7 @@ struct AgentStandaloneWindowView: View {
     private var settledThreadsSection: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                SectionLabel(text: L("Settled", "已沉淀"))
+                SectionLabel(text: L("Settled", "已收尾"))
                 Text("\(filteredSettledThreads.count)")
                     .font(.ui(size: 10, weight: .semibold, design: .rounded))
                     .foregroundStyle(Color.difText3)
@@ -714,7 +714,7 @@ struct AgentStandaloneWindowView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 7)
-                .difHelp(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已沉淀"))
+                .difHelp(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已收尾"))
             }
         }
         .background(
@@ -1085,7 +1085,7 @@ struct AgentStandaloneWindowView: View {
                     HStack(spacing: 4) {
                         Image(systemName: thread.isSettled ? "checkmark.circle.fill" : "tray.and.arrow.down")
                             .font(.ui(size: 10.5))
-                        Text(thread.isSettled ? L("Settled", "已沉淀") : L("Settle", "沉淀"))
+                        Text(thread.isSettled ? L("Settled", "已收尾") : L("Settle", "收尾"))
                             .font(.ui(size: 10.5, weight: .medium))
                     }
                     .foregroundStyle(thread.isSettled ? Color.difAdded : Color.difText2)
@@ -1094,7 +1094,7 @@ struct AgentStandaloneWindowView: View {
                     .liquidGlassControl(thread.isSettled ? .accent : .neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .difHelp(thread.isSettled ? L("Reopen thread as active", "重新标记为待处理会话") : L("Mark thread as settled", "将当前会话标记为已沉淀"))
+                .difHelp(thread.isSettled ? L("Reopen thread as active", "重新标记为待处理会话") : L("Mark thread as settled", "将当前会话标记为已收尾"))
 
                 AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
             }
