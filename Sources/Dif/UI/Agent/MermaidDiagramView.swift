@@ -1915,6 +1915,7 @@ enum MermaidGraphLayoutEngine {
     }
 
     static func wrapText(_ text: String, font: NSFont, maxWidth: CGFloat) -> [String] {
+        let breakAfterChars: Set<Character> = [" ", "\t", "、", "，", "；", "：", "。", ",", ";", "/", "+", "-"]
         var result: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
@@ -1922,13 +1923,22 @@ enum MermaidGraphLayoutEngine {
                 result.append(line)
                 continue
             }
-            // Wrap by words if spaces exist, else character-by-character (ideal for CJK).
             var current = ""
             for ch in line {
                 let candidate = current + String(ch)
                 if !current.isEmpty && (candidate as NSString).size(withAttributes: [.font: font]).width > maxWidth {
-                    result.append(current)
-                    current = String(ch)
+                    // Prefer breaking at the last whitespace/punctuation so ASCII identifiers stay intact.
+                    if let splitIdx = current.lastIndex(where: { breakAfterChars.contains($0) }),
+                       current.distance(from: current.startIndex, to: splitIdx) >= max(1, current.count / 3) {
+                        let headEnd = current.index(after: splitIdx)
+                        let head = String(current[..<headEnd]).trimmingCharacters(in: .whitespaces)
+                        let tail = String(current[headEnd...]).trimmingCharacters(in: .whitespaces)
+                        if !head.isEmpty { result.append(head) }
+                        current = (tail + String(ch)).trimmingCharacters(in: .whitespaces)
+                    } else {
+                        result.append(current)
+                        current = String(ch).trimmingCharacters(in: .whitespaces)
+                    }
                 } else {
                     current = candidate
                 }
@@ -3305,7 +3315,7 @@ private struct MermaidGraphCanvasView: View {
 private struct MermaidSequenceFlattenedRow: Sendable {
     enum Kind: Sendable {
         case message(number: Int?, fromIdx: Int, toIdx: Int, text: String, isDashed: Bool, hasArrow: Bool)
-        case note(position: MermaidNotePosition, participantIndices: [Int], text: String)
+        case note(position: MermaidNotePosition, participantIndices: [Int], text: String, boxWidth: CGFloat)
     }
     var kind: Kind
     var y: CGFloat
@@ -3435,8 +3445,9 @@ fileprivate struct MermaidSequenceCanvasView: View {
                         : StrokeStyle(lineWidth: 1.45, lineCap: .round)
 
                     if fromIdx == toIdx {
-                        let yTop = row.y + 16
-                        let yBot = row.y + 34
+                        let midY = row.y + row.height * 0.5
+                        let yTop = midY - 9
+                        let yBot = midY + 9
                         var loop = Path()
                         loop.move(to: CGPoint(x: x1, y: yTop))
                         loop.addLine(to: CGPoint(x: x1 + 36, y: yTop))
@@ -3447,10 +3458,15 @@ fileprivate struct MermaidSequenceCanvasView: View {
                             drawHorizontalArrow(in: &context, tipX: x1, y: yBot, pointingRight: false, color: strokeColor)
                         }
                         if !labelStr.isEmpty {
-                            let t = Text(labelStr)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(Color.difText)
-                            context.draw(t, at: CGPoint(x: x1 + 42, y: (yTop + yBot) * 0.5), anchor: .leading)
+                            drawSequenceText(
+                                labelStr,
+                                fontSize: 10.5,
+                                weight: .medium,
+                                color: .difText,
+                                at: CGPoint(x: x1 + 42, y: midY),
+                                anchor: .leading,
+                                in: &context
+                            )
                         }
                     } else {
                         let arrowY = row.y + row.height - 10
@@ -3462,19 +3478,23 @@ fileprivate struct MermaidSequenceCanvasView: View {
                             drawHorizontalArrow(in: &context, tipX: x2, y: arrowY, pointingRight: x2 > x1, color: strokeColor)
                         }
                         if !labelStr.isEmpty {
-                            let t = Text(labelStr)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color.difText)
                             let midX = (x1 + x2) * 0.5
-                            context.draw(t, at: CGPoint(x: midX, y: arrowY - 11), anchor: .center)
+                            drawSequenceText(
+                                labelStr,
+                                fontSize: 11,
+                                weight: .medium,
+                                color: .difText,
+                                at: CGPoint(x: midX, y: arrowY - 5),
+                                anchor: .bottom,
+                                in: &context
+                            )
                         }
                     }
 
-                case let .note(position, pIndices, text):
+                case let .note(position, pIndices, text, boxW):
                     let xs = pIndices.map { computed.columnXs[$0] }
                     let minX = xs.min() ?? 60
                     let maxX = xs.max() ?? 60
-                    let boxW: CGFloat = max(110, (maxX - minX) + (pIndices.count > 1 ? 48 : 110))
                     let boxX: CGFloat
                     switch position {
                     case .over:
@@ -3488,10 +3508,15 @@ fileprivate struct MermaidSequenceCanvasView: View {
                     let notePath = Path(roundedRect: noteRect, cornerRadius: 5)
                     context.fill(notePath, with: .color(Color.difChip.opacity(0.85)))
                     context.stroke(notePath, with: .color(Color.difHairline), lineWidth: 0.9)
-                    let noteText = Text(text)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(Color.difText2)
-                    context.draw(noteText, at: CGPoint(x: noteRect.midX, y: noteRect.midY), anchor: .center)
+                    drawSequenceText(
+                        text,
+                        fontSize: 10.5,
+                        weight: .regular,
+                        color: .difText2,
+                        at: CGPoint(x: noteRect.midX, y: noteRect.midY),
+                        anchor: .center,
+                        in: &context
+                    )
                 }
             }
         }
@@ -3509,6 +3534,45 @@ fileprivate struct MermaidSequenceCanvasView: View {
         context.draw(t, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
     }
 
+    private func drawSequenceText(
+        _ text: String,
+        fontSize: CGFloat,
+        weight: Font.Weight,
+        color: Color,
+        at point: CGPoint,
+        anchor: UnitPoint,
+        in context: inout GraphicsContext
+    ) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.count <= 1 {
+            let t = Text(text)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundStyle(color)
+            context.draw(t, at: point, anchor: anchor)
+            return
+        }
+        let nsWeight: NSFont.Weight = switch weight {
+        case .medium: .medium
+        case .semibold: .semibold
+        case .bold: .bold
+        default: .regular
+        }
+        let nsFont = NSFont.systemFont(ofSize: fontSize, weight: nsWeight)
+        let lineHeight = ceil(nsFont.ascender - nsFont.descender + nsFont.leading + 2)
+        let totalH = CGFloat(lines.count) * lineHeight
+        for (idx, line) in lines.enumerated() {
+            let y: CGFloat = if anchor == .bottom {
+                point.y - CGFloat(lines.count - 1 - idx) * lineHeight
+            } else {
+                point.y - totalH * 0.5 + lineHeight * 0.5 + CGFloat(idx) * lineHeight
+            }
+            let t = Text(line)
+                .font(.system(size: fontSize, weight: weight))
+                .foregroundStyle(color)
+            context.draw(t, at: CGPoint(x: point.x, y: y), anchor: anchor)
+        }
+    }
+
     private func drawHorizontalArrow(in context: inout GraphicsContext, tipX: CGFloat, y: CGFloat, pointingRight: Bool, color: Color) {
         let dir: CGFloat = pointingRight ? -1 : 1
         var head = Path()
@@ -3521,10 +3585,28 @@ fileprivate struct MermaidSequenceCanvasView: View {
 
     fileprivate typealias LayoutData = MermaidSequenceLayoutData
 
+    private nonisolated static func measureText(
+        _ text: String,
+        font: NSFont
+    ) -> (width: CGFloat, lineCount: Int, lineHeight: CGFloat) {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var maxW: CGFloat = 0
+        for line in lines {
+            let w = (String(line) as NSString).size(withAttributes: [.font: font]).width
+            maxW = max(maxW, w)
+        }
+        let lineHeight = ceil(font.ascender - font.descender + font.leading + 2)
+        return (ceil(maxW), max(1, lines.count), lineHeight)
+    }
+
     nonisolated static func computeLayout(for diagram: MermaidSequenceDiagram) -> LayoutData {
         let pIndex = Dictionary(uniqueKeysWithValues: diagram.participants.enumerated().map { ($1.id, $0) })
         let titleFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let diagramTitleFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         let msgFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let selfMsgFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        let noteFont = NSFont.systemFont(ofSize: 10.5)
+        let badgeFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
 
         let colWidths: [CGFloat] = diagram.participants.map { p in
             let title = p.isActor ? "◉ \(p.alias)" : p.alias
@@ -3532,30 +3614,74 @@ fileprivate struct MermaidSequenceCanvasView: View {
             return max(84, ceil(w) + 24)
         }
 
-        // Compute minimum gap between adjacent columns based on message label widths.
+        // Compute minimum gap between adjacent columns.
+        // Pass 1: cross-column messages; Pass 2: self-messages and notes.
         let count = diagram.participants.count
         var gapAfter = Array(repeating: CGFloat(130), count: max(1, count))
-        func scanMessageWidths(_ elements: [MermaidSequenceElement]) {
+        var preScanMsgNum = 0
+        var selfMessages: [(index: Int, col: Int, label: String)] = []
+        var noteEntries: [(position: MermaidNotePosition, indices: [Int], wrapped: String, width: CGFloat)] = []
+
+        func collectHorizontalConstraints(_ elements: [MermaidSequenceElement]) {
             for el in elements {
                 switch el {
                 case let .message(from, to, text, _, _):
-                    if let i = pIndex[from], let j = pIndex[to], i != j {
+                    preScanMsgNum += 1
+                    let label = diagram.autonumber ? "\(preScanMsgNum). \(text)" : text
+                    let i = pIndex[from] ?? 0
+                    let j = pIndex[to] ?? 0
+                    if i != j {
                         let low = min(i, j)
                         let high = max(i, j)
-                        let textW = (text as NSString).size(withAttributes: [.font: msgFont]).width + 36
+                        let textW = measureText(label, font: msgFont).width + 44
                         let perSpan = ceil(textW / CGFloat(high - low))
                         for c in low..<high {
                             gapAfter[c] = max(gapAfter[c], perSpan)
                         }
+                    } else {
+                        selfMessages.append((index: preScanMsgNum, col: i, label: label))
                     }
+
+                case let .note(position, participants, text):
+                    let indices = participants.compactMap { pIndex[$0] }
+                    let wrappedLines = MermaidGraphLayoutEngine.wrapText(text, font: noteFont, maxWidth: 280)
+                    let wrapped = wrappedLines.joined(separator: "\n")
+                    let measuredW = measureText(wrapped, font: noteFont).width
+                    noteEntries.append((position: position, indices: indices, wrapped: wrapped, width: measuredW))
+
                 case let .block(_, _, sections):
-                    for sec in sections { scanMessageWidths(sec.elements) }
-                case .note:
-                    break
+                    for sec in sections { collectHorizontalConstraints(sec.elements) }
                 }
             }
         }
-        scanMessageWidths(diagram.elements)
+        collectHorizontalConstraints(diagram.elements)
+
+        var wrappedSelfByNumber: [Int: String] = [:]
+        for item in selfMessages {
+            let wrapMaxW: CGFloat = item.col + 1 < count
+                ? max(300, gapAfter[item.col] - 74)
+                : 340
+            let wrapped = MermaidGraphLayoutEngine.wrapText(item.label, font: selfMsgFont, maxWidth: wrapMaxW)
+                .joined(separator: "\n")
+            wrappedSelfByNumber[item.index] = wrapped
+            if item.col + 1 < count {
+                let textW = measureText(wrapped, font: selfMsgFont).width
+                gapAfter[item.col] = max(gapAfter[item.col], 42 + textW + 32)
+            }
+        }
+
+        for note in noteEntries {
+            guard let minIdx = note.indices.min(), let maxIdx = note.indices.max() else { continue }
+            let boxW = max(110, note.width + 24)
+            switch note.position {
+            case .rightOf where maxIdx + 1 < count:
+                gapAfter[maxIdx] = max(gapAfter[maxIdx], 12 + boxW + 24)
+            case .leftOf where minIdx > 0:
+                gapAfter[minIdx - 1] = max(gapAfter[minIdx - 1], 12 + boxW + 24)
+            case .over, .leftOf, .rightOf:
+                break
+            }
+        }
 
         var colXs: [CGFloat] = []
         var xCursor: CGFloat = 24 + (colWidths.first ?? 84) * 0.5
@@ -3566,18 +3692,46 @@ fileprivate struct MermaidSequenceCanvasView: View {
                 xCursor += max(minColSep, gapAfter[idx])
             }
         }
-        let maxX = (colXs.last ?? 100) + (colWidths.last ?? 84) * 0.5 + 28
+
+        // Shift all columns right if any note on the leftmost participant would clip left.
+        var minLeftEdge: CGFloat = 12
+        for note in noteEntries {
+            guard let minIdx = note.indices.min(), let maxIdx = note.indices.max(), !colXs.isEmpty else { continue }
+            let minColX = colXs[minIdx]
+            let maxColX = colXs[maxIdx]
+            let boxW = max(110, max(note.width + 24, (maxColX - minColX) + (note.indices.count > 1 ? 48 : 110)))
+            let boxX: CGFloat
+            switch note.position {
+            case .over:
+                boxX = (minColX + maxColX) * 0.5 - boxW * 0.5
+            case .leftOf:
+                boxX = minColX - boxW - 12
+            case .rightOf:
+                boxX = maxColX + 12
+            }
+            minLeftEdge = min(minLeftEdge, boxX)
+        }
+        if minLeftEdge < 12 {
+            let shift = 12 - minLeftEdge
+            colXs = colXs.map { $0 + shift }
+        }
+
+        var maxRightX = (colXs.last ?? 100) + (colWidths.last ?? 84) * 0.5 + 28
+        if let title = diagram.title, !title.isEmpty {
+            maxRightX = max(maxRightX, measureText(title, font: diagramTitleFont).width + 48)
+        }
 
         let hasTitle = !(diagram.title ?? "").isEmpty
         let headerTopY: CGFloat = hasTitle ? 34 : 16
         let headerBottomY = headerTopY + 34
         var yCursor = headerBottomY + 18
         var msgNum = 0
+        var noteCursor = 0
         var rows: [FlattenedRow] = []
         var blocks: [BlockFrame] = []
 
         func walk(_ elements: [MermaidSequenceElement], depth: Int) -> (minX: CGFloat, maxX: CGFloat) {
-            var spanMinX = maxX
+            var spanMinX = maxRightX
             var spanMaxX: CGFloat = 0
 
             for el in elements {
@@ -3586,42 +3740,77 @@ fileprivate struct MermaidSequenceCanvasView: View {
                     msgNum += 1
                     let fromIdx = pIndex[from] ?? 0
                     let toIdx = pIndex[to] ?? 0
-                    let rowH: CGFloat = fromIdx == toIdx ? 46 : 38
+                    let resolvedText: String
+                    let rowH: CGFloat
+                    if fromIdx == toIdx {
+                        resolvedText = wrappedSelfByNumber[msgNum] ?? (diagram.autonumber ? "\(msgNum). \(text)" : text)
+                        let measured = measureText(resolvedText, font: selfMsgFont)
+                        rowH = max(46, CGFloat(measured.lineCount) * measured.lineHeight + 24)
+                        let rightEdge = colXs[fromIdx] + 42 + measured.width + 32
+                        maxRightX = max(maxRightX, rightEdge)
+                        spanMinX = min(spanMinX, colXs[fromIdx] - 48)
+                        spanMaxX = max(spanMaxX, colXs[fromIdx] + 42 + measured.width + 16)
+                    } else {
+                        resolvedText = diagram.autonumber ? "\(msgNum). \(text)" : text
+                        let measured = measureText(resolvedText, font: msgFont)
+                        rowH = max(38, CGFloat(measured.lineCount) * measured.lineHeight + 22)
+                        let midX = (colXs[fromIdx] + colXs[toIdx]) * 0.5
+                        let textRight = midX + measured.width * 0.5 + 24
+                        maxRightX = max(maxRightX, textRight)
+                        spanMinX = min(spanMinX, colXs[min(fromIdx, toIdx)] - 48, midX - measured.width * 0.5 - 16)
+                        spanMaxX = max(spanMaxX, colXs[max(fromIdx, toIdx)] + 48, midX + measured.width * 0.5 + 16)
+                    }
                     rows.append(FlattenedRow(
                         kind: .message(
-                            number: diagram.autonumber ? msgNum : nil,
+                            number: nil,
                             fromIdx: fromIdx,
                             toIdx: toIdx,
-                            text: text,
+                            text: resolvedText,
                             isDashed: isDashed,
                             hasArrow: hasArrow
                         ),
                         y: yCursor,
                         height: rowH
                     ))
-                    spanMinX = min(spanMinX, colXs[min(fromIdx, toIdx)] - 48)
-                    spanMaxX = max(spanMaxX, colXs[max(fromIdx, toIdx)] + (fromIdx == toIdx ? 120 : 48))
                     yCursor += rowH
 
                 case let .note(position, participants, text):
-                    let indices = participants.compactMap { pIndex[$0] }
-                    let rowH: CGFloat = 34
+                    let entry = noteCursor < noteEntries.count
+                        ? noteEntries[noteCursor]
+                        : (position: position, indices: participants.compactMap { pIndex[$0] }, wrapped: text, width: measureText(text, font: noteFont).width)
+                    noteCursor += 1
+                    let indices = entry.indices
+                    let xs = indices.map { colXs[$0] }
+                    let minColX = xs.min() ?? 60
+                    let maxColX = xs.max() ?? 60
+                    let boxW = max(110, max(entry.width + 24, (maxColX - minColX) + (indices.count > 1 ? 48 : 110)))
+                    let measured = measureText(entry.wrapped, font: noteFont)
+                    let rowH = max(34, CGFloat(measured.lineCount) * measured.lineHeight + 18)
                     rows.append(FlattenedRow(
-                        kind: .note(position: position, participantIndices: indices, text: text),
+                        kind: .note(position: position, participantIndices: indices, text: entry.wrapped, boxWidth: boxW),
                         y: yCursor,
                         height: rowH
                     ))
-                    for i in indices {
-                        spanMinX = min(spanMinX, colXs[i] - 70)
-                        spanMaxX = max(spanMaxX, colXs[i] + 70)
+                    let boxX: CGFloat
+                    switch position {
+                    case .over:
+                        boxX = (minColX + maxColX) * 0.5 - boxW * 0.5
+                    case .leftOf:
+                        boxX = minColX - boxW - 12
+                    case .rightOf:
+                        boxX = maxColX + 12
                     }
+                    let clampedLeft = max(12, boxX)
+                    maxRightX = max(maxRightX, clampedLeft + boxW + 24)
+                    spanMinX = min(spanMinX, clampedLeft - 8)
+                    spanMaxX = max(spanMaxX, clampedLeft + boxW + 8)
                     yCursor += rowH
 
                 case let .block(kind, label, sections):
                     let blockTopY = yCursor
                     yCursor += 24 // space for block header tab
                     var dividers: [(y: CGFloat, label: String?)] = []
-                    var innerMinX = maxX
+                    var innerMinX = maxRightX
                     var innerMaxX: CGFloat = 0
 
                     for (sIdx, sec) in sections.enumerated() {
@@ -3635,8 +3824,11 @@ fileprivate struct MermaidSequenceCanvasView: View {
                     }
 
                     yCursor += 8
+                    let badgeText = label.isEmpty ? kind.rawValue : "\(kind.rawValue) [\(label)]"
+                    let badgeW = measureText(badgeText, font: badgeFont).width + 24
                     let left = max(12, min(innerMinX, (colXs.first ?? 60) - 36) - CGFloat(depth) * 6)
-                    let right = min(maxX - 12, max(innerMaxX, (colXs.last ?? 180) + 36) + CGFloat(depth) * 6)
+                    let right = max(innerMaxX, (colXs.last ?? 180) + 36, left + badgeW) + CGFloat(depth) * 6
+                    maxRightX = max(maxRightX, right + 20)
                     blocks.append(BlockFrame(
                         kind: kind,
                         label: label,
@@ -3663,7 +3855,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
             footerTopY: footerTopY,
             rows: rows,
             blocks: blocks,
-            size: CGSize(width: max(280, ceil(maxX)), height: max(160, ceil(totalHeight)))
+            size: CGSize(width: max(280, ceil(maxRightX)), height: max(160, ceil(totalHeight)))
         )
     }
 }

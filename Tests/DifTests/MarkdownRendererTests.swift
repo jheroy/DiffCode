@@ -536,6 +536,52 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertGreaterThan(pieTitledSize.height, pieNoTitleSize.height)
     }
 
+    func testMermaidSequenceSelfMessagesAndNotesExpandBoundsWithoutRightClipping() throws {
+        let baseDiagram = try XCTUnwrap(MermaidDiagramParser.parse("""
+        sequenceDiagram
+            participant A as 源GS
+            participant B as 目标GS
+            A->>B: ping
+        """))
+        let selfOnLastDiagram = try XCTUnwrap(MermaidDiagramParser.parse("""
+        sequenceDiagram
+            participant A as 源GS
+            participant B as 目标GS
+            A->>B: ping
+            B->>B: 复核空号；单事务：DELETE 残留 + INSERT 聚合/orders/tradehistory（坐标清零）+ Inbox；占名字
+        """))
+        let noteOnRightDiagram = try XCTUnwrap(MermaidDiagramParser.parse("""
+        sequenceDiagram
+            participant A as 源GS
+            participant B as 目标GS
+            A->>B: ping
+            Note right of B: 这是一段很长很长的右侧备注说明文本用于验证画布边界扩展
+        """))
+        let longInteriorSelfDiagram = try XCTUnwrap(MermaidDiagramParser.parse("""
+        sequenceDiagram
+            participant C as Client
+            participant A as 源GS
+            participant U as UCenter
+            participant B as 目标GS
+            participant P as "LS / CS / SNS"
+            C->>A: 点击迁移
+            A->>A: 持锁：route=MOVED + CLEANUP_PENDING，置 Moved，转发 Delivery Outbox；锁外摘除 playerMap/roleMap、ArenaManager，Recycle(role,true)，移除城的 TroopController
+            B->>B: 复核空号；单事务：DELETE 残留 + INSERT 聚合/orders/tradehistory（坐标清零）+ Inbox；占名字
+            B->>P: 后置同步（LS RegisterNotify、SNS 资料与联盟频道、CS 服号），失败重试
+        """))
+
+        let baseSize = MermaidDiagramView.preferredContentSize(for: baseDiagram)
+        let selfOnLastSize = MermaidDiagramView.preferredContentSize(for: selfOnLastDiagram)
+        let noteOnRightSize = MermaidDiagramView.preferredContentSize(for: noteOnRightDiagram)
+        let interiorSelfSize = MermaidDiagramView.preferredContentSize(for: longInteriorSelfDiagram)
+
+        XCTAssertGreaterThan(selfOnLastSize.width, baseSize.width + 150)
+        XCTAssertGreaterThan(selfOnLastSize.height, baseSize.height)
+        XCTAssertGreaterThan(noteOnRightSize.width, baseSize.width + 120)
+        XCTAssertGreaterThan(interiorSelfSize.width, 900)
+        XCTAssertGreaterThan(interiorSelfSize.height, 300)
+    }
+
     @MainActor
     func testSelectionCoordinatorExclusivityVersionAndClearLifecycle() async throws {
         AlmaActiveSelectionRegistry.shared.activeCoordinator?.clearSelection()
