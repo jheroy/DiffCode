@@ -738,7 +738,9 @@ struct ReferencesPopupView: View {
 
                 Spacer(minLength: 8)
 
-                GoFileFilterPills(excludeTestGo: $model.excludeTestGo, onlyGoFiles: $model.onlyGoFiles)
+                if !model.showsAccessFilter {
+                    GoFileFilterPills(excludeTestGo: $model.excludeTestGo, onlyGoFiles: $model.onlyGoFiles)
+                }
 
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
@@ -751,7 +753,12 @@ struct ReferencesPopupView: View {
                         focusToken: model.focusToken,
                         onMove: { model.move($0) },
                         onSubmit: { model.activate() },
-                        onCancel: { store.dismissPopup() }
+                        onCancel: { store.dismissPopup() },
+                        onTab: model.showsAccessFilter ? { back in
+                            withAnimation(.spring(duration: 0.24, bounce: 0.14)) {
+                                model.cycleAccessFilter(back ? -1 : 1)
+                            }
+                        } : nil
                     )
                     .frame(width: UI.s(175), height: UI.s(20))
                     if !model.filterQuery.isEmpty {
@@ -785,6 +792,33 @@ struct ReferencesPopupView: View {
             .padding(.horizontal, 14)
             .frame(height: UI.s(46))
 
+            if model.showsAccessFilter {
+                let counts = model.accessFilterCounts
+                HStack(spacing: 10) {
+                    GlassTextSegmentedPicker(
+                        options: [
+                            (ReferenceAccessFilter.all, L("All \(counts.all)", "全部 \(counts.all)")),
+                            (.read, L("Read \(counts.read)", "读 \(counts.read)")),
+                            (.write, L("Write \(counts.write)", "写 \(counts.write)")),
+                        ],
+                        selection: $model.accessFilter,
+                        equalWidth: false,
+                        fontSize: 11.5,
+                        horizontalPadding: 9,
+                        verticalPadding: 3.5,
+                        helps: [
+                            .all: L("Show all references (Tab to switch)", "显示全部引用 (Tab 切换)"),
+                            .read: L("Show read references only (Tab to switch)", "仅显示读引用 (Tab 切换)"),
+                            .write: L("Show write references only (Tab to switch)", "仅显示写引用 (Tab 切换)"),
+                        ]
+                    )
+                    Spacer(minLength: 8)
+                    GoFileFilterPills(excludeTestGo: $model.excludeTestGo, onlyGoFiles: $model.onlyGoFiles)
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 8)
+            }
+
             Rectangle().fill(Color.difHairline).frame(height: 1)
 
             GeometryReader { geo in
@@ -799,7 +833,7 @@ struct ReferencesPopupView: View {
                     // Top section: scrollable reference list
                     if model.filteredItems.isEmpty {
                         VStack(spacing: 6) {
-                            Text(L("No matching references", "没有匹配的引用"))
+                            Text(emptyReferencesText(model))
                                 .font(.ui(size: 12.5))
                                 .foregroundStyle(Color.difText3)
                         }
@@ -810,7 +844,11 @@ struct ReferencesPopupView: View {
                             ScrollView {
                                 LazyVStack(spacing: 0) {
                                     ForEach(Array(model.filteredItems.enumerated()), id: \.element.id) { index, item in
-                                        ReferenceItemRow(item: item, isSelected: index == model.selectedIndex)
+                                        ReferenceItemRow(
+                                            item: item,
+                                            isSelected: index == model.selectedIndex,
+                                            showAccessBadge: model.showsAccessFilter
+                                        )
                                             .id(item.id)
                                             .contentShape(Rectangle())
                                             .onTapGesture {
@@ -851,6 +889,9 @@ struct ReferencesPopupView: View {
                                     .padding(.vertical, 1.5)
                                     .background(Capsule().fill(Color.difAccent.opacity(0.14)))
                             }
+                            if model.showsAccessFilter {
+                                ReferenceAccessBadge(kind: item.accessKind, compact: false)
+                            }
                         }
                         Spacer(minLength: 8)
                         if model.selectedItem != nil {
@@ -883,7 +924,7 @@ struct ReferencesPopupView: View {
                             Text(model.isLoadingPreviews
                                  ? L("Loading preview…", "正在加载预览…")
                                  : (model.filteredItems.isEmpty
-                                    ? L("No matching references", "没有匹配的引用")
+                                    ? emptyReferencesText(model)
                                     : L("Preview unavailable", "无法预览该文件")))
                                 .font(.ui(size: 12.5))
                                 .foregroundStyle(Color.difText3)
@@ -899,6 +940,9 @@ struct ReferencesPopupView: View {
             HStack(spacing: 14) {
                 Hint(keys: "↑↓", text: L("Preview", "预览"))
                 Hint(keys: "⏎", text: L("or Double-Click Jump", "或双击跳转"))
+                if model.showsAccessFilter {
+                    Hint(keys: "⇥", text: L("All/Read/Write", "全部/读/写"))
+                }
                 Hint(keys: "Esc", text: L("Close", "关闭"))
                 Spacer()
                 if model.isLoadingPreviews {
@@ -910,9 +954,18 @@ struct ReferencesPopupView: View {
         }
     }
 
+    private func emptyReferencesText(_ model: ReferencesPickerModel) -> String {
+        switch model.accessFilter {
+        case .all: return L("No matching references", "没有匹配的引用")
+        case .read: return L("No matching read references", "没有匹配的读引用")
+        case .write: return L("No matching write references", "没有匹配的写引用")
+        }
+    }
+
     private func countLabel(_ model: ReferencesPickerModel) -> String {
         let isFiltered = !model.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || model.fileFilter.isActive
+            || model.accessFilter != .all
         if !isFiltered {
             return "\(model.items.count)"
         }
@@ -920,9 +973,35 @@ struct ReferencesPopupView: View {
     }
 }
 
+private struct ReferenceAccessBadge: View {
+    var kind: ReferenceAccessKind
+    var compact: Bool
+
+    var body: some View {
+        switch kind {
+        case .read:
+            badge(label: L("Read", "读"), color: Color.difAdded)
+        case .write:
+            badge(label: L("Write", "写"), color: Color(NSColor.dyn(0xC9561E, 0xEC8B5E)))
+        case .declaration, .unknown:
+            EmptyView()
+        }
+    }
+
+    private func badge(label: String, color: Color) -> some View {
+        Text(label)
+            .font(.ui(size: compact ? 9.5 : 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, compact ? 5 : 6)
+            .padding(.vertical, compact ? 1 : 1.5)
+            .background(Capsule().fill(color.opacity(0.14)))
+    }
+}
+
 private struct ReferenceItemRow: View {
     var item: ReferenceItem
     var isSelected: Bool
+    var showAccessBadge: Bool
 
     var body: some View {
         HStack(spacing: 8) {
@@ -941,6 +1020,10 @@ private struct ReferenceItemRow: View {
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+            }
+
+            if showAccessBadge {
+                ReferenceAccessBadge(kind: item.accessKind, compact: true)
             }
 
             Spacer(minLength: 8)

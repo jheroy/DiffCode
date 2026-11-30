@@ -159,6 +159,28 @@ enum LSPNavigationHelper {
 
 // MARK: - References / Definitions Picker Models
 
+/// How a symbol occurrence accesses the referenced symbol (used for All / Read / Write filtering).
+enum ReferenceAccessKind: String, Sendable, Equatable, Hashable {
+    case read
+    case write
+    case declaration
+    case unknown
+}
+
+/// Filter mode for LSP references list (matches GoLand's All / Read / Write filter).
+enum ReferenceAccessFilter: String, CaseIterable, Sendable, Equatable, Hashable {
+    case all
+    case read
+    case write
+}
+
+/// Per-access-mode counts displayed in the References filter bar.
+struct ReferenceAccessCounts: Equatable, Sendable {
+    var all: Int = 0
+    var read: Int = 0
+    var write: Int = 0
+}
+
 /// One selectable location in the References / Definitions picker popup.
 struct ReferenceItem: Identifiable, Equatable, Sendable {
     let id: Int
@@ -178,6 +200,34 @@ struct ReferenceItem: Identifiable, Equatable, Sendable {
     var matchRangeInPreview: Range<Int>?
     /// True when this location corresponds to the symbol's declaration/definition.
     let isDeclaration: Bool
+    /// Access kind (`read`, `write`, `declaration`, or `unknown` before source is loaded).
+    var accessKind: ReferenceAccessKind
+
+    init(
+        id: Int,
+        location: LSPLocation,
+        fileURL: URL,
+        displayPath: String,
+        lineNumber: Int,
+        column: Int,
+        endColumn: Int,
+        linePreview: String,
+        matchRangeInPreview: Range<Int>?,
+        isDeclaration: Bool,
+        accessKind: ReferenceAccessKind = .unknown
+    ) {
+        self.id = id
+        self.location = location
+        self.fileURL = fileURL
+        self.displayPath = displayPath
+        self.lineNumber = lineNumber
+        self.column = column
+        self.endColumn = endColumn
+        self.linePreview = linePreview
+        self.matchRangeInPreview = matchRangeInPreview
+        self.isDeclaration = isDeclaration
+        self.accessKind = accessKind
+    }
 }
 
 /// One syntax-highlighted line inside the References code preview pane.
@@ -227,6 +277,14 @@ final class ReferencesPickerModel {
 
     var symbolName: String = ""
     var title: String = ""
+    var showsAccessFilter: Bool = false
+    var accessFilter: ReferenceAccessFilter = .all {
+        didSet {
+            if accessFilter != oldValue {
+                rebuildFiltered()
+            }
+        }
+    }
     var filterQuery: String = "" {
         didSet {
             if filterQuery != oldValue {
@@ -250,6 +308,7 @@ final class ReferencesPickerModel {
     }
     var items: [ReferenceItem] = []
     private(set) var filteredItems: [ReferenceItem] = []
+    private(set) var accessFilterCounts = ReferenceAccessCounts()
     var selectedIndex: Int = 0
     var focusToken: Int = 0
     var isLoadingPreviews: Bool = false
@@ -284,12 +343,22 @@ final class ReferencesPickerModel {
         return filteredItems[selectedIndex]
     }
 
+    /// Cycles the Read/Write/All filter tab (`delta = +1` forward, `-1` backward).
+    func cycleAccessFilter(_ delta: Int = 1) {
+        guard showsAccessFilter else { return }
+        let all = ReferenceAccessFilter.allCases
+        guard let idx = all.firstIndex(of: accessFilter) else { return }
+        let next = (idx + delta % all.count + all.count) % all.count
+        accessFilter = all[next]
+    }
+
     /// Populates the picker with resolved LSP locations and begins caching file snippets & previews.
     func prepare(
         symbolName: String,
         title: String,
         locations: [LSPLocation],
         declarations: [LSPLocation] = [],
+        showsAccessFilter: Bool = false,
         origin: JumpLocation?,
         originFileURL: URL?,
         originRepoRoot: URL?
@@ -301,6 +370,8 @@ final class ReferencesPickerModel {
 
         self.symbolName = symbolName
         self.title = title
+        self.showsAccessFilter = showsAccessFilter
+        self.accessFilter = .all
         self.origin = origin
         self.originFileURL = originFileURL
         self.originRepoRoot = originRepoRoot
@@ -359,6 +430,7 @@ final class ReferencesPickerModel {
 
             var previewText = ""
             var matchRange: Range<Int>? = nil
+            var accessKind: ReferenceAccessKind = isDecl ? .declaration : .unknown
             if let cached = fileCache[fileURL], (lineNumber - 1) < cached.lines.count {
                 let trimmed = Self.trimLinePreview(
                     cached.lines[lineNumber - 1],
@@ -368,6 +440,15 @@ final class ReferencesPickerModel {
                 )
                 previewText = trimmed.text
                 matchRange = trimmed.matchRange
+                accessKind = Self.classifyAccess(
+                    lines: cached.lines,
+                    lineIndex: lineNumber - 1,
+                    column: column,
+                    endColumn: endColumn,
+                    symbolName: symbolName,
+                    isDeclaration: isDecl,
+                    language: cached.language
+                )
             }
 
             built.append(ReferenceItem(
@@ -380,7 +461,8 @@ final class ReferencesPickerModel {
                 endColumn: endColumn,
                 linePreview: previewText,
                 matchRangeInPreview: matchRange,
-                isDeclaration: isDecl
+                isDeclaration: isDecl,
+                accessKind: accessKind
             ))
         }
 
@@ -410,7 +492,8 @@ final class ReferencesPickerModel {
                 endColumn: item.endColumn,
                 linePreview: item.linePreview,
                 matchRangeInPreview: item.matchRangeInPreview,
-                isDeclaration: item.isDeclaration
+                isDeclaration: item.isDeclaration,
+                accessKind: item.accessKind
             )
         }
         rebuildFiltered()
@@ -458,18 +541,39 @@ final class ReferencesPickerModel {
         symbolName: String,
         title: String,
         items: [ReferenceItem],
-        cachedFiles: [URL: CachedPreviewFile] = [:]
+        cachedFiles: [URL: CachedPreviewFile] = [:],
+        showsAccessFilter: Bool = true
     ) {
         loadTask?.cancel()
         loadTask = nil
         self.symbolName = symbolName
         self.title = title
+        self.showsAccessFilter = showsAccessFilter
+        self.accessFilter = .all
         self.fileCache = cachedFiles
         self.previewDocuments.removeAll()
         self.previewKey = nil
         self.previewDocument = nil
         self.filterQuery = ""
-        self.items = items
+        self.items = items.map { item in
+            guard item.accessKind == .unknown,
+                  let cached = cachedFiles[item.fileURL],
+                  (item.lineNumber - 1) >= 0,
+                  (item.lineNumber - 1) < cached.lines.count else {
+                return item
+            }
+            var copy = item
+            copy.accessKind = Self.classifyAccess(
+                lines: cached.lines,
+                lineIndex: item.lineNumber - 1,
+                column: item.column,
+                endColumn: item.endColumn,
+                symbolName: symbolName,
+                isDeclaration: item.isDeclaration,
+                language: cached.language
+            )
+            return copy
+        }
         self.selectedIndex = 0
         rebuildFiltered()
     }
@@ -537,7 +641,27 @@ final class ReferencesPickerModel {
 
     private func rebuildFiltered() {
         let previousID = selectedItem?.id
-        let filtered = Self.filterItems(items, query: filterQuery, fileFilter: fileFilter)
+        let baseMatching = Self.filterItems(items, query: filterQuery, fileFilter: fileFilter, accessFilter: .all)
+        var readCount = 0
+        var writeCount = 0
+        for item in baseMatching {
+            switch item.accessKind {
+            case .read: readCount += 1
+            case .write: writeCount += 1
+            case .declaration, .unknown: break
+            }
+        }
+        accessFilterCounts = ReferenceAccessCounts(all: baseMatching.count, read: readCount, write: writeCount)
+
+        let filtered: [ReferenceItem]
+        switch accessFilter {
+        case .all:
+            filtered = baseMatching
+        case .read:
+            filtered = baseMatching.filter { $0.accessKind == .read }
+        case .write:
+            filtered = baseMatching.filter { $0.accessKind == .write }
+        }
         filteredItems = filtered
         if let previousID, let idx = filtered.firstIndex(where: { $0.id == previousID }) {
             selectedIndex = idx
@@ -560,6 +684,15 @@ final class ReferencesPickerModel {
             )
             items[i].linePreview = trimmed.text
             items[i].matchRangeInPreview = trimmed.matchRange
+            items[i].accessKind = Self.classifyAccess(
+                lines: file.lines,
+                lineIndex: lineIdx,
+                column: items[i].column,
+                endColumn: items[i].endColumn,
+                symbolName: symbolName,
+                isDeclaration: items[i].isDeclaration,
+                language: file.language
+            )
             didMutate = true
         }
         if didMutate {
@@ -659,16 +792,22 @@ final class ReferencesPickerModel {
 
     // MARK: - Pure Filtering, Snippet & Context Helpers
 
-    /// Filters reference items by file filter toggles and space-separated case-insensitive tokens against path, line preview, and line number.
+    /// Filters reference items by access mode, file filter toggles, and space-separated case-insensitive tokens.
     nonisolated static func filterItems(
         _ items: [ReferenceItem],
         query: String,
-        fileFilter: PopupFileFilter = PopupFileFilter()
+        fileFilter: PopupFileFilter = PopupFileFilter(),
+        accessFilter: ReferenceAccessFilter = .all
     ) -> [ReferenceItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokens = trimmed.isEmpty ? [] : trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard fileFilter.isActive || !tokens.isEmpty else { return items }
+        guard accessFilter != .all || fileFilter.isActive || !tokens.isEmpty else { return items }
         return items.filter { item in
+            switch accessFilter {
+            case .all: break
+            case .read: if item.accessKind != .read { return false }
+            case .write: if item.accessKind != .write { return false }
+            }
             guard fileFilter.matches(path: item.displayPath) else { return false }
             return tokens.allSatisfy { token in
                 item.displayPath.localizedCaseInsensitiveContains(token)
@@ -676,6 +815,27 @@ final class ReferencesPickerModel {
                     || "\(item.lineNumber)".contains(token)
             }
         }
+    }
+
+    /// Classifies a symbol occurrence at `(lineIndex, column..<endColumn)` as `read`, `write`, or `declaration`.
+    nonisolated static func classifyAccess(
+        lines: [String],
+        lineIndex: Int,
+        column: Int,
+        endColumn: Int,
+        symbolName: String = "",
+        isDeclaration: Bool = false,
+        language: LanguageSpec? = nil
+    ) -> ReferenceAccessKind {
+        ReferenceAccessClassifier.classify(
+            lines: lines,
+            lineIndex: lineIndex,
+            column: column,
+            endColumn: endColumn,
+            symbolName: symbolName,
+            isDeclaration: isDeclaration,
+            language: language
+        )
     }
 
     /// Extracts a multi-line syntax-highlighted context window around `lineNumber` (1-based)
@@ -1090,6 +1250,7 @@ extension AppStore {
                     title: title,
                     locations: refs,
                     declarations: defs,
+                    showsAccessFilter: true,
                     origin: origin,
                     originFileURL: resolved.fileURL,
                     originRepoRoot: resolved.repoRoot
@@ -1360,6 +1521,7 @@ extension AppStore {
                 title: title,
                 locations: refs,
                 declarations: rawDefs,
+                showsAccessFilter: true,
                 origin: origin,
                 originFileURL: resolved.fileURL,
                 originRepoRoot: resolved.repoRoot
@@ -1373,6 +1535,7 @@ extension AppStore {
         title: String,
         locations: [LSPLocation],
         declarations: [LSPLocation] = [],
+        showsAccessFilter: Bool = false,
         origin: JumpLocation?,
         originFileURL: URL?,
         originRepoRoot: URL?
@@ -1382,6 +1545,7 @@ extension AppStore {
             title: title,
             locations: locations,
             declarations: declarations,
+            showsAccessFilter: showsAccessFilter,
             origin: origin,
             originFileURL: originFileURL,
             originRepoRoot: originRepoRoot
@@ -1675,5 +1839,483 @@ extension AppStore {
         if !collapsedProjects.isDisjoint(with: folded) {
             collapsedProjects.subtract(folded)
         }
+    }
+}
+
+// MARK: - Reference Read/Write Access Classifier
+
+/// Token-based source analyzer classifying symbol occurrences as `read`, `write`, or `declaration`.
+enum ReferenceAccessClassifier {
+    private enum TokenKind: Equatable {
+        case ident(String)
+        case op(String)
+        case open(unichar)
+        case close(unichar)
+        case other
+    }
+
+    private struct Token {
+        let range: Range<Int>
+        let kind: TokenKind
+    }
+
+    private static let compoundAssignOps: Set<String> = [
+        "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "&^=", "??=", "||=", "&&="
+    ]
+    private static let exprOps: Set<String> = [
+        "==", "!=", "===", "!==", "<", ">", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%",
+        "&", "|", "^", "<<", ">>", "&^", "!", "~", "=>", "??"
+    ]
+    private static let rhsKeywords: Set<String> = ["return", "case", "range", "in"]
+    private static let declOnlyKeywords: Set<String> = [
+        "func", "fn", "function", "def", "type", "struct", "class", "interface", "enum", "protocol", "trait"
+    ]
+    private static let multiCharOps: [String] = [
+        "===", "!==", "<<=", ">>=", "&^=", "??=", "||=", "&&=",
+        ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+        "++", "--", "<-", "==", "!=", "<=", ">=", "=>", "::", "?.", "&&", "||", "<<", ">>", "&^"
+    ]
+    private static let hashCommentLanguages: Set<String> = ["Python", "Ruby", "Shell", "YAML", "TOML", "Perl"]
+
+    static func classify(
+        lines: [String],
+        lineIndex: Int,
+        column: Int,
+        endColumn: Int,
+        symbolName: String = "",
+        isDeclaration: Bool = false,
+        language: LanguageSpec? = nil
+    ) -> ReferenceAccessKind {
+        guard lines.indices.contains(lineIndex) else {
+            return isDeclaration ? .declaration : .unknown
+        }
+        let line = lines[lineIndex]
+        guard let symRange = resolveSymbolRange(in: line, column: column, endColumn: endColumn, symbolName: symbolName) else {
+            return isDeclaration ? .declaration : .unknown
+        }
+
+        let allowHashComment = language.map { hashCommentLanguages.contains($0.name) } ?? false
+        let tokens = tokenize(line, allowHashComment: allowHashComment)
+        let targetIdx = tokens.firstIndex { $0.range.lowerBound <= symRange.lowerBound && symRange.lowerBound < $0.range.upperBound }
+        let beforeTokens = targetIdx.map { Array(tokens[..<$0]) } ?? tokens.filter { $0.range.upperBound <= symRange.lowerBound }
+        var afterTokens = targetIdx.map { Array(tokens[($0 + 1)...]) } ?? tokens.filter { $0.range.lowerBound >= symRange.upperBound }
+
+        let beforeCtx = scanBackward(beforeTokens)
+
+        if beforeCtx.immediatePrefixIncDec {
+            return .write
+        }
+        if !isDeclaration, beforeCtx.precededByDeclKeyword {
+            return .declaration
+        }
+
+        // Append continuation lines when multi-target LHS spans across trailing commas.
+        if case .op(",") = afterTokens.last?.kind {
+            let maxExtra = min(lines.count - 1, lineIndex + 3)
+            if lineIndex + 1 <= maxExtra {
+                for nextIdx in (lineIndex + 1)...maxExtra {
+                    let extra = tokenize(lines[nextIdx], allowHashComment: allowHashComment)
+                    afterTokens.append(contentsOf: extra)
+                    if case .op(",") = extra.last?.kind {
+                        continue
+                    }
+                    break
+                }
+            }
+        }
+
+        if isDeclaration {
+            return classifyDeclaration(
+                beforeCtx: beforeCtx,
+                afterTokens: afterTokens,
+                language: language
+            )
+        }
+
+        if let nextTok = afterTokens.first {
+            switch nextTok.kind {
+            case .op("."), .op("::"), .op("?."):
+                return .read
+            case .op("++"), .op("--"), .op(":="), .op("<-"):
+                return .write
+            case .op(let op) where compoundAssignOps.contains(op):
+                return .write
+            case .op("="):
+                if language?.name == "Python", beforeCtx.enclosingOpener == 40 /* '(' */, !beforeCtx.openerPrecededByFor {
+                    return .read
+                }
+                return .write
+            case .op(":"):
+                if beforeCtx.hasRHSKeyword || beforeCtx.hasTernaryQuestion {
+                    return .read
+                }
+                let effectiveOpener = beforeCtx.enclosingOpener
+                    ?? findEnclosingOpenerAbove(lines: lines, beforeLine: lineIndex, allowHashComment: allowHashComment)
+                return effectiveOpener == 123 /* '{' */ ? .write : .read
+            default:
+                break
+            }
+        }
+
+        if beforeCtx.hasAssignment || beforeCtx.hasChannelRead || beforeCtx.hasRHSKeyword || beforeCtx.hasExprOp {
+            return .read
+        }
+        if beforeCtx.enclosingOpener != nil {
+            return .read
+        }
+
+        if isIndexedWrite(afterTokens: afterTokens) || isMultiTargetLHS(afterTokens: afterTokens) {
+            return .write
+        }
+        if beforeCtx.startsWithFor, case .ident("in") = afterTokens.first?.kind {
+            return .write
+        }
+
+        return .read
+    }
+
+    private struct BackwardContext {
+        var enclosingOpener: unichar?
+        var openerPrecededByFor = false
+        var immediatePrefixIncDec = false
+        var precededByDeclKeyword = false
+        var hasAssignment = false
+        var hasChannelRead = false
+        var hasRHSKeyword = false
+        var hasTernaryQuestion = false
+        var hasExprOp = false
+        var isTypeOrFuncDeclPrefix = false
+        var isConstPrefix = false
+        var startsWithFor = false
+    }
+
+    private static func classifyDeclaration(
+        beforeCtx: BackwardContext,
+        afterTokens: [Token],
+        language: LanguageSpec?
+    ) -> ReferenceAccessKind {
+        if beforeCtx.isTypeOrFuncDeclPrefix {
+            return .declaration
+        }
+        if beforeCtx.enclosingOpener == 40 /* '(' */, !beforeCtx.openerPrecededByFor {
+            return .declaration
+        }
+        if language?.name == "Go", beforeCtx.isConstPrefix {
+            return .declaration
+        }
+
+        var depth = 0
+        for tok in afterTokens {
+            switch tok.kind {
+            case .open:
+                depth += 1
+            case .close:
+                if depth == 0 { return .declaration }
+                depth -= 1
+            case .op(";"):
+                if depth == 0 { return .declaration }
+            case .op("="), .op(":="):
+                if depth == 0 { return .write }
+            default:
+                break
+            }
+        }
+        return .declaration
+    }
+
+    private static func scanBackward(_ beforeTokens: [Token]) -> BackwardContext {
+        var ctx = BackwardContext()
+        guard !beforeTokens.isEmpty else { return ctx }
+
+        if let last = beforeTokens.last {
+            if case .op(let op) = last.kind, op == "++" || op == "--" {
+                ctx.immediatePrefixIncDec = true
+            } else if case .ident(let word) = last.kind, declOnlyKeywords.contains(word) {
+                ctx.precededByDeclKeyword = true
+            }
+        }
+
+        var depth = 0
+        var statementStartIndex = 0
+        var i = beforeTokens.count - 1
+        while i >= 0 {
+            let tok = beforeTokens[i]
+            switch tok.kind {
+            case .close:
+                depth += 1
+            case .open(let ch):
+                if depth == 0 {
+                    ctx.enclosingOpener = ch
+                    if ch == 40 /* '(' */, i > 0, case .ident("for") = beforeTokens[i - 1].kind {
+                        ctx.openerPrecededByFor = true
+                    }
+                    statementStartIndex = i + 1
+                    i = -1
+                    continue
+                }
+                depth -= 1
+            case .op(";"):
+                if depth == 0 {
+                    statementStartIndex = i + 1
+                    i = -1
+                    continue
+                }
+            default:
+                break
+            }
+            i -= 1
+        }
+
+        // Inspect tokens within the active statement slice at depth 0.
+        var stmtDepth = 0
+        for idx in statementStartIndex..<beforeTokens.count {
+            let tok = beforeTokens[idx]
+            switch tok.kind {
+            case .open:
+                stmtDepth += 1
+            case .close:
+                stmtDepth = max(0, stmtDepth - 1)
+            case .ident(let word) where stmtDepth == 0:
+                if idx == statementStartIndex && word == "for" {
+                    ctx.startsWithFor = true
+                }
+                if rhsKeywords.contains(word) { ctx.hasRHSKeyword = true }
+                if declOnlyKeywords.contains(word) { ctx.isTypeOrFuncDeclPrefix = true }
+                if word == "const" { ctx.isConstPrefix = true }
+            case .op(let op) where stmtDepth == 0:
+                if op == "=" || op == ":=" || compoundAssignOps.contains(op) {
+                    ctx.hasAssignment = true
+                } else if op == "?" {
+                    ctx.hasTernaryQuestion = true
+                } else if exprOps.contains(op) {
+                    ctx.hasExprOp = true
+                } else if op == "<-", idx == beforeTokens.count - 1 {
+                    ctx.hasChannelRead = true
+                }
+            default:
+                break
+            }
+        }
+        return ctx
+    }
+
+    private static func isIndexedWrite(afterTokens: [Token]) -> Bool {
+        var idx = 0
+        guard idx < afterTokens.count, case .open(91 /* '[' */) = afterTokens[idx].kind else {
+            return false
+        }
+        while idx < afterTokens.count, case .open(91) = afterTokens[idx].kind {
+            var bracketDepth = 0
+            while idx < afterTokens.count {
+                if case .open(91) = afterTokens[idx].kind { bracketDepth += 1 }
+                else if case .close(93) = afterTokens[idx].kind {
+                    bracketDepth -= 1
+                    idx += 1
+                    if bracketDepth == 0 { break }
+                    continue
+                }
+                idx += 1
+            }
+            if bracketDepth != 0 { return false }
+        }
+        guard idx < afterTokens.count else { return false }
+        let tail = Array(afterTokens[idx...])
+        return isAssignOrTargetTail(tail)
+    }
+
+    private static func isMultiTargetLHS(afterTokens: [Token]) -> Bool {
+        guard let first = afterTokens.first, case .op(",") = first.kind else {
+            return false
+        }
+        return isAssignOrTargetTail(afterTokens)
+    }
+
+    private static func isAssignOrTargetTail(_ tokens: [Token]) -> Bool {
+        var idx = 0
+        var bracketDepth = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            if bracketDepth > 0 {
+                if case .open(91) = tok.kind { bracketDepth += 1 }
+                else if case .close(93) = tok.kind { bracketDepth -= 1 }
+                idx += 1
+                continue
+            }
+            switch tok.kind {
+            case .op("="), .op(":="):
+                return true
+            case .op("++"), .op("--"), .op("<-"):
+                return idx == 0
+            case .op(let op) where compoundAssignOps.contains(op):
+                return idx == 0
+            case .op(","), .op("."), .ident:
+                idx += 1
+            case .open(91 /* '[' */):
+                bracketDepth = 1
+                idx += 1
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func findEnclosingOpenerAbove(
+        lines: [String],
+        beforeLine lineIndex: Int,
+        allowHashComment: Bool
+    ) -> unichar? {
+        let lowerBound = max(0, lineIndex - 25)
+        var closeParens = 0
+        var closeBrackets = 0
+        var closeBraces = 0
+
+        var idx = lineIndex - 1
+        while idx >= lowerBound {
+            let tokens = tokenize(lines[idx], allowHashComment: allowHashComment)
+            for tok in tokens.reversed() {
+                switch tok.kind {
+                case .close(41): closeParens += 1
+                case .close(93): closeBrackets += 1
+                case .close(125): closeBraces += 1
+                case .open(40):
+                    if closeParens > 0 { closeParens -= 1 } else { return 40 }
+                case .open(91):
+                    if closeBrackets > 0 { closeBrackets -= 1 } else { return 91 }
+                case .open(123):
+                    if closeBraces > 0 { closeBraces -= 1 } else { return 123 }
+                default:
+                    break
+                }
+            }
+            idx -= 1
+        }
+        return nil
+    }
+
+    private static func resolveSymbolRange(
+        in line: String,
+        column: Int,
+        endColumn: Int,
+        symbolName: String
+    ) -> Range<Int>? {
+        let len = (line as NSString).length
+        guard len > 0 else { return nil }
+        let start = max(0, min(column, len))
+        if endColumn > start {
+            return start..<min(endColumn, len)
+        }
+        if !symbolName.isEmpty {
+            let symLen = (symbolName as NSString).length
+            let end = min(len, start + symLen)
+            if end > start { return start..<end }
+        }
+        return LSPNavigationHelper.extractSymbol(in: line, at: start)?.range
+    }
+
+    private static func isIdentStart(_ c: unichar) -> Bool {
+        (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 0x80
+    }
+
+    private static func isIdentContinue(_ c: unichar) -> Bool {
+        isIdentStart(c) || (c >= 48 && c <= 57)
+    }
+
+    private static func tokenize(_ line: String, allowHashComment: Bool) -> [Token] {
+        let ns = line as NSString
+        let len = ns.length
+        var tokens: [Token] = []
+        var i = 0
+
+        while i < len {
+            let c = ns.character(at: i)
+            if c == 32 || c == 9 || c == 13 || c == 10 {
+                i += 1
+                continue
+            }
+            // Line comments
+            if c == 47 /* '/' */, i + 1 < len, ns.character(at: i + 1) == 47 {
+                break
+            }
+            if allowHashComment, c == 35 /* '#' */ {
+                break
+            }
+            // Inline block comment
+            if c == 47 /* '/' */, i + 1 < len, ns.character(at: i + 1) == 42 /* '*' */ {
+                i += 2
+                while i + 1 < len, !(ns.character(at: i) == 42 && ns.character(at: i + 1) == 47) {
+                    i += 1
+                }
+                i = (i + 1 < len) ? i + 2 : len
+                continue
+            }
+            // Quoted string / character / raw string literals
+            if c == 34 /* '"' */ || c == 39 /* '\'' */ || c == 96 /* '`' */ {
+                let quote = c
+                let start = i
+                i += 1
+                while i < len {
+                    let ch = ns.character(at: i)
+                    if quote != 96, ch == 92 /* '\\' */ {
+                        i = min(len, i + 2)
+                        continue
+                    }
+                    i += 1
+                    if ch == quote { break }
+                }
+                tokens.append(Token(range: start..<i, kind: .other))
+                continue
+            }
+            // Identifiers
+            if isIdentStart(c) {
+                let start = i
+                i += 1
+                while i < len, isIdentContinue(ns.character(at: i)) { i += 1 }
+                let word = ns.substring(with: NSRange(location: start, length: i - start))
+                tokens.append(Token(range: start..<i, kind: .ident(word)))
+                continue
+            }
+            // Numbers
+            if c >= 48 && c <= 57 {
+                let start = i
+                i += 1
+                while i < len, isIdentContinue(ns.character(at: i)) || ns.character(at: i) == 46 {
+                    i += 1
+                }
+                tokens.append(Token(range: start..<i, kind: .other))
+                continue
+            }
+            // Grouping delimiters
+            if c == 40 || c == 91 || c == 123 {
+                tokens.append(Token(range: i..<(i + 1), kind: .open(c)))
+                i += 1
+                continue
+            }
+            if c == 41 || c == 93 || c == 125 {
+                tokens.append(Token(range: i..<(i + 1), kind: .close(c)))
+                i += 1
+                continue
+            }
+            // Multi-character operators
+            var matchedOp: String?
+            for op in multiCharOps {
+                let opLen = (op as NSString).length
+                if i + opLen <= len, ns.substring(with: NSRange(location: i, length: opLen)) == op {
+                    matchedOp = op
+                    break
+                }
+            }
+            if let op = matchedOp {
+                let opLen = (op as NSString).length
+                tokens.append(Token(range: i..<(i + opLen), kind: .op(op)))
+                i += opLen
+                continue
+            }
+            // Single-character operator/punctuation
+            let chStr = ns.substring(with: NSRange(location: i, length: 1))
+            tokens.append(Token(range: i..<(i + 1), kind: .op(chStr)))
+            i += 1
+        }
+        return tokens
     }
 }
