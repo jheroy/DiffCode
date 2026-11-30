@@ -85,7 +85,9 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 
     var sidebarPreviewTitle: String {
-        let singleLine = SessionReferenceCodec.plainDisplayString(from: draftText)
+        let singleLine = AssistantCitationCodec.plainDisplayString(
+            from: SessionReferenceCodec.plainDisplayString(from: draftText)
+        )
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !singleLine.isEmpty {
@@ -165,6 +167,17 @@ final class AgentWorkspaceViewModel {
     var recentSentTurnIDs: Set<UUID> = []
     @ObservationIgnored var lastOptimisticBubbleTurnID: UUID? = nil
     var scrollToBottomOnSendToken: Int = 0
+    var sideChatScrollToBottomOnSendToken: Int = 0
+    struct TimelineCitationJumpTarget: Equatable, Sendable {
+        var threadID: UUID
+        var turnID: UUID?
+        var token: Int
+    }
+    var pendingTimelineJump: TimelineCitationJumpTarget? = nil
+    var highlightedTurnID: UUID? = nil
+    var pendingComposerCitationEdit: AssistantCitation? = nil
+    @ObservationIgnored private var citationHighlightTask: Task<Void, Never>?
+    @ObservationIgnored private var nextTimelineJumpToken = 0
     var availableProviders: [ProviderHealthStatus] = []
     var providerInstances: [ProviderInstanceConfig] = []
     var availableModels: [ProviderModelDescriptor] = []
@@ -250,6 +263,83 @@ final class AgentWorkspaceViewModel {
     var onCancelChangedFilesAICommit: ((UUID) -> Void)?
     var onOpenReviewReportFile: ((URL) -> Void)?
     var onOpenSideChat: ((UUID, String) -> Void)?
+    var onSubmitSideChatCommand: ((UUID, String, [ChatAttachment]) -> Void)?
+
+    func navigateToCitation(_ citation: AssistantCitation) {
+        let matchedThread = threads.first(where: { $0.id == citation.threadID })
+        let isSideChat = citation.sourceOrigin == .sideChat || matchedThread?.origin == .sideChat
+        if isSideChat {
+            if let parentID = matchedThread?.parentThreadID, selectedThreadID != parentID {
+                onSelectThread?(parentID)
+            }
+            activeSideChatThreadID = citation.threadID
+            pendingSideChatDraft = nil
+        } else if selectedThreadID != citation.threadID {
+            onSelectThread?(citation.threadID)
+        }
+
+        nextTimelineJumpToken &+= 1
+        pendingTimelineJump = TimelineCitationJumpTarget(
+            threadID: citation.threadID,
+            turnID: citation.turnID,
+            token: nextTimelineJumpToken
+        )
+    }
+
+    func openReferencedSideChat(_ threadID: UUID) {
+        guard let target = threads.first(where: { $0.id == threadID }) else {
+            showStandaloneToast(L("Referenced thread is no longer available", "引用的旁聊已不存在"))
+            return
+        }
+        if target.origin == .sideChat {
+            if let parentID = target.parentThreadID, selectedThreadID != parentID {
+                onSelectThread?(parentID)
+            }
+            pendingSideChatDraft = nil
+            activeSideChatThreadID = target.id
+        } else if selectedThreadID != target.id {
+            onSelectThread?(target.id)
+        }
+    }
+
+    func flashHighlightedTurn(_ turnID: UUID) {
+        citationHighlightTask?.cancel()
+        highlightedTurnID = turnID
+        citationHighlightTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1600))
+            guard !Task.isCancelled else { return }
+            if self?.highlightedTurnID == turnID {
+                self?.highlightedTurnID = nil
+            }
+        }
+    }
+
+    static func updatingCitation(
+        _ target: AssistantCitation,
+        newComment: String?,
+        in text: String
+    ) -> String {
+        let targetURL = target.encodeURL()
+        var updated = target
+        updated.comment = newComment?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if updated.comment?.isEmpty == true { updated.comment = nil }
+        let updatedToken = updated.encodeMarkdownLink()
+        let oldToken = target.encodeMarkdownLink()
+        if text.contains(oldToken) {
+            return text.replacingOccurrences(of: oldToken, with: updatedToken)
+        }
+        if text.contains(targetURL) {
+            return text.replacingOccurrences(of: targetURL, with: updated.encodeURL())
+        }
+        return text
+    }
+
+    static func removingCitation(_ target: AssistantCitation, from text: String) -> String {
+        let oldToken = target.encodeMarkdownLink()
+        var result = text.replacingOccurrences(of: oldToken, with: "")
+        result = result.replacingOccurrences(of: "\n\n\n", with: "\n\n")
+        return result.trimmingCharacters(in: .newlines)
+    }
 
     // Changed-files AI background workflow state (per thread) & result modal overlay
     var changedFilesAIStateByThreadID: [UUID: AgentChangedFilesAITaskState] = [:]
@@ -1648,13 +1738,10 @@ struct AgentWorkspaceView: View {
                 )
             }
             .overlay {
-                if let sideThread = viewModel.activeSideChatThread {
-                    AgentFloatingSideChatOverlay(
-                        viewModel: viewModel,
-                        sideThread: sideThread,
-                        containerSize: geo.size
-                    )
-                }
+                AgentSideChatOverlayHost(
+                    viewModel: viewModel,
+                    containerSize: geo.size
+                )
             }
             .overlay {
                 if viewModel.layoutMode != .detachedWindow,
@@ -4135,6 +4222,13 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
     var pinToBottomOnResize: Bool = false
     var scrollerBottomInset: CGFloat = 0
 
+    final class Coordinator {
+        weak var lastScrollView: NSScrollView?
+        var lastScrollerID: ObjectIdentifier?
+        var lastPinToBottomOnResize: Bool?
+        var lastScrollerBottomInset: CGFloat?
+    }
+
     final class ProbeNSView: NSView {
         weak var scroller: TimelineDampedScroller?
         private var pendingAttachRetry = false
@@ -4177,30 +4271,56 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
         }
     }
 
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     func makeNSView(context: Context) -> ProbeNSView {
         let view = ProbeNSView(frame: .zero)
         view.scroller = scroller
         scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
         scroller.scrollerBottomInset = scrollerBottomInset
+        context.coordinator.lastScrollerID = ObjectIdentifier(scroller)
+        context.coordinator.lastPinToBottomOnResize = pinToBottomOnResize
+        context.coordinator.lastScrollerBottomInset = scrollerBottomInset
         return view
     }
 
     func updateNSView(_ nsView: ProbeNSView, context: Context) {
+        let coordinator = context.coordinator
+        let scrollerID = ObjectIdentifier(scroller)
+        let scrollerChanged = coordinator.lastScrollerID != scrollerID
+        let pinChanged = coordinator.lastPinToBottomOnResize != pinToBottomOnResize
+        let insetChanged = coordinator.lastScrollerBottomInset.map { abs($0 - scrollerBottomInset) > 0.25 } ?? true
+
         nsView.scroller = scroller
-        scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
-        scroller.scrollerBottomInset = scrollerBottomInset
+        if scrollerChanged || pinChanged {
+            scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
+            coordinator.lastPinToBottomOnResize = pinToBottomOnResize
+        }
+        if scrollerChanged || insetChanged {
+            scroller.scrollerBottomInset = scrollerBottomInset
+            coordinator.lastScrollerBottomInset = scrollerBottomInset
+        }
+        coordinator.lastScrollerID = scrollerID
+
         if let enclosing = nsView.enclosingScrollView {
-            scroller.attach(to: enclosing)
+            if scrollerChanged || coordinator.lastScrollView !== enclosing {
+                scroller.attachIfNeeded(to: enclosing)
+                coordinator.lastScrollView = enclosing
+            }
         } else {
+            coordinator.lastScrollView = nil
             nsView.attachToEnclosingScrollView()
         }
     }
 
-    static func dismantleNSView(_ nsView: ProbeNSView, coordinator: ()) {
+    static func dismantleNSView(_ nsView: ProbeNSView, coordinator: Coordinator) {
         let enclosing = nsView.enclosingScrollView
         nsView.scroller?.isContinuousBottomPinEnabled = false
         nsView.scroller?.detach(ifOwnedBy: enclosing)
         nsView.scroller = nil
+        coordinator.lastScrollView = nil
     }
 }
 
@@ -4218,7 +4338,9 @@ struct AgentTimelineScrollView: View {
         "可针对当前 diff 提问、在 worktree 中协同修改代码，或输入 @file / /skill 快速注入上下文。"
     )
     var ignoreChatWidthMax: Bool = false
+    var isSideChatTimeline: Bool = false
     var onAskSelectionOverride: ((String) -> Void)? = nil
+    var onCiteSelectionOverride: ((UUID, String, String?, String?) -> Void)? = nil
 
     static func formatSelectionQuote(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4828,6 +4950,113 @@ struct AgentTimelineScrollView: View {
         return nil
     }
 
+    var body: some View {
+        let allRecent = viewModel.recentSentTurnIDs
+        let scopedRecentSentTurnIDs: Set<UUID> = {
+            guard !allRecent.isEmpty, let thread else { return [] }
+            var matched: Set<UUID> = []
+            for turn in thread.turns.reversed().prefix(12) {
+                if allRecent.contains(turn.id) {
+                    matched.insert(turn.id)
+                }
+                for item in turn.items {
+                    if case .userSteerMessage = item.kind, allRecent.contains(item.id) {
+                        matched.insert(item.id)
+                    }
+                }
+                if matched.count == allRecent.count { break }
+            }
+            return matched
+        }()
+        let scopedHighlightedTurnID: UUID? = {
+            guard let id = viewModel.highlightedTurnID,
+                  let thread,
+                  thread.turns.contains(where: { $0.id == id }) else {
+                return nil
+            }
+            return id
+        }()
+        let matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget? = {
+            guard let jump = viewModel.pendingTimelineJump,
+                  let thread,
+                  jump.threadID == thread.id else {
+                return nil
+            }
+            return jump
+        }()
+
+        AgentTimelineScrollBody(
+            viewModel: viewModel,
+            thread: thread,
+            containerWidth: containerWidth,
+            horizontalPadding: horizontalPadding,
+            verticalPadding: verticalPadding,
+            bottomOverlayInset: bottomOverlayInset,
+            emptyTitle: emptyTitle,
+            emptyDetail: emptyDetail,
+            ignoreChatWidthMax: ignoreChatWidthMax,
+            chatWidthMode: viewModel.effectiveChatWidthMode,
+            defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
+            toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
+            sendScrollToken: isSideChatTimeline
+                ? viewModel.sideChatScrollToBottomOnSendToken
+                : viewModel.scrollToBottomOnSendToken,
+            matchingTimelineJump: matchingTimelineJump,
+            highlightedTurnID: scopedHighlightedTurnID,
+            recentSentTurnIDs: scopedRecentSentTurnIDs,
+            isClosedEmpty: thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession,
+            isPendingNewWorktree: thread == nil && viewModel.activeDraft?.createNewWorktree == true,
+            onAskSelectionOverride: onAskSelectionOverride,
+            onCiteSelectionOverride: onCiteSelectionOverride
+        )
+        .equatable()
+    }
+}
+
+/// Equatable render body isolated from parent workspace `@Observable` dependencies so
+/// unrelated thread updates (e.g. Side Chat streaming) skip re-evaluating the main timeline.
+private struct AgentTimelineScrollBody: View, Equatable {
+    let viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord?
+    let containerWidth: CGFloat?
+    let horizontalPadding: CGFloat?
+    let verticalPadding: CGFloat
+    let bottomOverlayInset: CGFloat
+    let emptyTitle: String
+    let emptyDetail: String
+    let ignoreChatWidthMax: Bool
+    let chatWidthMode: AgentChatWidthMode
+    let defaultRepoRootPath: String?
+    let toolDisclosureMode: Settings.AgentToolDisclosureMode
+    let sendScrollToken: Int
+    let matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
+    let highlightedTurnID: UUID?
+    let recentSentTurnIDs: Set<UUID>
+    let isClosedEmpty: Bool
+    let isPendingNewWorktree: Bool
+    let onAskSelectionOverride: ((String) -> Void)?
+    let onCiteSelectionOverride: ((UUID, String, String?, String?) -> Void)?
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.thread == rhs.thread
+            && lhs.containerWidth == rhs.containerWidth
+            && lhs.horizontalPadding == rhs.horizontalPadding
+            && lhs.verticalPadding == rhs.verticalPadding
+            && lhs.bottomOverlayInset == rhs.bottomOverlayInset
+            && lhs.emptyTitle == rhs.emptyTitle
+            && lhs.emptyDetail == rhs.emptyDetail
+            && lhs.ignoreChatWidthMax == rhs.ignoreChatWidthMax
+            && lhs.chatWidthMode == rhs.chatWidthMode
+            && lhs.defaultRepoRootPath == rhs.defaultRepoRootPath
+            && lhs.toolDisclosureMode == rhs.toolDisclosureMode
+            && lhs.sendScrollToken == rhs.sendScrollToken
+            && lhs.matchingTimelineJump == rhs.matchingTimelineJump
+            && lhs.highlightedTurnID == rhs.highlightedTurnID
+            && lhs.recentSentTurnIDs == rhs.recentSentTurnIDs
+            && lhs.isClosedEmpty == rhs.isClosedEmpty
+            && lhs.isPendingNewWorktree == rhs.isPendingNewWorktree
+    }
+
     @State private var isNearBottom = true
     @State private var scrollToBottomToken = 0
     @State private var clampToBottomToken = 0
@@ -4848,14 +5077,14 @@ struct AgentTimelineScrollView: View {
         if let horizontalPadding {
             return (horizontalPadding, horizontalPadding)
         }
-        let resolved = viewModel.effectiveChatWidthMode.resolvedHorizontalInsets(for: Double(width ?? 1000))
+        let resolved = chatWidthMode.resolvedHorizontalInsets(for: Double(width ?? 1000))
         return (CGFloat(resolved.leading), CGFloat(resolved.trailing))
     }
 
     private var currentMarkdownMaxWidth: CGFloat? {
         let resolvedViewportWidth = (containerWidth.flatMap { $0 > 1 ? $0 : nil })
             ?? (viewportSize.width > 1 ? viewportSize.width : nil)
-        let modeMaxWidth = ignoreChatWidthMax ? nil : viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+        let modeMaxWidth = ignoreChatWidthMax ? nil : chatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
         let targetColumnWidth: CGFloat? = {
             if let resolvedViewportWidth {
                 if let modeMaxWidth {
@@ -4927,14 +5156,14 @@ struct AgentTimelineScrollView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             if let thread, !thread.turns.isEmpty {
-                let isHydrated = (hydratedThreadID == thread.id) || !Self.needsDeferredHydration(for: thread)
+                let isHydrated = (hydratedThreadID == thread.id) || !AgentTimelineScrollView.needsDeferredHydration(for: thread)
                 if !isHydrated {
                     timelineLoadingView(for: thread)
                         .transition(.opacity)
                 } else {
                 let resolvedViewportWidth = (containerWidth.flatMap { $0 > 1 ? $0 : nil })
                     ?? (viewportSize.width > 1 ? viewportSize.width : nil)
-                let modeMaxWidth = ignoreChatWidthMax ? nil : viewModel.effectiveChatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
+                let modeMaxWidth = ignoreChatWidthMax ? nil : chatWidthMode.maxContentWidthPoints.map { CGFloat($0) }
                 let targetColumnWidth: CGFloat? = {
                     if let resolvedViewportWidth {
                         if let modeMaxWidth {
@@ -4946,13 +5175,13 @@ struct AgentTimelineScrollView: View {
                 }()
                 let insets = resolvedHorizontalInsets(for: targetColumnWidth ?? resolvedViewportWidth)
                 let effectiveMarkdownMaxWidth = currentMarkdownMaxWidth
-                let windowRange = Self.visibleWindowRange(
+                let windowRange = AgentTimelineScrollView.visibleWindowRange(
                     totalTurns: thread.turns.count,
                     windowCount: visibleWindowCount
                 )
                 let hiddenOlderCount = windowRange.lowerBound
                 let activeLastTurn = thread.turns.last
-                let isPinningActiveTraceFooter = Self.shouldPinActiveTraceFooter(
+                let isPinningActiveTraceFooter = AgentTimelineScrollView.shouldPinActiveTraceFooter(
                     lastTurn: activeLastTurn,
                     isNearBottom: isNearBottom,
                     hasContentReachedBottom: hasContentReachedBottom
@@ -5023,7 +5252,7 @@ struct AgentTimelineScrollView: View {
                             guard !contentFrame.isNull, viewportSize.height > 1 else { return }
                             let contentOffsetY = max(0, -contentFrame.minY)
                             let distanceFromBottom = contentFrame.maxY - viewportSize.height
-                            let filled = Self.hasContentFilledViewport(
+                            let filled = AgentTimelineScrollView.hasContentFilledViewport(
                                 contentHeight: contentFrame.height,
                                 viewportHeight: viewportSize.height
                             )
@@ -5033,7 +5262,7 @@ struct AgentTimelineScrollView: View {
 
                             // Elastic overscroll past the bottom during a user gesture looks "stranded" too, but AppKit
                             // bounces it back itself; only treat real content collapse as stranding.
-                            if !dampedScroller.hasRecentUserScrollInput, Self.isViewportStrandedBelowContent(
+                            if !dampedScroller.hasRecentUserScrollInput, AgentTimelineScrollView.isViewportStrandedBelowContent(
                                 contentFrame: contentFrame,
                                 viewportHeight: viewportSize.height
                             ) {
@@ -5048,7 +5277,7 @@ struct AgentTimelineScrollView: View {
                                 return
                             }
 
-                            let near = Self.resolvedNearBottom(
+                            let near = AgentTimelineScrollView.resolvedNearBottom(
                                 wasNearBottom: isNearBottom,
                                 previousDistanceFromBottom: framesCache.lastDistanceFromBottom,
                                 distanceFromBottom: distanceFromBottom,
@@ -5073,7 +5302,7 @@ struct AgentTimelineScrollView: View {
                             }
                             if scrollingUpNearTop {
                                 setVisibleWindowCount(
-                                    min(thread.turns.count, visibleWindowCount + Self.loadMoreBatchCount),
+                                    min(thread.turns.count, visibleWindowCount + AgentTimelineScrollView.loadMoreBatchCount),
                                     for: thread.id
                                 )
                             }
@@ -5167,7 +5396,7 @@ struct AgentTimelineScrollView: View {
                                     }
                                 },
                                 onQuoteTurn: { turn in
-                                    quoteTextIntoComposer(Self.formatTurnQuote(for: turn))
+                                    quoteTextIntoComposer(AgentTimelineScrollView.formatTurnQuote(for: turn))
                                 }
                             )
                             .zIndex(20)
@@ -5196,7 +5425,7 @@ struct AgentTimelineScrollView: View {
                         if isNearBottom {
                             activeTurnIndex = newCount > 0 ? newCount - 1 : nil
                         }
-                        let adjusted = Self.adjustedWindowCountForTurnCountChange(
+                        let adjusted = AgentTimelineScrollView.adjustedWindowCountForTurnCountChange(
                             currentWindowCount: visibleWindowCount,
                             oldTurnCount: oldCount,
                             newTurnCount: newCount
@@ -5207,7 +5436,7 @@ struct AgentTimelineScrollView: View {
                     }
                     .onChange(of: timelineFingerprint) { _, _ in
                         guard isNearBottom else { return }
-                        let pinningActive = Self.shouldPinActiveTraceFooter(
+                        let pinningActive = AgentTimelineScrollView.shouldPinActiveTraceFooter(
                             lastTurn: thread.turns.last,
                             isNearBottom: isNearBottom,
                             hasContentReachedBottom: hasContentReachedBottom
@@ -5273,7 +5502,7 @@ struct AgentTimelineScrollView: View {
                             }
                         }
                     }
-                    .onChange(of: viewModel.scrollToBottomOnSendToken) { _, _ in
+                    .onChange(of: sendScrollToken) { _, _ in
                         scrollThrottleTask?.cancel()
                         scrollThrottleTask = nil
                         let wasFollowingBottom = isNearBottom && pinnedTurnID == nil
@@ -5297,6 +5526,41 @@ struct AgentTimelineScrollView: View {
                             }
                         }
                     }
+                    .onChange(of: matchingTimelineJump?.token) { _, _ in
+                        guard let jump = matchingTimelineJump,
+                              jump.threadID == thread.id else { return }
+                        let targetIdx: Int? = {
+                            if let turnID = jump.turnID,
+                               let idx = thread.turns.firstIndex(where: { $0.id == turnID }) {
+                                return idx
+                            }
+                            return thread.turns.indices.last
+                        }()
+                        guard let index = targetIdx, thread.turns.indices.contains(index) else { return }
+                        dampedScroller.stop()
+                        let targetTurn = thread.turns[index]
+                        pinnedTurnID = targetTurn.id
+                        activeTurnIndex = index
+                        isNearBottom = false
+                        if index < windowRange.lowerBound {
+                            setVisibleWindowCount(
+                                min(thread.turns.count, max(visibleWindowCount, thread.turns.count - index + 2)),
+                                for: thread.id
+                            )
+                            Task { @MainActor in
+                                await Task.yield()
+                                withAnimation(.almaEaseOut(duration: 0.24)) {
+                                    proxy.scrollTo(targetTurn.id, anchor: .center)
+                                }
+                                viewModel.flashHighlightedTurn(targetTurn.id)
+                            }
+                        } else {
+                            withAnimation(.almaEaseOut(duration: 0.24)) {
+                                proxy.scrollTo(targetTurn.id, anchor: .center)
+                            }
+                            viewModel.flashHighlightedTurn(targetTurn.id)
+                        }
+                    }
                     .onChange(of: bottomOverlayInset) { oldInset, newInset in
                         guard abs(newInset - oldInset) > 0.5,
                               isNearBottom,
@@ -5316,8 +5580,6 @@ struct AgentTimelineScrollView: View {
                 }
                 }
             } else {
-                let isClosedEmpty = (thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession)
-                let isPendingNewWorktree = (thread == nil && viewModel.activeDraft?.createNewWorktree == true)
                 EmptyListState(
                     symbol: isPendingNewWorktree ? "arrow.triangle.branch" : (isClosedEmpty ? "bubble.left" : "bubble.left.and.text.bubble.right"),
                     title: isPendingNewWorktree
@@ -5338,34 +5600,34 @@ struct AgentTimelineScrollView: View {
         .task(id: thread?.id) {
             guard let activeThread = thread else {
                 hydratedThreadID = nil
-                visibleWindowCount = Self.initialWindowTurnCount
+                visibleWindowCount = AgentTimelineScrollView.initialWindowTurnCount
                 resetScrollState(for: [])
                 return
             }
             let rememberedWindowCount = viewModel.timelineVisibleWindowByThreadID[activeThread.id]
-            let targetWindowCount = Self.resolvedInitialWindowTurnCount(
+            let targetWindowCount = AgentTimelineScrollView.resolvedInitialWindowTurnCount(
                 for: activeThread.turns,
                 rememberedWindowCount: rememberedWindowCount
             )
             if activeThread.turns.isEmpty {
-                visibleWindowCount = Self.initialWindowTurnCount
+                visibleWindowCount = AgentTimelineScrollView.initialWindowTurnCount
             } else {
                 setVisibleWindowCount(targetWindowCount, for: activeThread.id)
             }
             resetScrollState(for: activeThread.turns)
             let targetID = activeThread.id
-            guard Self.needsDeferredHydration(for: activeThread) else {
+            guard AgentTimelineScrollView.needsDeferredHydration(for: activeThread) else {
                 hydratedThreadID = targetID
                 return
             }
             // Yield one frame so the switched header/sidebar/loading view paints immediately (<16ms).
             try? await Task.sleep(for: .milliseconds(16))
             guard !Task.isCancelled else { return }
-            let repoRoot = activeThread.worktreePath ?? activeThread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
+            let repoRoot = activeThread.worktreePath ?? activeThread.repoRootPath ?? defaultRepoRootPath
             let maxWidth = currentMarkdownMaxWidth
-            let disclosureMode = Settings.shared.agentToolDisclosureMode
+            let disclosureMode = toolDisclosureMode
             await Task.detached(priority: .userInitiated) {
-                Self.prewarmTimelineWindow(
+                AgentTimelineScrollView.prewarmTimelineWindow(
                     for: activeThread,
                     windowCount: targetWindowCount,
                     repoRootPath: repoRoot,
@@ -5399,10 +5661,10 @@ struct AgentTimelineScrollView: View {
 
     @ViewBuilder
     private func earlierTurnsBanner(threadID: UUID, hiddenOlderCount: Int, totalTurns: Int) -> some View {
-        let nextBatch = min(Self.loadMoreBatchCount, hiddenOlderCount)
+        let nextBatch = min(AgentTimelineScrollView.loadMoreBatchCount, hiddenOlderCount)
         HStack(spacing: 8) {
             Button {
-                setVisibleWindowCount(min(totalTurns, visibleWindowCount + Self.loadMoreBatchCount), for: threadID)
+                setVisibleWindowCount(min(totalTurns, visibleWindowCount + AgentTimelineScrollView.loadMoreBatchCount), for: threadID)
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "clock.arrow.circlepath")
@@ -5420,7 +5682,7 @@ struct AgentTimelineScrollView: View {
             }
             .buttonStyle(.plain)
 
-            if hiddenOlderCount > Self.loadMoreBatchCount {
+            if hiddenOlderCount > AgentTimelineScrollView.loadMoreBatchCount {
                 Button {
                     setVisibleWindowCount(totalTurns, for: threadID)
                 } label: {
@@ -5450,11 +5712,11 @@ struct AgentTimelineScrollView: View {
         if cache.splitThreadID == thread.id, let anchorID = cache.eagerStartTurnID {
             previousIndex = thread.turns[windowRange].lastIndex(where: { $0.id == anchorID })
         }
-        let resolved = Self.resolvedStickyEagerStartIndex(
+        let resolved = AgentTimelineScrollView.resolvedStickyEagerStartIndex(
             previousEagerStartIndex: previousIndex,
             windowRange: windowRange
         ) {
-            windowRange.lowerBound + Self.splitWindowPrefixAndTailCount(for: thread.turns[windowRange]).lazyPrefixCount
+            windowRange.lowerBound + AgentTimelineScrollView.splitWindowPrefixAndTailCount(for: thread.turns[windowRange]).lazyPrefixCount
         }
         cache.splitThreadID = thread.id
         cache.eagerStartTurnID = thread.turns.indices.contains(resolved) ? thread.turns[resolved].id : nil
@@ -5466,7 +5728,7 @@ struct AgentTimelineScrollView: View {
             onAskSelectionOverride(quote)
             return
         }
-        let formatted = Self.formatSelectionQuote(quote)
+        let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
         guard !formatted.isEmpty else { return }
         if viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             viewModel.draftText = formatted
@@ -5476,8 +5738,44 @@ struct AgentTimelineScrollView: View {
         viewModel.composerFocusToken += 1
     }
 
+    private func citeTextIntoComposer(
+        thread: AgentThreadRecord,
+        turnID: UUID,
+        text: String,
+        prefix: String?,
+        suffix: String?
+    ) {
+        if let onCiteSelectionOverride {
+            onCiteSelectionOverride(turnID, text, prefix, suffix)
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let citation = AssistantCitation(
+            version: 1,
+            environmentID: "local",
+            threadID: thread.id,
+            turnID: turnID,
+            messageID: "turn-\(turnID.uuidString)",
+            text: String(trimmed.prefix(AssistantCitation.maxTextLength)),
+            prefix: prefix,
+            suffix: suffix,
+            comment: nil,
+            sourceOrigin: thread.origin
+        )
+        let token = citation.encodeMarkdownLink()
+        if viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            viewModel.draftText = token + " "
+        } else {
+            let separator = viewModel.draftText.hasSuffix("\n") || viewModel.draftText.hasSuffix(" ") ? "" : " "
+            viewModel.draftText += separator + token + " "
+        }
+        viewModel.pendingComposerCitationEdit = citation
+        viewModel.composerFocusToken += 1
+    }
+
     private func refreshActiveTurnIndex(turns: [AgentTurnRecord]) {
-        let resolved = Self.resolveActiveTurnIndex(
+        let resolved = AgentTimelineScrollView.resolveActiveTurnIndex(
             turns: turns,
             frames: framesCache.frames,
             viewportHeight: viewportSize.height,
@@ -5714,7 +6012,7 @@ struct AgentTimelineScrollView: View {
         suppressInlineTraceFooter: Bool
     ) -> some View {
         let animatedSteers = Set(turn.items.compactMap { item -> UUID? in
-            if case .userSteerMessage = item.kind, viewModel.recentSentTurnIDs.contains(item.id) {
+            if case .userSteerMessage = item.kind, recentSentTurnIDs.contains(item.id) {
                 return item.id
             }
             return nil
@@ -5727,15 +6025,15 @@ struct AgentTimelineScrollView: View {
             turn: turn,
             turnNumber: turnNumber,
             handover: resolvedHandover,
-            repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
-            animateEntry: viewModel.recentSentTurnIDs.contains(turn.id),
+            repoRootPath: turnRepoRootPath(for: thread),
+            animateEntry: recentSentTurnIDs.contains(turn.id),
             animatedSteerItemIDs: animatedSteers,
             hidePendingInteractiveQuestions: true,
             questionDraftsByRequestID: thread.questionDraftsByRequestID,
             availableContentWidth: currentMarkdownMaxWidth,
-            toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
+            toolDisclosureMode: toolDisclosureMode,
             suppressInlineTraceFooter: suppressInlineTraceFooter,
-            onOpenURL: viewModel.onOpenLink,
+            onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
             onResolveRuntimeRequest: { reqID, resolution in
                 viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
             },
@@ -5764,15 +6062,32 @@ struct AgentTimelineScrollView: View {
                     threadID: thread.id,
                     turnNumber: requestedTurnNumber,
                     turn: requestedTurn,
-                    repoRootPath: thread.worktreePath ?? thread.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
+                    repoRootPath: turnRepoRootPath(for: thread)
                 )
             },
             onAskSelectionInCurrentThread: { quote in
                 quoteTextIntoComposer(quote)
             },
+            onCiteSelectionInCurrentThread: { selectedTurnID, snippet, prefix, suffix in
+                citeTextIntoComposer(
+                    thread: thread,
+                    turnID: selectedTurnID,
+                    text: snippet,
+                    prefix: prefix,
+                    suffix: suffix
+                )
+            },
             onOpenSelectionInSideChat: { quote in
                 let targetThreadID = (thread.origin == .sideChat ? thread.parentThreadID : nil) ?? thread.id
                 viewModel.onOpenSideChat?(targetThreadID, quote)
+            },
+            onNavigateToCitation: { citation in
+                viewModel.navigateToCitation(citation)
+            },
+            onOpenReferencedThread: { ref in
+                if let tid = ref.threadID {
+                    viewModel.openReferencedSideChat(tid)
+                }
             },
             onPreviewImage: { images, selectedID in
                 viewModel.presentImagePreview(images, selectedID: selectedID)
@@ -5795,6 +6110,16 @@ struct AgentTimelineScrollView: View {
         )
         .equatable()
         .id(turn.id)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(
+                    Color.difAccent.opacity(highlightedTurnID == turn.id ? 0.72 : 0),
+                    lineWidth: 1.5
+                )
+                .padding(-4)
+                .animation(.easeOut(duration: 0.25), value: highlightedTurnID)
+                .allowsHitTesting(false)
+        )
         .background(
             GeometryReader { turnGeo in
                 Color.clear.preference(
@@ -5803,6 +6128,10 @@ struct AgentTimelineScrollView: View {
                 )
             }
         )
+    }
+
+    private func turnRepoRootPath(for thread: AgentThreadRecord) -> String? {
+        thread.worktreePath ?? thread.repoRootPath ?? defaultRepoRootPath
     }
 }
 
@@ -6807,13 +7136,59 @@ enum AgentComposerTriggerParser {
         detectTrigger(in: text, prefix: "@")
     }
 
+    static func builtInSideChatCommands() -> [ProviderSlashCommandDescriptor] {
+        [
+            ProviderSlashCommandDescriptor(
+                name: "side",
+                description: L("Start a focused side chat (optional question)", "发起旁聊（可直接输入问题或空开浮窗）"),
+                inputHint: L("question", "问题（可选）"),
+                source: .providerCommand
+            ),
+            ProviderSlashCommandDescriptor(
+                name: "btw",
+                description: L("Ask a side question without interrupting main chat", "旁路提问（/side 别名）"),
+                inputHint: L("question", "问题（可选）"),
+                source: .providerCommand
+            ),
+        ]
+    }
+
+    /// Parses leading `/side ...` or `/btw ...` commands aligned with `t3code`'s `parseSideChatCommand`.
+    static func parseSideChatCommand(_ text: String) -> (matched: Bool, body: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (false, "") }
+        let lower = trimmed.lowercased()
+        for cmd in ["/side", "/btw"] {
+            if lower == cmd {
+                return (true, "")
+            }
+            if lower.hasPrefix(cmd) {
+                let after = trimmed.index(trimmed.startIndex, offsetBy: cmd.count)
+                let nextChar = trimmed[after]
+                if nextChar.isWhitespace {
+                    let body = String(trimmed[after...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (true, body)
+                }
+            }
+        }
+        return (false, "")
+    }
+
     static func mergedSlashCommands(
         query: String,
         providerCommands: [ProviderSlashCommandDescriptor],
-        skills: [SkillDefinition]
+        skills: [SkillDefinition],
+        includeSideChatCommands: Bool = false
     ) -> [ProviderSlashCommandDescriptor] {
         var combined: [ProviderSlashCommandDescriptor] = []
         var seen: Set<String> = []
+        if includeSideChatCommands {
+            for cmd in builtInSideChatCommands() {
+                if seen.insert(cmd.name.lowercased()).inserted {
+                    combined.append(cmd)
+                }
+            }
+        }
         for cmd in providerCommands {
             let normalized = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !normalized.isEmpty, seen.insert(normalized.lowercased()).inserted else { continue }
@@ -6914,6 +7289,7 @@ struct AgentComposerPanel: View {
     @State private var requestedWorkspaceFileRefresh = false
     @State private var editorHeight: CGFloat = UI.s(42)
     @State private var sendButtonPulse = false
+    @State private var editingCitation: AssistantCitation? = nil
 
     private var effectiveModelSelection: ModelSelection {
         thread?.modelSelection ?? viewModel.selectedModelSelection
@@ -6951,10 +7327,12 @@ struct AgentComposerPanel: View {
         let activeProvider = effectiveModelSelection.provider
         let slashItems: [ProviderSlashCommandDescriptor] = {
             guard let trigger = slashTrigger, !slashPopupDismissed else { return [] }
+            let canOfferSideCommands = thread != nil && !(thread?.origin.isChildThread ?? false)
             return AgentComposerTriggerParser.mergedSlashCommands(
                 query: trigger.query,
                 providerCommands: viewModel.providerSlashCommandsByProvider[activeProvider] ?? [],
-                skills: viewModel.discoveredSkills
+                skills: viewModel.discoveredSkills,
+                includeSideChatCommands: canOfferSideCommands
             )
         }()
         let displayedSlashItems = Array(slashItems.prefix(40))
@@ -7055,7 +7433,7 @@ struct AgentComposerPanel: View {
                             }
                         },
                         onFocusChange: { composerFocused = $0 },
-                        onPasteAttachments: { [weak viewModel] outcome, textView in
+                                onPasteAttachments: { [weak viewModel] outcome, textView in
                             guard let viewModel else { return false }
                             return AlmaComposerAttachmentUndo.applyPasteOutcome(
                                 outcome,
@@ -7065,6 +7443,14 @@ struct AgentComposerPanel: View {
                                     set: { [weak viewModel] in viewModel?.pendingAttachments = $0 }
                                 )
                             )
+                        },
+                        onClickCitation: { citation in
+                            editingCitation = citation
+                        },
+                        onClickThreadReference: { ref in
+                            if let tid = ref.threadID {
+                                viewModel.openReferencedSideChat(tid)
+                            }
                         },
                         onKeyCommand: { keyCode in
                             if !displayedSlashItems.isEmpty {
@@ -7095,6 +7481,41 @@ struct AgentComposerPanel: View {
                     .glassRecessed(cornerRadius: 10)
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
                         sendFlightCoordinator?.updateComposerEditorRect(rect)
+                    }
+                    .popover(item: $editingCitation, arrowEdge: .top) { citation in
+                        AlmaComposerCitationCommentSheet(
+                            citation: citation,
+                            onSaveComment: { newComment in
+                                viewModel.draftText = AgentWorkspaceViewModel.updatingCitation(
+                                    citation,
+                                    newComment: newComment,
+                                    in: viewModel.draftText
+                                )
+                                editingCitation = nil
+                                viewModel.composerFocusToken += 1
+                            },
+                            onRemove: {
+                                viewModel.draftText = AgentWorkspaceViewModel.removingCitation(
+                                    citation,
+                                    from: viewModel.draftText
+                                )
+                                editingCitation = nil
+                                viewModel.composerFocusToken += 1
+                            },
+                            onJumpToSource: {
+                                editingCitation = nil
+                                viewModel.navigateToCitation(citation)
+                            },
+                            onDismiss: {
+                                editingCitation = nil
+                                viewModel.composerFocusToken += 1
+                            }
+                        )
+                    }
+                    .onChange(of: viewModel.pendingComposerCitationEdit) { _, pending in
+                        guard let pending else { return }
+                        editingCitation = pending
+                        viewModel.pendingComposerCitationEdit = nil
                     }
 
                     HStack(spacing: 6) {
@@ -8033,6 +8454,27 @@ struct AgentComposerPanel: View {
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty else {
             return
         }
+
+        let sideParsed = AgentComposerTriggerParser.parseSideChatCommand(message)
+        if sideParsed.matched {
+            guard let parentThread = thread, !parentThread.origin.isChildThread else {
+                viewModel.showStandaloneToast(L(
+                    "Send a first message in the main thread before opening a side chat with /side",
+                    "请先在主对话发送首条消息，再使用 /side 发起旁聊"
+                ))
+                return
+            }
+            withAnimation(.almaEaseOut(duration: 0.18)) {
+                viewModel.draftText = ""
+                viewModel.pendingAttachments = []
+                viewModel.composerUndoResetToken += 1
+            }
+            viewModel.clearUnsentInput(for: parentThread.id)
+            viewModel.flushDraftPersistence()
+            viewModel.onSubmitSideChatCommand?(parentThread.id, sideParsed.body, attachments)
+            return
+        }
+
         let isQueueing = (thread?.isRunning == true && mode == .queueAfterActive)
         if !isQueueing {
             sendFlightCoordinator?.beginOutgoingFlight(
@@ -8286,6 +8728,23 @@ enum AgentSideChatFloatingLayout {
             x: min(maxX, max(margin, origin.x)),
             y: min(maxY, max(margin, origin.y))
         )
+    }
+}
+
+/// Isolates observation of `viewModel.activeSideChatThread` so side-chat streaming deltas
+/// only re-evaluate the floating overlay host rather than the parent workspace window.
+struct AgentSideChatOverlayHost: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let containerSize: CGSize
+
+    var body: some View {
+        if let sideThread = viewModel.activeSideChatThread {
+            AgentFloatingSideChatOverlay(
+                viewModel: viewModel,
+                sideThread: sideThread,
+                containerSize: containerSize
+            )
+        }
     }
 }
 
@@ -8614,6 +9073,7 @@ struct AgentSideChatDrawer: View {
     @State private var sideAttachmentStripHeight: CGFloat = 0
     @State private var sideTaskStepsOverlayHeight: CGFloat = 0
     @State private var sideFlightCoordinator = AgentMessageFlightCoordinator()
+    @State private var sideEditingCitation: AssistantCitation? = nil
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -8649,6 +9109,7 @@ struct AgentSideChatDrawer: View {
                         "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
                         "围绕引用片段展开独立追问，不污染主对话上下文，完成后可一键带回。"
                     ),
+                    isSideChatTimeline: true,
                     onAskSelectionOverride: { quote in
                         let formatted = AgentTimelineScrollView.formatSelectionQuote(quote)
                         guard !formatted.isEmpty else { return }
@@ -8657,6 +9118,31 @@ struct AgentSideChatDrawer: View {
                         } else {
                             sideDraftText += "\n\n" + formatted
                         }
+                        sideFocusToken += 1
+                    },
+                    onCiteSelectionOverride: { turnID, snippet, prefix, suffix in
+                        let trimmed = snippet.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        let citation = AssistantCitation(
+                            version: 1,
+                            environmentID: "local",
+                            threadID: sideThread.id,
+                            turnID: turnID,
+                            messageID: "turn-\(turnID.uuidString)",
+                            text: String(trimmed.prefix(AssistantCitation.maxTextLength)),
+                            prefix: prefix,
+                            suffix: suffix,
+                            comment: nil,
+                            sourceOrigin: .sideChat
+                        )
+                        let token = citation.encodeMarkdownLink()
+                        if sideDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            sideDraftText = token + " "
+                        } else {
+                            let sep = sideDraftText.hasSuffix("\n") || sideDraftText.hasSuffix(" ") ? "" : " "
+                            sideDraftText += sep + token + " "
+                        }
+                        sideEditingCitation = citation
                         sideFocusToken += 1
                     }
                 )
@@ -8796,7 +9282,7 @@ struct AgentSideChatDrawer: View {
                 .buttonStyle(.plain)
                 .disabled(sideThread.turns.isEmpty || sideThread.isRunning)
                 .opacity((sideThread.turns.isEmpty || sideThread.isRunning) ? 0.5 : 1)
-                .difHelp(L("Package side-chat Q&A summary back into the main thread", "将旁聊问答结论打包带回主对话"))
+                .difHelp(L("Add this side chat as a structured reference chip in the main thread", "将此旁聊作为结构化引用芯片带回主对话"))
 
                 if let onMinimizeToOrb {
                     Button {
@@ -8873,8 +9359,46 @@ struct AgentSideChatDrawer: View {
                         textView: textView,
                         attachments: $sidePendingAttachments
                     )
+                },
+                onClickCitation: { citation in
+                    sideEditingCitation = citation
+                },
+                onClickThreadReference: { ref in
+                    if let tid = ref.threadID {
+                        viewModel.openReferencedSideChat(tid)
+                    }
                 }
             )
+            .popover(item: $sideEditingCitation, arrowEdge: .top) { citation in
+                AlmaComposerCitationCommentSheet(
+                    citation: citation,
+                    onSaveComment: { newComment in
+                        sideDraftText = AgentWorkspaceViewModel.updatingCitation(
+                            citation,
+                            newComment: newComment,
+                            in: sideDraftText
+                        )
+                        sideEditingCitation = nil
+                        sideFocusToken += 1
+                    },
+                    onRemove: {
+                        sideDraftText = AgentWorkspaceViewModel.removingCitation(
+                            citation,
+                            from: sideDraftText
+                        )
+                        sideEditingCitation = nil
+                        sideFocusToken += 1
+                    },
+                    onJumpToSource: {
+                        sideEditingCitation = nil
+                        viewModel.navigateToCitation(citation)
+                    },
+                    onDismiss: {
+                        sideEditingCitation = nil
+                        sideFocusToken += 1
+                    }
+                )
+            }
             .frame(height: sideEditorHeight)
             .animation(.almaEaseOut(duration: 0.18), value: sideEditorHeight)
             .padding(.horizontal, 8)
@@ -9147,6 +9671,8 @@ struct AlmaComposerEditor: NSViewRepresentable {
     var onCancel: () -> Void
     var onFocusChange: (Bool) -> Void
     var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome, NSTextView) -> Bool)? = nil
+    var onClickCitation: ((AssistantCitation) -> Void)? = nil
+    var onClickThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
     var onKeyCommand: ((UInt16) -> Bool)? = nil
 
     final class TextView: UndoIsolatedTextView {
@@ -9159,6 +9685,8 @@ struct AlmaComposerEditor: NSViewRepresentable {
         var onCancel: (() -> Void)?
         var onFocusChange: ((Bool) -> Void)?
         var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome, NSTextView) -> Bool)?
+        var onClickCitation: ((AssistantCitation) -> Void)?
+        var onClickThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)?
         var onKeyCommand: ((UInt16) -> Bool)?
 
         private var lastMeasuredWidth: CGFloat = -1
@@ -9181,6 +9709,15 @@ struct AlmaComposerEditor: NSViewRepresentable {
             storage.enumerateAttribute(.attachment, in: targetRange, options: []) { value, range, _ in
                 if let sessionAtt = value as? SessionReferenceTextAttachment {
                     output.append(SessionReferenceCodec.encodeToken(sessionAtt.reference))
+                } else if let citationAtt = value as? CitationReferenceTextAttachment {
+                    output.append(citationAtt.citation.encodeMarkdownLink())
+                } else if let threadAtt = value as? ThreadContextReferenceTextAttachment {
+                    let linkTitle = threadAtt.reference.title
+                    if let tid = threadAtt.reference.threadID {
+                        output.append(AssistantCitationCodec.encodeThreadReferenceLink(threadID: tid, title: linkTitle))
+                    } else {
+                        output.append("[\(linkTitle)](t3-context://v1/thread/\(threadAtt.reference.contextID))")
+                    }
                 } else {
                     let chunk = rawNS.substring(with: range).replacingOccurrences(of: "\u{FFFC}", with: "")
                     output.append(chunk)
@@ -9196,7 +9733,18 @@ struct AlmaComposerEditor: NSViewRepresentable {
             for segment in segments {
                 switch segment {
                 case .text(let chunk):
-                    attr.append(NSAttributedString(string: chunk, attributes: baseAttrs))
+                    for inlineSeg in AssistantCitationCodec.parseSegments(from: chunk) {
+                        switch inlineSeg {
+                        case .text(let plainChunk):
+                            attr.append(NSAttributedString(string: plainChunk, attributes: baseAttrs))
+                        case .citation(let citation):
+                            let att = CitationReferenceTextAttachment(citation: citation, fontScale: editorFontScale)
+                            attr.append(NSAttributedString(attachment: att))
+                        case .threadRef(let ref):
+                            let att = ThreadContextReferenceTextAttachment(reference: ref, fontScale: editorFontScale)
+                            attr.append(NSAttributedString(attachment: att))
+                        }
+                    }
                 case .session(let ref):
                     let attachment = SessionReferenceTextAttachment(reference: ref, fontScale: editorFontScale)
                     attr.append(NSAttributedString(attachment: attachment))
@@ -9319,7 +9867,9 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 }
             }
             if let rawString = pasteboard.string(forType: .string),
-               rawString.contains(SessionReferenceCodec.tokenPrefix) {
+               rawString.contains(SessionReferenceCodec.tokenPrefix)
+                || rawString.contains(AssistantCitation.schemePrefix)
+                || rawString.contains("t3-context://v1/thread/") {
                 insertAttributedWithUndo(attributedString(fromSerialized: rawString))
                 return true
             }
@@ -9331,7 +9881,9 @@ struct AlmaComposerEditor: NSViewRepresentable {
             let sel = selectedRange()
             guard sel.length > 0 else { return false }
             let serialized = serializedSessionText(in: sel)
-            let plain = SessionReferenceCodec.plainDisplayString(from: serialized)
+            let plain = AssistantCitationCodec.plainDisplayString(
+                from: SessionReferenceCodec.plainDisplayString(from: serialized)
+            )
             guard serialized != plain else { return false }
 
             let pb = NSPasteboard.general
@@ -9423,6 +9975,43 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 return super.performDragOperation(sender)
             }
             return handleAttachmentOutcome(outcome)
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 1,
+               let storage = textStorage,
+               let layoutManager,
+               let textContainer {
+                let pointInView = convert(event.locationInWindow, from: nil)
+                let pointInContainer = NSPoint(
+                    x: pointInView.x - textContainerOrigin.x,
+                    y: pointInView.y - textContainerOrigin.y
+                )
+                var fraction: CGFloat = 0
+                let glyphIdx = layoutManager.glyphIndex(
+                    for: pointInContainer,
+                    in: textContainer,
+                    fractionOfDistanceThroughGlyph: &fraction
+                )
+                let charIdx = layoutManager.characterIndexForGlyph(at: glyphIdx)
+                if charIdx < storage.length {
+                    let glyphRect = layoutManager.boundingRect(
+                        forGlyphRange: NSRange(location: glyphIdx, length: 1),
+                        in: textContainer
+                    ).offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+                    if glyphRect.contains(pointInView) {
+                        if let citationAtt = storage.attribute(.attachment, at: charIdx, effectiveRange: nil) as? CitationReferenceTextAttachment {
+                            onClickCitation?(citationAtt.citation)
+                            return
+                        }
+                        if let threadAtt = storage.attribute(.attachment, at: charIdx, effectiveRange: nil) as? ThreadContextReferenceTextAttachment {
+                            onClickThreadReference?(threadAtt.reference)
+                            return
+                        }
+                    }
+                }
+            }
+            super.mouseDown(with: event)
         }
 
         override func keyDown(with event: NSEvent) {
@@ -9572,6 +10161,8 @@ struct AlmaComposerEditor: NSViewRepresentable {
         view.onCancel = onCancel
         view.onFocusChange = onFocusChange
         view.onPasteAttachments = onPasteAttachments
+        view.onClickCitation = onClickCitation
+        view.onClickThreadReference = onClickThreadReference
         view.onKeyCommand = onKeyCommand
         view.recomputeIdealHeight(force: false)
     }

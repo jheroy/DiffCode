@@ -1162,6 +1162,7 @@ struct AlmaMarkdownView: View, Equatable {
     var isStreaming: Bool = false
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onAskSelection: ((String) -> Void)? = nil
+    var onCiteSelection: ((String, String?, String?) -> Void)? = nil
     var onSideChatSelection: ((String) -> Void)? = nil
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
@@ -1174,7 +1175,7 @@ struct AlmaMarkdownView: View, Equatable {
     }
 
     private var selectionEnabled: Bool {
-        onAskSelection != nil || onSideChatSelection != nil
+        onAskSelection != nil || onCiteSelection != nil || onSideChatSelection != nil
     }
 
     var body: some View {
@@ -1219,6 +1220,7 @@ struct AlmaMarkdownView: View, Equatable {
 
     private func syncSelectionCallbacks() {
         selectionCoordinator.onAskSelection = onAskSelection
+        selectionCoordinator.onCiteSelection = onCiteSelection
         selectionCoordinator.onSideChatSelection = onSideChatSelection
     }
 }
@@ -2519,6 +2521,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     var selectedText: String = ""
     var selectionLocalRect: CGRect = .zero
     var selectionVersion: Int = 0
+    var selectedPrefix: String? = nil
+    var selectedSuffix: String? = nil
     weak var activeTextView: NSTextView?
 
     @ObservationIgnored weak var pillHostView: NSView?
@@ -2527,6 +2531,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored private var isScrollRefreshScheduled = false
 
     @ObservationIgnored var onAskSelection: ((String) -> Void)?
+    @ObservationIgnored var onCiteSelection: ((String, String?, String?) -> Void)?
     @ObservationIgnored var onSideChatSelection: ((String) -> Void)?
 
     deinit {
@@ -2550,6 +2555,24 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         }
         activeTextView = textView
         selectedText = trimmed
+        let nsFull = textView.string as NSString
+        let sel = textView.selectedRange()
+        if sel.location != NSNotFound, sel.location <= nsFull.length {
+            let prefixStart = max(0, sel.location - 32)
+            let prefixLen = max(0, sel.location - prefixStart)
+            let rawPrefix = nsFull.substring(with: NSRange(location: prefixStart, length: prefixLen))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            selectedPrefix = rawPrefix.isEmpty ? nil : rawPrefix
+
+            let selEnd = min(nsFull.length, sel.location + sel.length)
+            let suffixLen = min(32, max(0, nsFull.length - selEnd))
+            let rawSuffix = nsFull.substring(with: NSRange(location: selEnd, length: suffixLen))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            selectedSuffix = rawSuffix.isEmpty ? nil : rawSuffix
+        } else {
+            selectedPrefix = nil
+            selectedSuffix = nil
+        }
         selectionLocalRect = localRect
         selectionActivationID &+= 1
         selectionVersion &+= 1
@@ -2568,6 +2591,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         activeTextView?.setSelectedRange(NSRange(location: 0, length: 0))
         activeTextView = nil
         selectedText = ""
+        selectedPrefix = nil
+        selectedSuffix = nil
         selectionLocalRect = .zero
         selectionActivationID &+= 1
         selectionVersion &+= 1
@@ -2577,8 +2602,14 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     func triggerAsk() {
         let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !snippet.isEmpty else { return }
+        let prefix = selectedPrefix
+        let suffix = selectedSuffix
         clearSelection()
-        onAskSelection?(snippet)
+        if let onCiteSelection {
+            onCiteSelection(snippet, prefix, suffix)
+        } else {
+            onAskSelection?(snippet)
+        }
     }
 
     func triggerSideChat() {
@@ -2801,14 +2832,14 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             guard !selected.isEmpty else { return baseMenu }
 
             var customItems: [NSMenuItem] = []
-            if selectionCoordinator?.onAskSelection != nil {
+            if selectionCoordinator?.onAskSelection != nil || selectionCoordinator?.onCiteSelection != nil {
                 let askItem = NSMenuItem(
-                    title: L("Ask in Current Thread", "在当前会话提问"),
+                    title: L("Cite & Ask in Thread", "引用并在当前会话提问"),
                     action: #selector(handleAskInCurrentThread(_:)),
                     keyEquivalent: ""
                 )
                 askItem.target = self
-                askItem.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: nil)
+                askItem.image = NSImage(systemSymbolName: "quote.bubble", accessibilityDescription: nil)
                 customItems.append(askItem)
             }
             if selectionCoordinator?.onSideChatSelection != nil {
@@ -2839,10 +2870,23 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         @objc private func handleAskInCurrentThread(_ sender: Any?) {
             let range = selectedRange()
             guard range.length > 0 else { return }
-            let selected = (string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            let nsFull = string as NSString
+            let selected = nsFull.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !selected.isEmpty else { return }
-            selectionCoordinator?.clearSelection()
-            selectionCoordinator?.onAskSelection?(selected)
+            let pStart = max(0, range.location - 32)
+            let rawPrefix = nsFull.substring(with: NSRange(location: pStart, length: range.location - pStart))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let sStart = min(nsFull.length, range.location + range.length)
+            let sLen = min(32, max(0, nsFull.length - sStart))
+            let rawSuffix = nsFull.substring(with: NSRange(location: sStart, length: sLen))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let coordinator = selectionCoordinator
+            coordinator?.clearSelection()
+            if let onCite = coordinator?.onCiteSelection {
+                onCite(selected, rawPrefix.isEmpty ? nil : rawPrefix, rawSuffix.isEmpty ? nil : rawSuffix)
+            } else {
+                coordinator?.onAskSelection?(selected)
+            }
         }
 
         @objc private func handleAskInSideChat(_ sender: Any?) {
@@ -3361,14 +3405,14 @@ private struct AlmaMarkdownSelectionOverlay: View {
                         : anchor.rect.minY - max(34, pillH + 6)
 
                     HStack(spacing: 4) {
-                        if coordinator.onAskSelection != nil {
+                        if coordinator.onAskSelection != nil || coordinator.onCiteSelection != nil {
                             Button {
                                 coordinator.triggerAsk()
                             } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: "text.bubble")
+                                    Image(systemName: "quote.bubble")
                                         .font(.ui(size: 10, weight: .semibold))
-                                    Text(L("Ask in Thread", "在当前会话提问"))
+                                    Text(L("Cite & Ask", "引用提问"))
                                         .font(.ui(size: 10.5, weight: .medium))
                                 }
                                 .foregroundStyle(Color.difText)
@@ -3377,10 +3421,10 @@ private struct AlmaMarkdownSelectionOverlay: View {
                                 .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
-                            .difHelp(L("Quote selection into the current thread composer", "引用选中内容并在当前会话继续提问"))
+                            .difHelp(L("Cite selection as a reference chip in the current composer", "将选中内容以引用卡片插入当前输入框提问"))
                         }
 
-                        if coordinator.onAskSelection != nil && coordinator.onSideChatSelection != nil {
+                        if (coordinator.onAskSelection != nil || coordinator.onCiteSelection != nil) && coordinator.onSideChatSelection != nil {
                             Rectangle()
                                 .fill(Color.difHairline)
                                 .frame(width: 1, height: 14)

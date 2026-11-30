@@ -659,6 +659,7 @@ actor ProviderRegistry {
                                 case .statusNote(let note):
                                     onEvent(.statusNote(note))
                                 case .thinkingFinished,
+                                     .turnCursor,
                                      .permissionRequested,
                                      .userInputRequested,
                                      .usageUpdated,

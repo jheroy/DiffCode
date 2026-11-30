@@ -9,6 +9,14 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
 
     let kind: T3ProviderKind = .claude
     let transportKind: ProviderTransportKind = .cliStreamJson
+    var nativeCapabilities: ProviderNativeCapabilities {
+        ProviderNativeCapabilities(
+            supportsNativeFork: true,
+            supportsNativeForkFromTurn: false,
+            supportsNativeRollback: true,
+            supportsForkWhileRunning: true
+        )
+    }
 
     private let searchPathsOverride: [String]?
 
@@ -190,6 +198,24 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> any T3ProviderSession {
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            resumeAtMessageID: nil,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
+        )
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        resumeAtMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
         }
@@ -217,10 +243,79 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                 environment: env,
                 cwd: cwd,
                 initialSessionID: resumeSessionID,
+                forkOnFirstTurn: false,
+                resumeSessionAt: resumeAtMessageID,
                 initialRuntimeMode: runtimeMode,
                 initialModelSelection: modelSelection
             )
         }
+    }
+
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        guard !AppEnvironment.isAppStore,
+              let resolved = resolveExecutable(config: config) else {
+            return nil
+        }
+        let env = buildEnvironment(config: config)
+        switch resolved {
+        case .acp(let acpPath):
+            let acpSession = GenericACPSession(
+                provider: .claude,
+                executable: acpPath,
+                arguments: config.customArguments,
+                environment: env,
+                cwd: cwd,
+                runtimeMode: runtimeMode,
+                modelSelection: modelSelection
+            )
+            let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
+            return forked ? acpSession : nil
+        case .streamJson(let cliPath):
+            return ClaudeSession(
+                executable: cliPath,
+                customArguments: config.customArguments,
+                environment: env,
+                cwd: cwd,
+                initialSessionID: sourceSessionID,
+                forkOnFirstTurn: true,
+                resumeSessionAt: boundaryAssistantMessageID,
+                initialRuntimeMode: runtimeMode,
+                initialModelSelection: modelSelection
+            )
+        }
+    }
+
+    func rollbackSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sessionID: String,
+        beforeTurnID: String?,
+        upToAssistantMessageID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeRollbackOutcome {
+        guard keptTurnCount > 0 else {
+            return .succeeded(updatedSessionID: nil)
+        }
+        guard !AppEnvironment.isAppStore,
+              let resolved = resolveExecutable(config: config),
+              case .streamJson = resolved,
+              let resumeAt = upToAssistantMessageID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !resumeAt.isEmpty else {
+            return .unsupported
+        }
+        return .deferredResumeAt(sessionID: sessionID, resumeAtMessageID: resumeAt)
     }
 
     func resolvedConfigDirectory(config: ProviderInstanceConfig) -> URL {
@@ -277,6 +372,8 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
 
     static func buildTurnArguments(
         resumeSessionID: String?,
+        forkSession: Bool = false,
+        resumeSessionAt: String? = nil,
         interactionMode: InteractionMode,
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?,
@@ -292,6 +389,12 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         ]
         if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
             args += ["--resume", resume]
+            if forkSession {
+                args.append("--fork-session")
+            }
+            if let resumeAt = resumeSessionAt?.trimmingCharacters(in: .whitespacesAndNewlines), !resumeAt.isEmpty {
+                args += ["--resume-session-at", resumeAt]
+            }
         }
         if let model = modelSelection?.modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
             args += ["--model", model]
@@ -523,6 +626,11 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                 sawPartialText = false
                 sawPartialThinking = false
             }
+            if (parentToolUseID ?? "").isEmpty,
+               let msgUUID = frame["uuid"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !msgUUID.isEmpty {
+                deltas.append(.turnCursor(turnID: nil, assistantMessageID: msgUUID))
+            }
             if let content = frame["message"]?["content"]?.arrayValue {
                 for part in content {
                     switch part["type"]?.stringValue {
@@ -692,6 +800,8 @@ final class ClaudeSession: T3ProviderSession, @unchecked Sendable {
         environment: [String: String],
         cwd: URL,
         initialSessionID: String?,
+        forkOnFirstTurn: Bool = false,
+        resumeSessionAt: String? = nil,
         initialRuntimeMode: RuntimeMode,
         initialModelSelection: ModelSelection?
     ) {
@@ -701,6 +811,8 @@ final class ClaudeSession: T3ProviderSession, @unchecked Sendable {
             environment: environment,
             cwd: cwd,
             initialSessionID: initialSessionID,
+            forkOnFirstTurn: forkOnFirstTurn,
+            resumeSessionAt: resumeSessionAt,
             runtimeMode: initialRuntimeMode,
             modelSelection: initialModelSelection
         )
@@ -789,6 +901,8 @@ private actor ClaudeSessionActor {
     }
     private var activeProcess: InteractiveLineProcess?
     private var pendingReplies: [String: PendingReply] = [:]
+    private var pendingForkOnNextTurn: Bool
+    private var pendingResumeSessionAt: String?
 
     init(
         executable: String,
@@ -796,6 +910,8 @@ private actor ClaudeSessionActor {
         environment: [String: String],
         cwd: URL,
         initialSessionID: String?,
+        forkOnFirstTurn: Bool = false,
+        resumeSessionAt: String? = nil,
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) {
@@ -804,6 +920,8 @@ private actor ClaudeSessionActor {
         self.environment = environment
         self.cwd = cwd
         self.sessionIDBox = LockedSessionIDBox(initialSessionID ?? "")
+        self.pendingForkOnNextTurn = forkOnFirstTurn
+        self.pendingResumeSessionAt = resumeSessionAt
         self.runtimeMode = runtimeMode
         self.modelSelection = modelSelection
     }
@@ -820,13 +938,19 @@ private actor ClaudeSessionActor {
         if let modelSelection {
             self.modelSelection = modelSelection
         }
+        let useFork = pendingForkOnNextTurn
+        let useResumeAt = pendingResumeSessionAt
         let args = ClaudeDriver.buildTurnArguments(
             resumeSessionID: currentSessionID.isEmpty ? nil : currentSessionID,
+            forkSession: useFork,
+            resumeSessionAt: useResumeAt,
             interactionMode: interactionMode,
             runtimeMode: runtimeMode,
             modelSelection: self.modelSelection,
             customArguments: customArguments
         )
+        pendingForkOnNextTurn = false
+        pendingResumeSessionAt = nil
         var env = environment
         if let thinkingOpt = self.modelSelection?.options.first(where: { $0.optionID == "thinking" })?.value {
             if thinkingOpt == "off" {

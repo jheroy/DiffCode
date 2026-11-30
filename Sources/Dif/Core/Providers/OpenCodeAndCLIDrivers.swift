@@ -8,6 +8,14 @@ import Foundation
 final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
     let kind: T3ProviderKind = .opencode
     let transportKind: ProviderTransportKind = .httpSse
+    var nativeCapabilities: ProviderNativeCapabilities {
+        ProviderNativeCapabilities(
+            supportsNativeFork: true,
+            supportsNativeForkFromTurn: true,
+            supportsNativeRollback: true,
+            supportsForkWhileRunning: true
+        )
+    }
 
     private let searchPathsOverride: [String]?
 
@@ -218,6 +226,67 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         )
         try await session.initializeSession(resumeSessionID: resumeSessionID)
         return session
+    }
+
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        guard !AppEnvironment.isAppStore else { return nil }
+        let conn = try await connectOrSpawnServer(config: config, cwd: cwd)
+        let session = OpenCodeSession(
+            connection: conn,
+            cwd: cwd,
+            initialRuntimeMode: runtimeMode,
+            initialModelSelection: modelSelection
+        )
+        do {
+            try await session.initializeFork(
+                sourceSessionID: sourceSessionID,
+                beforeMessageID: nextUserMessageID
+            )
+            return session
+        } catch {
+            await session.close()
+            throw error
+        }
+    }
+
+    func rollbackSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sessionID: String,
+        beforeTurnID: String?,
+        upToAssistantMessageID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeRollbackOutcome {
+        guard keptTurnCount > 0 else {
+            return .succeeded(updatedSessionID: nil)
+        }
+        guard !AppEnvironment.isAppStore,
+              let targetMessageID = beforeTurnID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !targetMessageID.isEmpty else {
+            return .unsupported
+        }
+        let conn = try await connectOrSpawnServer(config: config, cwd: cwd)
+        let session = OpenCodeSession(
+            connection: conn,
+            cwd: cwd,
+            initialRuntimeMode: runtimeMode,
+            initialModelSelection: modelSelection
+        )
+        let outcome = await session.performRollback(sessionID: sessionID, beforeMessageID: targetMessageID)
+        await session.close()
+        return outcome
     }
 
     private func connectOrSpawnServer(config: ProviderInstanceConfig, cwd: URL) async throws -> OpenCodeServerConnection {
@@ -1136,6 +1205,71 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         markAppliedModel(currentModelSelection())
     }
 
+    func initializeFork(sourceSessionID: String, beforeMessageID: String?) async throws {
+        var payloads: [JSONValue] = []
+        if let before = beforeMessageID?.trimmingCharacters(in: .whitespacesAndNewlines), !before.isEmpty {
+            payloads.append(.object(["before": .string(before)]))
+            payloads.append(.object(["messageID": .string(before)]))
+        } else {
+            payloads.append(.object([:]))
+        }
+        var forkedID: String?
+        var lastError: Error?
+        for body in payloads {
+            do {
+                let data = try await connection.post(
+                    path: "/api/session/\(sourceSessionID)/fork",
+                    json: body
+                )
+                let json = try JSONValue.decode(from: data)
+                let sid = json["data"]?["id"]?.stringValue ?? json["id"]?.stringValue ?? ""
+                if !sid.isEmpty {
+                    forkedID = sid
+                    break
+                }
+            } catch {
+                lastError = error
+            }
+        }
+        guard let sid = forkedID else {
+            throw lastError ?? ProviderDriverError.protocolError(.opencode, detail: "POST /api/session/\(sourceSessionID)/fork returned no id")
+        }
+        sessionID = sid
+        markAppliedModel(currentModelSelection())
+    }
+
+    func performRollback(sessionID targetID: String, beforeMessageID: String) async -> ProviderNativeRollbackOutcome {
+        // 1. Try OpenCode v2 two-stage revert (`revert/stage` with `files: false` + `revert/commit`).
+        do {
+            _ = try await connection.post(
+                path: "/api/session/\(targetID)/revert/stage",
+                json: .object([
+                    "messageID": .string(beforeMessageID),
+                    "files": .bool(false),
+                ])
+            )
+            _ = try await connection.post(
+                path: "/api/session/\(targetID)/revert/commit",
+                json: .object([:])
+            )
+            return .succeeded(updatedSessionID: targetID)
+        } catch {
+            _ = try? await connection.post(path: "/api/session/\(targetID)/revert/clear", json: .object([:]))
+        }
+
+        // 2. Fallback to OpenCode v1 session.fork truncation producing a clean replacement session ID.
+        if let data = try? await connection.post(
+            path: "/api/session/\(targetID)/fork",
+            json: .object(["messageID": .string(beforeMessageID)])
+        ),
+           let json = try? JSONValue.decode(from: data),
+           let newID = json["data"]?["id"]?.stringValue ?? json["id"]?.stringValue,
+           !newID.isEmpty {
+            return .succeeded(updatedSessionID: newID)
+        }
+        return .unsupported
+    }
+
     func sendPrompt(
         _ prompt: String,
         attachments: [ChatAttachment],
@@ -1172,7 +1306,14 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
             interactionMode: interactionMode,
             delivery: nil
         )
-        _ = try await connection.post(path: "/api/session/\(sid)/prompt", json: body)
+        let promptResp = try await connection.post(path: "/api/session/\(sid)/prompt", json: body)
+        if let respJSON = try? JSONValue.decode(from: promptResp),
+           let msgID = respJSON["info"]?["id"]?.stringValue
+            ?? respJSON["data"]?["info"]?["id"]?.stringValue
+            ?? respJSON["id"]?.stringValue,
+           !msgID.isEmpty {
+            onDelta(.turnCursor(turnID: msgID, assistantMessageID: nil))
+        }
 
         var parser = SSEFrameParser()
         var tracker = StreamTurnTracker()
@@ -1273,6 +1414,13 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
                 finishThinkingIfNeeded()
                 return false
             }
+        }
+
+        if type == "message.updated",
+           let info = data["info"] ?? data.objectValue.map({ _ in data }),
+           info["role"]?.stringValue == "user",
+           let msgID = info["id"]?.stringValue, !msgID.isEmpty {
+            onDelta(.turnCursor(turnID: msgID, assistantMessageID: nil))
         }
 
         if type == "form.created" {
@@ -1953,6 +2101,14 @@ enum ACPRegistryClient {
 final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
     let kind: T3ProviderKind
     let transportKind: ProviderTransportKind = .acp
+    var nativeCapabilities: ProviderNativeCapabilities {
+        ProviderNativeCapabilities(
+            supportsNativeFork: true,
+            supportsNativeForkFromTurn: false,
+            supportsNativeRollback: false,
+            supportsForkWhileRunning: true
+        )
+    }
 
     private let searchPathsOverride: [String]?
 
@@ -2232,6 +2388,46 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
         try await session.connect(resumeSessionID: resumeSessionID)
         return session
     }
+
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        guard !AppEnvironment.isAppStore else { return nil }
+        let spec: (executable: String, arguments: [String], environment: [String: String])
+        if let localSpec = resolveLaunchSpec(config: config, runtimeMode: runtimeMode) {
+            spec = localSpec
+        } else if Self.resolvedRegistryAgentID(for: config) != nil,
+                  let fetched = try? await ACPRegistryClient.fetchRegistry(),
+                  let registrySpec = resolveLaunchSpec(config: config, runtimeMode: runtimeMode, registryIndex: fetched) {
+            spec = registrySpec
+        } else {
+            return nil
+        }
+
+        let session = GenericACPSession(
+            provider: kind,
+            executable: spec.executable,
+            arguments: spec.arguments,
+            environment: spec.environment,
+            cwd: cwd,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection,
+            authMethodID: ProviderInstanceConfig.nonEmpty(config.acpAuthMethodID)
+        )
+        let forked = try await session.connectFork(sourceSessionID: sourceSessionID)
+        if !forked {
+            await session.close()
+            return nil
+        }
+        return session
+    }
 }
 
 /// Reusable interactive ACP JSON-RPC session shared by `.grok`, `.kiro`, `.fx`, `.acpCustom`, and ACP fallbacks.
@@ -2266,6 +2462,14 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
 
     func connect(resumeSessionID: String?) async throws {
         self.sessionID = try await stateActor.connect(resumeSessionID: resumeSessionID)
+    }
+
+    func connectFork(sourceSessionID: String) async throws -> Bool {
+        if let sid = try await stateActor.connectFork(sourceSessionID: sourceSessionID) {
+            self.sessionID = sid
+            return true
+        }
+        return false
     }
 
     func sendPrompt(
@@ -2413,6 +2617,61 @@ private actor GenericACPSessionActor {
         }
         self.sessionID = sid
 
+        if let modelID = modelSelection?.modelID, !modelID.isEmpty {
+            _ = try? await conn.request(
+                method: "session/set_model",
+                params: .object(["sessionId": .string(sid), "modelId": .string(modelID)])
+            )
+        }
+        return sid
+    }
+
+    func connectFork(sourceSessionID: String) async throws -> String? {
+        let proc = try InteractiveLineProcess(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            workingDirectory: cwd
+        )
+        let conn = JSONRPCConnection(provider: provider, process: proc)
+        await conn.setHandlers(
+            onNotification: { [weak self] method, params in
+                await self?.handleNotification(method: method, params: params)
+            },
+            onServerRequest: { [weak self] id, method, params in
+                await self?.handleServerRequest(id: id, method: method, params: params)
+            },
+            onDisconnect: { [weak self] _ in
+                Task { await self?.drainPendingPermissions() }
+            }
+        )
+        self.rpc = conn
+
+        let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+        if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
+            _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
+        } else if let fallbackAuth = GenericACPDriver.resolvedAuthMethodID(configured: authMethodID, initializeResult: initResult) {
+            _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(fallbackAuth)]))
+        }
+
+        let forkCap = initResult["agentCapabilities"]?["sessionCapabilities"]?["fork"]
+        guard let forkCap, !forkCap.isNull else {
+            return nil
+        }
+
+        guard let forked = try? await conn.request(
+            method: "session/fork",
+            params: .object([
+                "sessionId": .string(sourceSessionID),
+                "cwd": .string(cwd.path),
+                "mcpServers": .array([]),
+            ])
+        ),
+        let sid = forked["sessionId"]?.stringValue,
+        !sid.isEmpty else {
+            return nil
+        }
+        self.sessionID = sid
         if let modelID = modelSelection?.modelID, !modelID.isEmpty {
             _ = try? await conn.request(
                 method: "session/set_model",

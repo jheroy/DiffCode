@@ -72,8 +72,10 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = SessionReferenceCodec.plainDisplayString(
-            from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let extractedUser = AssistantCitationCodec.plainDisplayString(
+            from: SessionReferenceCodec.plainDisplayString(
+                from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+            )
         )
         let cleanMessage = extractedUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMessage = cleanMessage.isEmpty ? userMessage.trimmingCharacters(in: .whitespacesAndNewlines) : cleanMessage
@@ -192,8 +194,10 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = SessionReferenceCodec.plainDisplayString(
-            from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let extractedUser = AssistantCitationCodec.plainDisplayString(
+            from: SessionReferenceCodec.plainDisplayString(
+                from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+            )
         )
         let cleanMessage = extractedUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMessage = cleanMessage.isEmpty ? userMessage.trimmingCharacters(in: .whitespacesAndNewlines) : cleanMessage
@@ -259,8 +263,10 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = SessionReferenceCodec.plainDisplayString(
-            from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+        let extractedUser = AssistantCitationCodec.plainDisplayString(
+            from: SessionReferenceCodec.plainDisplayString(
+                from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
+            )
         )
         let effectiveMessage = nonEmpty(extractedUser) ?? nonEmpty(userMessage) ?? ""
         let trimmedProject = nonEmpty(projectTitle)

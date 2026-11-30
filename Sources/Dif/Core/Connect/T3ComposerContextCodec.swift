@@ -79,6 +79,67 @@ enum T3ComposerContextCodec {
         return .object(obj)
     }
 
+    /// Expands `t3-context://v1/thread/...` links by loading matching threads from `resolveThread` and
+    /// embedding budgeted transcripts (`PortableContextHandoff`) directly into `context.records`.
+    static func resolveThreadReferences(
+        in text: String,
+        context: JSONValue?,
+        resolveThread: (UUID) async -> AgentThreadRecord?
+    ) async -> JSONValue? {
+        let threadOccurrences = collectReferences(in: text).filter { $0.kind == "thread" }
+        let existingRecords = context?.objectValue?["records"]?.arrayValue ?? []
+        var existingIDs: Set<String> = Set(existingRecords.compactMap { $0.objectValue?["contextId"]?.stringValue })
+
+        var updatedRecords: [JSONValue] = []
+        updatedRecords.reserveCapacity(existingRecords.count + threadOccurrences.count)
+        var didModify = false
+
+        for item in existingRecords {
+            guard var obj = item.objectValue,
+                  obj["kind"]?.stringValue == "thread" else {
+                updatedRecords.append(item)
+                continue
+            }
+            if obj["resolvedTranscript"] == nil,
+               let rawID = obj["threadId"]?.stringValue ?? obj["contextId"]?.stringValue.flatMap({
+                   AssistantCitationCodec.threadUUID(fromContextID: $0)?.uuidString
+               }),
+               let uuid = UUID(uuidString: rawID),
+               let thread = await resolveThread(uuid) {
+                obj["resolvedTranscript"] = .string(PortableContextHandoff.buildReferencedThreadContext(thread: thread))
+                didModify = true
+            }
+            updatedRecords.append(.object(obj))
+        }
+
+        for occ in threadOccurrences where !existingIDs.contains(occ.contextID) {
+            existingIDs.insert(occ.contextID)
+            guard let uuid = AssistantCitationCodec.threadUUID(fromContextID: occ.contextID) else { continue }
+            if let thread = await resolveThread(uuid) {
+                let transcript = PortableContextHandoff.buildReferencedThreadContext(thread: thread)
+                updatedRecords.append(.object([
+                    "version": .int(1),
+                    "kind": .string("thread"),
+                    "contextId": .string(occ.contextID),
+                    "label": .string(occ.label),
+                    "title": .string(thread.title),
+                    "threadId": .string(thread.id.uuidString),
+                    "environmentId": .string("local"),
+                    "resolvedTranscript": .string(transcript),
+                ]))
+                didModify = true
+            }
+        }
+
+        guard didModify else { return context }
+        var root = context?.objectValue ?? [:]
+        if root["version"] == nil {
+            root["version"] = .int(1)
+        }
+        root["records"] = .array(updatedRecords)
+        return .object(root)
+    }
+
     /// Expands `t3-context://` references into readable markers and an appended `<t3_context version="1">` envelope for providers.
     static func projectForProvider(text: String, context: JSONValue?) -> String {
         let occurrences = collectReferences(in: text)
@@ -234,6 +295,10 @@ enum T3ComposerContextCodec {
             }
             return (["terminal: \(label)"] + lines).joined(separator: "\n")
         case "thread":
+            if let transcript = record["resolvedTranscript"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !transcript.isEmpty {
+                return transcript
+            }
             let title = record["title"]?.stringValue ?? ""
             let threadID = record["threadId"]?.stringValue ?? ""
             let envID = record["environmentId"]?.stringValue ?? ""

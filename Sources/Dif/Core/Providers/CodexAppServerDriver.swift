@@ -9,6 +9,14 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
 
     let kind: T3ProviderKind = .codex
     let transportKind: ProviderTransportKind = .jsonRpcStdio
+    var nativeCapabilities: ProviderNativeCapabilities {
+        ProviderNativeCapabilities(
+            supportsNativeFork: true,
+            supportsNativeForkFromTurn: true,
+            supportsNativeRollback: true,
+            supportsForkWhileRunning: true
+        )
+    }
 
     private let searchPathsOverride: [String]?
 
@@ -264,6 +272,97 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         }
     }
 
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        guard !AppEnvironment.isAppStore,
+              let resolved = resolveExecutable(config: config) else {
+            return nil
+        }
+        ensureCodexDirectories(config: config)
+        let env = buildEnvironment(config: config)
+        switch resolved {
+        case .acp(let acpPath):
+            let acpSession = GenericACPSession(
+                provider: .codex,
+                executable: acpPath,
+                arguments: config.customArguments,
+                environment: env,
+                cwd: cwd,
+                runtimeMode: runtimeMode,
+                modelSelection: modelSelection
+            )
+            let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
+            return forked ? acpSession : nil
+        case .appServer(let exePath):
+            var args = Self.appServerArguments()
+            args.append(contentsOf: config.customArguments)
+            let session = CodexSession(
+                executable: exePath,
+                arguments: args,
+                environment: env,
+                cwd: cwd,
+                initialRuntimeMode: runtimeMode,
+                initialModelSelection: modelSelection
+            )
+            do {
+                try await session.connectFork(sourceSessionID: sourceSessionID, lastTurnID: boundaryTurnID)
+                return session
+            } catch {
+                await session.close()
+                throw error
+            }
+        }
+    }
+
+    func rollbackSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sessionID: String,
+        beforeTurnID: String?,
+        upToAssistantMessageID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeRollbackOutcome {
+        guard keptTurnCount > 0 else {
+            return .succeeded(updatedSessionID: nil)
+        }
+        guard !AppEnvironment.isAppStore,
+              let resolved = resolveExecutable(config: config),
+              case .appServer(let exePath) = resolved else {
+            return .unsupported
+        }
+        ensureCodexDirectories(config: config)
+        let env = buildEnvironment(config: config)
+        var args = Self.appServerArguments()
+        args.append(contentsOf: config.customArguments)
+        let tempSession = CodexSession(
+            executable: exePath,
+            arguments: args,
+            environment: env,
+            cwd: cwd,
+            initialRuntimeMode: runtimeMode,
+            initialModelSelection: modelSelection
+        )
+        let outcome = await tempSession.performRollback(
+            sessionID: sessionID,
+            beforeTurnID: beforeTurnID,
+            keptTurnCount: keptTurnCount,
+            totalTurnCount: totalTurnCount
+        )
+        await tempSession.close()
+        return outcome
+    }
+
     func resolvedCodexHome(config: ProviderInstanceConfig) -> URL {
         if let envHome = ProviderInstanceConfig.expandTildePath(config.environmentOverrides["CODEX_HOME"]) {
             return URL(fileURLWithPath: envHome, isDirectory: true)
@@ -339,6 +438,29 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         ]
         if let model, !model.isEmpty {
             params["model"] = .string(model)
+        }
+        return .object(params)
+    }
+
+    static func makeThreadForkParams(
+        sourceThreadID: String,
+        cwd: URL,
+        model: String?,
+        runtimeMode: RuntimeMode,
+        lastTurnID: String?
+    ) -> JSONValue {
+        var params: [String: JSONValue] = [
+            "threadId": .string(sourceThreadID),
+            "cwd": .string(cwd.path),
+            "approvalPolicy": .string(approvalPolicy(for: runtimeMode)),
+            "sandbox": .string(sandboxMode(for: runtimeMode)),
+            "excludeTurns": .bool(true),
+        ]
+        if let model, !model.isEmpty {
+            params["model"] = .string(model)
+        }
+        if let lastTurnID = lastTurnID?.trimmingCharacters(in: .whitespacesAndNewlines), !lastTurnID.isEmpty {
+            params["lastTurnId"] = .string(lastTurnID)
         }
         return .object(params)
     }
@@ -654,6 +776,24 @@ final class CodexSession: T3ProviderSession, @unchecked Sendable {
         self.sessionID = try await stateActor.connect(resumeSessionID: resumeSessionID)
     }
 
+    func connectFork(sourceSessionID: String, lastTurnID: String?) async throws {
+        self.sessionID = try await stateActor.connectFork(sourceSessionID: sourceSessionID, lastTurnID: lastTurnID)
+    }
+
+    func performRollback(
+        sessionID: String,
+        beforeTurnID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int
+    ) async -> ProviderNativeRollbackOutcome {
+        await stateActor.performRollback(
+            sessionID: sessionID,
+            beforeTurnID: beforeTurnID,
+            keptTurnCount: keptTurnCount,
+            totalTurnCount: totalTurnCount
+        )
+    }
+
     func sendPrompt(
         _ prompt: String,
         attachments: [ChatAttachment],
@@ -785,6 +925,119 @@ private actor CodexSessionActor {
         return resolvedThreadID
     }
 
+    func connectFork(sourceSessionID: String, lastTurnID: String?) async throws -> String {
+        let conn = try await startRPCConnection()
+        let forkParams = CodexDriver.makeThreadForkParams(
+            sourceThreadID: sourceSessionID,
+            cwd: cwd,
+            model: modelSelection?.modelID,
+            runtimeMode: runtimeMode,
+            lastTurnID: lastTurnID
+        )
+        let forked: JSONValue
+        do {
+            forked = try await conn.request(method: "thread/fork", params: forkParams)
+        } catch {
+            if error.localizedDescription.lowercased().contains("archived") {
+                _ = try? await conn.request(
+                    method: "thread/unarchive",
+                    params: .object(["threadId": .string(sourceSessionID)])
+                )
+                forked = try await conn.request(method: "thread/fork", params: forkParams)
+            } else {
+                throw error
+            }
+        }
+        guard let tid = forked["thread"]?["id"]?.stringValue, !tid.isEmpty else {
+            throw ProviderDriverError.protocolError(.codex, detail: "thread/fork returned no thread.id")
+        }
+        self.threadID = tid
+        return tid
+    }
+
+    func performRollback(
+        sessionID: String,
+        beforeTurnID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int
+    ) async -> ProviderNativeRollbackOutcome {
+        do {
+            let conn = try await startRPCConnection()
+            let readResp = try await conn.request(
+                method: "thread/read",
+                params: .object(["threadId": .string(sessionID), "includeTurns": .bool(false)])
+            )
+            let historyMode = readResp["thread"]?["historyMode"]?.stringValue
+                ?? readResp["historyMode"]?.stringValue
+            guard historyMode == nil || historyMode == "paginated" else {
+                return .unsupported
+            }
+            let statusType = readResp["thread"]?["status"]?["type"]?.stringValue
+            if statusType == "notLoaded" {
+                _ = try await conn.request(
+                    method: "thread/resume",
+                    params: .object(["threadId": .string(sessionID)])
+                )
+            }
+
+            var resolvedBeforeTurnID = beforeTurnID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if resolvedBeforeTurnID?.isEmpty != false {
+                let turnsToDrop = max(1, totalTurnCount - keptTurnCount)
+                let listResp = try await conn.request(
+                    method: "thread/turns/list",
+                    params: .object([
+                        "threadId": .string(sessionID),
+                        "sortDirection": .string("desc"),
+                        "itemsView": .string("summary"),
+                        "limit": .int(min(100, max(turnsToDrop + 2, 20))),
+                    ])
+                )
+                if let turns = listResp["data"]?.arrayValue, turns.count >= turnsToDrop {
+                    resolvedBeforeTurnID = turns[turnsToDrop - 1]["id"]?.stringValue
+                }
+            }
+
+            guard let targetTurnID = resolvedBeforeTurnID, !targetTurnID.isEmpty else {
+                return .unsupported
+            }
+            _ = try await conn.request(
+                method: "thread/revert",
+                params: .object([
+                    "threadId": .string(sessionID),
+                    "beforeTurnId": .string(targetTurnID),
+                ])
+            )
+            return .succeeded(updatedSessionID: sessionID)
+        } catch {
+            return .unsupported
+        }
+    }
+
+    private func startRPCConnection() async throws -> JSONRPCConnection {
+        let process = try InteractiveLineProcess(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            workingDirectory: cwd
+        )
+        let conn = JSONRPCConnection(provider: .codex, process: process)
+        await conn.setHandlers(
+            onNotification: { [weak self] method, params in
+                await self?.handleNotification(method: method, params: params)
+            },
+            onServerRequest: { [weak self] id, method, params in
+                await self?.handleServerRequest(id: id, method: method, params: params)
+            },
+            onDisconnect: { [weak self] detail in
+                Task { await self?.handleDisconnect(detail: detail) }
+            }
+        )
+        self.rpc = conn
+        _ = try await conn.request(method: "initialize", params: CodexDriver.makeInitializeParams())
+        try await conn.notify(method: "initialized", params: .object([:]))
+        return conn
+    }
+
     func sendPrompt(
         _ prompt: String,
         attachments: [ChatAttachment],
@@ -817,6 +1070,7 @@ private actor CodexSessionActor {
         let started = try await rpc.request(method: "turn/start", params: startParams)
         if let turnID = started["turn"]?["id"]?.stringValue {
             self.activeTurnID = turnID
+            onDelta(.turnCursor(turnID: turnID, assistantMessageID: nil))
         }
 
         try Task.checkCancellation()
@@ -921,6 +1175,7 @@ private actor CodexSessionActor {
         if method == "turn/started" {
             if let tid = params?["turn"]?["id"]?.stringValue {
                 activeTurnID = tid
+                activeDeltaHandler?(.turnCursor(turnID: tid, assistantMessageID: nil))
             }
             streamedReasoningItemIDs.removeAll()
             return

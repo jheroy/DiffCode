@@ -950,7 +950,10 @@ struct AlmaThreadTurnView: View, Equatable {
     var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
     var onRequestRollbackFiles: ((AgentTurnRecord, Int) -> Void)? = nil
     var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
+    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?) -> Void)? = nil
     var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
     var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -1239,6 +1242,11 @@ struct AlmaThreadTurnView: View, Equatable {
                             isStreaming: turn.status.isActive,
                             onOpenURL: onOpenURL,
                             onAskSelection: onAskSelectionInCurrentThread,
+                            onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
+                                { snippet, prefix, suffix in
+                                    cb(turn.id, snippet, prefix, suffix)
+                                }
+                            },
                             onSideChatSelection: onOpenSelectionInSideChat
                         )
                         .equatable()
@@ -1503,6 +1511,11 @@ struct AlmaThreadTurnView: View, Equatable {
                     isStreaming: turn.status.isActive,
                     onOpenURL: onOpenURL,
                     onAskSelection: onAskSelectionInCurrentThread,
+                    onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
+                        { snippet, prefix, suffix in
+                            cb(turn.id, snippet, prefix, suffix)
+                        }
+                    },
                     onSideChatSelection: onOpenSelectionInSideChat
                 )
                 .equatable()
@@ -1667,9 +1680,14 @@ struct AlmaThreadTurnView: View, Equatable {
                     .opacity(showActions ? 1.0 : 0.72)
                     .difHelp(L("Copy reply or snapshot as text or image", "复制文本或生成对话图片"))
 
-                    if let onAskSelectionInCurrentThread {
+                    if onCiteSelectionInCurrentThread != nil || onAskSelectionInCurrentThread != nil {
                         Button {
-                            onAskSelectionInCurrentThread(selectionExcerpt())
+                            let excerpt = selectionExcerpt()
+                            if let onCiteSelectionInCurrentThread {
+                                onCiteSelectionInCurrentThread(turn.id, excerpt, nil, nil)
+                            } else {
+                                onAskSelectionInCurrentThread?(excerpt)
+                            }
                         } label: {
                             Label(L("Quote & Ask", "引用提问"), systemImage: "quote.bubble")
                                 .font(.ui(size: 10, weight: .medium))
@@ -1848,7 +1866,9 @@ struct AlmaThreadTurnView: View, Equatable {
             animateEntry: animateEntry,
             onPreviewImage: onPreviewImage,
             onRewind: rewindAction,
-            onRollbackFiles: rollbackAction
+            onRollbackFiles: rollbackAction,
+            onNavigateToCitation: onNavigateToCitation,
+            onOpenThreadReference: onOpenReferencedThread
         )
     }
 
@@ -1881,6 +1901,8 @@ private struct AlmaUserBubbleBlock: View {
     var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     var onRewind: (() -> Void)? = nil
     var onRollbackFiles: (() -> Void)? = nil
+    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.colorScheme) private var colorScheme
@@ -1892,12 +1914,12 @@ private struct AlmaUserBubbleBlock: View {
     var body: some View {
         let imageAttachments = attachments.filter { $0.kind == .image }
         let fileAttachments = attachments.filter { $0.kind != .image }
-        let trimmedText = T3ComposerContextCodec
-            .displayTextForDesktop(text, hasAttachments: !attachments.isEmpty)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let extracted = Self.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
+        let trimmedText = extracted.plainBody
         let hasText = !trimmedText.isEmpty
+        let hasStructuredRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
         let hasExpandablePrompt = (fullPrompt != nil && fullPrompt != text)
-        let showTextBubble = hasText || !fileAttachments.isEmpty || (hasExpandablePrompt && showFullPrompt)
+        let showTextBubble = hasText || hasStructuredRefs || !fileAttachments.isEmpty || (hasExpandablePrompt && showFullPrompt)
         let bubbleShape = UnevenRoundedRectangle(
             topLeadingRadius: 12,
             bottomLeadingRadius: 12,
@@ -1929,7 +1951,11 @@ private struct AlmaUserBubbleBlock: View {
                                 AlmaUserBubbleCoreBody(
                                     trimmedText: trimmedText,
                                     fileAttachments: fileAttachments,
-                                    isDark: colorScheme == .dark
+                                    citations: extracted.citations,
+                                    threadReferences: extracted.threadReferences,
+                                    isDark: colorScheme == .dark,
+                                    onNavigateToCitation: onNavigateToCitation,
+                                    onOpenThreadReference: onOpenThreadReference
                                 )
 
                                 if hasExpandablePrompt {
@@ -2065,19 +2091,65 @@ private struct AlmaUserBubbleBlock: View {
             copiedPrompt = false
         }
     }
+
+    static func extractBubbleContent(
+        from rawText: String,
+        hasAttachments: Bool
+    ) -> (
+        plainBody: String,
+        citations: [AssistantCitation],
+        threadReferences: [AssistantCitationCodec.ThreadLinkReference]
+    ) {
+        let segments = AssistantCitationCodec.parseSegments(from: rawText)
+        var citations: [AssistantCitation] = []
+        var threadRefs: [AssistantCitationCodec.ThreadLinkReference] = []
+        var textParts: [String] = []
+
+        for segment in segments {
+            switch segment {
+            case .text(let chunk):
+                textParts.append(chunk)
+            case .citation(let c):
+                citations.append(c)
+            case .threadRef(let ref):
+                threadRefs.append(ref)
+            }
+        }
+
+        let joined = textParts.joined()
+        let cleaned = T3ComposerContextCodec
+            .displayTextForDesktop(joined, hasAttachments: hasAttachments)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, citations, threadRefs)
+    }
 }
 
 /// Shared inner text + file-attachment layout reused by both `AlmaUserBubbleBlock` and the send-flight overlay bubble.
 private struct AlmaUserBubbleCoreBody: View {
     let trimmedText: String
     let fileAttachments: [ChatAttachment]
+    var citations: [AssistantCitation] = []
+    var threadReferences: [AssistantCitationCodec.ThreadLinkReference] = []
     let isDark: Bool
+    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
 
     var body: some View {
         let hasText = !trimmedText.isEmpty
+        let hasRefs = !citations.isEmpty || !threadReferences.isEmpty
         if !fileAttachments.isEmpty {
             attachmentStrip(fileAttachments)
-                .padding(.bottom, hasText ? 7 : 0)
+                .padding(.bottom, (hasText || hasRefs) ? 7 : 0)
+        }
+
+        if hasRefs {
+            AlmaUserCitationCardStrip(
+                citations: citations,
+                threadReferences: threadReferences,
+                onNavigateToCitation: onNavigateToCitation,
+                onOpenThreadReference: onOpenThreadReference
+            )
+            .padding(.bottom, hasText ? 7 : 0)
         }
 
         if hasText {
@@ -2178,11 +2250,11 @@ private struct AlmaUserBubbleFlightPreview: View {
     var body: some View {
         let imageAttachments = attachments.filter { $0.kind == .image }
         let fileAttachments = attachments.filter { $0.kind != .image }
-        let trimmedText = T3ComposerContextCodec
-            .displayTextForDesktop(text, hasAttachments: !attachments.isEmpty)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let extracted = AlmaUserBubbleBlock.extractBubbleContent(from: text, hasAttachments: !attachments.isEmpty)
+        let trimmedText = extracted.plainBody
         let hasText = !trimmedText.isEmpty
-        let showTextBubble = hasText || !fileAttachments.isEmpty
+        let hasRefs = !extracted.citations.isEmpty || !extracted.threadReferences.isEmpty
+        let showTextBubble = hasText || hasRefs || !fileAttachments.isEmpty
         let bubbleShape = UnevenRoundedRectangle(
             topLeadingRadius: 12,
             bottomLeadingRadius: 12,
@@ -2205,6 +2277,8 @@ private struct AlmaUserBubbleFlightPreview: View {
                     AlmaUserBubbleCoreBody(
                         trimmedText: trimmedText,
                         fileAttachments: fileAttachments,
+                        citations: extracted.citations,
+                        threadReferences: extracted.threadReferences,
                         isDark: colorScheme == .dark
                     )
                 }

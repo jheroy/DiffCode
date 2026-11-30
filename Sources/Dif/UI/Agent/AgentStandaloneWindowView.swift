@@ -848,13 +848,10 @@ struct AgentStandaloneWindowView: View {
                 )
             }
             .overlay {
-                if let sideThread = viewModel.activeSideChatThread {
-                    AgentFloatingSideChatOverlay(
-                        viewModel: viewModel,
-                        sideThread: sideThread,
-                        containerSize: geo.size
-                    )
-                }
+                AgentSideChatOverlayHost(
+                    viewModel: viewModel,
+                    containerSize: geo.size
+                )
             }
             .overlay {
                 if viewModel.layoutMode == .detachedWindow,

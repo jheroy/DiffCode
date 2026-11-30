@@ -720,6 +720,7 @@ enum SubagentChildEventPayload: Codable, Equatable, Hashable, Sendable {
 /// Incremental runtime events emitted by a `T3ProviderSession`.
 enum ProviderStreamDelta: Codable, Equatable, Hashable, Sendable {
     case sessionStarted(sessionID: String, metadata: [String: String])
+    case turnCursor(turnID: String?, assistantMessageID: String?)
     case thinkingDelta(String)
     case thinkingFinished(durationSeconds: TimeInterval)
     case messageDelta(String)
@@ -811,10 +812,36 @@ extension T3ProviderSession {
     }
 }
 
+/// Declares a provider driver's native fork/rollback capabilities matching `t3code`'s `CommandPolicy` negotiation.
+struct ProviderNativeCapabilities: Equatable, Hashable, Sendable {
+    var supportsNativeFork: Bool
+    var supportsNativeForkFromTurn: Bool
+    var supportsNativeRollback: Bool
+    var supportsForkWhileRunning: Bool
+
+    static let none = ProviderNativeCapabilities(
+        supportsNativeFork: false,
+        supportsNativeForkFromTurn: false,
+        supportsNativeRollback: false,
+        supportsForkWhileRunning: false
+    )
+}
+
+/// Outcome of a provider-native rollback attempt on an existing thread session.
+enum ProviderNativeRollbackOutcome: Equatable, Sendable {
+    /// Driver does not support native rollback; engine falls back to `PortableContextHandoff` on a fresh session.
+    case unsupported
+    /// Driver truncated or forked conversation state natively (optionally returning a replacement session ID).
+    case succeeded(updatedSessionID: String?)
+    /// Driver will resume natively at `resumeAtMessageID` on the next turn (e.g. Claude `--resume-session-at`).
+    case deferredResumeAt(sessionID: String, resumeAtMessageID: String)
+}
+
 /// Provider driver responsible for health probing, model discovery, and spawning `T3ProviderSession`s.
 protocol T3ProviderDriver: Sendable {
     var kind: T3ProviderKind { get }
     var transportKind: ProviderTransportKind { get }
+    var nativeCapabilities: ProviderNativeCapabilities { get }
 
     func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus
     func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor]
@@ -825,12 +852,91 @@ protocol T3ProviderDriver: Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> any T3ProviderSession
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        resumeAtMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession
     func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor]
+
+    /// Forks a provider-native conversation session at an optional turn boundary, or returns `nil` if unsupported.
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)?
+
+    /// Attempts a provider-native conversation rollback before `beforeTurnID` / `upToAssistantMessageID`.
+    func rollbackSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sessionID: String,
+        beforeTurnID: String?,
+        upToAssistantMessageID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeRollbackOutcome
 }
 
 extension T3ProviderDriver {
+    var nativeCapabilities: ProviderNativeCapabilities { .none }
+
     func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
         []
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        resumeAtMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection
+        )
+    }
+
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        nil
+    }
+
+    func rollbackSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sessionID: String,
+        beforeTurnID: String?,
+        upToAssistantMessageID: String?,
+        keptTurnCount: Int,
+        totalTurnCount: Int,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> ProviderNativeRollbackOutcome {
+        .unsupported
     }
 }
 
@@ -1500,6 +1606,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var changedFiles: [TurnChangedFile]
     var isAutoResumeContinuation: Bool
     var taskSteps: [AgentTaskStep]
+    var providerTurnID: String?
+    var providerAssistantMessageID: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -1525,6 +1633,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case changedFiles
         case isAutoResumeContinuation
         case taskSteps
+        case providerTurnID
+        case providerAssistantMessageID
     }
 
     init(
@@ -1550,7 +1660,9 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         finishedAt: Date? = nil,
         changedFiles: [TurnChangedFile] = [],
         isAutoResumeContinuation: Bool = false,
-        taskSteps: [AgentTaskStep] = []
+        taskSteps: [AgentTaskStep] = [],
+        providerTurnID: String? = nil,
+        providerAssistantMessageID: String? = nil
     ) {
         self.id = id
         self.clientMessageID = clientMessageID
@@ -1575,6 +1687,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.changedFiles = changedFiles
         self.isAutoResumeContinuation = isAutoResumeContinuation
         self.taskSteps = taskSteps
+        self.providerTurnID = providerTurnID
+        self.providerAssistantMessageID = providerAssistantMessageID
     }
 
     init(from decoder: Decoder) throws {
@@ -1602,6 +1716,8 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         changedFiles = try container.decodeIfPresent([TurnChangedFile].self, forKey: .changedFiles) ?? []
         isAutoResumeContinuation = try container.decodeIfPresent(Bool.self, forKey: .isAutoResumeContinuation) ?? false
         taskSteps = try container.decodeIfPresent([AgentTaskStep].self, forKey: .taskSteps) ?? []
+        providerTurnID = try container.decodeIfPresent(String.self, forKey: .providerTurnID)
+        providerAssistantMessageID = try container.decodeIfPresent(String.self, forKey: .providerAssistantMessageID)
     }
 }
 
@@ -1790,8 +1906,9 @@ enum AgentPromptContextEnvelope {
             .joined(separator: "\n\n---\n\n")
 
         let sessionExpandedUser = sessionRefs.isEmpty ? userPart : SessionReferenceCodec.agentPromptUserText(from: userPart)
-        let t3ExpandedUser = T3ComposerContextCodec.projectForProvider(text: sessionExpandedUser, context: composerContext)
-        let hasExpandedContext = !combinedContext.isEmpty || t3ExpandedUser != userPart
+        let citationProjected = AssistantCitationCodec.projectCitationsForProvider(in: sessionExpandedUser)
+        let t3ExpandedUser = T3ComposerContextCodec.projectForProvider(text: citationProjected.text, context: composerContext)
+        let hasExpandedContext = !combinedContext.isEmpty || citationProjected.hasCitations || t3ExpandedUser != userPart
         guard hasExpandedContext else {
             return (userPart, nil)
         }
@@ -1839,6 +1956,12 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var questionDraftsByRequestID: [String: RuntimeRequestDraft]
     /// Non-nil when the underlying provider session was explicitly cleared and the next turn will create a fresh session.
     var pendingSessionRebuildReason: String?
+    /// Number of parent turns already inherited when a `.sideChat` thread forked (used to slice post-fork parent delta).
+    var sideChatForkBoundaryTurnCount: Int?
+    /// Whether this `.sideChat` thread already succeeded in native session forking (`true`) or needs portable history (`false`/`nil`).
+    var sideChatUsedNativeFork: Bool?
+    /// Provider-native assistant message UUID to pass to `--resume-session-at` on the next turn after a Claude rollback.
+    var pendingNativeRollbackAssistantMessageID: String?
 
     var isChildThread: Bool { origin.isChildThread }
 
@@ -2070,6 +2193,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case titleNeedsRefinement
         case questionDraftsByRequestID
         case pendingSessionRebuildReason
+        case sideChatForkBoundaryTurnCount
+        case sideChatUsedNativeFork
+        case pendingNativeRollbackAssistantMessageID
     }
 
     init(
@@ -2105,7 +2231,10 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         hasCustomTitle: Bool = false,
         titleNeedsRefinement: Bool = false,
         questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:],
-        pendingSessionRebuildReason: String? = nil
+        pendingSessionRebuildReason: String? = nil,
+        sideChatForkBoundaryTurnCount: Int? = nil,
+        sideChatUsedNativeFork: Bool? = nil,
+        pendingNativeRollbackAssistantMessageID: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -2140,6 +2269,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.titleNeedsRefinement = titleNeedsRefinement
         self.questionDraftsByRequestID = questionDraftsByRequestID
         self.pendingSessionRebuildReason = pendingSessionRebuildReason
+        self.sideChatForkBoundaryTurnCount = sideChatForkBoundaryTurnCount
+        self.sideChatUsedNativeFork = sideChatUsedNativeFork
+        self.pendingNativeRollbackAssistantMessageID = pendingNativeRollbackAssistantMessageID
     }
 
     init(from decoder: Decoder) throws {
@@ -2177,6 +2309,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         titleNeedsRefinement = try container.decodeIfPresent(Bool.self, forKey: .titleNeedsRefinement) ?? false
         questionDraftsByRequestID = try container.decodeIfPresent([String: RuntimeRequestDraft].self, forKey: .questionDraftsByRequestID) ?? [:]
         pendingSessionRebuildReason = try container.decodeIfPresent(String.self, forKey: .pendingSessionRebuildReason)
+        sideChatForkBoundaryTurnCount = try container.decodeIfPresent(Int.self, forKey: .sideChatForkBoundaryTurnCount)
+        sideChatUsedNativeFork = try container.decodeIfPresent(Bool.self, forKey: .sideChatUsedNativeFork)
+        pendingNativeRollbackAssistantMessageID = try container.decodeIfPresent(String.self, forKey: .pendingNativeRollbackAssistantMessageID)
     }
 }
 

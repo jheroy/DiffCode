@@ -2070,6 +2070,46 @@ extension AppStore {
             )
         }
 
+        agentWorkspace.onSubmitSideChatCommand = { [weak self] parentThreadID, body, attachments in
+            guard let self else { return }
+            let persona = self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
+            let trimmedBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let draftID = UUID()
+            let draft = PendingSideChatDraft(
+                id: draftID,
+                parentThreadID: parentThreadID,
+                quote: "",
+                personaID: persona
+            )
+            self.agentWorkspace.activeSideChatThreadID = nil
+            self.agentWorkspace.pendingSideChatDraft = draft
+            guard !trimmedBody.isEmpty || !attachments.isEmpty else {
+                return
+            }
+            let consumedSideDraft = self.agentWorkspace.consumeSideChatDraftForSend(id: draftID)
+            let turnID = UUID()
+            self.applyOptimisticOutgoingMessage(
+                threadID: draftID,
+                turnID: turnID,
+                text: trimmedBody,
+                attachments: attachments,
+                mode: .startImmediately,
+                draftContext: nil,
+                sideChatDraft: consumedSideDraft
+            )
+            Task { [weak self] in
+                await self?.sendAgentMessage(
+                    threadID: draftID,
+                    turnID: turnID,
+                    text: trimmedBody,
+                    attachments: attachments,
+                    mode: .startImmediately,
+                    draftContext: nil,
+                    sideChatDraft: consumedSideDraft
+                )
+            }
+        }
+
         agentWorkspace.onBringBackSideChat = { [weak self] sideThreadID in
             self?.bringBackSideChat(sideThreadID)
         }
@@ -2097,7 +2137,11 @@ extension AppStore {
                 let dispatchID = UUID()
                 if mode == .steerActive {
                     self?.agentWorkspace.markRecentSentTurn(dispatchID)
-                    self?.agentWorkspace.scrollToBottomOnSendToken += 1
+                    if thread.origin == .sideChat {
+                        self?.agentWorkspace.sideChatScrollToBottomOnSendToken += 1
+                    } else {
+                        self?.agentWorkspace.scrollToBottomOnSendToken += 1
+                    }
                 }
                 _ = try? await coordinator.orchestration.dispatchMessage(
                     threadID: threadID,
@@ -2439,6 +2483,13 @@ extension AppStore {
             attachmentNames: attachmentNames
         )
 
+        let isSideChatTarget: Bool = {
+            if sideChatDraft != nil || agentWorkspace.activeSideChatThreadID == threadID {
+                return true
+            }
+            return agentWorkspace.threads.first(where: { $0.id == threadID })?.origin == .sideChat
+        }()
+
         if let existingIdx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
             let existing = agentWorkspace.threads[existingIdx]
             if existing.isRunning {
@@ -2453,7 +2504,11 @@ extension AppStore {
                     agentWorkspace.threads[existingIdx].updatedAt = now
                 } else if mode == .steerActive {
                     agentWorkspace.markRecentSentTurn(turnID)
-                    agentWorkspace.scrollToBottomOnSendToken += 1
+                    if isSideChatTarget {
+                        agentWorkspace.sideChatScrollToBottomOnSendToken += 1
+                    } else {
+                        agentWorkspace.scrollToBottomOnSendToken += 1
+                    }
                 }
                 if mode != .restartActive {
                     return
@@ -2589,7 +2644,11 @@ extension AppStore {
 
         agentWorkspace.lastOptimisticBubbleTurnID = turnID
         agentWorkspace.markRecentSentTurn(turnID)
-        agentWorkspace.scrollToBottomOnSendToken += 1
+        if isSideChatTarget {
+            agentWorkspace.sideChatScrollToBottomOnSendToken += 1
+        } else {
+            agentWorkspace.scrollToBottomOnSendToken += 1
+        }
     }
 
     private func removeOptimisticTurnIfFailed(threadID: UUID, turnID: UUID, coordinator: AgentServicesCoordinator) {
@@ -3437,13 +3496,6 @@ extension AppStore {
             if !personaPreamble.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 contextSections.append(personaPreamble)
             }
-
-            if thread.origin == .sideChat {
-                let sideContext = await buildSideChatParentContext(for: thread, coordinator: coordinator)
-                if !sideContext.isEmpty {
-                    contextSections.append(sideContext)
-                }
-            }
         } else {
             let turnReminder = await SkillRegistry.shared.buildPersonaTurnReminder(
                 personaID: personaID,
@@ -3470,67 +3522,21 @@ extension AppStore {
         return AgentPromptContextEnvelope.wrap(context: combinedContext, userMessage: prompt)
     }
 
-    private func buildSideChatParentContext(
-        for sideThread: AgentThreadRecord,
-        coordinator: AgentServicesCoordinator
-    ) async -> String {
-        var lines: [String] = ["# Side Chat Context"]
-        if let quote = sideThread.sideChatSourceQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !quote.isEmpty {
-            lines.append("Focused excerpt from parent thread:")
-            lines.append("```")
-            lines.append(String(quote.prefix(1200)))
-            lines.append("```")
-        }
-        if let parentID = sideThread.parentThreadID,
-           let parent = await coordinator.orchestration.thread(id: parentID) {
-            let recentTurns = parent.turns.suffix(3)
-            if !recentTurns.isEmpty {
-                lines.append("Recent parent conversation summary (\(parent.title)):")
-                for turn in recentTurns {
-                    let q = String(turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines).prefix(220))
-                    let a = String(turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).prefix(320))
-                    if !q.isEmpty { lines.append("- User: \(q)") }
-                    if !a.isEmpty { lines.append("  Assistant: \(a)") }
-                }
-            }
-        }
-        return lines.count > 1 ? lines.joined(separator: "\n") : ""
-    }
-
     private func bringBackSideChat(_ sideThreadID: UUID) {
         guard let sideThread = agentWorkspace.threads.first(where: { $0.id == sideThreadID }) else { return }
-        let excerptSource = (sideThread.sideChatSourceQuote ?? sideThread.title)
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let shortExcerpt = excerptSource.count > 72 ? String(excerptSource.prefix(72)) + "…" : excerptSource
-
-        var blockLines: [String] = []
-        if !shortExcerpt.isEmpty {
-            blockLines.append("> **Side Chat** (*\(shortExcerpt)*):")
-        } else {
-            blockLines.append("> **Side Chat Summary**:")
-        }
-        for turn in sideThread.turns {
-            let q = turn.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !q.isEmpty {
-                let singleQ = q.replacingOccurrences(of: "\n", with: " ")
-                blockLines.append("> **Q:** \(singleQ)")
+        let token = AssistantCitationCodec.encodeThreadReferenceLink(
+            threadID: sideThread.id,
+            title: sideThread.title
+        )
+        let currentDraft = agentWorkspace.draftText
+        if !currentDraft.contains("t3-context://v1/thread/thread_\(sideThread.id.uuidString)") {
+            let trimmed = currentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                agentWorkspace.draftText = token + " "
+            } else {
+                let sep = currentDraft.hasSuffix("\n") || currentDraft.hasSuffix(" ") ? "" : " "
+                agentWorkspace.draftText += sep + token + " "
             }
-            let a = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !a.isEmpty {
-                let quotedA = a
-                    .split(separator: "\n", omittingEmptySubsequences: false)
-                    .map { "> \($0)" }
-                blockLines.append("> **A:**")
-                blockLines.append(contentsOf: quotedA)
-            }
-        }
-        let summary = blockLines.joined(separator: "\n") + "\n\n"
-        if agentWorkspace.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            agentWorkspace.draftText = summary
-        } else {
-            agentWorkspace.draftText += "\n\n" + summary
         }
         agentWorkspace.closeSideChat()
         if let parentID = sideThread.parentThreadID {

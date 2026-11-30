@@ -1706,6 +1706,62 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         return session
     }
 
+    var nativeCapabilities: ProviderNativeCapabilities {
+        ProviderNativeCapabilities(
+            supportsNativeFork: true,
+            supportsNativeForkFromTurn: false,
+            supportsNativeRollback: false,
+            supportsForkWhileRunning: true
+        )
+    }
+
+    func forkSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        sourceSessionID: String,
+        boundaryTurnID: String?,
+        boundaryAssistantMessageID: String?,
+        nextUserMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> (any T3ProviderSession)? {
+        guard !AppEnvironment.isAppStore,
+              let exe = resolveExecutablePath(config: config),
+              validateAuthConfig(config) == nil else {
+            return nil
+        }
+        let profile = try prepareProfile(for: config)
+        let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
+        let captureFile = tmpDir.appendingPathComponent("browser-\(UUID().uuidString).txt")
+        let browserScript = try? makeBrowserWrapperScript(in: tmpDir, captureFile: captureFile)
+        let env = Self.sanitizedEnvironment(
+            baseEnvironment: LocalAgentEnvironment.environment(),
+            config: config,
+            profileDirectory: profile,
+            browserCommand: browserScript.map { "\($0.path) %s" }
+        )
+
+        let instanceID = config.id
+        let session = AntigravitySession(
+            executable: exe,
+            arguments: Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments),
+            environment: env,
+            cwd: cwd,
+            profileDirectory: profile,
+            initialRuntimeMode: runtimeMode,
+            initialModelSelection: modelSelection,
+            onSlashCommandsUpdated: { [weak self] cmds in
+                self?.recordRuntimeSlashCommands(cmds, for: instanceID, cwd: cwd)
+            }
+        )
+        let forked = try await session.connectFork(sourceSessionID: sourceSessionID)
+        if !forked {
+            await session.close()
+            return nil
+        }
+        return session
+    }
+
     // MARK: Pure ACP Frame Helpers (Unit-Testable)
 
     static func buildACPArguments(profileDirectory: URL, customArguments: [String] = []) -> [String] {
@@ -2678,6 +2734,14 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
         self.sessionID = sid
     }
 
+    func connectFork(sourceSessionID: String) async throws -> Bool {
+        if let sid = try await stateActor.connectFork(sourceSessionID: sourceSessionID) {
+            self.sessionID = sid
+            return true
+        }
+        return false
+    }
+
     func sendPrompt(
         _ prompt: String,
         attachments: [ChatAttachment],
@@ -2870,6 +2934,61 @@ private actor AntigravitySessionActor {
             try await applyModelSelection(modelSelection, on: conn, sessionID: resolvedSessionID)
         }
         return resolvedSessionID
+    }
+
+    func connectFork(sourceSessionID: String) async throws -> String? {
+        let process = try InteractiveLineProcess(
+            executable: executable,
+            arguments: arguments,
+            environment: environment,
+            workingDirectory: cwd
+        )
+        let conn = JSONRPCConnection(provider: .agy, process: process)
+        await conn.setHandlers(
+            onNotification: { [weak self] method, params in
+                await self?.handleNotification(method: method, params: params)
+            },
+            onServerRequest: { [weak self] id, method, params in
+                await self?.handleServerRequest(id: id, method: method, params: params)
+            },
+            onDisconnect: { [weak self] _ in
+                Task { await self?.drainPendingReplies() }
+            }
+        )
+        self.rpc = conn
+
+        let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+        let versionStr = initResult["agentInfo"]?["version"]?.stringValue
+        try AntigravityDriver.validateVersion(versionStr)
+        let parsedVer = SemVer.parse(versionStr)
+        self.agentVersion = parsedVer
+        if let parsedVer {
+            self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
+        }
+
+        let forkCap = initResult["agentCapabilities"]?["sessionCapabilities"]?["fork"]
+        guard let forkCap, !forkCap.isNull else {
+            return nil
+        }
+        guard let forked = try? await conn.request(
+            method: "session/fork",
+            params: .object([
+                "sessionId": .string(sourceSessionID),
+                "cwd": .string(cwd.path),
+                "mcpServers": .array([]),
+            ])
+        ),
+        let sid = forked["sessionId"]?.stringValue,
+        !sid.isEmpty else {
+            return nil
+        }
+        self.sessionID = sid
+        self.preExistingChildTranscriptSizes = [:]
+        recordSessionCatalogMetadata(from: forked)
+        if let modelSelection {
+            try await applyModelSelection(modelSelection, on: conn, sessionID: sid)
+        }
+        return sid
     }
 
     private func recordSessionCatalogMetadata(from sessionResult: JSONValue) {
