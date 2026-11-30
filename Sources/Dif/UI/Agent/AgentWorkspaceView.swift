@@ -3290,6 +3290,12 @@ private struct TimelineContentFramePreferenceKey: PreferenceKey {
 @MainActor
 private final class TimelineTurnFramesCache {
     var frames: [UUID: CGRect] = [:]
+    /// Per-frame scroll bookkeeping kept out of `@State` so scrolling never re-evaluates the whole timeline body.
+    var lastContentOffsetY: CGFloat = 0
+    var lastDistanceFromBottom: CGFloat = 0
+    /// Sticky lazy/eager boundary anchor so appends & streaming never re-parent already mounted turn rows.
+    var splitThreadID: UUID?
+    var eagerStartTurnID: UUID?
 }
 
 /// Pure step result for the timeline's damped spring chase integrator.
@@ -3349,8 +3355,19 @@ private final class TimelineDampedScroller {
     private var isUserLiveScrolling = false
     private var isManualScrollerVisible = false
     private var lastUserScrollInputAt: CFTimeInterval = 0
+    private var lastScrollerFlashAt: CFTimeInterval = 0
 
     var isContinuousBottomPinEnabled = false
+    /// Keeps the overlay scroller track above the floating composer dock so the knob is never hidden behind it.
+    var scrollerBottomInset: CGFloat = 0 {
+        didSet {
+            if abs(scrollerBottomInset - oldValue) > 0.5 {
+                applyScrollerInsets()
+            }
+        }
+    }
+    /// Until this time, document growth is pinned to the bottom synchronously (send-to-bottom "push up" behavior).
+    private var synchronousFollowDeadline: CFTimeInterval = 0
     var isAttached: Bool { scrollView != nil }
     var isActivelyUserScrolling: Bool { isUserLiveScrolling }
     var hasRecentUserScrollInput: Bool {
@@ -3374,6 +3391,12 @@ private final class TimelineDampedScroller {
         }
     }
 
+    /// Cheap variant for high-frequency callers (probe layout / resize): only does work when the target changes.
+    func attachIfNeeded(to candidate: NSScrollView) {
+        guard candidate !== scrollView else { return }
+        attach(to: candidate)
+    }
+
     func attach(to candidate: NSScrollView?) {
         guard let candidate else { return }
         if candidate === scrollView {
@@ -3384,6 +3407,7 @@ private final class TimelineDampedScroller {
         }
         detach()
         scrollView = candidate
+        applyScrollerInsets()
         syncScrollerVisibility()
         attachDocumentObserverIfNeeded(on: candidate)
         liveScrollObserver = NotificationCenter.default.addObserver(
@@ -3433,15 +3457,51 @@ private final class TimelineDampedScroller {
     }
 
     private func handleDocumentFrameChanged() {
-        if isContinuousBottomPinEnabled, !isUserLiveScrolling, !hasRecentUserScrollInput {
+        let isSynchronousFollowActive = CACurrentMediaTime() < synchronousFollowDeadline
+        if isContinuousBottomPinEnabled || isSynchronousFollowActive, !isUserLiveScrolling, !hasRecentUserScrollInput {
             pinToBottomImmediately()
             return
         }
         clampToBoundsIfOvershot()
     }
 
+    /// Glues the viewport to the live bottom for `duration` so freshly appended content pushes older content up
+    /// in the same layout pass instead of first appearing below the fold and then springing into view.
+    /// Callers must only arm this when the viewport was already resting at (or within a hair of) the bottom.
+    @discardableResult
+    func beginSynchronousBottomFollow(duration: CFTimeInterval = 0.9) -> Bool {
+        guard scrollView != nil, !isUserLiveScrolling, !hasRecentUserScrollInput else { return false }
+        synchronousFollowDeadline = CACurrentMediaTime() + duration
+        pinToBottomImmediately()
+        return true
+    }
+
+    private func applyScrollerInsets() {
+        guard let scrollView else { return }
+        let inset = max(0, scrollerBottomInset)
+        if abs(scrollView.scrollerInsets.bottom - inset) > 0.5 {
+            var insets = scrollView.scrollerInsets
+            insets.bottom = inset
+            scrollView.scrollerInsets = insets
+            scrollView.tile()
+        }
+    }
+
+    /// A freshly enabled scroller has an empty frame and a zero knob proportion until the next layout/scroll pass,
+    /// so flashing it shows nothing. Tile and sync the knob right away so the first manual scroll already reveals it.
+    private func layoutScrollerIfNeeded(in scrollView: NSScrollView) {
+        guard let vScroller = scrollView.verticalScroller else { return }
+        if vScroller.frame.isEmpty {
+            scrollView.tile()
+        }
+        if vScroller.knobProportion <= 0.0001 {
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+        }
+    }
+
     func detach() {
         stop()
+        synchronousFollowDeadline = 0
         manualScrollerHideTimer?.invalidate()
         manualScrollerHideTimer = nil
         isUserLiveScrolling = false
@@ -3478,10 +3538,12 @@ private final class TimelineDampedScroller {
             scrollView.scrollerStyle = .overlay
         }
         if isManualScrollerVisible {
+            applyScrollerInsets()
             if !scrollView.hasVerticalScroller {
                 scrollView.hasVerticalScroller = true
             }
             scrollView.verticalScroller?.isHidden = false
+            layoutScrollerIfNeeded(in: scrollView)
         } else {
             if scrollView.verticalScroller?.isHidden == false {
                 scrollView.verticalScroller?.isHidden = true
@@ -3501,6 +3563,7 @@ private final class TimelineDampedScroller {
             if scrollView.bounds.contains(pt),
                (abs(event.scrollingDeltaY) > 0.01 || abs(event.deltaY) > 0.01) {
                 lastUserScrollInputAt = CACurrentMediaTime()
+                synchronousFollowDeadline = 0
                 stop()
                 revealManualScrollerTemporarily(scheduleAutoHide: !isUserLiveScrolling)
             }
@@ -3509,6 +3572,7 @@ private final class TimelineDampedScroller {
                 let pt = vScroller.convert(event.locationInWindow, from: nil)
                 if vScroller.bounds.contains(pt) {
                     lastUserScrollInputAt = CACurrentMediaTime()
+                    synchronousFollowDeadline = 0
                     stop()
                     revealManualScrollerTemporarily(scheduleAutoHide: false)
                 }
@@ -3520,6 +3584,7 @@ private final class TimelineDampedScroller {
     private func beginUserLiveScroll() {
         isUserLiveScrolling = true
         lastUserScrollInputAt = CACurrentMediaTime()
+        synchronousFollowDeadline = 0
         manualScrollerHideTimer?.invalidate()
         manualScrollerHideTimer = nil
         revealManualScrollerTemporarily(scheduleAutoHide: false)
@@ -3533,12 +3598,33 @@ private final class TimelineDampedScroller {
 
     private func revealManualScrollerTemporarily(scheduleAutoHide: Bool) {
         guard let scrollView else { return }
+        let now = CACurrentMediaTime()
+        // Fast path for continuous wheel/trackpad bursts: the scroller is already up and laid out, so only refresh the
+        // hide deadline (plus a throttled flash) instead of flashing and allocating a new timer on every scroll event.
+        if isManualScrollerVisible, scrollView.hasVerticalScroller,
+           let vScroller = scrollView.verticalScroller, !vScroller.isHidden, !vScroller.frame.isEmpty {
+            applyScrollerInsets()
+            if now - lastScrollerFlashAt > 0.35 {
+                lastScrollerFlashAt = now
+                scrollView.flashScrollers()
+            }
+            if scheduleAutoHide {
+                scheduleHideManualScroller(after: 0.85)
+            } else if manualScrollerHideTimer != nil {
+                manualScrollerHideTimer?.invalidate()
+                manualScrollerHideTimer = nil
+            }
+            return
+        }
         isManualScrollerVisible = true
         scrollView.scrollerStyle = .overlay
+        applyScrollerInsets()
         if !scrollView.hasVerticalScroller {
             scrollView.hasVerticalScroller = true
         }
         scrollView.verticalScroller?.isHidden = false
+        layoutScrollerIfNeeded(in: scrollView)
+        lastScrollerFlashAt = now
         scrollView.flashScrollers()
         if scheduleAutoHide {
             scheduleHideManualScroller(after: 0.85)
@@ -3549,6 +3635,10 @@ private final class TimelineDampedScroller {
     }
 
     private func scheduleHideManualScroller(after delay: TimeInterval) {
+        if let existing = manualScrollerHideTimer, existing.isValid {
+            existing.fireDate = Date(timeIntervalSinceNow: delay)
+            return
+        }
         manualScrollerHideTimer?.invalidate()
         let t = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -3638,7 +3728,10 @@ private final class TimelineDampedScroller {
 
     /// Starts or continuously updates a critically damped spring chasing the live document bottom.
     func chaseBottom(omega: CGFloat = 9.2, onSettled: (@MainActor () -> Void)? = nil) -> Bool {
-        hideManualScroller()
+        // Don't yank the scroller away mid-gesture (e.g. elastic overscroll at the bottom) — that makes it flicker.
+        if !hasRecentUserScrollInput {
+            hideManualScroller()
+        }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             snapToBottom()
             onSettled?()
@@ -3693,6 +3786,19 @@ private final class TimelineDampedScroller {
         let dt = CGFloat(max(0.001, now - lastTickTime))
         lastTickTime = now
 
+        // During a synchronous follow window (right after send) never spring: stay glued to the live bottom.
+        if now < synchronousFollowDeadline, !hasRecentUserScrollInput {
+            if abs(currentY - targetY) > 0.25 {
+                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
+                scrollView.reflectScrolledClipView(clipView)
+                syncScrollerVisibility()
+            }
+            let settledCallback = onSettled
+            stop()
+            settledCallback?()
+            return
+        }
+
         let step = TimelineScrollPhysics.step(
             position: currentY,
             velocity: velocity,
@@ -3719,17 +3825,47 @@ private final class TimelineDampedScroller {
 private struct TimelineNSScrollViewBridge: NSViewRepresentable {
     let scroller: TimelineDampedScroller
     var pinToBottomOnResize: Bool = false
+    var scrollerBottomInset: CGFloat = 0
 
     final class ProbeNSView: NSView {
         weak var scroller: TimelineDampedScroller?
+        private var pendingAttachRetry = false
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            scroller?.attach(to: enclosingScrollView)
+            attachToEnclosingScrollView()
         }
         override func viewDidMoveToSuperview() {
             super.viewDidMoveToSuperview()
-            scroller?.attach(to: enclosingScrollView)
+            attachToEnclosingScrollView()
+        }
+        override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            attachToEnclosingScrollView()
+        }
+        override func layout() {
+            super.layout()
+            attachToEnclosingScrollView()
+        }
+
+        /// SwiftUI may insert the probe into the window before its hosting view is reparented under the `NSScrollView`,
+        /// so `enclosingScrollView` can still be nil here. Retry on the next runloop turns instead of waiting for an
+        /// unrelated SwiftUI update to call `updateNSView` (scrolling no longer invalidates the timeline body).
+        func attachToEnclosingScrollView(retriesLeft: Int = 8) {
+            guard let scroller else { return }
+            if let enclosing = enclosingScrollView {
+                scroller.attachIfNeeded(to: enclosing)
+                return
+            }
+            guard window != nil, retriesLeft > 0, !pendingAttachRetry else { return }
+            pendingAttachRetry = true
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingAttachRetry = false
+                    self.attachToEnclosingScrollView(retriesLeft: retriesLeft - 1)
+                }
+            }
         }
     }
 
@@ -3737,13 +3873,19 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
         let view = ProbeNSView(frame: .zero)
         view.scroller = scroller
         scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
+        scroller.scrollerBottomInset = scrollerBottomInset
         return view
     }
 
     func updateNSView(_ nsView: ProbeNSView, context: Context) {
         nsView.scroller = scroller
         scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
-        scroller.attach(to: nsView.enclosingScrollView)
+        scroller.scrollerBottomInset = scrollerBottomInset
+        if let enclosing = nsView.enclosingScrollView {
+            scroller.attach(to: enclosing)
+        } else {
+            nsView.attachToEnclosingScrollView()
+        }
     }
 
     static func dismantleNSView(_ nsView: ProbeNSView, coordinator: ()) {
@@ -4206,6 +4348,26 @@ struct AgentTimelineScrollView: View {
         return (0, 0)
     }
 
+    /// Keeps the lazy/eager boundary sticky: appends and streaming growth only extend the eager tail, so mounted rows
+    /// are never re-parented (which would rebuild them and shake the layout). The boundary is only re-derived when the
+    /// previous anchor left the window, and rebased in one batch when the eager tail grows past `maxEagerTailCount`.
+    nonisolated static func resolvedStickyEagerStartIndex(
+        previousEagerStartIndex: Int?,
+        windowRange: Range<Int>,
+        maxEagerTailCount: Int = 12,
+        rebasedEagerTailCount: Int = 4,
+        naturalEagerStartIndex: () -> Int
+    ) -> Int {
+        guard !windowRange.isEmpty else { return windowRange.lowerBound }
+        guard let previous = previousEagerStartIndex, windowRange.contains(previous) else {
+            return naturalEagerStartIndex()
+        }
+        if windowRange.upperBound - previous <= maxEagerTailCount {
+            return previous
+        }
+        return max(windowRange.lowerBound, windowRange.upperBound - max(1, rebasedEagerTailCount))
+    }
+
     /// Returns true once timeline content height reaches or exceeds the viewport height.
     nonisolated static func hasContentFilledViewport(
         contentHeight: CGFloat,
@@ -4369,8 +4531,6 @@ struct AgentTimelineScrollView: View {
     @State private var pinnedTurnID: UUID?
     @State private var framesCache = TimelineTurnFramesCache()
     @State private var dampedScroller = TimelineDampedScroller()
-    @State private var lastContentOffsetY: CGFloat = 0
-    @State private var lastDistanceFromBottom: CGFloat = 0
     @State private var hydratedThreadID: UUID?
     @State private var visibleWindowCount: Int = AgentTimelineScrollView.initialWindowTurnCount
     @State private var hasContentReachedBottom = false
@@ -4490,8 +4650,7 @@ struct AgentTimelineScrollView: View {
                     hasContentReachedBottom: hasContentReachedBottom
                 )
                 let activeFooterReserve: CGFloat = isPinningActiveTraceFooter ? (10 + pinnedTraceFooterHeight) : 0
-                let split = Self.splitWindowPrefixAndTailCount(for: thread.turns[windowRange])
-                let lazyEndIndex = windowRange.lowerBound + split.lazyPrefixCount
+                let lazyEndIndex = resolvedEagerStartIndex(thread: thread, windowRange: windowRange)
                 let lazyPrefixRange = windowRange.lowerBound..<lazyEndIndex
                 let eagerTailRange = lazyEndIndex..<windowRange.upperBound
                 let lazyEntries = makeTurnEntries(in: lazyPrefixRange, thread: thread)
@@ -4516,6 +4675,9 @@ struct AgentTimelineScrollView: View {
                         }
                         .id(thread.id)
                         .defaultScrollAnchor(.top)
+                        // Native indicator margin: SwiftUI's HostingScrollView re-asserts `scrollerInsets` on layout,
+                        // so declare the composer avoidance here instead of only poking AppKit (which gets reset to 0).
+                        .contentMargins(.bottom, max(0, bottomOverlayInset), for: .scrollIndicators)
                         .clipped()
                         .mask {
                             timelineScrollMask(isPinningActiveTraceFooter: isPinningActiveTraceFooter)
@@ -4561,12 +4723,14 @@ struct AgentTimelineScrollView: View {
                                 hasContentReachedBottom = filled
                             }
 
-                            if Self.isViewportStrandedBelowContent(
+                            // Elastic overscroll past the bottom during a user gesture looks "stranded" too, but AppKit
+                            // bounces it back itself; only treat real content collapse as stranding.
+                            if !dampedScroller.hasRecentUserScrollInput, Self.isViewportStrandedBelowContent(
                                 contentFrame: contentFrame,
                                 viewportHeight: viewportSize.height
                             ) {
-                                lastContentOffsetY = contentOffsetY
-                                lastDistanceFromBottom = max(0, distanceFromBottom)
+                                framesCache.lastContentOffsetY = contentOffsetY
+                                framesCache.lastDistanceFromBottom = max(0, distanceFromBottom)
                                 pinnedTurnID = nil
                                 if !isNearBottom {
                                     isNearBottom = true
@@ -4578,9 +4742,9 @@ struct AgentTimelineScrollView: View {
 
                             let near = Self.resolvedNearBottom(
                                 wasNearBottom: isNearBottom,
-                                previousDistanceFromBottom: lastDistanceFromBottom,
+                                previousDistanceFromBottom: framesCache.lastDistanceFromBottom,
                                 distanceFromBottom: distanceFromBottom,
-                                previousContentOffsetY: lastContentOffsetY,
+                                previousContentOffsetY: framesCache.lastContentOffsetY,
                                 contentOffsetY: contentOffsetY,
                                 hasPinnedAnchor: pinnedTurnID != nil,
                                 isUserScrolling: dampedScroller.hasRecentUserScrollInput || !dampedScroller.isAttached
@@ -4589,9 +4753,9 @@ struct AgentTimelineScrollView: View {
                                 && !near
                                 && dampedScroller.hasRecentUserScrollInput
                                 && contentOffsetY < 96
-                                && contentOffsetY < lastContentOffsetY
-                            lastContentOffsetY = contentOffsetY
-                            lastDistanceFromBottom = distanceFromBottom
+                                && contentOffsetY < framesCache.lastContentOffsetY
+                            framesCache.lastContentOffsetY = contentOffsetY
+                            framesCache.lastDistanceFromBottom = distanceFromBottom
                             if near != isNearBottom {
                                 isNearBottom = near
                                 if near {
@@ -4804,10 +4968,16 @@ struct AgentTimelineScrollView: View {
                     .onChange(of: viewModel.scrollToBottomOnSendToken) { _, _ in
                         scrollThrottleTask?.cancel()
                         scrollThrottleTask = nil
+                        let wasFollowingBottom = isNearBottom && pinnedTurnID == nil
                         pinnedTurnID = nil
                         isNearBottom = true
                         activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         lastAutoScrollAt = Date()
+                        // Already following the bottom: glue the viewport synchronously so the new bubble pushes older
+                        // content up in the same frame (no "drop then spring back up" round trip).
+                        if wasFollowingBottom, dampedScroller.beginSynchronousBottomFollow() {
+                            return
+                        }
                         Task { @MainActor in
                             await Task.yield()
                             if !dampedScroller.chaseBottom(omega: 10.5, onSettled: {
@@ -4965,6 +5135,24 @@ struct AgentTimelineScrollView: View {
         viewModel.timelineVisibleWindowByThreadID[threadID] = newCount
     }
 
+    /// Resolves the sticky lazy/eager boundary for `windowRange`, remembering the anchor turn ID in the non-observed cache.
+    private func resolvedEagerStartIndex(thread: AgentThreadRecord, windowRange: Range<Int>) -> Int {
+        let cache = framesCache
+        var previousIndex: Int?
+        if cache.splitThreadID == thread.id, let anchorID = cache.eagerStartTurnID {
+            previousIndex = thread.turns[windowRange].lastIndex(where: { $0.id == anchorID })
+        }
+        let resolved = Self.resolvedStickyEagerStartIndex(
+            previousEagerStartIndex: previousIndex,
+            windowRange: windowRange
+        ) {
+            windowRange.lowerBound + Self.splitWindowPrefixAndTailCount(for: thread.turns[windowRange]).lazyPrefixCount
+        }
+        cache.splitThreadID = thread.id
+        cache.eagerStartTurnID = thread.turns.indices.contains(resolved) ? thread.turns[resolved].id : nil
+        return resolved
+    }
+
     private func quoteTextIntoComposer(_ quote: String) {
         if let onAskSelectionOverride {
             onAskSelectionOverride(quote)
@@ -5003,8 +5191,8 @@ struct AgentTimelineScrollView: View {
         pinnedTurnID = nil
         isNearBottom = true
         hasContentReachedBottom = false
-        lastContentOffsetY = 0
-        lastDistanceFromBottom = 0
+        framesCache.lastContentOffsetY = 0
+        framesCache.lastDistanceFromBottom = 0
         activeTurnIndex = turns.isEmpty ? nil : turns.count - 1
         lastAutoScrollAt = Date()
     }
@@ -5147,7 +5335,8 @@ struct AgentTimelineScrollView: View {
         .background(
             TimelineNSScrollViewBridge(
                 scroller: dampedScroller,
-                pinToBottomOnResize: isPinningActiveTraceFooter && !dampedScroller.hasRecentUserScrollInput
+                pinToBottomOnResize: isPinningActiveTraceFooter && !dampedScroller.hasRecentUserScrollInput,
+                scrollerBottomInset: max(0, bottomOverlayInset)
             )
         )
     }

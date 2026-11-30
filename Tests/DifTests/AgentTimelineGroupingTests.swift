@@ -736,6 +736,48 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertEqual(heavySplit.eagerStartIndex, 4)
     }
 
+    func testStickyEagerStartNeverReparentsRowsOnAppend() {
+        var naturalCalls = 0
+        // Fresh window derives the natural boundary.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedStickyEagerStartIndex(previousEagerStartIndex: nil, windowRange: 0..<6) {
+                naturalCalls += 1
+                return 4
+            },
+            4
+        )
+        XCTAssertEqual(naturalCalls, 1)
+        // Appending turns (window grows at the tail) keeps the previous anchor without recomputing.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedStickyEagerStartIndex(previousEagerStartIndex: 4, windowRange: 0..<9) {
+                naturalCalls += 1
+                return 7
+            },
+            4
+        )
+        // Loading older turns (window grows at the head) also keeps the anchor.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedStickyEagerStartIndex(previousEagerStartIndex: 4, windowRange: 0..<9) { 0 },
+            4
+        )
+        XCTAssertEqual(naturalCalls, 1)
+        // Eager tail overflow rebases once in a batch, keeping a short tail.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedStickyEagerStartIndex(
+                previousEagerStartIndex: 4,
+                windowRange: 0..<17,
+                maxEagerTailCount: 12,
+                rebasedEagerTailCount: 4
+            ) { 0 },
+            13
+        )
+        // Anchor fell outside the window (thread switch / rewind) → re-derive.
+        XCTAssertEqual(
+            AgentTimelineScrollView.resolvedStickyEagerStartIndex(previousEagerStartIndex: 2, windowRange: 5..<10) { 8 },
+            8
+        )
+    }
+
     func testTurnRenderWeightAvoidsDoubleCountingAndCollapsedPayloadBloat() {
         let largeThinking = String(repeating: "t", count: 20_000)
         let largeReply = String(repeating: "r", count: 3_000)
