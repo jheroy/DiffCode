@@ -1155,7 +1155,7 @@ private final class MarkdownAttributedRenderCache {
 // MARK: - SwiftUI Markdown Renderer
 
 /// Native, zero-dependency Alma-style GFM renderer with DiffCode syntax highlighting and `diffcode://` link dispatch.
-struct AlmaMarkdownView: View {
+struct AlmaMarkdownView: View, Equatable {
     let markdown: String
     var repoRootPath: String? = nil
     var fontSize: CGFloat = 12.5
@@ -1165,6 +1165,13 @@ struct AlmaMarkdownView: View {
     var onSideChatSelection: ((String) -> Void)? = nil
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
+
+    nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
+        lhs.markdown == rhs.markdown
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.fontSize == rhs.fontSize
+            && lhs.isStreaming == rhs.isStreaming
+    }
 
     private var selectionEnabled: Bool {
         onAskSelection != nil || onSideChatSelection != nil
@@ -1190,9 +1197,11 @@ struct AlmaMarkdownView: View {
         VStack(alignment: .leading, spacing: 9) {
             ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
                 MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                    .equatable()
             }
             ForEach(Array(tailBlocks.enumerated()), id: \.offset) { index, block in
                 MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                    .equatable()
                     .id("tail-\(prefixBlocks.count + index)")
                     .modifier(AlmaStreamingTailRevealModifier(isStreaming: isStreaming))
             }
@@ -1228,12 +1237,18 @@ private struct OptionalOpenURLModifier: ViewModifier {
     }
 }
 
-private struct MarkdownBlockView: View {
+private struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
     let repoRootPath: String?
     let fontSize: CGFloat
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+
+    nonisolated static func == (lhs: MarkdownBlockView, rhs: MarkdownBlockView) -> Bool {
+        lhs.block == rhs.block
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.fontSize == rhs.fontSize
+    }
 
     var body: some View {
         switch block {

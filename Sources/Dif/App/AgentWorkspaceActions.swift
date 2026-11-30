@@ -2,6 +2,56 @@ import AppKit
 import Foundation
 import SwiftUI
 
+/// Coalesces high-frequency streaming deltas (`messageDelta`, `thinkingDelta`, non-terminal `toolCallUpdated`)
+/// into ~30Hz batches while preserving strict event ordering before any discrete lifecycle event.
+struct StreamingDeltaCoalescer: Sendable {
+    struct Entry: Sendable {
+        let threadID: UUID
+        let turnID: UUID
+        var delta: ProviderStreamDelta
+    }
+
+    private(set) var pending: [Entry] = []
+
+    var isEmpty: Bool { pending.isEmpty }
+
+    static func isCoalescable(_ delta: ProviderStreamDelta) -> Bool {
+        switch delta {
+        case .messageDelta, .thinkingDelta:
+            return true
+        case .toolCallUpdated(_, _, let status, _, _):
+            return !status.isTerminal
+        default:
+            return false
+        }
+    }
+
+    mutating func append(threadID: UUID, turnID: UUID, delta: ProviderStreamDelta) {
+        if let lastIndex = pending.indices.last,
+           pending[lastIndex].threadID == threadID,
+           pending[lastIndex].turnID == turnID {
+            switch (pending[lastIndex].delta, delta) {
+            case (.messageDelta(let existing), .messageDelta(let incoming)):
+                pending[lastIndex].delta = .messageDelta(existing + incoming)
+                return
+            case (.thinkingDelta(let existing), .thinkingDelta(let incoming)):
+                pending[lastIndex].delta = .thinkingDelta(existing + incoming)
+                return
+            default:
+                break
+            }
+        }
+        pending.append(Entry(threadID: threadID, turnID: turnID, delta: delta))
+    }
+
+    mutating func drain() -> [Entry] {
+        guard !pending.isEmpty else { return [] }
+        let drained = pending
+        pending.removeAll(keepingCapacity: true)
+        return drained
+    }
+}
+
 /// Coordinates Direct-edition agent orchestration, Connect server/relay, scheduler, skills, and device hooks.
 @MainActor
 final class AgentServicesCoordinator {
@@ -12,6 +62,9 @@ final class AgentServicesCoordinator {
     var httpServer: ConnectHTTPServer?
     var detachedWindowController: AgentDetachedWindowController?
     var eventStreamTask: Task<Void, Never>?
+    var deltaCoalescer = StreamingDeltaCoalescer()
+    var deltaFlushTask: Task<Void, Never>?
+    var lastDeltaFlushAt: Date = .distantPast
     var keepAwakeToken: UUID?
     var wasAnyTurnActive = false
     var activeConnectPort: UInt16 = 0
@@ -26,6 +79,9 @@ final class AgentServicesCoordinator {
     var lastAgentTurnActivityAt: Date = Date()
     var workspaceSlashSyncTask: Task<Void, Never>?
     var activeSlashWorkspaceKey: String?
+    var changedFilesReviewTasks: [UUID: Task<Void, Never>] = [:]
+    var changedFilesCommitMessageTasks: [UUID: Task<Void, Never>] = [:]
+    var changedFilesAICommitTasks: [UUID: Task<Void, Never>] = [:]
 
     init(settings: Settings) {
         let relayConfig = settings.relayConfiguration
@@ -115,6 +171,9 @@ extension AppStore {
         guard !AppEnvironment.isAppStore, let coordinator = agentServices else { return }
         coordinator.eventStreamTask?.cancel()
         coordinator.eventStreamTask = nil
+        coordinator.deltaFlushTask?.cancel()
+        coordinator.deltaFlushTask = nil
+        _ = coordinator.deltaCoalescer.drain()
         coordinator.quotaIdleRefreshTask?.cancel()
         coordinator.quotaIdleRefreshTask = nil
         coordinator.workspaceSlashSyncTask?.cancel()
@@ -753,8 +812,13 @@ extension AppStore {
         await coordinator.relayService.reconcileAgentActivities(threads: latestThreadsForRelay)
     }
 
+    private static let streamingDeltaBatchIntervalSeconds: TimeInterval = 0.033
+
     private func startOrchestrationEventSubscription(coordinator: AgentServicesCoordinator) async {
         coordinator.eventStreamTask?.cancel()
+        coordinator.deltaFlushTask?.cancel()
+        coordinator.deltaFlushTask = nil
+        _ = coordinator.deltaCoalescer.drain()
         let stream = await coordinator.orchestration.eventStream(for: nil)
         coordinator.eventStreamTask = Task { [weak self, weak coordinator] in
             for await event in stream {
@@ -765,7 +829,67 @@ extension AppStore {
         }
     }
 
+    private func enqueueCoalescableDelta(
+        _ delta: ProviderStreamDelta,
+        threadID: UUID,
+        turnID: UUID,
+        coordinator: AgentServicesCoordinator
+    ) {
+        let now = Date()
+        if coordinator.deltaCoalescer.isEmpty,
+           now.timeIntervalSince(coordinator.lastDeltaFlushAt) >= Self.streamingDeltaBatchIntervalSeconds {
+            coordinator.lastDeltaFlushAt = now
+            applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
+            return
+        }
+        coordinator.deltaCoalescer.append(threadID: threadID, turnID: turnID, delta: delta)
+        guard coordinator.deltaFlushTask == nil else { return }
+        coordinator.deltaFlushTask = Task { [weak self, weak coordinator] in
+            try? await Task.sleep(for: .milliseconds(33))
+            guard !Task.isCancelled, let self, let coordinator else { return }
+            self.flushPendingTurnDeltas(coordinator: coordinator)
+        }
+    }
+
+    private func flushPendingTurnDeltas(coordinator: AgentServicesCoordinator) {
+        coordinator.deltaFlushTask?.cancel()
+        coordinator.deltaFlushTask = nil
+        let batch = coordinator.deltaCoalescer.drain()
+        guard !batch.isEmpty else { return }
+        coordinator.lastDeltaFlushAt = Date()
+
+        // Apply consecutive deltas for the same (threadID, turnID) onto a single local copy so `@Observable` fires once per turn.
+        var cursor = 0
+        while cursor < batch.count {
+            let threadID = batch[cursor].threadID
+            let turnID = batch[cursor].turnID
+            var end = cursor + 1
+            while end < batch.count && batch[end].threadID == threadID && batch[end].turnID == turnID {
+                end += 1
+            }
+            if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
+               let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) {
+                var turn = agentWorkspace.threads[idx].turns[tIdx]
+                for i in cursor..<end {
+                    Self.applyDelta(batch[i].delta, to: &turn)
+                }
+                agentWorkspace.threads[idx].turns[tIdx] = turn
+            }
+            cursor = end
+        }
+    }
+
     private func applyOrchestrationEvent(_ event: OrchestrationEvent, coordinator: AgentServicesCoordinator) {
+        if case .turnDelta(let threadID, let turnID, let delta) = event {
+            if StreamingDeltaCoalescer.isCoalescable(delta) {
+                enqueueCoalescableDelta(delta, threadID: threadID, turnID: turnID, coordinator: coordinator)
+                return
+            }
+            flushPendingTurnDeltas(coordinator: coordinator)
+            applyDeltaToViewModel(delta, threadID: threadID, turnID: turnID)
+            return
+        }
+        flushPendingTurnDeltas(coordinator: coordinator)
         switch event {
         case .threadSnapshot(let record), .threadCreated(let record), .threadUpdated(let record):
             let previous = agentWorkspace.threads.first(where: { $0.id == record.id })
@@ -1902,6 +2026,38 @@ extension AppStore {
             self?.openTurnChangedFileDiff(file)
         }
 
+        agentWorkspace.onAICommitChangedFiles = { [weak self] threadID, files in
+            self?.startThreadChangedFilesAICommit(threadID: threadID, files: files)
+        }
+
+        agentWorkspace.onGenerateChangedFilesCommitMessage = { [weak self] threadID, files in
+            self?.startThreadChangedFilesCommitMessage(threadID: threadID, files: files)
+        }
+
+        agentWorkspace.onReviewChangedFiles = { [weak self] threadID, files in
+            self?.startThreadChangedFilesReview(threadID: threadID, files: files)
+        }
+
+        agentWorkspace.onCommitChangedFilesWithMessage = { [weak self] threadID, files, message in
+            self?.commitThreadChangedFilesDraft(threadID: threadID, files: files, message: message)
+        }
+
+        agentWorkspace.onCancelChangedFilesAIReview = { [weak self] threadID in
+            self?.cancelThreadChangedFilesAIReview(threadID: threadID)
+        }
+
+        agentWorkspace.onCancelChangedFilesCommitMessage = { [weak self] threadID in
+            self?.cancelThreadChangedFilesCommitMessage(threadID: threadID)
+        }
+
+        agentWorkspace.onCancelChangedFilesAICommit = { [weak self] threadID in
+            self?.cancelThreadChangedFilesAICommit(threadID: threadID)
+        }
+
+        agentWorkspace.onOpenReviewReportFile = { [weak self] url in
+            _ = self?.openReviewFile(url)
+        }
+
         agentWorkspace.onOpenSideChat = { [weak self] parentThreadID, quote in
             guard let self else { return }
             let persona = self.agentWorkspace.selectedPersonaID ?? self.settings.defaultAgentPersonaID
@@ -2309,6 +2465,17 @@ extension AppStore {
                 agentWorkspace.threads[existingIdx].titleNeedsRefinement = settings.autoGenerateThreadTitles
             }
 
+            let prevTurn = existing.turns.last
+            let willRecreateSession = prevTurn != nil
+                && (TurnHandoverInfo.normalizedNonEmpty(existing.providerSessionID) == nil || existing.pendingSessionRebuildReason != nil)
+            let optimisticHandover = prevTurn.flatMap { prev in
+                TurnHandoverInfo.resolve(
+                    previousModel: prev.modelSelection,
+                    currentModel: existing.modelSelection,
+                    sessionWasRecreated: willRecreateSession,
+                    rebuildReason: existing.pendingSessionRebuildReason
+                )
+            }
             let optimisticTurn = AgentTurnRecord(
                 id: turnID,
                 userMessage: displayText,
@@ -2317,6 +2484,8 @@ extension AppStore {
                 interactionMode: existing.interactionMode,
                 runtimeMode: existing.runtimeMode,
                 modelSelection: existing.modelSelection,
+                providerSessionID: willRecreateSession ? nil : existing.providerSessionID,
+                handover: optimisticHandover,
                 status: .running,
                 startedAt: now
             )
@@ -4386,6 +4555,340 @@ extension AppStore {
             NSApp.activate(ignoringOtherApps: true)
         }
         viewer.focusCanvas()
+    }
+
+    // MARK: - Session Changed Files AI Workflows (AI Commit / Commit Msg / AI Review)
+
+    private func showChangedFilesAIFeedback(_ message: String) {
+        showToast(message)
+        agentWorkspace.showStandaloneToast(message)
+    }
+
+    private func resolveRepoRootForThread(_ threadID: UUID) -> URL? {
+        let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
+        let path = thread?.worktreePath
+            ?? thread?.repoRootPath
+            ?? agentWorkspace.activeRepoOrWorktreeRoot
+            ?? currentProject?.url.path
+        guard let path, !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private static func filterWorkingTreeChanges(
+        _ allChanges: [FileChange],
+        matching files: [TurnChangedFile]
+    ) -> [FileChange] {
+        guard !files.isEmpty else { return [] }
+        var expectedPaths: Set<String> = []
+        for file in files {
+            expectedPaths.insert(file.path)
+            if let old = file.oldPath, !old.isEmpty {
+                expectedPaths.insert(old)
+            }
+        }
+        return allChanges.filter { change in
+            expectedPaths.contains(change.path)
+                || (change.oldPath.map { expectedPaths.contains($0) } ?? false)
+        }
+    }
+
+    private func resolveScopedWorkingTreeChanges(
+        for threadID: UUID,
+        files: [TurnChangedFile]
+    ) async throws -> (repoURL: URL, changes: [FileChange], isInitial: Bool) {
+        guard let repoURL = resolveRepoRootForThread(threadID) else {
+            throw WorkingTree.Failure(message: L("Cannot locate repository for this thread.", "无法定位当前会话对应的代码仓库。"))
+        }
+        let status = try await Git.status(in: repoURL)
+        let matched = Self.filterWorkingTreeChanges(status.changes, matching: files)
+        guard !matched.isEmpty else {
+            throw WorkingTree.Failure(message: L("No uncommitted working-tree changes remain for this session's files.", "本会话修改的文件暂无未提交变更。"))
+        }
+        return (repoURL, matched, status.isInitial)
+    }
+
+    private func refreshOpenProjectAfterScopedCommit(repoURL: URL, committedPaths: Set<String>, newHeadOID: String) {
+        if let matchedProject = matchingOpenProject(forPath: repoURL.path) {
+            if !committedPaths.isEmpty {
+                updateAIGroupsAfterExternalCommit(
+                    committedPaths: committedPaths,
+                    in: matchedProject,
+                    newHeadOID: newHeadOID
+                )
+            }
+            afterHistoryChanged(matchedProject)
+        }
+    }
+
+    func startThreadChangedFilesReview(threadID: UUID, files: [TurnChangedFile]) {
+        guard !AppEnvironment.isAppStore else {
+            showChangedFilesAIFeedback(AIReviewError.unavailableInAppStore.localizedDescription)
+            return
+        }
+        guard let coordinator = agentServices else { return }
+        guard viewer.saveEdits() else { return }
+
+        coordinator.changedFilesReviewTasks[threadID]?.cancel()
+        let startedAt = Date()
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            state.review = .running(startedAt: startedAt)
+        }
+
+        let selection = settings.aiTaskModelSelection(for: .review)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
+        let providerLabel = selection.provider.displayName
+        let isChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true
+
+        coordinator.changedFilesReviewTasks[threadID] = Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            defer {
+                coordinator.changedFilesReviewTasks.removeValue(forKey: threadID)
+            }
+            do {
+                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
+                try Task.checkCancellation()
+                let result = try await AICodeReviewer.generate(
+                    repoRoot: scoped.repoURL,
+                    scope: .workingTree(
+                        files: scoped.changes,
+                        excludedLines: [:],
+                        isInitial: scoped.isInitial,
+                        isPartialSelection: true
+                    ),
+                    repoContext: nil,
+                    provider: provider,
+                    model: model,
+                    modelSelection: selection,
+                    providerDisplayName: providerLabel,
+                    isChinese: isChinese,
+                    persistSession: false
+                )
+                try Task.checkCancellation()
+                let modelLabel = result.model ?? model ?? providerLabel
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.review = .completed(
+                        markdown: result.markdown,
+                        fileURL: result.fileURL,
+                        filePaths: scoped.changes.map(\.path),
+                        modelLabel: modelLabel,
+                        finishedAt: Date()
+                    )
+                }
+                self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to inspect", "AI 审查已完成，点击状态即可查看结果"))
+            } catch is CancellationError {
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    if case .running = state.review { state.review = .idle }
+                }
+            } catch {
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.review = .failed(message: error.localizedDescription)
+                }
+                self.showChangedFilesAIFeedback(error.localizedDescription)
+            }
+        }
+    }
+
+    func startThreadChangedFilesCommitMessage(threadID: UUID, files: [TurnChangedFile]) {
+        guard !AppEnvironment.isAppStore else {
+            showChangedFilesAIFeedback(AICommitError.unavailableInAppStore.localizedDescription)
+            return
+        }
+        guard let coordinator = agentServices else { return }
+        guard viewer.saveEdits() else { return }
+
+        coordinator.changedFilesCommitMessageTasks[threadID]?.cancel()
+        let startedAt = Date()
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            state.commitMessage = .running(startedAt: startedAt)
+        }
+
+        let format = settings.effectiveCommitMessageFormat
+        let selection = settings.aiTaskModelSelection(for: .commit)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .commit)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .commit)
+
+        coordinator.changedFilesCommitMessageTasks[threadID] = Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            defer {
+                coordinator.changedFilesCommitMessageTasks.removeValue(forKey: threadID)
+            }
+            do {
+                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
+                try Task.checkCancellation()
+                let message = try await AICommitGenerator.generate(
+                    repoRoot: scoped.repoURL,
+                    files: scoped.changes,
+                    excludedLines: [:],
+                    isInitial: scoped.isInitial,
+                    format: format,
+                    provider: provider,
+                    model: model,
+                    modelSelection: selection
+                )
+                try Task.checkCancellation()
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.commitMessage = .completed(
+                        message: message,
+                        filePaths: scoped.changes.map(\.path),
+                        finishedAt: Date()
+                    )
+                }
+                self.showChangedFilesAIFeedback(L("Commit message ready · Click badge to edit & commit", "提交信息已生成，点击状态即可查看编辑并提交"))
+            } catch is CancellationError {
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    if case .running = state.commitMessage { state.commitMessage = .idle }
+                }
+            } catch {
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.commitMessage = .failed(message: error.localizedDescription)
+                }
+                self.showChangedFilesAIFeedback(error.localizedDescription)
+            }
+        }
+    }
+
+    func startThreadChangedFilesAICommit(threadID: UUID, files: [TurnChangedFile]) {
+        guard !AppEnvironment.isAppStore else {
+            showChangedFilesAIFeedback(AICommitError.unavailableInAppStore.localizedDescription)
+            return
+        }
+        guard let coordinator = agentServices else { return }
+        guard viewer.saveEdits() else { return }
+
+        coordinator.changedFilesAICommitTasks[threadID]?.cancel()
+        let startedAt = Date()
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            state.aiCommit = .running(startedAt: startedAt)
+        }
+
+        let format = settings.effectiveCommitMessageFormat
+        let selection = settings.aiTaskModelSelection(for: .commit)
+        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .commit)
+        let model = selection.modelID ?? settings.aiModel(for: provider, task: .commit)
+
+        coordinator.changedFilesAICommitTasks[threadID] = Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            defer {
+                coordinator.changedFilesAICommitTasks.removeValue(forKey: threadID)
+            }
+            do {
+                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
+                try Task.checkCancellation()
+                let generated = try await AICommitGenerator.generate(
+                    repoRoot: scoped.repoURL,
+                    files: scoped.changes,
+                    excludedLines: [:],
+                    isInitial: scoped.isInitial,
+                    format: format,
+                    provider: provider,
+                    model: model,
+                    modelSelection: selection
+                )
+                try Task.checkCancellation()
+                let commitResult = try await WorkingTree.commit(
+                    message: generated,
+                    changes: scoped.changes,
+                    amend: false,
+                    in: scoped.repoURL
+                )
+                self.refreshOpenProjectAfterScopedCommit(
+                    repoURL: scoped.repoURL,
+                    committedPaths: Set(scoped.changes.map(\.path)),
+                    newHeadOID: commitResult.hash
+                )
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.aiCommit = .idle
+                    if case .completed = state.commitMessage {
+                        state.commitMessage = .idle
+                    }
+                }
+                let firstLine = generated.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? generated
+                self.showChangedFilesAIFeedback(
+                    L("AI committed \(commitResult.fileCount) file(s) · \(commitResult.shortHash): \(firstLine)",
+                      "AI 提交完成（\(commitResult.fileCount) 个文件 · \(commitResult.shortHash)）：\(firstLine)")
+                )
+            } catch is CancellationError {
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    if case .running = state.aiCommit { state.aiCommit = .idle }
+                }
+            } catch {
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.aiCommit = .failed(message: error.localizedDescription)
+                }
+                self.showChangedFilesAIFeedback(error.localizedDescription)
+            }
+        }
+    }
+
+    func commitThreadChangedFilesDraft(threadID: UUID, files: [TurnChangedFile], message: String) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showChangedFilesAIFeedback(L("Write a commit message first.", "先写提交说明。"))
+            return
+        }
+        guard viewer.saveEdits() else { return }
+
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            state.isCommittingDraft = true
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.isCommittingDraft = false
+                }
+            }
+            do {
+                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
+                let commitResult = try await WorkingTree.commit(
+                    message: trimmed,
+                    changes: scoped.changes,
+                    amend: false,
+                    in: scoped.repoURL
+                )
+                self.refreshOpenProjectAfterScopedCommit(
+                    repoURL: scoped.repoURL,
+                    committedPaths: Set(scoped.changes.map(\.path)),
+                    newHeadOID: commitResult.hash
+                )
+                if self.agentWorkspace.activeChangedFilesAIOverlay == .commitMessage(threadID: threadID) {
+                    self.agentWorkspace.activeChangedFilesAIOverlay = nil
+                }
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.commitMessage = .idle
+                }
+                let firstLine = trimmed.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? trimmed
+                self.showChangedFilesAIFeedback(
+                    L("Committed \(commitResult.fileCount) file(s) · \(commitResult.shortHash): \(firstLine)",
+                      "提交完成（\(commitResult.fileCount) 个文件 · \(commitResult.shortHash)）：\(firstLine)")
+                )
+            } catch {
+                self.showChangedFilesAIFeedback(error.localizedDescription)
+            }
+        }
+    }
+
+    func cancelThreadChangedFilesAIReview(threadID: UUID) {
+        agentServices?.changedFilesReviewTasks.removeValue(forKey: threadID)?.cancel()
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            if case .running = state.review { state.review = .idle }
+        }
+    }
+
+    func cancelThreadChangedFilesCommitMessage(threadID: UUID) {
+        agentServices?.changedFilesCommitMessageTasks.removeValue(forKey: threadID)?.cancel()
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            if case .running = state.commitMessage { state.commitMessage = .idle }
+        }
+    }
+
+    func cancelThreadChangedFilesAICommit(threadID: UUID) {
+        agentServices?.changedFilesAICommitTasks.removeValue(forKey: threadID)?.cancel()
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            if case .running = state.aiCommit { state.aiCommit = .idle }
+        }
     }
 }
 

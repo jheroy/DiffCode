@@ -2428,12 +2428,20 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             let locationPaths = (update["locations"]?.arrayValue ?? [])
                 .compactMap { $0["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
-            if !locationPaths.isEmpty,
-               let kindLower = resolvedKind?.lowercased(),
-               ["edit", "write", "delete", "move", "patch"].contains(kindLower) {
+            let kindLower = resolvedKind?.lowercased()
+            let shouldAttachLocations: Bool = {
+                guard !locationPaths.isEmpty else { return false }
+                if let kindLower {
+                    return ["edit", "write", "delete", "move", "patch"].contains(kindLower)
+                }
+                // `tool_call_update` frequently omits `kind`; attach locations unless this is clearly a read-only/command tool.
+                return kind == "tool_call_update" && !formatted.isReadFileTool && !formatted.isCommandTool
+            }()
+            if shouldAttachLocations {
+                let normalizedInputForCheck = input?.replacingOccurrences(of: "\\/", with: "/")
                 let missing = locationPaths.filter { path in
-                    guard let input else { return true }
-                    return !input.contains(path)
+                    guard let normalizedInputForCheck else { return true }
+                    return !normalizedInputForCheck.contains(path)
                 }
                 if !missing.isEmpty {
                     let joined = missing.joined(separator: "\n")

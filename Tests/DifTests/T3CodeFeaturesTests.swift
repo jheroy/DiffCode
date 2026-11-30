@@ -88,6 +88,151 @@ final class T3CodeFeaturesTests: XCTestCase {
         XCTAssertEqual(filteredWithPeer.map(\.path), ["Sources/FileA.swift"])
     }
 
+    func testSessionFileAttributionHandlesEscapedSlashesOversizedPayloadsTitlesAndUnresolvedEdits() throws {
+        let repo = tempRoot.appendingPathComponent("repo-attr-bugs", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        let repoCanonical = CanonicalPathCache.resolve(repo.path)
+
+        // 1. formatCompactToolPayload must NOT escape slashes and must preserve TargetFile even for >4000-char payloads.
+        let hugeBody = String(repeating: "let file: TurnChangedFile = make(path: String)\n", count: 160)
+        let compact = ACPTransport.formatCompactToolPayload([
+            "CodeContent": hugeBody,
+            "TargetFile": "\(repoCanonical)/Sources/Dif/HugeFile.swift",
+        ])
+        XCTAssertNotNil(compact)
+        XCTAssertFalse(compact?.contains("\\/") ?? true, "JSON serialization should use .withoutEscapingSlashes")
+        XCTAssertTrue(compact?.contains("\(repoCanonical)/Sources/Dif/HugeFile.swift") ?? false)
+
+        // 2. Broken JSON (escaped slashes + appended location path + Swift code mentioning `file:` / `path:`) still extracts real path.
+        let escapedWithLocation = """
+        {"CodeContent":"func demo(file: TurnChangedFile, path: String) {}","TargetFile":"\(repoCanonical.replacingOccurrences(of: "/", with: "\\/"))\\/Sources\\/Dif\\/Escaped.swift"}
+        \(repoCanonical)/Sources/Dif/LocationOnly.swift
+        """
+        let extractedFromBroken = SessionFileAttribution.extractNormalizedPaths(from: escapedWithLocation, repoRoot: repo)
+        XCTAssertTrue(extractedFromBroken.contains("Sources/Dif/Escaped.swift"))
+        XCTAssertTrue(extractedFromBroken.contains("Sources/Dif/LocationOnly.swift"))
+        XCTAssertFalse(extractedFromBroken.contains("TurnChangedFile"))
+        XCTAssertFalse(extractedFromBroken.contains("String"))
+
+        // 3. Tool calls whose path is only in `title` (`File Sources/Dif/...` with `kind: "edit"`) or `output` diff headers are attributed.
+        let items: [AgentTurnItem] = [
+            AgentTurnItem(kind: .toolCall(
+                id: "tc-title",
+                title: "File Sources/Dif/UI/Agent/AgentWorkspaceView.swift",
+                kind: "edit",
+                input: nil,
+                output: nil,
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )),
+            AgentTurnItem(kind: .toolCall(
+                id: "tc-huge",
+                title: "write_file",
+                kind: "edit",
+                input: compact,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )),
+            AgentTurnItem(kind: .toolCall(
+                id: "tc-patch-out",
+                title: "apply_patch",
+                kind: "edit",
+                input: nil,
+                output: "*** Update File: Sources/Dif/App/CommitActions.swift\n@@ -1 +1 @@\n-a\n+b",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )),
+        ]
+        let attr = SessionFileAttribution.analyze(items: items, repoRoot: repo)
+        XCTAssertFalse(attr.hasUnresolvedEditTools)
+        XCTAssertEqual(
+            attr.editedPaths,
+            [
+                "Sources/Dif/UI/Agent/AgentWorkspaceView.swift",
+                "Sources/Dif/HugeFile.swift",
+                "Sources/Dif/App/CommitActions.swift",
+            ]
+        )
+
+        // 4. If an edit tool cannot be resolved to any path, filterChangedFiles must NOT drop other Git-modified files.
+        let partialItems: [AgentTurnItem] = [
+            AgentTurnItem(kind: .toolCall(
+                id: "tc-known",
+                title: "File Sources/Dif/Known.swift",
+                kind: "edit",
+                input: nil,
+                output: nil,
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )),
+            AgentTurnItem(kind: .toolCall(
+                id: "tc-unknown",
+                title: "edit_file",
+                kind: "edit",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            )),
+        ]
+        let partialAttr = SessionFileAttribution.analyze(items: partialItems, repoRoot: repo)
+        XCTAssertTrue(partialAttr.hasUnresolvedEditTools)
+        let candidates = [
+            TurnChangedFile(path: "Sources/Dif/Known.swift", statusCode: "M", additions: 1, deletions: 0),
+            TurnChangedFile(path: "Sources/Dif/OtherEdited.swift", statusCode: "M", additions: 5, deletions: 2),
+        ]
+        let preserved = SessionFileAttribution.filterChangedFiles(
+            candidates,
+            selfAttribution: partialAttr,
+            peerExcludedPaths: [],
+            hasOverlappingPeerRuns: false
+        )
+        XCTAssertEqual(preserved.map(\.path), ["Sources/Dif/Known.swift", "Sources/Dif/OtherEdited.swift"])
+
+        // 5. mergeToolCallUpdate preserves previously attached location lines when incremental update drops them.
+        let merged = CommandToolFormatter.mergeToolCallUpdate(
+            previousTitle: "edit_file",
+            previousKind: "edit",
+            previousInput: "{\"old\":1}\n\(repoCanonical)/Sources/Dif/Preserved.swift",
+            incomingTitle: "edit_file",
+            incomingInput: "{\"new\":2}"
+        )
+        XCTAssertTrue(merged.input?.contains("\(repoCanonical)/Sources/Dif/Preserved.swift") ?? false)
+    }
+
+    func testStreamingDeltaCoalescerMergesAdjacentTextAndRespectsDiscreteBoundaries() {
+        var coalescer = StreamingDeltaCoalescer()
+        let threadID = UUID()
+        let turnID = UUID()
+
+        XCTAssertTrue(StreamingDeltaCoalescer.isCoalescable(.messageDelta("a")))
+        XCTAssertTrue(StreamingDeltaCoalescer.isCoalescable(.thinkingDelta("t")))
+        XCTAssertTrue(StreamingDeltaCoalescer.isCoalescable(.toolCallUpdated(id: "1", title: nil, status: .inputStreaming, input: nil, output: "line1")))
+        XCTAssertFalse(StreamingDeltaCoalescer.isCoalescable(.toolCallUpdated(id: "1", title: nil, status: .outputAvailable, input: nil, output: "done")))
+        XCTAssertFalse(StreamingDeltaCoalescer.isCoalescable(.toolCallStarted(id: "1", title: "run", kind: "execute", input: nil, segmentKey: nil)))
+
+        coalescer.append(threadID: threadID, turnID: turnID, delta: .thinkingDelta("step "))
+        coalescer.append(threadID: threadID, turnID: turnID, delta: .thinkingDelta("one"))
+        coalescer.append(threadID: threadID, turnID: turnID, delta: .messageDelta("Hello "))
+        coalescer.append(threadID: threadID, turnID: turnID, delta: .messageDelta("world"))
+
+        let drained = coalescer.drain()
+        XCTAssertTrue(coalescer.isEmpty)
+        XCTAssertEqual(drained.count, 2)
+        guard case .thinkingDelta(let thought) = drained[0].delta,
+              case .messageDelta(let reply) = drained[1].delta else {
+            return XCTFail("Expected coalesced thinkingDelta followed by messageDelta")
+        }
+        XCTAssertEqual(thought, "step one")
+        XCTAssertEqual(reply, "Hello world")
+    }
+
     func testOrchestrationEngineIsolatesChangedFilesAcrossSameDirectorySessions() async throws {
         let repoDir = tempRoot.appendingPathComponent("git-repo", isDirectory: true)
         let threadsDir = tempRoot.appendingPathComponent("threads", isDirectory: true)

@@ -6,6 +6,7 @@ enum SessionFileAttribution {
     struct TurnAttribution: Equatable, Sendable {
         var editedPaths: Set<String> = []
         var hasShellCommands: Bool = false
+        var hasUnresolvedEditTools: Bool = false
     }
 
     private static let editKinds: Set<String> = [
@@ -27,6 +28,20 @@ enum SessionFileAttribution {
         "delete_file", "remove_file", "move_file", "rename_file",
     ]
 
+    private static let editTitlePrefixes: [String] = [
+        "file ", "file:",
+        "edit ", "edit:",
+        "write ", "write:",
+        "create ", "create:",
+        "update ", "update:",
+        "modify ", "modify:",
+        "delete ", "delete:",
+        "remove ", "remove:",
+        "patch ", "patch:",
+        "move ", "move:",
+        "rename ", "rename:",
+    ]
+
     private static let editPathKeys: Set<String> = [
         "path", "file_path", "filepath",
         "targetfile", "target_file",
@@ -34,7 +49,7 @@ enum SessionFileAttribution {
         "notebook_path", "notebookpath",
         "destination", "dest",
         "new_path", "newpath", "old_path", "oldpath",
-        "file",
+        "file", "uri",
     ]
 
     private static let editPathArrayKeys: Set<String> = [
@@ -67,7 +82,9 @@ enum SessionFileAttribution {
     ) -> [TurnChangedFile] {
         guard !files.isEmpty else { return [] }
 
-        if !selfAttribution.editedPaths.isEmpty && !selfAttribution.hasShellCommands {
+        if !selfAttribution.editedPaths.isEmpty
+            && !selfAttribution.hasShellCommands
+            && !selfAttribution.hasUnresolvedEditTools {
             return files.filter { file in
                 selfAttribution.editedPaths.contains(file.path)
                     || (file.oldPath.map { selfAttribution.editedPaths.contains($0) } ?? false)
@@ -82,7 +99,9 @@ enum SessionFileAttribution {
             }
         }
 
-        if hasOverlappingPeerRuns && !selfAttribution.editedPaths.isEmpty {
+        if hasOverlappingPeerRuns
+            && !selfAttribution.editedPaths.isEmpty
+            && !selfAttribution.hasUnresolvedEditTools {
             return files.filter { file in
                 selfAttribution.editedPaths.contains(file.path)
                     || (file.oldPath.map { selfAttribution.editedPaths.contains($0) } ?? false)
@@ -100,7 +119,7 @@ enum SessionFileAttribution {
         into attribution: inout TurnAttribution
     ) {
         for item in items {
-            guard case .toolCall(_, let title, let kind, let input, _, _, _, _) = item.kind else {
+            guard case .toolCall(_, let title, let kind, let input, let output, _, _, _) = item.kind else {
                 continue
             }
             let normalizedKind = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -114,21 +133,93 @@ enum SessionFileAttribution {
                 || editToolNames.contains(normalizedTitle)
                 || editToolNames.contains(where: { normalizedTitle.hasPrefix($0 + " ") || normalizedTitle.hasPrefix($0 + ":") })
 
-            guard isEditTool, let input, !input.isEmpty else { continue }
-            for path in extractNormalizedPaths(from: input, repoRoot: repoRoot) {
-                attribution.editedPaths.insert(path)
+            guard isEditTool else { continue }
+
+            var extracted: [String] = []
+            if let input, !input.isEmpty {
+                extracted.append(contentsOf: extractNormalizedPaths(from: input, repoRoot: repoRoot))
+            }
+            extracted.append(contentsOf: extractPathsFromTitle(title, repoRoot: repoRoot))
+            if let output, !output.isEmpty {
+                extracted.append(contentsOf: extractStructuredPaths(fromOutput: output, repoRoot: repoRoot))
+            }
+
+            if extracted.isEmpty {
+                attribution.hasUnresolvedEditTools = true
+            } else {
+                for path in extracted {
+                    attribution.editedPaths.insert(path)
+                }
             }
         }
     }
 
-    static func extractNormalizedPaths(from input: String, repoRoot: URL) -> [String] {
+    static func extractPathsFromTitle(_ title: String, repoRoot: URL) -> [String] {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let lower = trimmed.lowercased()
+        var candidate: String?
+        for prefix in editTitlePrefixes where lower.hasPrefix(prefix) {
+            let rest = String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty {
+                candidate = rest
+                break
+            }
+        }
+        guard var raw = candidate else { return [] }
+        // Strip trailing parenthetical annotations or line ranges like `Foo.swift:10-20` or `Foo.swift (2 edits)`.
+        if let parenRange = raw.range(of: " (") {
+            raw = String(raw[..<parenRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        raw = stripTrailingLineRange(from: raw)
+        guard looksLikeFilePath(raw),
+              let rel = normalizeToRepoRelative(raw, repoRoot: repoRoot) else {
+            return []
+        }
+        return [rel]
+    }
+
+    static func extractStructuredPaths(fromOutput output: String, repoRoot: URL) -> [String] {
         var rawPaths: [String] = []
-        if let data = input.data(using: .utf8),
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (trimmed.hasPrefix("{") || trimmed.hasPrefix("[")),
+           let data = trimmed.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) {
             collectJSONPaths(from: json, currentKey: nil, into: &rawPaths)
         }
-        if rawPaths.isEmpty {
-            collectTextPaths(from: input, into: &rawPaths)
+        collectPatchHeaderPaths(from: output, into: &rawPaths)
+
+        var normalized: [String] = []
+        var seen: Set<String> = []
+        for raw in rawPaths {
+            guard let rel = normalizeToRepoRelative(raw, repoRoot: repoRoot),
+                  seen.insert(rel).inserted else {
+                continue
+            }
+            normalized.append(rel)
+        }
+        return normalized
+    }
+
+    static func extractNormalizedPaths(from input: String, repoRoot: URL) -> [String] {
+        var rawPaths: [String] = []
+        var parsedFullJSON = false
+        if let data = input.data(using: .utf8),
+           let json = try? JSONSerialization.jsonObject(with: data) {
+            collectJSONPaths(from: json, currentKey: nil, into: &rawPaths)
+            parsedFullJSON = true
+        } else if let leadingJSON = extractLeadingJSONObject(from: input),
+                  let data = leadingJSON.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: data) {
+            collectJSONPaths(from: json, currentKey: nil, into: &rawPaths)
+        }
+
+        if !parsedFullJSON || rawPaths.isEmpty {
+            if rawPaths.isEmpty {
+                collectTextPaths(from: input, into: &rawPaths)
+            }
+            collectPatchHeaderPaths(from: input, into: &rawPaths)
+            collectStandalonePathLines(from: input, into: &rawPaths)
         }
 
         var normalized: [String] = []
@@ -141,6 +232,40 @@ enum SessionFileAttribution {
             normalized.append(rel)
         }
         return normalized
+    }
+
+    private static func extractLeadingJSONObject(from text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.first == "{" || trimmed.first == "[" else { return nil }
+        let openChar = trimmed.first!
+        let closeChar: Character = openChar == "{" ? "}" : "]"
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for idx in trimmed.indices {
+            let ch = trimmed[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+                continue
+            }
+            if ch == "\"" {
+                inString = true
+            } else if ch == openChar {
+                depth += 1
+            } else if ch == closeChar {
+                depth -= 1
+                if depth == 0 {
+                    return String(trimmed[...idx])
+                }
+            }
+        }
+        return nil
     }
 
     private static func collectJSONPaths(from value: Any, currentKey: String?, into out: inout [String]) {
@@ -169,36 +294,111 @@ enum SessionFileAttribution {
     }
 
     private static func collectTextPaths(from text: String, into out: inout [String]) {
-        let keyAlternation = "path|file_path|filePath|TargetFile|target_file|targetFile|AbsolutePath|absolutePath|notebook_path|destination|new_path|old_path|file"
-        let pattern = "(?:\"(?:" + keyAlternation + ")\"\\s*:\\s*\"([^\"]+)\")|(?:(?:" + keyAlternation + ")\\s*[:=]\\s*([^\\s,;\"'\\]}]+))"
-        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-            let ns = text as NSString
-            let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-            for match in matches {
-                for group in 1..<match.numberOfRanges {
-                    let r = match.range(at: group)
-                    if r.location != NSNotFound, r.length > 0 {
-                        out.append(ns.substring(with: r))
+        let unescaped = text.replacingOccurrences(of: "\\/", with: "/")
+        let keyAlternation = "path|file_path|filePath|TargetFile|target_file|targetFile|AbsolutePath|absolute_path|absolutePath|notebook_path|destination|new_path|old_path|uri|file"
+        let quotedPattern = "\"(?:" + keyAlternation + ")\"\\s*:\\s*\"([^\"]+)\""
+        let unquotedPattern = "(?<![A-Za-z0-9_])(?:" + keyAlternation + ")\\s*[:=]\\s*([^\\s,;\"'\\]}()]+)"
+
+        let ns = unescaped as NSString
+        if let regex = try? NSRegularExpression(pattern: quotedPattern, options: [.caseInsensitive]) {
+            for match in regex.matches(in: unescaped, range: NSRange(location: 0, length: ns.length)) {
+                let r = match.range(at: 1)
+                if r.location != NSNotFound, r.length > 0 {
+                    let candidate = ns.substring(with: r)
+                    if looksLikeFilePath(candidate) {
+                        out.append(candidate)
                     }
                 }
             }
         }
-        if out.isEmpty {
-            for rawLine in text.components(separatedBy: .newlines) {
-                let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty,
-                      !trimmed.contains("{"),
-                      !trimmed.contains("}"),
-                      trimmed.contains("/") || trimmed.contains(".") else { continue }
-                if !trimmed.contains(" ") {
-                    out.append(trimmed)
+        if let regex = try? NSRegularExpression(pattern: unquotedPattern, options: [.caseInsensitive]) {
+            for match in regex.matches(in: unescaped, range: NSRange(location: 0, length: ns.length)) {
+                let r = match.range(at: 1)
+                if r.location != NSNotFound, r.length > 0 {
+                    let candidate = ns.substring(with: r)
+                    if looksLikeFilePath(candidate) {
+                        out.append(candidate)
+                    }
                 }
             }
         }
     }
 
+    private static func collectPatchHeaderPaths(from text: String, into out: inout [String]) {
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("+++ b/") || trimmed.hasPrefix("--- a/") {
+                let path = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if path != "/dev/null", looksLikeFilePath(path) {
+                    out.append(path)
+                }
+            } else if trimmed.hasPrefix("*** Update File:") {
+                let path = String(trimmed.dropFirst("*** Update File:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if looksLikeFilePath(path) { out.append(path) }
+            } else if trimmed.hasPrefix("*** Add File:") {
+                let path = String(trimmed.dropFirst("*** Add File:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if looksLikeFilePath(path) { out.append(path) }
+            } else if trimmed.hasPrefix("*** Delete File:") {
+                let path = String(trimmed.dropFirst("*** Delete File:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if looksLikeFilePath(path) { out.append(path) }
+            } else if trimmed.hasPrefix("*** Move to:") {
+                let path = String(trimmed.dropFirst("*** Move to:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if looksLikeFilePath(path) { out.append(path) }
+            }
+        }
+    }
+
+    private static func collectStandalonePathLines(from text: String, into out: inout [String]) {
+        for rawLine in text.components(separatedBy: .newlines) {
+            let trimmed = rawLine
+                .replacingOccurrences(of: "\\/", with: "/")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.contains("{"),
+                  !trimmed.contains("}"),
+                  !trimmed.contains(" "),
+                  looksLikeFilePath(trimmed) else { continue }
+            out.append(trimmed)
+        }
+    }
+
+    private static func stripTrailingLineRange(from raw: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #":\d+(?:-\d+)?$"#) else {
+            return raw
+        }
+        let ns = raw as NSString
+        return regex.stringByReplacingMatches(
+            in: raw,
+            range: NSRange(location: 0, length: ns.length),
+            withTemplate: ""
+        )
+    }
+
+    private static func looksLikeFilePath(_ raw: String) -> Bool {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        guard !s.isEmpty,
+              !s.contains("\n"),
+              !s.contains("{"),
+              !s.contains("}"),
+              !s.hasPrefix("http://"),
+              !s.hasPrefix("https://") else {
+            return false
+        }
+        if s.hasPrefix("/") || s.hasPrefix("file://") || s.contains("/") {
+            return true
+        }
+        if let dot = s.lastIndex(of: "."), dot != s.startIndex, dot < s.index(before: s.endIndex) {
+            let ext = s[s.index(after: dot)...]
+            return ext.count <= 12 && ext.allSatisfy { $0.isLetter || $0.isNumber }
+        }
+        return false
+    }
+
     static func normalizeToRepoRelative(_ rawPath: String, repoRoot: URL) -> String? {
-        var trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        var trimmed = rawPath
+            .replacingOccurrences(of: "\\/", with: "/")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
         if trimmed.hasPrefix("file://"), let url = URL(string: trimmed) {
             trimmed = url.path

@@ -652,6 +652,68 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
         return segments
     }
 
+    /// View-layer render block that coalesces consecutive active/pre-reply non-approval tool calls
+    /// into a single shared Liquid Glass surface with lightweight collapsible formatted rows inside.
+    enum VisibleBlock: Identifiable {
+        case segment(AlmaTimelineSegment)
+        case activeToolPanel(id: String, entries: [ToolCallEntry])
+
+        var id: String {
+            switch self {
+            case .segment(let segment): return segment.id
+            case .activeToolPanel(let id, _): return id
+            }
+        }
+
+        var underlyingItemIDs: [UUID] {
+            switch self {
+            case .segment(let segment): return segment.underlyingItemIDs
+            case .activeToolPanel(_, let entries): return entries.map(\.itemID)
+            }
+        }
+    }
+
+    static func coalesceVisibleBlocks(from segments: [AlmaTimelineSegment]) -> [VisibleBlock] {
+        var blocks: [VisibleBlock] = []
+        blocks.reserveCapacity(segments.count)
+        var pendingTools: [ToolCallEntry] = []
+
+        func flushPendingTools() {
+            guard let first = pendingTools.first else { return }
+            blocks.append(.activeToolPanel(
+                id: "active-tool-panel-\(first.itemID.uuidString)",
+                entries: pendingTools
+            ))
+            pendingTools.removeAll(keepingCapacity: true)
+        }
+
+        for segment in segments {
+            if case .item(let item) = segment,
+               case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs) = item.kind {
+                let entry = ToolCallEntry(
+                    itemID: item.id,
+                    callID: callID,
+                    title: title,
+                    kind: kind,
+                    input: input,
+                    output: output,
+                    status: status,
+                    segmentKey: segmentKey,
+                    durationMs: durationMs,
+                    createdAt: item.createdAt
+                )
+                if !entry.isWaitingApproval {
+                    pendingTools.append(entry)
+                    continue
+                }
+            }
+            flushPendingTools()
+            blocks.append(.segment(segment))
+        }
+        flushPendingTools()
+        return blocks
+    }
+
     /// Returns item IDs in the trailing pre-reply/unanswered phase of an active turn so completed steps remain expanded until reply text starts.
     static func trailingPreReplyItemIDs(
         in items: [AgentTurnItem],
@@ -677,6 +739,179 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
     }
 }
 
+// MARK: - Turn Handover Divider (Model Switch / Rebuilt Session)
+
+/// Centered horizontal timeline divider inspired by t3code's `TimelineSystemDivider`,
+/// marking mid-thread model switches or newly created underlying sessions.
+struct AlmaTimelineHandoverDivider: View {
+    let handover: TurnHandoverInfo
+
+    private var iconName: String {
+        switch handover.kind {
+        case .modelSwitch:
+            return "arrow.left.arrow.right"
+        case .sessionRebuilt:
+            return "arrow.triangle.2.circlepath"
+        case .providerAndModelSwitch:
+            return "arrow.left.arrow.right"
+        }
+    }
+
+    private var titleText: String {
+        switch handover.kind {
+        case .modelSwitch:
+            return L("Model switch", "切换模型")
+        case .sessionRebuilt:
+            return L("Session handover", "会话交接")
+        case .providerAndModelSwitch:
+            return L("Context handover", "会话交接")
+        }
+    }
+
+    private var detailText: String {
+        let providerChanged = handover.fromProvider != nil
+            && handover.toProvider != nil
+            && handover.fromProvider != handover.toProvider
+        let modelChanged = handover.fromModelID != handover.toModelID
+            && (handover.fromModelID != nil || handover.toModelID != nil)
+        let effortChanged = handover.fromReasoningEffort != handover.toReasoningEffort
+            && (handover.fromReasoningEffort != nil || handover.toReasoningEffort != nil)
+
+        func endpoint(provider: T3ProviderKind?, model: String?, effort: String?, includeEffort: Bool) -> String {
+            var parts: [String] = []
+            if providerChanged, let provider {
+                parts.append(provider.displayName)
+            }
+            if let model, !model.isEmpty {
+                parts.append(model)
+            } else if !providerChanged, let provider {
+                parts.append(provider.displayName)
+            }
+            if includeEffort, let effort, !effort.isEmpty {
+                parts.append(effort)
+            }
+            return parts.joined(separator: " · ")
+        }
+
+        switch handover.kind {
+        case .modelSwitch:
+            if modelChanged || providerChanged {
+                let from = endpoint(
+                    provider: handover.fromProvider,
+                    model: handover.fromModelID,
+                    effort: handover.fromReasoningEffort,
+                    includeEffort: effortChanged
+                )
+                let to = endpoint(
+                    provider: handover.toProvider,
+                    model: handover.toModelID,
+                    effort: handover.toReasoningEffort,
+                    includeEffort: effortChanged
+                )
+                if !from.isEmpty && !to.isEmpty {
+                    return "\(from) → \(to)"
+                }
+                return to.isEmpty ? from : to
+            }
+            let fromEffort = handover.fromReasoningEffort ?? L("default", "默认")
+            let toEffort = handover.toReasoningEffort ?? L("default", "默认")
+            return "\(fromEffort) → \(toEffort)"
+
+        case .sessionRebuilt:
+            let reasonLabel = localizedReason(handover.reason)
+            let activeModel = handover.toModelID ?? handover.toProvider?.displayName
+            if let activeModel, !activeModel.isEmpty {
+                return "\(reasonLabel) (\(activeModel))"
+            }
+            return reasonLabel
+
+        case .providerAndModelSwitch:
+            let from = endpoint(
+                provider: handover.fromProvider,
+                model: handover.fromModelID,
+                effort: handover.fromReasoningEffort,
+                includeEffort: effortChanged
+            )
+            let to = endpoint(
+                provider: handover.toProvider,
+                model: handover.toModelID,
+                effort: handover.toReasoningEffort,
+                includeEffort: effortChanged
+            )
+            let transition = (!from.isEmpty && !to.isEmpty) ? "\(from) → \(to)" : (to.isEmpty ? from : to)
+            let reasonLabel = localizedReason(handover.reason)
+            if !transition.isEmpty && handover.reason != "provider_switch" {
+                return "\(transition) · \(reasonLabel)"
+            }
+            return transition.isEmpty ? reasonLabel : transition
+        }
+    }
+
+    private func localizedReason(_ reason: String?) -> String {
+        switch reason {
+        case "worktree_changed":
+            return L("New session (worktree changed)", "新建会话（工作树切换）")
+        case "fork":
+            return L("New session (forked thread)", "新建会话（分支分叉）")
+        case "rollback":
+            return L("New session (after rollback)", "新建会话（回滚后重建）")
+        case "rewind":
+            return L("New session (after rewind)", "新建会话（回退后重建）")
+        case "provider_switch":
+            return L("New session (provider switched)", "新建会话（切换 Provider）")
+        default:
+            return L("New underlying session", "新建底层会话")
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(height: 0.75)
+                .frame(maxWidth: .infinity)
+
+            HStack(spacing: 5) {
+                Image(systemName: iconName)
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(handover.kind == .modelSwitch ? Color.difAccent : Color.orange)
+
+                Text(titleText)
+                    .font(.ui(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+
+                if !detailText.isEmpty {
+                    Text("·")
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                    Text(detailText)
+                        .font(.code(10, weight: .medium))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color.difText3.opacity(0.08))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.difHairline, lineWidth: 0.75)
+                    )
+            )
+            .fixedSize(horizontal: false, vertical: true)
+
+            Rectangle()
+                .fill(Color.difHairline)
+                .frame(height: 0.75)
+                .frame(maxWidth: .infinity)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
 // MARK: - Turn View
 
 /// Renders one user -> assistant turn in Alma's clean conversation layout.
@@ -684,6 +919,7 @@ struct AlmaThreadTurnView: View, Equatable {
     nonisolated static func == (lhs: AlmaThreadTurnView, rhs: AlmaThreadTurnView) -> Bool {
         lhs.turn == rhs.turn
             && lhs.turnNumber == rhs.turnNumber
+            && lhs.handover == rhs.handover
             && lhs.repoRootPath == rhs.repoRootPath
             && lhs.animateEntry == rhs.animateEntry
             && lhs.animatedSteerItemIDs == rhs.animatedSteerItemIDs
@@ -696,6 +932,7 @@ struct AlmaThreadTurnView: View, Equatable {
 
     let turn: AgentTurnRecord
     let turnNumber: Int
+    var handover: TurnHandoverInfo? = nil
     var repoRootPath: String? = nil
     var animateEntry: Bool = false
     var animatedSteerItemIDs: Set<UUID> = []
@@ -904,6 +1141,7 @@ struct AlmaThreadTurnView: View, Equatable {
             hasFallbackAssistantMarkdown: hasFallbackAssistantMarkdown
         )
         let visibleSegments = processFold?.trailingSegments ?? resolvedSegments
+        let visibleBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(from: visibleSegments)
         let preReplyIDs = turn.status.isActive ? trailingPreReplyItemIDs : []
         let followedItemIDs = itemsFollowedBySubsequentOperation
         let showsThinkingFallback = !hasStructuredThinking && !turn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -917,7 +1155,7 @@ struct AlmaThreadTurnView: View, Equatable {
         let animateThinkingFallback = hasMountedInitialContent && turn.status.isActive && showsThinkingFallback && !knownFallbackThinking
         let animateMarkdownFallback = hasMountedInitialContent && turn.status.isActive && hasFallbackAssistantMarkdown && !knownFallbackMarkdown
         let layoutKey = SegmentLayoutKey(
-            segmentIDs: resolvedSegments.map(\.id),
+            segmentIDs: visibleBlocks.map(\.id),
             isTurnActive: turn.status.isActive,
             hasChangedFiles: !turn.changedFiles.isEmpty,
             hasError: hasErrorBanner,
@@ -931,6 +1169,10 @@ struct AlmaThreadTurnView: View, Equatable {
             .combined(with: .scale(scale: 0.985, anchor: .top))
 
         VStack(alignment: .leading, spacing: 12) {
+            if let handover {
+                AlmaTimelineHandoverDivider(handover: handover)
+            }
+
             userBubbleRow
 
             VStack(alignment: .leading, spacing: 10) {
@@ -959,19 +1201,29 @@ struct AlmaThreadTurnView: View, Equatable {
                     )
                 }
 
-                ForEach(visibleSegments) { segment in
+                ForEach(visibleBlocks) { block in
                     let isNewCard = hasMountedInitialContent
                         && turn.status.isActive
-                        && !segment.underlyingItemIDs.contains(where: knownItemIDs.contains)
+                        && !block.underlyingItemIDs.contains(where: knownItemIDs.contains)
                     AlmaStreamingCardReveal(
                         animateInsertion: isNewCard,
                         isActiveStreaming: turn.status.isActive
                     ) {
-                        segmentView(
-                            for: segment,
-                            preReplyIDs: preReplyIDs,
-                            followedItemIDs: followedItemIDs
-                        )
+                        switch block {
+                        case .segment(let segment):
+                            segmentView(
+                                for: segment,
+                                preReplyIDs: preReplyIDs,
+                                followedItemIDs: followedItemIDs
+                            )
+                        case .activeToolPanel(_, let entries):
+                            AlmaActiveToolPanelView(
+                                entries: entries,
+                                repoRootPath: repoRootPath,
+                                keepExpandedIDs: preReplyIDs
+                            )
+                            .equatable()
+                        }
                     }
                     .transition(.opacity)
                 }
@@ -989,6 +1241,7 @@ struct AlmaThreadTurnView: View, Equatable {
                             onAskSelection: onAskSelectionInCurrentThread,
                             onSideChatSelection: onOpenSelectionInSideChat
                         )
+                        .equatable()
                     }
                     .transition(.opacity)
                 }
@@ -1003,6 +1256,8 @@ struct AlmaThreadTurnView: View, Equatable {
                             activeColor: .difText3,
                             inactiveColor: .difText3
                         )
+                        Spacer(minLength: 8)
+                        AlmaActiveElapsedTimerPill(startedAt: turn.startedAt)
                     }
                     .padding(.vertical, 2)
                     .transition(.opacity)
@@ -1118,9 +1373,11 @@ struct AlmaThreadTurnView: View, Equatable {
                 repoRootPath: repoRootPath,
                 fallbackThinkingDuration: turn.thinkingDurationSeconds
             )
+            .equatable()
 
         case .toolGroup(_, let entries):
             AlmaToolGroupView(entries: entries, repoRootPath: repoRootPath)
+                .equatable()
 
         case .subagentGroup(_, let entries):
             AlmaSubagentGroupView(
@@ -1236,6 +1493,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 repoRootPath: repoRootPath,
                 keepExpandedWhileActive: keepExpandedWhileActive
             )
+            .equatable()
 
         case let .markdown(text):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1247,6 +1505,7 @@ struct AlmaThreadTurnView: View, Equatable {
                     onAskSelection: onAskSelectionInCurrentThread,
                     onSideChatSelection: onOpenSelectionInSideChat
                 )
+                .equatable()
             }
 
         case let .userSteerMessage(text, fullPrompt, attachments, timestamp):
@@ -1978,10 +2237,16 @@ private struct AlmaUserBubbleFlightPreview: View {
 // MARK: - Stacked Activity Group Bar (Mixed Thinking + Tools)
 
 /// Alma-style stacked circular icon summary bar folding consecutive completed thinking and tool-call steps.
-struct AlmaActivityGroupView: View {
+struct AlmaActivityGroupView: View, Equatable {
     let steps: [AlmaTimelineSegment.ActivityStep]
     var repoRootPath: String? = nil
     var fallbackThinkingDuration: TimeInterval? = nil
+
+    nonisolated static func == (lhs: AlmaActivityGroupView, rhs: AlmaActivityGroupView) -> Bool {
+        lhs.steps == rhs.steps
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.fallbackThinkingDuration == rhs.fallbackThinkingDuration
+    }
 
     @State private var expanded = false
 
@@ -2146,6 +2411,7 @@ struct AlmaActivityGroupView: View {
                                 )
                             case .toolCall(let entry):
                                 AlmaToolEntryRow(entry: entry, repoRootPath: repoRootPath)
+                                    .equatable()
                             case let .permissionDecision(_, requestID, title, detail, questions, resolution):
                                 AlmaRuntimeRequestCard(
                                     requestID: requestID,
@@ -2551,10 +2817,310 @@ struct AlmaThinkingBlockView: View {
 // MARK: - Active Operation Card (Separated While Streaming/Running)
 
 /// Expanded live card for an actively running tool call kept outside the completed activity stack until it finishes.
-struct AlmaActiveOperationCard: View {
+/// Single shared Liquid Glass panel wrapping 1..N consecutive active/pre-reply tool calls.
+/// Each tool renders as a lightweight collapsible formatted text row separated by thin hairlines,
+/// reducing N Liquid Glass backdrop passes, N shadows, and N reveal wrappers down to O(1).
+struct AlmaActiveToolPanelView: View, Equatable {
+    let entries: [AlmaTimelineSegment.ToolCallEntry]
+    var repoRootPath: String? = nil
+    var keepExpandedIDs: Set<UUID> = []
+
+    nonisolated static func == (lhs: AlmaActiveToolPanelView, rhs: AlmaActiveToolPanelView) -> Bool {
+        lhs.entries == rhs.entries
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.keepExpandedIDs == rhs.keepExpandedIDs
+    }
+
+    private var panelRole: AlmaGlassPanelRole {
+        if entries.contains(where: \.isRunning) { return .toolRunning }
+        if entries.contains(where: {
+            $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
+        }) {
+            return .toolError
+        }
+        return .toolCall
+    }
+
+    var body: some View {
+        let isMultiRow = entries.count > 1
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                if index > 0 {
+                    Rectangle()
+                        .fill(Color.difHairline.opacity(0.65))
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 10)
+                }
+                AlmaActiveToolRow(
+                    entry: entry,
+                    repoRootPath: repoRootPath,
+                    keepExpandedWhileActive: keepExpandedIDs.contains(entry.itemID),
+                    isMultiRowPanel: isMultiRow
+                )
+                .equatable()
+            }
+        }
+        .almaGlassPanel(panelRole, cornerRadius: 10)
+    }
+}
+
+/// Lightweight collapsible formatted text row inside `AlmaActiveToolPanelView` (no nested glass/shadow).
+private struct AlmaActiveToolRow: View, Equatable {
+    let entry: AlmaTimelineSegment.ToolCallEntry
+    let repoRootPath: String?
+    let keepExpandedWhileActive: Bool
+    let isMultiRowPanel: Bool
+
+    @State private var expanded: Bool
+    @State private var showOutput: Bool
+    @State private var userPinnedOpen = false
+    @State private var userToggledOutput = false
+
+    nonisolated static func == (lhs: AlmaActiveToolRow, rhs: AlmaActiveToolRow) -> Bool {
+        lhs.entry == rhs.entry
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.keepExpandedWhileActive == rhs.keepExpandedWhileActive
+            && lhs.isMultiRowPanel == rhs.isMultiRowPanel
+    }
+
+    @MainActor
+    init(
+        entry: AlmaTimelineSegment.ToolCallEntry,
+        repoRootPath: String?,
+        keepExpandedWhileActive: Bool,
+        isMultiRowPanel: Bool
+    ) {
+        self.entry = entry
+        self.repoRootPath = repoRootPath
+        self.keepExpandedWhileActive = keepExpandedWhileActive
+        self.isMultiRowPanel = isMultiRowPanel
+        let mode = Settings.shared.agentToolDisclosureMode
+        _expanded = State(initialValue: Self.defaultExpanded(
+            for: entry,
+            mode: mode,
+            keepExpandedWhileActive: keepExpandedWhileActive,
+            isMultiRowPanel: isMultiRowPanel
+        ))
+        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: mode))
+    }
+
+    private static func defaultExpanded(
+        for entry: AlmaTimelineSegment.ToolCallEntry,
+        mode: Settings.AgentToolDisclosureMode,
+        keepExpandedWhileActive: Bool,
+        isMultiRowPanel: Bool
+    ) -> Bool {
+        switch mode {
+        case .minimal:
+            return false
+        case .collapsed:
+            if entry.isReadFileTool { return false }
+            // In multi-row panels, keep only currently running tools auto-expanded so completed rows stay crisp 1-line entries.
+            return isMultiRowPanel ? entry.isRunning : (entry.isRunning || keepExpandedWhileActive)
+        case .expanded:
+            if entry.isReadFileTool { return entry.hasOutput }
+            return isMultiRowPanel ? (entry.isRunning || entry.hasOutput) : true
+        }
+    }
+
+    private var shouldStayOpen: Bool {
+        let mode = Settings.shared.agentToolDisclosureMode
+        if mode == .minimal || entry.isReadFileTool { return false }
+        if isMultiRowPanel {
+            return entry.isRunning || (mode == .expanded && entry.hasOutput)
+        }
+        return entry.isRunning || keepExpandedWhileActive
+    }
+
+    private var shortenedTitle: String {
+        AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
+    }
+
+    private var shortenedInput: String? {
+        guard let input = entry.displayInput, !input.isEmpty else { return nil }
+        return AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRootPath)
+    }
+
+    private var shortenedOutput: String? {
+        guard let output = entry.output, !output.isEmpty else { return nil }
+        return AlmaPathFormatter.shortenPaths(in: output, repoRootPath: repoRootPath)
+    }
+
+    private var isFailedOutput: Bool {
+        entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
+    }
+
+    var body: some View {
+        let hasPayload = (shortenedInput != nil || shortenedOutput != nil)
+        return VStack(alignment: .leading, spacing: 0) {
+            Button {
+                guard hasPayload || !entry.isReadFileTool else { return }
+                withAnimation(.almaDisclosureSpring) {
+                    expanded.toggle()
+                }
+                userPinnedOpen = expanded
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle))
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(isFailedOutput ? Color.difRemoved : (entry.isRunning ? Color.orange : Color.difAccent))
+
+                    Text(shortenedTitle)
+                        .font(.code(11.5, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let kind = entry.displayKind, !kind.isEmpty {
+                        Text(kind)
+                            .font(.code(9.5))
+                            .foregroundStyle(Color.difText3)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .almaGlassChip(cornerRadius: 4)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    AlmaToolDurationView(
+                        durationMs: entry.durationMs,
+                        createdAt: entry.createdAt,
+                        isRunning: entry.isRunning,
+                        fontSize: 10
+                    )
+
+                    AlmaToolStatusBadge(status: entry.status)
+
+                    if hasPayload || !entry.isReadFileTool {
+                        AlmaCollapsibleChevron(isExpanded: expanded)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, isMultiRowPanel ? 6 : 7)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .difHelp((hasPayload || !entry.isReadFileTool) ? (expanded ? L("Collapse tool details", "收起工具输入输出详情") : L("Expand tool details", "展开查看工具输入输出详情")) : nil)
+
+            AlmaCollapsibleContent(isExpanded: expanded && hasPayload) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Rectangle()
+                        .fill(Color.difHairline.opacity(0.5))
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 10)
+
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            AlmaToolPayloadSectionsView(
+                                input: shortenedInput,
+                                output: shortenedOutput,
+                                isCommandTool: entry.isCommandTool,
+                                isFailedOutput: isFailedOutput,
+                                wellCornerRadius: 6,
+                                showOutput: $showOutput,
+                                onUserToggleOutput: { userToggledOutput = true }
+                            )
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            Color.clear
+                                .frame(height: 1)
+                                .id("active-row-bottom")
+                        }
+                        .frame(maxHeight: 220)
+                        .onAppear {
+                            if entry.isRunning && showOutput {
+                                proxy.scrollTo("active-row-bottom", anchor: .bottom)
+                            }
+                        }
+                        .onChange(of: entry.output) { _, _ in
+                            if entry.isRunning && showOutput {
+                                withAnimation(.easeOut(duration: 0.08)) {
+                                    proxy.scrollTo("active-row-bottom", anchor: .bottom)
+                                }
+                            }
+                        }
+                        .onChange(of: entry.input) { _, _ in
+                            if entry.isRunning {
+                                withAnimation(.easeOut(duration: 0.08)) {
+                                    proxy.scrollTo("active-row-bottom", anchor: .bottom)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear {
+            let mode = Settings.shared.agentToolDisclosureMode
+            if !userPinnedOpen {
+                expanded = Self.defaultExpanded(
+                    for: entry,
+                    mode: mode,
+                    keepExpandedWhileActive: keepExpandedWhileActive,
+                    isMultiRowPanel: isMultiRowPanel
+                )
+            }
+            if !userToggledOutput {
+                showOutput = entry.initialOutputExpanded(disclosureMode: mode)
+            }
+        }
+        .onChange(of: shouldStayOpen) { _, keepOpen in
+            guard !entry.isReadFileTool, Settings.shared.agentToolDisclosureMode != .minimal else { return }
+            if keepOpen {
+                userPinnedOpen = false
+                withAnimation(.almaEaseOut(duration: 0.20)) {
+                    expanded = true
+                }
+            } else if !userPinnedOpen {
+                withAnimation(.almaEaseOut(duration: 0.20)) {
+                    expanded = false
+                }
+            }
+        }
+        .onChange(of: entry.hasOutput) { _, hasOutput in
+            guard entry.isReadFileTool, !userPinnedOpen else { return }
+            let target = (Settings.shared.agentToolDisclosureMode == .expanded) && hasOutput
+            if expanded != target {
+                withAnimation(.almaEaseOut(duration: 0.18)) {
+                    expanded = target
+                }
+            }
+        }
+        .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
+            if !userPinnedOpen {
+                let target = Self.defaultExpanded(
+                    for: entry,
+                    mode: newMode,
+                    keepExpandedWhileActive: keepExpandedWhileActive,
+                    isMultiRowPanel: isMultiRowPanel
+                )
+                if expanded != target {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        expanded = target
+                    }
+                }
+            }
+            guard entry.isCommandTool, !userToggledOutput else { return }
+            let targetOutput = (newMode == .expanded)
+            if showOutput != targetOutput {
+                withAnimation(.almaEaseOut(duration: 0.18)) {
+                    showOutput = targetOutput
+                }
+            }
+        }
+    }
+}
+
+struct AlmaActiveOperationCard: View, Equatable {
     let entry: AlmaTimelineSegment.ToolCallEntry
     var repoRootPath: String? = nil
     var keepExpandedWhileActive: Bool = false
+
+    nonisolated static func == (lhs: AlmaActiveOperationCard, rhs: AlmaActiveOperationCard) -> Bool {
+        lhs.entry == rhs.entry
+            && lhs.repoRootPath == rhs.repoRootPath
+            && lhs.keepExpandedWhileActive == rhs.keepExpandedWhileActive
+    }
 
     @State private var expanded: Bool
     @State private var showOutput: Bool
@@ -2790,9 +3356,13 @@ struct AlmaActiveOperationCard: View {
 // MARK: - Grouped Tool-Call Card
 
 /// Collapsible card aggregating consecutive tool calls with Alma status badges.
-struct AlmaToolGroupView: View {
+struct AlmaToolGroupView: View, Equatable {
     let entries: [AlmaTimelineSegment.ToolCallEntry]
     var repoRootPath: String? = nil
+
+    nonisolated static func == (lhs: AlmaToolGroupView, rhs: AlmaToolGroupView) -> Bool {
+        lhs.entries == rhs.entries && lhs.repoRootPath == rhs.repoRootPath
+    }
 
     @State private var expanded: Bool
 
@@ -2892,6 +3462,7 @@ struct AlmaToolGroupView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(entries) { entry in
                             AlmaToolEntryRow(entry: entry, repoRootPath: repoRootPath)
+                                .equatable()
                         }
                     }
                     .padding(8)
@@ -2992,9 +3563,13 @@ struct AlmaToolPayloadSectionsView: View {
     }
 }
 
-private struct AlmaToolEntryRow: View {
+private struct AlmaToolEntryRow: View, Equatable {
     let entry: AlmaTimelineSegment.ToolCallEntry
     let repoRootPath: String?
+
+    nonisolated static func == (lhs: AlmaToolEntryRow, rhs: AlmaToolEntryRow) -> Bool {
+        lhs.entry == rhs.entry && lhs.repoRootPath == rhs.repoRootPath
+    }
 
     @State private var showDetail: Bool
     @State private var showOutput: Bool
@@ -4080,6 +4655,10 @@ struct AlmaMessageTraceFooter: View {
 
                     Spacer(minLength: 4)
 
+                    if status.isActive {
+                        AlmaActiveElapsedTimerPill(startedAt: startedAt)
+                    }
+
                     if trace != nil {
                         AlmaCollapsibleChevron(isExpanded: expanded, size: 8.5)
                     }
@@ -4180,6 +4759,44 @@ struct AlmaMessageTraceFooter: View {
                 .font(.code(10.5, weight: .semibold))
                 .foregroundStyle(Color.difText)
         }
+    }
+}
+
+/// Live per-second elapsed timer pill rendered on the trailing side of active running strips.
+struct AlmaActiveElapsedTimerPill: View {
+    let startedAt: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
+            let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
+            HStack(spacing: 3.5) {
+                Image(systemName: "timer")
+                    .font(.ui(size: 9, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+                Text(Self.formatElapsed(seconds: elapsed))
+                    .font(.code(9.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.difText2)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().fill(Color.difText3.opacity(0.10)))
+            .fixedSize()
+        }
+    }
+
+    nonisolated static func formatElapsed(seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        if clamped < 60 {
+            return "\(clamped)s"
+        }
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let remSeconds = clamped % 60
+        if hours > 0 {
+            return String(format: "%dh %02dm %02ds", hours, minutes, remSeconds)
+        }
+        return String(format: "%dm %02ds", minutes, remSeconds)
     }
 }
 
@@ -5401,6 +6018,7 @@ struct AlmaSubagentGroupView: View {
                     ForEach(entries) { entry in
                         AlmaSubagentCardView(
                             entry: entry,
+                            isEmbeddedInGroup: true,
                             onOpenSubagent: onOpenSubagent,
                             onPreviewSubagentSession: onPreviewSubagentSession,
                             onPreviewSubagentResult: onPreviewSubagentResult
@@ -5419,6 +6037,7 @@ struct AlmaSubagentGroupView: View {
 /// reply snippet below previews the returned result rendered as Markdown.
 struct AlmaSubagentCardView: View {
     let entry: AlmaTimelineSegment.SubagentEntry
+    var isEmbeddedInGroup: Bool = false
     var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
     var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -5620,7 +6239,10 @@ struct AlmaSubagentCardView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .almaGlassPanel(entry.status.isActive ? .subagentRunning : .subagent, cornerRadius: 11)
+        .modifier(AlmaSubagentCardSurfaceModifier(
+            isEmbeddedInGroup: isEmbeddedInGroup,
+            isActive: entry.status.isActive
+        ))
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .strokeBorder(
@@ -5639,6 +6261,19 @@ struct AlmaSubagentCardView: View {
             .padding(.vertical, 1.5)
             .background(Capsule().fill(tint.opacity(0.13)))
             .lineLimit(1)
+    }
+}
+
+private struct AlmaSubagentCardSurfaceModifier: ViewModifier {
+    let isEmbeddedInGroup: Bool
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if isEmbeddedInGroup {
+            content.almaGlassWell(isActive ? .toolOutput : .toolRow, cornerRadius: 10)
+        } else {
+            content.almaGlassPanel(isActive ? .subagentRunning : .subagent, cornerRadius: 11)
+        }
     }
 }
 
@@ -5669,6 +6304,8 @@ final class AgentMessageFlightCoordinator {
     var hiddenTurnIDs: Set<UUID> = []
     var flightHandledTurnIDs: Set<UUID> = []
     @ObservationIgnored private var composerEditorRect: CGRect = .zero
+    @ObservationIgnored private var containerSize: CGSize = .zero
+    @ObservationIgnored private var launchTask: Task<Void, Never>?
     @ObservationIgnored private var cleanupTask: Task<Void, Never>?
     @ObservationIgnored private var fallbackTask: Task<Void, Never>?
 
@@ -5677,21 +6314,41 @@ final class AgentMessageFlightCoordinator {
         composerEditorRect = rect
     }
 
+    func updateContainerSize(_ size: CGSize) {
+        guard size.width > 1, size.height > 1 else { return }
+        containerSize = size
+    }
+
+    private func resolvedSourceRect() -> CGRect? {
+        if composerEditorRect.width > 1, composerEditorRect.height > 1 {
+            return composerEditorRect
+        }
+        if containerSize.width > 1, containerSize.height > 1 {
+            let w = min(640, max(160, containerSize.width - 48))
+            let x = max(16, (containerSize.width - w) * 0.5)
+            let y = max(40, containerSize.height - 86)
+            return CGRect(x: x, y: y, width: w, height: 42)
+        }
+        return nil
+    }
+
     func beginOutgoingFlight(text: String, attachments: [ChatAttachment], maxBubbleWidth: CGFloat? = nil) {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-        guard composerEditorRect.width > 1, composerEditorRect.height > 1 else { return }
+        guard let sourceRect = resolvedSourceRect() else { return }
+        launchTask?.cancel()
+        launchTask = nil
         fallbackTask?.cancel()
         fallbackTask = nil
         cleanupTask?.cancel()
         cleanupTask = nil
         hiddenTurnIDs.removeAll()
-        let resolvedMaxWidth = maxBubbleWidth ?? max(120, composerEditorRect.width - 24)
+        let resolvedMaxWidth = maxBubbleWidth ?? max(120, sourceRect.width - 24)
         activeFlight = Flight(
             id: UUID(),
             text: text,
             attachments: attachments,
             maxBubbleWidth: max(120, min(640, resolvedMaxWidth)),
-            sourceRect: composerEditorRect
+            sourceRect: sourceRect
         )
     }
 
@@ -5705,18 +6362,27 @@ final class AgentMessageFlightCoordinator {
 
             let flightID = flight.id
             fallbackTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(160))
+                try? await Task.sleep(for: .milliseconds(480))
                 guard let self, self.activeFlight?.id == flightID, self.activeFlight?.isLaunched == false else { return }
-                withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
+                // Allow the real bubble's entry animation as a graceful fallback if target measurement missed.
+                self.flightHandledTurnIDs.remove(turnID)
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
                     self.activeFlight?.isLaunched = true
+                }
+                withAnimation(.easeOut(duration: 0.32)) {
+                    self.activeFlight?.sheenProgress = 1.45
+                }
+                try? await Task.sleep(for: .milliseconds(160))
+                guard self.activeFlight?.id == flightID else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
                     self.activeFlight?.isFadingOutFallback = true
                 }
-                try? await Task.sleep(for: .milliseconds(260))
+                try? await Task.sleep(for: .milliseconds(190))
                 guard self.activeFlight?.id == flightID else { return }
                 self.finishFlight(id: flightID, turnID: turnID)
             }
             cleanupTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(700))
+                try? await Task.sleep(for: .milliseconds(1100))
                 guard let self else { return }
                 self.hiddenTurnIDs.remove(turnID)
                 if self.activeFlight?.id == flightID {
@@ -5724,19 +6390,24 @@ final class AgentMessageFlightCoordinator {
                 }
             }
         } else {
-            // Steer/non-turn optimistic send: quick upward swoosh-and-dissolve out of the composer.
+            // Steer/non-turn optimistic send: render initial frame in composer, then launch upward before dissolving.
             let flightID = flight.id
-            Task { @MainActor [weak self] in
-                await Task.yield()
+            launchTask?.cancel()
+            launchTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(28))
                 guard let self, self.activeFlight?.id == flightID else { return }
-                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
                     self.activeFlight?.isLaunched = true
-                    self.activeFlight?.isFadingOutFallback = true
                 }
-                withAnimation(.easeOut(duration: 0.36)) {
+                withAnimation(.easeOut(duration: 0.38)) {
                     self.activeFlight?.sheenProgress = 1.45
                 }
-                try? await Task.sleep(for: .milliseconds(290))
+                try? await Task.sleep(for: .milliseconds(160))
+                guard self.activeFlight?.id == flightID else { return }
+                withAnimation(.easeOut(duration: 0.18)) {
+                    self.activeFlight?.isFadingOutFallback = true
+                }
+                try? await Task.sleep(for: .milliseconds(190))
                 guard self.activeFlight?.id == flightID else { return }
                 self.finishFlight(id: flightID, turnID: nil)
             }
@@ -5748,35 +6419,76 @@ final class AgentMessageFlightCoordinator {
         guard var flight = activeFlight, flight.targetTurnID == turnID else { return }
 
         if !flight.isLaunched {
-            fallbackTask?.cancel()
-            fallbackTask = nil
             flight.targetRect = rect
             activeFlight = flight
 
-            let distance = hypot(rect.midX - flight.sourceRect.midX, rect.midY - flight.sourceRect.midY)
-            let response = min(0.44, max(0.32, 0.30 + Double(distance) / 2600.0))
+            // If the newly appended bubble is still below the composer because NSScrollView has not
+            // pinned to the bottom yet, briefly defer launch (max 90ms) so we pick up the post-scroll rect.
+            let isStillBelowComposer = rect.midY >= flight.sourceRect.midY - 8
             let flightID = flight.id
 
-            Task { @MainActor [weak self] in
-                await Task.yield()
-                guard let self, self.activeFlight?.id == flightID else { return }
-                withAnimation(.spring(response: response, dampingFraction: 0.82, blendDuration: 0.06)) {
-                    self.activeFlight?.isLaunched = true
+            if isStillBelowComposer {
+                if launchTask == nil {
+                    launchTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(90))
+                        guard let self,
+                              var latest = self.activeFlight,
+                              latest.id == flightID,
+                              !latest.isLaunched else { return }
+                        let clampedRect = self.clampedLaunchTarget(latest.targetRect ?? rect, sourceRect: latest.sourceRect)
+                        latest.targetRect = clampedRect
+                        self.activeFlight = latest
+                        self.startSpringLaunch(for: latest, turnID: turnID, initialRenderDelayMs: 16)
+                    }
                 }
-                withAnimation(.easeOut(duration: response + 0.24).delay(0.03)) {
-                    self.activeFlight?.sheenProgress = 1.45
-                }
-                self.cleanupTask?.cancel()
-                self.cleanupTask = Task { @MainActor [weak self] in
-                    try? await Task.sleep(for: .milliseconds(Int((response * 1000.0) + 70.0)))
-                    guard let self else { return }
-                    self.finishFlight(id: flightID, turnID: turnID)
-                }
+                return
             }
+
+            launchTask?.cancel()
+            launchTask = nil
+            fallbackTask?.cancel()
+            fallbackTask = nil
+            startSpringLaunch(for: flight, turnID: turnID, initialRenderDelayMs: 28)
         } else if let prev = flight.targetRect,
-                  abs(rect.midX - prev.midX) > 0.5 || abs(rect.midY - prev.midY) > 0.5 {
-            withAnimation(.easeOut(duration: 0.12)) {
+                  rect.midY < flight.sourceRect.midY,
+                  abs(rect.midX - prev.midX) > 1.0 || abs(rect.midY - prev.midY) > 1.0 {
+            withAnimation(.interactiveSpring(response: 0.16, dampingFraction: 0.92)) {
                 self.activeFlight?.targetRect = rect
+            }
+        }
+    }
+
+    private func clampedLaunchTarget(_ rect: CGRect, sourceRect: CGRect) -> CGRect {
+        guard rect.midY >= sourceRect.midY - 8 else { return rect }
+        let safeY = max(24, sourceRect.minY - rect.height - 28)
+        return CGRect(x: rect.minX, y: safeY, width: rect.width, height: rect.height)
+    }
+
+    private func startSpringLaunch(for flight: Flight, turnID: UUID, initialRenderDelayMs: Int) {
+        fallbackTask?.cancel()
+        fallbackTask = nil
+        let target = flight.targetRect ?? flight.sourceRect
+        let distance = hypot(target.midX - flight.sourceRect.midX, target.midY - flight.sourceRect.midY)
+        let response = min(0.46, max(0.34, 0.32 + Double(distance) / 2400.0))
+        let flightID = flight.id
+
+        launchTask?.cancel()
+        launchTask = Task { @MainActor [weak self] in
+            // Wait at least one full display frame so SwiftUI commits the start position inside the composer
+            // before animating to the timeline destination.
+            try? await Task.sleep(for: .milliseconds(initialRenderDelayMs))
+            guard let self, self.activeFlight?.id == flightID, self.activeFlight?.isLaunched == false else { return }
+            withAnimation(.spring(response: response, dampingFraction: 0.78, blendDuration: 0.04)) {
+                self.activeFlight?.isLaunched = true
+            }
+            withAnimation(.easeOut(duration: response + 0.22).delay(0.03)) {
+                self.activeFlight?.sheenProgress = 1.45
+            }
+            self.cleanupTask?.cancel()
+            self.cleanupTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int((response * 1000.0) + 90.0)))
+                guard let self else { return }
+                self.finishFlight(id: flightID, turnID: turnID)
             }
         }
     }
@@ -5788,6 +6500,8 @@ final class AgentMessageFlightCoordinator {
         if activeFlight?.id == id {
             activeFlight = nil
         }
+        launchTask?.cancel()
+        launchTask = nil
         fallbackTask?.cancel()
         fallbackTask = nil
         cleanupTask?.cancel()
@@ -5809,48 +6523,65 @@ extension EnvironmentValues {
 /// Overlay layer rendering the flying Liquid Glass user bubble across the shared timeline/composer coordinate space.
 struct AgentMessageFlightOverlay: View {
     let coordinator: AgentMessageFlightCoordinator
-    @State private var bubbleSize: CGSize = .zero
 
     var body: some View {
-        GeometryReader { _ in
-            if let flight = coordinator.activeFlight {
-                let effectiveTarget: CGRect = flight.targetRect ?? {
-                    let w = bubbleSize.width > 1 ? bubbleSize.width : min(flight.maxBubbleWidth, max(120, flight.sourceRect.width * 0.6))
-                    let h = bubbleSize.height > 1 ? bubbleSize.height : 36
-                    return CGRect(
-                        x: flight.sourceRect.maxX - w,
-                        y: max(16, flight.sourceRect.minY - 76 - h),
-                        width: w,
-                        height: h
-                    )
-                }()
-                let bw = bubbleSize.width > 1 ? bubbleSize.width : effectiveTarget.width
-                let startCenterX = min(effectiveTarget.midX, flight.sourceRect.minX + bw * 0.5 + 10)
-                let startCenterY = flight.sourceRect.midY
-                let currentX = flight.isLaunched ? effectiveTarget.midX : startCenterX
-                let currentY = flight.isLaunched ? effectiveTarget.midY : startCenterY
-                let scale: CGFloat = flight.isLaunched ? 1.0 : 0.86
-                let alpha: Double = flight.isFadingOutFallback ? 0.0 : (flight.isLaunched ? 1.0 : 0.94)
-                let shadowOpacity: Double = flight.isLaunched ? 0.0 : 0.22
-
-                AlmaUserBubbleFlightPreview(
-                    text: flight.text,
-                    attachments: flight.attachments,
-                    maxBubbleWidth: flight.maxBubbleWidth,
-                    sheenProgress: flight.sheenProgress
-                )
-                .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
-                    if newSize.width > 1 && newSize.height > 1 {
-                        bubbleSize = newSize
-                    }
+        GeometryReader { proxy in
+            Color.clear
+                .onAppear {
+                    coordinator.updateContainerSize(proxy.size)
                 }
-                .shadow(color: Color.black.opacity(shadowOpacity), radius: 14, y: 6)
-                .scaleEffect(scale, anchor: .center)
-                .opacity(alpha)
-                .position(x: currentX, y: currentY)
+                .onChange(of: proxy.size) { _, newSize in
+                    coordinator.updateContainerSize(newSize)
+                }
+
+            if let flight = coordinator.activeFlight {
+                AgentMessageFlightBubbleCanvas(flight: flight)
+                    .id(flight.id)
             }
         }
         .allowsHitTesting(false)
-        .clipped()
+    }
+}
+
+/// Per-flight canvas so measured `bubbleSize` resets cleanly for every new outgoing message.
+private struct AgentMessageFlightBubbleCanvas: View {
+    let flight: AgentMessageFlightCoordinator.Flight
+    @State private var bubbleSize: CGSize = .zero
+
+    var body: some View {
+        let effectiveTarget: CGRect = flight.targetRect ?? {
+            let w = bubbleSize.width > 1 ? bubbleSize.width : min(flight.maxBubbleWidth, max(120, flight.sourceRect.width * 0.6))
+            let h = bubbleSize.height > 1 ? bubbleSize.height : 36
+            return CGRect(
+                x: flight.sourceRect.maxX - w,
+                y: max(20, flight.sourceRect.minY - 88 - h),
+                width: w,
+                height: h
+            )
+        }()
+        let bw = bubbleSize.width > 1 ? bubbleSize.width : effectiveTarget.width
+        let startCenterX = min(effectiveTarget.midX, flight.sourceRect.minX + bw * 0.5 + 10)
+        let startCenterY = flight.sourceRect.midY
+        let currentX = flight.isLaunched ? effectiveTarget.midX : startCenterX
+        let currentY = flight.isLaunched ? effectiveTarget.midY : startCenterY
+        let scale: CGFloat = flight.isLaunched ? 1.0 : 0.84
+        let alpha: Double = flight.isFadingOutFallback ? 0.0 : (flight.isLaunched ? 1.0 : 0.96)
+        let shadowOpacity: Double = flight.isLaunched ? 0.0 : 0.24
+
+        AlmaUserBubbleFlightPreview(
+            text: flight.text,
+            attachments: flight.attachments,
+            maxBubbleWidth: flight.maxBubbleWidth,
+            sheenProgress: flight.sheenProgress
+        )
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
+            if newSize.width > 1 && newSize.height > 1 {
+                bubbleSize = newSize
+            }
+        }
+        .shadow(color: Color.black.opacity(shadowOpacity), radius: 14, y: 6)
+        .scaleEffect(scale, anchor: .center)
+        .opacity(alpha)
+        .position(x: currentX, y: currentY)
     }
 }

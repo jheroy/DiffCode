@@ -348,7 +348,31 @@ enum CommandToolFormatter {
             incomingTitle: incomingTitle
         )
         let nextTitle = keepPrev ? previousTitle : ((incomingTitle?.isEmpty == false) ? incomingTitle! : previousTitle)
-        let nextInput = incomingInput ?? previousInput
+        let nextInput: String? = {
+            let trimmedIncoming = incomingInput?.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let trimmedIncoming, !trimmedIncoming.isEmpty, trimmedIncoming != "{}", trimmedIncoming != "[]" else {
+                return previousInput
+            }
+            // Preserve previously attached location paths if the incremental update drops them.
+            if let previousInput, !previousInput.isEmpty {
+                let normalizedIncoming = trimmedIncoming.replacingOccurrences(of: "\\/", with: "/")
+                let preservedLocationLines = previousInput
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { line in
+                        !line.isEmpty
+                            && !line.contains("{")
+                            && !line.contains("}")
+                            && !line.contains(" ")
+                            && line.contains("/")
+                            && !normalizedIncoming.contains(line)
+                    }
+                if !preservedLocationLines.isEmpty {
+                    return "\(incomingInput!)\n\(preservedLocationLines.joined(separator: "\n"))"
+                }
+            }
+            return incomingInput
+        }()
         let formatted = format(rawTitle: nextTitle, rawKind: previousKind, inputText: nextInput)
         let resolvedKind: String? = {
             if let previousKind, !previousKind.isEmpty, previousKind.lowercased() != "other" {

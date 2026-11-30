@@ -1149,4 +1149,67 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertEqual(vm.closeActiveSession(), .closedSubagentPreview)
         XCTAssertNil(vm.activeSubagentPreview)
     }
+
+    func testCoalesceVisibleBlocksMergesConsecutiveActiveToolsIntoSingleGlassPanel() {
+        let tool1 = AgentTurnItem(kind: .toolCall(
+            id: "c1",
+            title: "搜索 GlassPanelModifier 实现",
+            kind: "execute",
+            input: "rg GlassPanelModifier Sources",
+            output: "ok",
+            status: .outputAvailable,
+            segmentKey: "execute",
+            durationMs: 120
+        ))
+        let tool2 = AgentTurnItem(kind: .toolCall(
+            id: "c2",
+            title: "查看 pinned footer 显示条件",
+            kind: "execute",
+            input: "rg pinnedFooter Sources",
+            output: nil,
+            status: .inputAvailable,
+            segmentKey: "execute",
+            durationMs: nil
+        ))
+        let approvalTool = AgentTurnItem(kind: .toolCall(
+            id: "c3",
+            title: "Run destructive command",
+            kind: "execute",
+            input: "rm -rf build",
+            output: nil,
+            status: .approvalRequested,
+            segmentKey: "execute",
+            durationMs: nil
+        ))
+        let tool4 = AgentTurnItem(kind: .toolCall(
+            id: "c4",
+            title: "Read summary",
+            kind: "read",
+            input: nil,
+            output: "text",
+            status: .outputAvailable,
+            segmentKey: "read",
+            durationMs: 20
+        ))
+
+        let segments = AlmaTimelineSegment.group([tool1, tool2, approvalTool, tool4], isTurnActive: true)
+        let blocks = AlmaTimelineSegment.coalesceVisibleBlocks(from: segments)
+
+        XCTAssertEqual(blocks.count, 3)
+        guard case let .activeToolPanel(panelID, entries) = blocks[0] else {
+            return XCTFail("Expected consecutive active tools to coalesce into one .activeToolPanel, got \(blocks[0])")
+        }
+        XCTAssertEqual(panelID, "active-tool-panel-\(tool1.id.uuidString)")
+        XCTAssertEqual(entries.map(\.callID), ["c1", "c2"])
+
+        guard case .segment(.item(let pending)) = blocks[1], pending.id == approvalTool.id else {
+            return XCTFail("Expected approval-pending tool call to remain a separate segment")
+        }
+
+        guard case let .activeToolPanel(secondPanelID, secondEntries) = blocks[2] else {
+            return XCTFail("Expected trailing tool call to render in its own .activeToolPanel")
+        }
+        XCTAssertEqual(secondPanelID, "active-tool-panel-\(tool4.id.uuidString)")
+        XCTAssertEqual(secondEntries.map(\.callID), ["c4"])
+    }
 }

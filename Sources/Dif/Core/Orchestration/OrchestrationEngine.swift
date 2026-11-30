@@ -421,6 +421,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.repoRootPath = repoRootPath
                 record.worktreePath = worktreePath
                 record.providerSessionID = nil
+                if !record.turns.isEmpty {
+                    record.pendingSessionRebuildReason = "worktree_changed"
+                }
                 record.updatedAt = Date()
             }
 
@@ -685,7 +688,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             isRunning: false,
             latestTurnStatus: sanitizedTurns.last?.status,
             createdAt: now,
-            updatedAt: now
+            updatedAt: now,
+            pendingSessionRebuildReason: sanitizedTurns.isEmpty ? nil : "fork"
         )
         try await threadStore.save(forked)
         broadcast(.threadCreated(forked))
@@ -726,6 +730,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let updated = try await updateThread(id: threadID) { record in
             if providerChanged {
                 record.providerSessionID = nil
+                if !record.turns.isEmpty {
+                    record.pendingSessionRebuildReason = "provider_switch"
+                }
             }
             record.modelSelection = modelSelection
             record.providerInstanceID = modelSelection.instanceID
@@ -738,7 +745,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard let existing = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
-        if existing.modelSelection.provider != modelSelection.provider {
+        if existing.modelSelection.provider != modelSelection.provider
+            || existing.providerInstanceID != modelSelection.instanceID {
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
         }
         if let session = activeSessions[threadID] {
@@ -1244,6 +1252,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.isRunning = false
                 record.queuedMessages.removeAll()
                 record.providerSessionID = nil
+                if !record.turns.isEmpty {
+                    record.pendingSessionRebuildReason = "rollback"
+                }
             } else {
                 record.turns[idx].changedFiles = refreshedTargetFiles
                 for afterIdx in record.turns.index(after: idx)..<record.turns.endIndex {
@@ -1287,6 +1298,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.isRunning = false
             record.queuedMessages.removeAll()
             record.providerSessionID = nil
+            if !record.turns.isEmpty {
+                record.pendingSessionRebuildReason = "rewind"
+            }
             record.updatedAt = Date()
             return removedTurnIDs
         }) else {
@@ -1325,11 +1339,33 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         let extracted = AgentPromptContextEnvelope.extract(from: text, composerContext: composerContext)
         let providerPrompt = extracted.fullPrompt ?? extracted.userMessage
-        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, String?) in
+        struct StartTurnSnapshot: Sendable {
+            let turn: AgentTurnRecord
+            let resumeSessionID: String?
+            let hadPreviousTurn: Bool
+            let previousModelSelection: ModelSelection?
+            let previousSessionID: String?
+            let rebuildReason: String?
+        }
+        guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> StartTurnSnapshot in
             guard !record.isRunning else {
                 throw OrchestrationError.threadBusy(threadID)
             }
             let now = Date()
+            let previousTurn = record.turns.last
+            let rebuildReason = record.pendingSessionRebuildReason
+            record.pendingSessionRebuildReason = nil
+            let resumeSessionID = TurnHandoverInfo.normalizedNonEmpty(record.providerSessionID)
+            let previousSessionID = TurnHandoverInfo.normalizedNonEmpty(previousTurn?.providerSessionID) ?? resumeSessionID
+            let willCreateFreshSession = previousTurn != nil && (resumeSessionID == nil || rebuildReason != nil)
+            let initialHandover: TurnHandoverInfo? = previousTurn.flatMap { prev in
+                TurnHandoverInfo.resolve(
+                    previousModel: prev.modelSelection,
+                    currentModel: effectiveModelSelection,
+                    sessionWasRecreated: willCreateFreshSession,
+                    rebuildReason: rebuildReason
+                )
+            }
             let turn = AgentTurnRecord(
                 id: turnID,
                 clientMessageID: clientMessageID,
@@ -1340,6 +1376,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 interactionMode: interactionMode,
                 runtimeMode: record.runtimeMode,
                 modelSelection: effectiveModelSelection,
+                providerSessionID: willCreateFreshSession ? nil : resumeSessionID,
+                handover: initialHandover,
                 checkpointID: nil,
                 status: .running,
                 startedAt: now,
@@ -1351,14 +1389,22 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.settledOverride = .active
             record.unsettledAt = now
             record.updatedAt = now
-            return (turn, record.providerSessionID)
+            return StartTurnSnapshot(
+                turn: turn,
+                resumeSessionID: resumeSessionID,
+                hadPreviousTurn: previousTurn != nil,
+                previousModelSelection: previousTurn?.modelSelection,
+                previousSessionID: previousSessionID,
+                rebuildReason: rebuildReason
+            )
         }) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
 
         let record = mutation.record
-        let turn = mutation.result.0
-        let resumeSessionID = mutation.result.1
+        let snapshot = mutation.result
+        let turn = snapshot.turn
+        let resumeSessionID = snapshot.resumeSessionID
 
         broadcast(.threadUpdated(record))
         broadcast(.turnStarted(threadID: record.id, turn: turn))
@@ -1376,7 +1422,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 runtimeMode: runtimeMode,
                 modelSelection: effectiveModelSelection,
                 cwd: workingDirectory,
-                resumeSessionID: resumeSessionID
+                resumeSessionID: resumeSessionID,
+                hadPreviousTurn: snapshot.hadPreviousTurn,
+                previousModelSelection: snapshot.previousModelSelection,
+                previousSessionID: snapshot.previousSessionID,
+                rebuildReason: snapshot.rebuildReason
             )
         }
         let canonicalRunRoot: String = {
@@ -1452,7 +1502,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection,
         cwd: URL,
-        resumeSessionID: String?
+        resumeSessionID: String?,
+        hadPreviousTurn: Bool,
+        previousModelSelection: ModelSelection?,
+        previousSessionID: String?,
+        rebuildReason: String?
     ) async {
         let (deltaStream, deltaContinuation) = AsyncStream<ProviderStreamDelta>.makeStream()
         let consumerTask = Task { [weak self] in
@@ -1474,12 +1528,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 prevTurnID: prevTurnID,
                 cwd: cwd
             )
-            let session = try await obtainSession(
+            let (session, reusedActiveSession) = try await obtainSession(
                 threadID: threadID,
                 cwd: cwd,
                 resumeSessionID: resumeSessionID,
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
+            )
+            await reconcileTurnSessionAndHandover(
+                threadID: threadID,
+                turnID: turnID,
+                actualSessionID: TurnHandoverInfo.normalizedNonEmpty(session.sessionID),
+                reusedActiveSession: reusedActiveSession,
+                resumeSessionID: resumeSessionID,
+                hadPreviousTurn: hadPreviousTurn,
+                previousModelSelection: previousModelSelection,
+                previousSessionID: previousSessionID,
+                currentModelSelection: modelSelection,
+                rebuildReason: rebuildReason
             )
             _ = await checkpointReady
 
@@ -1516,15 +1582,61 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
     }
 
+    private func reconcileTurnSessionAndHandover(
+        threadID: UUID,
+        turnID: UUID,
+        actualSessionID: String?,
+        reusedActiveSession: Bool,
+        resumeSessionID: String?,
+        hadPreviousTurn: Bool,
+        previousModelSelection: ModelSelection?,
+        previousSessionID: String?,
+        currentModelSelection: ModelSelection,
+        rebuildReason: String?
+    ) async {
+        let sessionWasRecreated: Bool = {
+            guard hadPreviousTurn, !reusedActiveSession else { return false }
+            if TurnHandoverInfo.normalizedNonEmpty(resumeSessionID) == nil || rebuildReason != nil {
+                return true
+            }
+            if let actualSessionID, let previousSessionID, actualSessionID != previousSessionID {
+                return true
+            }
+            return false
+        }()
+
+        let resolvedHandover = hadPreviousTurn
+            ? TurnHandoverInfo.resolve(
+                previousModel: previousModelSelection,
+                currentModel: currentModelSelection,
+                sessionWasRecreated: sessionWasRecreated,
+                rebuildReason: rebuildReason ?? (sessionWasRecreated ? "session_recreated" : nil)
+            )
+            : nil
+
+        guard actualSessionID != nil || resolvedHandover != nil else { return }
+        if let updated = try? await threadStore.mutate(id: threadID, { record in
+            guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else { return }
+            if let actualSessionID {
+                record.turns[idx].providerSessionID = actualSessionID
+            }
+            if let resolvedHandover {
+                record.turns[idx].handover = resolvedHandover
+            }
+        }) {
+            broadcast(.threadUpdated(updated))
+        }
+    }
+
     private func obtainSession(
         threadID: UUID,
         cwd: URL,
         resumeSessionID: String?,
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection
-    ) async throws -> any T3ProviderSession {
+    ) async throws -> (session: any T3ProviderSession, reusedActiveSession: Bool) {
         if let existing = activeSessions[threadID], existing.provider == modelSelection.provider {
-            return existing
+            return (existing, true)
         }
         if let stale = activeSessions.removeValue(forKey: threadID) {
             await stale.close()
@@ -1551,7 +1663,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
         }
-        return session
+        return (session, false)
     }
 
     private struct DeltaMutationResult: Sendable {
@@ -1605,6 +1717,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     record.providerSessionID = trimmed
+                    turn.providerSessionID = trimmed
+                    if turnIdx > 0 {
+                        let prevTurn = record.turns[turnIdx - 1]
+                        if let prevSessionID = TurnHandoverInfo.normalizedNonEmpty(prevTurn.providerSessionID),
+                           prevSessionID != trimmed,
+                           turn.handover == nil || turn.handover?.kind == .modelSwitch {
+                            turn.handover = TurnHandoverInfo.resolve(
+                                previousModel: prevTurn.modelSelection,
+                                currentModel: turn.modelSelection,
+                                sessionWasRecreated: true,
+                                rebuildReason: turn.handover?.reason ?? "session_recreated"
+                            )
+                        }
+                    }
                 }
 
             case .thinkingDelta(let chunk):
@@ -1912,6 +2038,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             guard sameRoot || explicitPeerIDs.contains(other.id) else { continue }
 
             for peerTurn in other.turns {
+                if peerTurn.finishedAt == nil && !other.isRunning && !peerTurn.status.isActive && activeRuns[other.id] == nil {
+                    continue
+                }
                 let peerEnd = peerTurn.finishedAt ?? turnEnd
                 let overlaps = peerTurn.startedAt <= turnEnd && peerEnd >= turnStart
                 guard overlaps || (explicitPeerIDs.contains(other.id) && peerEnd >= turnStart) else {

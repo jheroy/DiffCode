@@ -1307,6 +1307,53 @@ enum ACPTransport {
     }
 
     /// Formats arbitrary JSON tool inputs or outputs into a bounded readable snippet for live conversation UI.
+    private static let compactPayloadPriorityPathKeys: Set<String> = [
+        "path", "file_path", "filepath", "targetfile", "target_file",
+        "absolutepath", "absolute_path", "notebook_path", "destination",
+        "new_path", "old_path", "file", "uri", "files", "paths", "changes",
+    ]
+
+    private static func serializeCompactJSON(_ object: Any) -> String? {
+        guard JSONSerialization.isValidJSONObject(object),
+              let data = try? JSONSerialization.data(
+                  withJSONObject: object,
+                  options: [.sortedKeys, .withoutEscapingSlashes]
+              ) else {
+            return nil
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func compactOversizedJSONDictionary(_ dict: [String: Any], maxChars: Int) -> String? {
+        var compacted: [String: Any] = [:]
+        for (key, value) in dict {
+            let lower = key.lowercased()
+            if compactPayloadPriorityPathKeys.contains(lower) {
+                compacted[key] = value
+                continue
+            }
+            if let str = value as? String, str.count > 400 {
+                compacted[key] = String(str.prefix(400)) + "… [truncated \(str.count - 400) chars]"
+            } else if let arr = value as? [Any], arr.count > 4 {
+                compacted[key] = Array(arr.prefix(2)) + ["… [\(arr.count - 2) more items]"]
+            } else if let nested = value as? [String: Any],
+                      let nestedJSON = serializeCompactJSON(nested),
+                      nestedJSON.count > 600 {
+                compacted[key] = String(nestedJSON.prefix(400)) + "… [truncated]"
+            } else {
+                compacted[key] = value
+            }
+        }
+        if let serialized = serializeCompactJSON(compacted), serialized.count <= maxChars {
+            return serialized
+        }
+        let pathOnly = dict.filter { compactPayloadPriorityPathKeys.contains($0.key.lowercased()) }
+        if !pathOnly.isEmpty, let serialized = serializeCompactJSON(pathOnly) {
+            return serialized
+        }
+        return nil
+    }
+
     static func formatCompactToolPayload(_ raw: Any?, maxChars: Int = 4000) -> String? {
         guard let raw, !(raw is NSNull) else { return nil }
         let formatted: String
@@ -1318,17 +1365,24 @@ enum ACPTransport {
                 if let c = part["content"] as? String, !c.isEmpty { return c }
                 return nil
             }
-            if !texts.isEmpty {
+            let hasPathMetadata = arr.contains { part in
+                part.keys.contains { compactPayloadPriorityPathKeys.contains($0.lowercased()) }
+            }
+            if !texts.isEmpty && !hasPathMetadata {
                 formatted = texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            } else if JSONSerialization.isValidJSONObject(arr),
-                      let data = try? JSONSerialization.data(withJSONObject: arr, options: [.sortedKeys]) {
-                formatted = String(decoding: data, as: UTF8.self)
+            } else if let serialized = serializeCompactJSON(arr) {
+                formatted = serialized
             } else {
                 formatted = ""
             }
-        } else if JSONSerialization.isValidJSONObject(raw),
-                  let data = try? JSONSerialization.data(withJSONObject: raw, options: [.sortedKeys]) {
-            formatted = String(decoding: data, as: UTF8.self)
+        } else if let serialized = serializeCompactJSON(raw) {
+            if serialized.count > maxChars,
+               let dict = raw as? [String: Any],
+               let compacted = compactOversizedJSONDictionary(dict, maxChars: maxChars) {
+                formatted = compacted
+            } else {
+                formatted = serialized
+            }
         } else {
             formatted = String(describing: raw).trimmingCharacters(in: .whitespacesAndNewlines)
         }
