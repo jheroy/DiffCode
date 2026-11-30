@@ -904,6 +904,101 @@ final class OrchestrationEngineTests: XCTestCase {
         let afterRace = try XCTUnwrap(rawAfterRace)
         XCTAssertEqual(afterRace.turns.last?.userMessage, "Continuation turn 4")
         XCTAssertTrue(afterRace.queuedMessages.isEmpty)
+
+        // 3. startImmediately while a turn is active queues behind the active turn instead of throwing threadBusy.
+        session.holdPromptGate = true
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Active turn 5",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await session.startedPrompts.count == 5 }
+
+        let queuedStart = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Queued turn 6 via startImmediately",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        XCTAssertEqual(queuedStart?.queuedMessages.map(\.text), ["Queued turn 6 via startImmediately"])
+
+        session.holdPromptGate = false
+        session.releaseCurrentPrompt()
+        try await waitUntil {
+            let current = await engine.thread(id: thread.id)
+            return current?.isRunning == false && current?.turns.count == 6
+        }
+        let afterStartQueue = await engine.thread(id: thread.id)
+        XCTAssertEqual(afterStartQueue?.turns.last?.userMessage, "Queued turn 6 via startImmediately")
+        XCTAssertTrue(afterStartQueue?.queuedMessages.isEmpty == true)
+    }
+
+    func testBusyDispatchPreservesQueuedModelSelectionAndSwitchesProviderOnDequeue() async throws {
+        let agySession = MockProviderSession(provider: .agy)
+        let agyDriver = MockProviderDriver(kind: .agy, session: agySession)
+        let codexSession = MockProviderSession(provider: .codex)
+        let codexDriver = MockProviderDriver(kind: .codex, session: codexSession)
+        let store = ThreadStore(directoryURL: threadsDir)
+        let checkpoints = CheckpointService(storageRootURL: checkpointsDir)
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in
+                switch kind {
+                case .agy: return agyDriver
+                case .codex: return codexDriver
+                default: return nil
+                }
+            }
+        )
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Cross-provider Queue",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: nil,
+            modelSelection: ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-neon"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        agySession.holdPromptGate = true
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Run on agy",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await agySession.startedPrompts.count == 1 }
+
+        let targetSelection = ModelSelection(provider: .codex, instanceID: "codex-default", modelID: "gpt-5.4")
+        let afterQueue = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Follow up on codex",
+            attachments: [],
+            mode: .queueAfterActive,
+            modelSelection: targetSelection
+        ))
+        XCTAssertEqual(afterQueue?.modelSelection.provider, .agy)
+        XCTAssertEqual(afterQueue?.queuedMessages.first?.modelSelection, targetSelection)
+
+        agySession.holdPromptGate = false
+        agySession.releaseCurrentPrompt()
+        try await waitUntil {
+            let current = await engine.thread(id: thread.id)
+            return current?.isRunning == false && current?.turns.count == 2
+        }
+
+        let codexPrompts = await codexSession.startedPrompts
+        XCTAssertEqual(codexPrompts.count, 1)
+        let finishedThread = await engine.thread(id: thread.id)
+        XCTAssertEqual(finishedThread?.modelSelection, targetSelection)
+        XCTAssertEqual(finishedThread?.providerInstanceID, "codex-default")
+        XCTAssertEqual(finishedThread?.turns.last?.modelSelection, targetSelection)
+        XCTAssertTrue(finishedThread?.queuedMessages.isEmpty == true)
     }
 
     func testRuntimeQuestionResolutionCompletesOpenQuestionToolCallAndSuppressesDuplicateTimelineCard() async throws {

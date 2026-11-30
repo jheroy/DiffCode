@@ -1140,13 +1140,6 @@ actor EffectRPCRouter {
             guard let orchestration = bridge.orchestration else {
                 return .object(["sequence": .int(nextSequence())])
             }
-            if let obj = payload.objectValue,
-               obj["type"]?.stringValue == "message.dispatch",
-               let threadIDStr = obj["threadId"]?.stringValue,
-               let threadID = UUID(uuidString: threadIDStr),
-               let selection = parseModelSelection(obj["modelSelection"]) {
-                _ = try? await orchestration.execute(.setModelSelection(threadID: threadID, modelSelection: selection))
-            }
             let command = try await parseOrchestrationCommand(payload)
             _ = try await orchestration.execute(command)
             return .object(["sequence": .int(nextSequence())])
@@ -2257,6 +2250,14 @@ actor EffectRPCRouter {
         var threadJSON: JSONValue
         var runs: [(id: String, json: JSONValue)]
         var runsByID: [String: JSONValue]
+        var attempts: [(id: String, json: JSONValue)]
+        var attemptsByID: [String: JSONValue]
+        var providerSessions: [(id: String, json: JSONValue)]
+        var providerSessionsByID: [String: JSONValue]
+        var providerThreads: [(id: String, json: JSONValue)]
+        var providerThreadsByID: [String: JSONValue]
+        var providerTurns: [(id: String, json: JSONValue)]
+        var providerTurnsByID: [String: JSONValue]
         var messages: [(id: String, json: JSONValue)]
         var messagesByID: [String: JSONValue]
         var plans: [(id: String, json: JSONValue)]
@@ -2273,6 +2274,18 @@ actor EffectRPCRouter {
             let parsedRuns = Self.keyedEntries(from: obj["runs"]?.arrayValue ?? [])
             self.runs = parsedRuns.entries
             self.runsByID = parsedRuns.byID
+            let parsedAttempts = Self.keyedEntries(from: obj["attempts"]?.arrayValue ?? [])
+            self.attempts = parsedAttempts.entries
+            self.attemptsByID = parsedAttempts.byID
+            let parsedSessions = Self.keyedEntries(from: obj["providerSessions"]?.arrayValue ?? [])
+            self.providerSessions = parsedSessions.entries
+            self.providerSessionsByID = parsedSessions.byID
+            let parsedProviderThreads = Self.keyedEntries(from: obj["providerThreads"]?.arrayValue ?? [])
+            self.providerThreads = parsedProviderThreads.entries
+            self.providerThreadsByID = parsedProviderThreads.byID
+            let parsedProviderTurns = Self.keyedEntries(from: obj["providerTurns"]?.arrayValue ?? [])
+            self.providerTurns = parsedProviderTurns.entries
+            self.providerTurnsByID = parsedProviderTurns.byID
             let parsedMessages = Self.keyedEntries(from: obj["messages"]?.arrayValue ?? [])
             self.messages = parsedMessages.entries
             self.messagesByID = parsedMessages.byID
@@ -2319,8 +2332,12 @@ actor EffectRPCRouter {
         for (idx, prevID) in previous.turnItemOrder.enumerated() where next.turnItemOrder[idx] != prevID {
             return nil
         }
-        // Also fall back to snapshot if any message/run/plan/request was removed (e.g. dequeued/rollback).
+        // Also fall back to snapshot if any message/run/attempt/provider/plan/request was removed (e.g. dequeued/rollback).
         for (prevID, _) in previous.runs where next.runsByID[prevID] == nil { return nil }
+        for (prevID, _) in previous.attempts where next.attemptsByID[prevID] == nil { return nil }
+        for (prevID, _) in previous.providerSessions where next.providerSessionsByID[prevID] == nil { return nil }
+        for (prevID, _) in previous.providerThreads where next.providerThreadsByID[prevID] == nil { return nil }
+        for (prevID, _) in previous.providerTurns where next.providerTurnsByID[prevID] == nil { return nil }
         for (prevID, _) in previous.messages where next.messagesByID[prevID] == nil { return nil }
         for (prevID, _) in previous.plans where next.plansByID[prevID] == nil { return nil }
         for (prevID, _) in previous.runtimeRequests where next.runtimeRequestsByID[prevID] == nil { return nil }
@@ -2346,9 +2363,23 @@ actor EffectRPCRouter {
         if next.threadJSON != previous.threadJSON {
             out.append(makeEventItem(type: "thread.metadata-updated", payload: next.threadJSON))
         }
+        for (id, sessionJSON) in next.providerSessions where previous.providerSessionsByID[id] != sessionJSON {
+            let eventType = previous.providerSessionsByID[id] == nil ? "provider-session.attached" : "provider-session.updated"
+            out.append(makeEventItem(type: eventType, payload: sessionJSON))
+        }
+        for (id, pThreadJSON) in next.providerThreads where previous.providerThreadsByID[id] != pThreadJSON {
+            out.append(makeEventItem(type: "provider-thread.updated", payload: pThreadJSON))
+        }
         for (id, runJSON) in next.runs where previous.runsByID[id] != runJSON {
             let eventType = previous.runsByID[id] == nil ? "run.created" : "run.updated"
             out.append(makeEventItem(type: eventType, payload: runJSON))
+        }
+        for (id, attemptJSON) in next.attempts where previous.attemptsByID[id] != attemptJSON {
+            let eventType = previous.attemptsByID[id] == nil ? "run-attempt.created" : "run-attempt.updated"
+            out.append(makeEventItem(type: eventType, payload: attemptJSON))
+        }
+        for (id, pTurnJSON) in next.providerTurns where previous.providerTurnsByID[id] != pTurnJSON {
+            out.append(makeEventItem(type: "provider-turn.updated", payload: pTurnJSON))
         }
         for (id, msgJSON) in next.messages where previous.messagesByID[id] != msgJSON {
             out.append(makeEventItem(type: "message.updated", payload: msgJSON))
@@ -3413,7 +3444,8 @@ actor EffectRPCRouter {
         let modelJSON = wireModelSelectionJSON(thread.modelSelection, instanceID: instanceID)
         let threadTitle = thread.title.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "Untitled Thread"
         let worktreePath: JSONValue = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
-        let activeProviderThreadId: JSONValue = thread.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
+        let primaryProviderThreadID = Self.wireProviderThreadID(for: thread, isActivelyRunning: isThreadActivelyRunning)
+        let activeProviderThreadId: JSONValue = primaryProviderThreadID.map { .string($0) } ?? .null
         let resolvedBranch: String? = if let explicit = thread.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
             explicit
         } else if let path = (thread.worktreePath ?? thread.repoRootPath)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
@@ -3454,12 +3486,63 @@ actor EffectRPCRouter {
         ])
 
         var runs: [JSONValue] = []
+        var attempts: [JSONValue] = []
+        var providerTurns: [JSONValue] = []
         var messages: [JSONValue] = []
         var plans: [JSONValue] = []
         var turnItems: [JSONValue] = []
         var visibleTurnItems: [JSONValue] = []
         var runtimeRequests: [JSONValue] = []
         var ordinal = 0
+
+        struct ProviderRegistration {
+            var instanceID: String
+            var providerThreadID: String
+            var selection: ModelSelection
+            var isActive: Bool
+            var isWaitingApproval: Bool
+            var hasExecutedTurn: Bool
+            var firstOrdinal: Int?
+            var lastOrdinal: Int?
+        }
+        var providerOrder: [String] = []
+        var providersByInstanceID: [String: ProviderRegistration] = [:]
+
+        func recordProviderRegistration(
+            instanceID targetInstanceID: String,
+            providerThreadID targetProviderThreadID: String,
+            selection: ModelSelection,
+            isActive: Bool,
+            isWaitingApproval: Bool,
+            hasExecutedTurn: Bool,
+            runOrdinal: Int?
+        ) {
+            if var existing = providersByInstanceID[targetInstanceID] {
+                existing.isActive = existing.isActive || isActive
+                existing.isWaitingApproval = existing.isWaitingApproval || isWaitingApproval
+                existing.hasExecutedTurn = existing.hasExecutedTurn || hasExecutedTurn
+                if let runOrdinal {
+                    existing.firstOrdinal = existing.firstOrdinal.map { min($0, runOrdinal) } ?? runOrdinal
+                    existing.lastOrdinal = existing.lastOrdinal.map { max($0, runOrdinal) } ?? runOrdinal
+                }
+                if isActive {
+                    existing.selection = selection
+                }
+                providersByInstanceID[targetInstanceID] = existing
+            } else {
+                providerOrder.append(targetInstanceID)
+                providersByInstanceID[targetInstanceID] = ProviderRegistration(
+                    instanceID: targetInstanceID,
+                    providerThreadID: targetProviderThreadID,
+                    selection: selection,
+                    isActive: isActive,
+                    isWaitingApproval: isWaitingApproval,
+                    hasExecutedTurn: hasExecutedTurn,
+                    firstOrdinal: runOrdinal,
+                    lastOrdinal: runOrdinal
+                )
+            }
+        }
 
         func appendTurnItem(_ itemJSON: JSONValue, itemID: String) {
             turnItems.append(itemJSON)
@@ -3477,6 +3560,8 @@ actor EffectRPCRouter {
             let effectiveTurnStatus: AgentTurnStatus = (turn.status == .running && !isThreadActivelyRunning) ? .cancelled : turn.status
             let runID = turn.id.uuidString.lowercased()
             let nodeID = "node-\(runID)"
+            let attemptID = "attempt-\(runID)"
+            let providerTurnID = "pturn-\(runID)"
             let startedAt = ConnectAuthService.isoString(turn.startedAt)
             let finishedAt = turn.finishedAt.map { ConnectAuthService.isoString($0) }
                 ?? (effectiveTurnStatus.isActive ? nil : ConnectAuthService.isoString(thread.updatedAt))
@@ -3484,8 +3569,20 @@ actor EffectRPCRouter {
                 ?? "msg-user-\(runID)"
             let turnModelSelection = turn.modelSelection ?? thread.modelSelection
             let turnInstanceID = Self.wireRunInstanceID(selection: turnModelSelection, thread: thread)
+            let turnProviderThreadID = (turnInstanceID == instanceID ? primaryProviderThreadID : nil)
+                ?? "pth-\(threadID)-\(turnInstanceID)"
             let turnModelJSON = wireModelSelectionJSON(turnModelSelection, instanceID: turnInstanceID)
             let turnAttachmentsJSON = Self.wireAttachmentsJSON(turn.attachments)
+
+            recordProviderRegistration(
+                instanceID: turnInstanceID,
+                providerThreadID: turnProviderThreadID,
+                selection: turnModelSelection,
+                isActive: effectiveTurnStatus.isActive && isThreadActivelyRunning,
+                isWaitingApproval: effectiveTurnStatus == .waitingApproval,
+                hasExecutedTurn: true,
+                runOrdinal: turnIndex + 1
+            )
 
             runs.append(.object([
                 "id": .string(runID),
@@ -3493,16 +3590,42 @@ actor EffectRPCRouter {
                 "ordinal": .int(turnIndex + 1),
                 "providerInstanceId": .string(turnInstanceID),
                 "modelSelection": turnModelJSON,
-                "providerThreadId": activeProviderThreadId,
+                "providerThreadId": .string(turnProviderThreadID),
                 "userMessageId": .string(userMsgID),
                 "rootNodeId": .string(nodeID),
-                "activeAttemptId": .null,
+                "activeAttemptId": .string(attemptID),
                 "status": .string(Self.wireRunStatus(effectiveTurnStatus)),
                 "requestedAt": .string(startedAt),
                 "startedAt": .string(startedAt),
                 "completedAt": finishedAt.map { .string($0) } ?? .null,
                 "checkpointId": .null,
                 "contextHandoffId": .null,
+            ]))
+
+            attempts.append(.object([
+                "id": .string(attemptID),
+                "runId": .string(runID),
+                "attemptOrdinal": .int(1),
+                "rootNodeId": .string(nodeID),
+                "providerInstanceId": .string(turnInstanceID),
+                "providerThreadId": .string(turnProviderThreadID),
+                "providerTurnId": .string(providerTurnID),
+                "reason": .string("initial"),
+                "status": .string(Self.wireRunAttemptStatus(effectiveTurnStatus)),
+                "startedAt": .string(startedAt),
+                "completedAt": finishedAt.map { .string($0) } ?? .null,
+            ]))
+
+            providerTurns.append(.object([
+                "id": .string(providerTurnID),
+                "providerThreadId": .string(turnProviderThreadID),
+                "nodeId": .string(nodeID),
+                "runAttemptId": .string(attemptID),
+                "nativeTurnRef": .null,
+                "ordinal": .int(turnIndex + 1),
+                "status": .string(Self.wireProviderTurnStatus(effectiveTurnStatus)),
+                "startedAt": .string(startedAt),
+                "completedAt": finishedAt.map { .string($0) } ?? .null,
             ]))
 
             var userMsgDict: [String: JSONValue] = [
@@ -3530,8 +3653,8 @@ actor EffectRPCRouter {
                 "threadId": .string(threadID),
                 "runId": .string(runID),
                 "nodeId": .string(nodeID),
-                "providerThreadId": activeProviderThreadId,
-                "providerTurnId": .null,
+                "providerThreadId": .string(turnProviderThreadID),
+                "providerTurnId": .string(providerTurnID),
                 "nativeItemRef": .null,
                 "parentItemId": .null,
                 "ordinal": .int(ordinal),
@@ -3576,8 +3699,8 @@ actor EffectRPCRouter {
                         "threadId": .string(threadID),
                         "runId": .string(runID),
                         "nodeId": .string(nodeID),
-                        "providerThreadId": activeProviderThreadId,
-                        "providerTurnId": .null,
+                        "providerThreadId": .string(turnProviderThreadID),
+                        "providerTurnId": .string(providerTurnID),
                         "nativeItemRef": .null,
                         "parentItemId": .null,
                         "ordinal": .int(ordinal),
@@ -3621,8 +3744,8 @@ actor EffectRPCRouter {
                         "threadId": .string(threadID),
                         "runId": .string(runID),
                         "nodeId": .string(nodeID),
-                        "providerThreadId": activeProviderThreadId,
-                        "providerTurnId": .null,
+                        "providerThreadId": .string(turnProviderThreadID),
+                        "providerTurnId": .string(providerTurnID),
                         "nativeItemRef": .null,
                         "parentItemId": .null,
                         "ordinal": .int(ordinal),
@@ -3659,8 +3782,8 @@ actor EffectRPCRouter {
                             "threadId": .string(threadID),
                             "runId": .string(runID),
                             "nodeId": .string(nodeID),
-                            "providerThreadId": activeProviderThreadId,
-                            "providerTurnId": .null,
+                            "providerThreadId": .string(turnProviderThreadID),
+                            "providerTurnId": .string(providerTurnID),
                             "nativeItemRef": .null,
                             "parentItemId": .null,
                             "ordinal": .int(ordinal),
@@ -3697,8 +3820,8 @@ actor EffectRPCRouter {
                             "threadId": .string(threadID),
                             "runId": .string(runID),
                             "nodeId": .string(nodeID),
-                            "providerThreadId": activeProviderThreadId,
-                            "providerTurnId": .null,
+                            "providerThreadId": .string(turnProviderThreadID),
+                            "providerTurnId": .string(providerTurnID),
                             "nativeItemRef": .null,
                             "parentItemId": .null,
                             "ordinal": .int(ordinal),
@@ -3745,8 +3868,8 @@ actor EffectRPCRouter {
                         "threadId": .string(threadID),
                         "runId": .string(runID),
                         "nodeId": .string(nodeID),
-                        "providerThreadId": activeProviderThreadId,
-                        "providerTurnId": .null,
+                        "providerThreadId": .string(turnProviderThreadID),
+                        "providerTurnId": .string(providerTurnID),
                         "nativeItemRef": .null,
                         "parentItemId": .null,
                         "ordinal": .int(ordinal),
@@ -3778,8 +3901,8 @@ actor EffectRPCRouter {
                         "threadId": .string(threadID),
                         "runId": .string(runID),
                         "nodeId": .string(nodeID),
-                        "providerThreadId": activeProviderThreadId,
-                        "providerTurnId": .null,
+                        "providerThreadId": .string(turnProviderThreadID),
+                        "providerTurnId": .string(providerTurnID),
                         "nativeItemRef": .null,
                         "parentItemId": .null,
                         "ordinal": .int(ordinal),
@@ -3802,8 +3925,8 @@ actor EffectRPCRouter {
                         "threadId": .string(threadID),
                         "runId": .string(runID),
                         "nodeId": .string(nodeID),
-                        "providerThreadId": activeProviderThreadId,
-                        "providerTurnId": .null,
+                        "providerThreadId": .string(turnProviderThreadID),
+                        "providerTurnId": .string(providerTurnID),
                         "nativeItemRef": .null,
                         "parentItemId": .null,
                         "ordinal": .int(ordinal),
@@ -3828,7 +3951,7 @@ actor EffectRPCRouter {
                     var reqObj: [String: JSONValue] = [
                         "id": .string(reqID),
                         "nodeId": .string(nodeID),
-                        "providerTurnId": .null,
+                        "providerTurnId": .string(providerTurnID),
                         "nativeRequestRef": .null,
                         "kind": .string(questions.isEmpty ? "command" : "user_input"),
                         "status": .string(isPending ? "pending" : "resolved"),
@@ -3879,8 +4002,8 @@ actor EffectRPCRouter {
                             "threadId": .string(threadID),
                             "runId": .string(runID),
                             "nodeId": .string(nodeID),
-                            "providerThreadId": activeProviderThreadId,
-                            "providerTurnId": .null,
+                            "providerThreadId": .string(turnProviderThreadID),
+                            "providerTurnId": .string(providerTurnID),
                             "nativeItemRef": .null,
                             "parentItemId": .null,
                             "ordinal": .int(ordinal),
@@ -3901,8 +4024,8 @@ actor EffectRPCRouter {
                             "threadId": .string(threadID),
                             "runId": .string(runID),
                             "nodeId": .string(nodeID),
-                            "providerThreadId": activeProviderThreadId,
-                            "providerTurnId": .null,
+                            "providerThreadId": .string(turnProviderThreadID),
+                            "providerTurnId": .string(providerTurnID),
                             "nativeItemRef": .null,
                             "parentItemId": .null,
                             "ordinal": .int(ordinal),
@@ -3948,8 +4071,8 @@ actor EffectRPCRouter {
                         "threadId": .string(threadID),
                         "runId": .string(runID),
                         "nodeId": .string(nodeID),
-                        "providerThreadId": activeProviderThreadId,
-                        "providerTurnId": .null,
+                        "providerThreadId": .string(turnProviderThreadID),
+                        "providerTurnId": .string(providerTurnID),
                         "nativeItemRef": .null,
                         "parentItemId": .null,
                         "ordinal": .int(ordinal),
@@ -3994,8 +4117,8 @@ actor EffectRPCRouter {
                     "threadId": .string(threadID),
                     "runId": .string(runID),
                     "nodeId": .string(nodeID),
-                    "providerThreadId": activeProviderThreadId,
-                    "providerTurnId": .null,
+                    "providerThreadId": .string(turnProviderThreadID),
+                    "providerTurnId": .string(providerTurnID),
                     "nativeItemRef": .null,
                     "parentItemId": .null,
                     "ordinal": .int(ordinal),
@@ -4045,8 +4168,8 @@ actor EffectRPCRouter {
                     "threadId": .string(threadID),
                     "runId": .string(runID),
                     "nodeId": .string(nodeID),
-                    "providerThreadId": activeProviderThreadId,
-                    "providerTurnId": .null,
+                    "providerThreadId": .string(turnProviderThreadID),
+                    "providerTurnId": .string(providerTurnID),
                     "nativeItemRef": .null,
                     "parentItemId": .null,
                     "ordinal": .int(ordinal),
@@ -4070,14 +4193,25 @@ actor EffectRPCRouter {
                 ?? "msg-queued-\(runID)"
             let queuedModelSelection = queued.modelSelection ?? thread.modelSelection
             let queuedInstanceID = Self.wireRunInstanceID(selection: queuedModelSelection, thread: thread)
+            let queuedProviderThreadID = (queuedInstanceID == instanceID ? primaryProviderThreadID : nil)
+                ?? "pth-\(threadID)-\(queuedInstanceID)"
             let queuedModelJSON = wireModelSelectionJSON(queuedModelSelection, instanceID: queuedInstanceID)
+            recordProviderRegistration(
+                instanceID: queuedInstanceID,
+                providerThreadID: queuedProviderThreadID,
+                selection: queuedModelSelection,
+                isActive: false,
+                isWaitingApproval: false,
+                hasExecutedTurn: false,
+                runOrdinal: thread.turns.count + queuedIndex + 1
+            )
             runs.append(.object([
                 "id": .string(runID),
                 "threadId": .string(threadID),
                 "ordinal": .int(thread.turns.count + queuedIndex + 1),
                 "providerInstanceId": .string(queuedInstanceID),
                 "modelSelection": queuedModelJSON,
-                "providerThreadId": activeProviderThreadId,
+                "providerThreadId": .string(queuedProviderThreadID),
                 "userMessageId": .string(queuedMsgID),
                 "rootNodeId": .null,
                 "activeAttemptId": .null,
@@ -4109,15 +4243,86 @@ actor EffectRPCRouter {
             messages.append(.object(queuedMsgDict))
         }
 
+        if let primaryProviderThreadID {
+            recordProviderRegistration(
+                instanceID: instanceID,
+                providerThreadID: primaryProviderThreadID,
+                selection: thread.modelSelection,
+                isActive: isThreadActivelyRunning,
+                isWaitingApproval: thread.turns.last?.status == .waitingApproval,
+                hasExecutedTurn: !thread.turns.isEmpty,
+                runOrdinal: nil
+            )
+        }
+
+        let cwd = (thread.worktreePath ?? thread.repoRootPath)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "/"
+        var providerSessions: [JSONValue] = []
+        var providerThreads: [JSONValue] = []
+        providerSessions.reserveCapacity(providerOrder.count)
+        providerThreads.reserveCapacity(providerOrder.count)
+
+        for key in providerOrder {
+            guard let reg = providersByInstanceID[key] else { continue }
+            let driver = Self.wireDriverKind(reg.selection.provider)
+            let sessionID = "psess-\(threadID)-\(reg.instanceID)"
+            let sessionStatus = reg.isActive ? (reg.isWaitingApproval ? "waiting" : "running") : "ready"
+            let modelVal: JSONValue = reg.selection.modelID?
+                .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
+
+            providerSessions.append(.object([
+                "id": .string(sessionID),
+                "driver": .string(driver),
+                "providerInstanceId": .string(reg.instanceID),
+                "status": .string(sessionStatus),
+                "cwd": .string(cwd),
+                "model": modelVal,
+                "capabilities": Self.wireProviderCapabilitiesJSON(for: reg.selection.provider),
+                "createdAt": .string(createdAt),
+                "updatedAt": .string(updatedAt),
+                "lastError": .null,
+            ]))
+
+            let nativeRef: JSONValue
+            if reg.instanceID == instanceID,
+               let nativeSessionID = thread.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+                nativeRef = .object([
+                    "driver": .string(driver),
+                    "nativeId": .string(nativeSessionID),
+                    "strength": .string("strong"),
+                ])
+            } else {
+                nativeRef = .null
+            }
+
+            providerThreads.append(.object([
+                "id": .string(reg.providerThreadID),
+                "driver": .string(driver),
+                "providerInstanceId": .string(reg.instanceID),
+                "providerSessionId": .string(sessionID),
+                "appThreadId": .string(threadID),
+                "ownerNodeId": .null,
+                "nativeThreadRef": nativeRef,
+                "nativeConversationHeadRef": .null,
+                "status": .string(reg.isActive ? "active" : (reg.hasExecutedTurn ? "idle" : "not_loaded")),
+                "firstRunOrdinal": reg.firstOrdinal.map { .int($0) } ?? .null,
+                "lastRunOrdinal": reg.lastOrdinal.map { .int($0) } ?? .null,
+                "handoffIds": .array([]),
+                "forkedFrom": .null,
+                "createdAt": .string(createdAt),
+                "updatedAt": .string(updatedAt),
+            ]))
+        }
+
         return .object([
             "thread": threadJSON,
             "runs": .array(runs),
-            "attempts": .array([]),
+            "attempts": .array(attempts),
             "nodes": .array([]),
             "subagents": .array([]),
-            "providerSessions": .array([]),
-            "providerThreads": .array([]),
-            "providerTurns": .array([]),
+            "providerSessions": .array(providerSessions),
+            "providerThreads": .array(providerThreads),
+            "providerTurns": .array(providerTurns),
             "runtimeRequests": .array(runtimeRequests),
             "messages": .array(messages),
             "plans": .array(plans),
@@ -4231,7 +4436,8 @@ actor EffectRPCRouter {
         let latestUserMessageAt = thread.turns.last.map { JSONValue.string(ConnectAuthService.isoString($0.startedAt)) } ?? .null
         let totalItems = thread.turns.reduce(0) { $0 + 1 + ($1.assistantMarkdown.isEmpty ? 0 : 1) }
         let worktreePath: JSONValue = thread.worktreePath?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
-        let activeProviderThreadId: JSONValue = thread.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { .string($0) } ?? .null
+        let primaryProviderThreadID = Self.wireProviderThreadID(for: thread, isActivelyRunning: isActivelyRunning)
+        let activeProviderThreadId: JSONValue = primaryProviderThreadID.map { .string($0) } ?? .null
 
         let settledFields = Self.settlementAndPinWireFields(for: thread)
         return .object([
@@ -4338,6 +4544,136 @@ actor EffectRPCRouter {
         case .failed: return "failed"
         case .cancelled: return "interrupted"
         }
+    }
+
+    private static func wireRunAttemptStatus(_ status: AgentTurnStatus) -> String {
+        switch status {
+        case .running, .waitingApproval: return "running"
+        case .completed: return "completed"
+        case .failed: return "failed"
+        case .cancelled: return "interrupted"
+        }
+    }
+
+    private static func wireProviderTurnStatus(_ status: AgentTurnStatus) -> String {
+        switch status {
+        case .running, .waitingApproval: return "running"
+        case .completed: return "completed"
+        case .failed: return "failed"
+        case .cancelled: return "interrupted"
+        }
+    }
+
+    private static func wireProviderThreadID(for thread: AgentThreadRecord, isActivelyRunning: Bool) -> String? {
+        if let explicit = thread.providerSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty {
+            return explicit
+        }
+        guard isActivelyRunning || !thread.turns.isEmpty || !thread.queuedMessages.isEmpty else {
+            return nil
+        }
+        return "pth-\(thread.id.uuidString.lowercased())"
+    }
+
+    static func wireProviderCapabilitiesJSON(for provider: T3ProviderKind) -> JSONValue {
+        .object([
+            "sessions": .object([
+                "supportsMultipleProviderThreadsPerSession": .bool(false),
+                "supportsModelSwitchInSession": .bool(true),
+                "supportsProviderSwitchingViaHandoff": .bool(true),
+                "supportsRuntimeModeSwitchInSession": .bool(true),
+                "pendingRequestsSurviveRestart": .bool(false),
+            ]),
+            "threads": .object([
+                "canCreateEmptyThread": .bool(true),
+                "canReadThreadSnapshot": .bool(true),
+                "canRollbackThread": .bool(true),
+                "canForkThread": .bool(true),
+                "canForkFromTurn": .bool(true),
+                "canForkWhileSourceRunning": .bool(true),
+                "canForkFromSubagentThread": .bool(false),
+                "exposesNativeThreadId": .bool(true),
+            ]),
+            "turns": .object([
+                "supportsNativeGoals": .bool(false),
+                "exposesNativeTurnId": .bool(false),
+                "emitsTurnStarted": .bool(true),
+                "emitsTurnCompleted": .bool(true),
+                "supportsInterrupt": .bool(true),
+                "supportsNativeResume": .bool(true),
+                "supportsActiveSteering": .bool(supportsActiveSteering(for: provider)),
+                "activeSteeringInterruptsTools": .bool(false),
+                "activeSteeringAcceptsAttachments": .bool(provider == .agy),
+                "activeSteeringDuringCompaction": .bool(false),
+                "supportsSteeringByInterruptRestart": .bool(false),
+                "supportsQueuedMessages": .bool(true),
+                "terminalStatusQuality": .string("strong"),
+            ]),
+            "streaming": .object([
+                "streamsAssistantText": .bool(true),
+                "streamsReasoning": .bool(true),
+                "streamsToolOutput": .bool(true),
+                "streamsPlanText": .bool(true),
+                "emitsMessageCompleted": .bool(true),
+            ]),
+            "tools": .object([
+                "exposesToolItemIds": .bool(true),
+                "emitsToolStarted": .bool(true),
+                "emitsToolCompleted": .bool(true),
+                "emitsToolOutput": .bool(true),
+                "supportsMcpTools": .bool(true),
+                "supportsDynamicToolCallbacks": .bool(false),
+            ]),
+            "approvals": .object([
+                "supportsCommandApproval": .bool(true),
+                "supportsFileReadApproval": .bool(true),
+                "supportsFileChangeApproval": .bool(true),
+                "supportsApplyPatchApproval": .bool(true),
+                "approvalsHaveNativeRequestIds": .bool(true),
+                "approvalCallbacksAreLiveOnly": .bool(true),
+                "approvalsCanOriginateFromSubagents": .bool(false),
+            ]),
+            "planning": .object([
+                "emitsPlanUpdated": .bool(true),
+                "emitsTodoList": .bool(true),
+                "emitsProposedPlan": .bool(true),
+                "supportsStructuredQuestions": .bool(true),
+                "planDeltasHaveItemIds": .bool(true),
+            ]),
+            "subagents": .object([
+                "supportsSubagents": .bool(true),
+                "exposesSubagentThreadIds": .bool(true),
+                "emitsSubagentLifecycle": .bool(true),
+                "canWaitForSubagents": .bool(true),
+                "canCloseSubagents": .bool(true),
+                "canForkSubagentThread": .bool(false),
+            ]),
+            "context": .object([
+                "acceptsSystemContext": .bool(true),
+                "acceptsDeveloperContext": .bool(true),
+                "acceptsSyntheticUserContext": .bool(true),
+                "canGenerateSummaries": .bool(true),
+                "canConsumeHandoffSummaries": .bool(true),
+                "supportsDeltaHandoff": .bool(true),
+                "supportsFullThreadHandoff": .bool(true),
+                "maxRecommendedHandoffChars": .null,
+            ]),
+            "checkpointing": .object([
+                "appCanCheckpointFilesystem": .bool(true),
+                "supportsNestedCheckpointScopes": .bool(false),
+                "providerCanRollbackConversation": .bool(true),
+                "providerRollbackReturnsSnapshot": .bool(false),
+                "providerCanReadConversationSnapshot": .bool(false),
+            ]),
+            "identity": .object([
+                "nativeThreadIds": .string("strong"),
+                "nativeTurnIds": .string("weak"),
+                "nativeItemIds": .string("weak"),
+                "nativeRequestIds": .string("weak"),
+            ]),
+            "runtimePolicy": .object([
+                "enforcement": .string("native"),
+            ]),
+        ])
     }
 
     private func wireRuntimeMode(_ mode: RuntimeMode) -> String {
@@ -4623,30 +4959,42 @@ actor EffectRPCRouter {
             )
             let clientMessageID = obj["messageId"]?.stringValue?
                 .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            let explicitQueue = obj["explicitQueue"]?.boolValue ?? false
-            let modeType = obj["dispatchMode"]?.objectValue?["type"]?.stringValue
-                ?? obj["dispatchMode"]?.stringValue
-                ?? obj["deliveryIntent"]?.stringValue
-                ?? "start_immediately"
-            let dispatchMode: MessageDispatchMode
-            if explicitQueue {
-                dispatchMode = .queueAfterActive
-            } else {
-                switch modeType {
-                case "steer_active", "steer": dispatchMode = .steerActive
-                case "restart_active", "restart": dispatchMode = .restartActive
-                case "queue_after_active", "queue": dispatchMode = .queueAfterActive
-                default: dispatchMode = .startImmediately
-                }
-            }
+            let requestedSelection = parseModelSelection(obj["modelSelection"])
+            let dispatchMode = await resolveWireMessageDispatchMode(
+                obj: obj,
+                threadID: threadID,
+                text: text,
+                attachments: attachments,
+                requestedSelection: requestedSelection
+            )
             return .dispatchMessage(
                 threadID: threadID,
                 text: text,
                 attachments: attachments,
                 mode: dispatchMode,
                 clientMessageID: clientMessageID,
-                composerContext: messageContext
+                composerContext: messageContext,
+                modelSelection: requestedSelection
             )
+
+        case "queued-run.cancel":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr),
+                  let runIDStr = obj["runId"]?.stringValue,
+                  let runID = UUID(uuidString: runIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            return .removeQueuedMessage(threadID: threadID, messageID: runID)
+
+        case "queued-run.edit":
+            guard let threadIDStr = obj["threadId"]?.stringValue,
+                  let threadID = UUID(uuidString: threadIDStr),
+                  let runIDStr = obj["runId"]?.stringValue,
+                  let runID = UUID(uuidString: runIDStr) else {
+                throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+            }
+            let text = obj["text"]?.stringValue ?? ""
+            return .editQueuedMessage(threadID: threadID, messageID: runID, text: text)
 
         case "thread.stop":
             guard let threadIDStr = obj["threadId"]?.stringValue,
@@ -4794,6 +5142,91 @@ actor EffectRPCRouter {
 
         default:
             throw ConnectAuthError.invalidRequest(reason: "invalid_command")
+        }
+    }
+
+    private func resolveWireMessageDispatchMode(
+        obj: [String: JSONValue],
+        threadID: UUID,
+        text: String,
+        attachments: [ChatAttachment],
+        requestedSelection: ModelSelection?
+    ) async -> MessageDispatchMode {
+        if obj["explicitQueue"]?.boolValue == true {
+            return .queueAfterActive
+        }
+        let requestedType = obj["dispatchMode"]?.objectValue?["type"]?.stringValue
+            ?? obj["dispatchMode"]?.stringValue
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSlashCommand = attachments.isEmpty && trimmedText.hasPrefix("/")
+
+        switch requestedType {
+        case "steer_active", "steer":
+            return isSlashCommand ? .queueAfterActive : .steerActive
+        case "restart_active", "restart":
+            return .restartActive
+        case "queue_after_active", "queue":
+            return .queueAfterActive
+        default:
+            break
+        }
+
+        let thread = await bridge.orchestration?.thread(id: threadID)
+        let activeRunIDs = await activeRunIDSet()
+        let isBusy = (activeRunIDs?.contains(threadID) ?? false) || (thread?.isRunning ?? false)
+        guard isBusy else {
+            return .startImmediately
+        }
+
+        let deliveryIntent = obj["deliveryIntent"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let switchesProvider = Self.switchesProviderOnActiveThread(
+            thread: thread,
+            requestedSelection: requestedSelection
+        )
+
+        switch deliveryIntent {
+        case "steer":
+            return (isSlashCommand || switchesProvider) ? .queueAfterActive : .steerActive
+        case "restart":
+            return .restartActive
+        case "auto":
+            if isSlashCommand || switchesProvider {
+                return .queueAfterActive
+            }
+            if let thread, Self.supportsActiveSteering(for: thread.modelSelection.provider) {
+                return .steerActive
+            }
+            return .queueAfterActive
+        default:
+            // Mirror t3code Orchestrator: start_immediately on a busy thread queues behind the active run.
+            return .queueAfterActive
+        }
+    }
+
+    private static func switchesProviderOnActiveThread(
+        thread: AgentThreadRecord?,
+        requestedSelection: ModelSelection?
+    ) -> Bool {
+        guard let thread, let requestedSelection else { return false }
+        let currentInstanceID = ProviderRegistry.effectiveInstanceID(
+            thread.providerInstanceID ?? thread.modelSelection.instanceID,
+            for: thread.modelSelection.provider
+        )
+        let nextInstanceID = ProviderRegistry.effectiveInstanceID(
+            requestedSelection.instanceID,
+            for: requestedSelection.provider
+        )
+        return thread.modelSelection.provider != requestedSelection.provider
+            || currentInstanceID != nextInstanceID
+    }
+
+    static func supportsActiveSteering(for provider: T3ProviderKind) -> Bool {
+        switch provider {
+        case .openAIAPI, .anthropicAPI:
+            return false
+        case .agy, .claude, .codex, .opencode, .pi, .grok, .kiro, .fx, .acpCustom:
+            return true
         }
     }
 

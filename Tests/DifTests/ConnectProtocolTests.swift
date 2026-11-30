@@ -3659,8 +3659,242 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertEqual(projectedRuns.count, 2)
         XCTAssertEqual(projectedRuns[0]["providerInstanceId"]?.stringValue, "agy-default")
         XCTAssertEqual(projectedRuns[0]["modelSelection"]?["instanceId"]?.stringValue, "agy-default")
+        XCTAssertEqual(projectedRuns[0]["providerThreadId"]?.stringValue, "pth-\(switchedThreadID.uuidString.lowercased())-agy-default")
         XCTAssertEqual(projectedRuns[1]["providerInstanceId"]?.stringValue, "codex-default")
         XCTAssertEqual(projectedRuns[1]["modelSelection"]?["instanceId"]?.stringValue, "codex-default")
+        XCTAssertEqual(projectedRuns[1]["providerThreadId"]?.stringValue, "pth-\(switchedThreadID.uuidString.lowercased())-codex-default")
+
+        let projectedTurnItems = projectionJSON["turnItems"]?.arrayValue ?? []
+        XCTAssertFalse(projectedTurnItems.isEmpty)
+        XCTAssertEqual(projectedTurnItems[0]["providerThreadId"]?.stringValue, projectedRuns[0]["providerThreadId"]?.stringValue)
+        XCTAssertEqual(projectedTurnItems[0]["providerTurnId"]?.stringValue, "pturn-\(legacyAgyTurn.id.uuidString.lowercased())")
+
+        let projectedProviderThreads = projectionJSON["providerThreads"]?.arrayValue ?? []
+        let codexProviderThread = projectedProviderThreads.first(where: { $0["providerInstanceId"]?.stringValue == "codex-default" })
+        XCTAssertEqual(codexProviderThread?["id"]?.stringValue, projectedRuns[1]["providerThreadId"]?.stringValue)
+        XCTAssertEqual(codexProviderThread?["status"]?.stringValue, "not_loaded")
+    }
+
+    func testActiveTurnProjectionCapabilitiesAndBusyMessageDispatchDeliveryIntent() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-connect-busy-dispatch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let session = LocalStreamingMockSession()
+        let driver = LocalStreamingMockDriver(kind: .codex, session: session)
+        let store = ThreadStore(directoryURL: tempRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let orchestration = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { kind in kind == .codex ? driver : nil }
+        )
+
+        let thread = try XCTUnwrap(try await orchestration.execute(
+            .createThread(
+                id: nil,
+                title: "Mobile Busy Dispatch",
+                origin: .t3Connect,
+                projectID: nil,
+                repoRootPath: nil,
+                worktreePath: nil,
+                modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+                runtimeMode: .fullAccess,
+                interactionMode: .default
+            )
+        ))
+
+        let auth = ConnectAuthService(environmentID: "env-busy-dispatch", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(orchestration: orchestration)
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-busy-dispatch",
+            subject: "mobile-user",
+            method: .bearerAccessToken,
+            scopes: ["orchestration:read", "orchestration:operate"],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        _ = try await orchestration.execute(
+            .dispatchMessage(
+                threadID: thread.id,
+                text: "First active turn",
+                attachments: [],
+                mode: .startImmediately
+            )
+        )
+        try await session.waitUntilStarted()
+
+        // 1. Active projection must expose attempts, providerSessions, providerThreads, and providerTurns for mobile UI.
+        let projectionExit = try await invokeUnaryRPC(
+            router,
+            id: 501,
+            tag: "orchestration.getThreadProjection",
+            payload: .object(["threadId": .string(thread.id.uuidString.lowercased())]),
+            principal: principal
+        )
+        guard case let .success(projectionJSON) = projectionExit else {
+            return XCTFail("Expected projection success, got \(projectionExit)")
+        }
+        let runs = projectionJSON["runs"]?.arrayValue ?? []
+        XCTAssertEqual(runs.count, 1)
+        let attemptID = runs[0]["activeAttemptId"]?.stringValue
+        XCTAssertNotNil(attemptID)
+        let providerSessions = projectionJSON["providerSessions"]?.arrayValue ?? []
+        XCTAssertEqual(providerSessions.count, 1)
+        XCTAssertEqual(providerSessions[0]["capabilities"]?["turns"]?["supportsActiveSteering"]?.boolValue, true)
+        XCTAssertEqual(providerSessions[0]["capabilities"]?["turns"]?["supportsQueuedMessages"]?.boolValue, true)
+        let providerThreads = projectionJSON["providerThreads"]?.arrayValue ?? []
+        XCTAssertEqual(providerThreads.count, 1)
+        XCTAssertEqual(providerThreads[0]["providerSessionId"]?.stringValue, providerSessions[0]["id"]?.stringValue)
+        let providerTurns = projectionJSON["providerTurns"]?.arrayValue ?? []
+        XCTAssertEqual(providerTurns.count, 1)
+        XCTAssertEqual(providerTurns[0]["runAttemptId"]?.stringValue, attemptID)
+        XCTAssertEqual(providerTurns[0]["status"]?.stringValue, "running")
+
+        // 2. Client auto send while active steers when provider supports active steering.
+        let autoExit = try await invokeUnaryRPC(
+            router,
+            id: 502,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("message.dispatch"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(thread.id.uuidString.lowercased()),
+                "messageId": .string("msg-auto-steer"),
+                "text": .string("Steer via auto intent"),
+                "attachments": .array([]),
+                "deliveryIntent": .string("auto"),
+                "dispatchMode": .object(["type": .string("start_immediately")]),
+            ]),
+            principal: principal
+        )
+        guard case .success = autoExit else {
+            return XCTFail("Expected auto dispatch while running to succeed, got \(autoExit)")
+        }
+        XCTAssertEqual(session.steeredPromptsSnapshot(), ["Steer via auto intent"])
+
+        // 3. Slash command with auto intent queues instead of steering.
+        let slashExit = try await invokeUnaryRPC(
+            router,
+            id: 503,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("message.dispatch"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(thread.id.uuidString.lowercased()),
+                "messageId": .string("msg-slash-queue"),
+                "text": .string("/compact"),
+                "attachments": .array([]),
+                "deliveryIntent": .string("auto"),
+                "dispatchMode": .object(["type": .string("start_immediately")]),
+            ]),
+            principal: principal
+        )
+        guard case .success = slashExit else {
+            return XCTFail("Expected slash auto dispatch while running to queue, got \(slashExit)")
+        }
+
+        // 4. Plain start_immediately without deliveryIntent also queues behind the running turn instead of throwing threadBusy.
+        let bareStartExit = try await invokeUnaryRPC(
+            router,
+            id: 504,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("message.dispatch"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(thread.id.uuidString.lowercased()),
+                "messageId": .string("msg-bare-start"),
+                "text": .string("Queued via start_immediately fallback"),
+                "attachments": .array([]),
+                "dispatchMode": .object(["type": .string("start_immediately")]),
+            ]),
+            principal: principal
+        )
+        guard case .success = bareStartExit else {
+            return XCTFail("Expected bare start_immediately while running to queue, got \(bareStartExit)")
+        }
+
+        let afterDispatches = await orchestration.thread(id: thread.id)
+        XCTAssertEqual(
+            afterDispatches?.queuedMessages.map(\.text),
+            ["/compact", "Queued via start_immediately fallback"]
+        )
+
+        // 5. Cross-provider auto dispatch while active queues without interrupting the running provider and preserves requested modelSelection.
+        let crossProviderExit = try await invokeUnaryRPC(
+            router,
+            id: 505,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("message.dispatch"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(thread.id.uuidString.lowercased()),
+                "messageId": .string("msg-cross-provider-queue"),
+                "text": .string("Queued for Claude"),
+                "attachments": .array([]),
+                "deliveryIntent": .string("auto"),
+                "modelSelection": .object([
+                    "instanceId": .string("claude-default"),
+                    "model": .string("claude-sonnet-4-5"),
+                ]),
+                "dispatchMode": .object(["type": .string("start_immediately")]),
+            ]),
+            principal: principal
+        )
+        guard case .success = crossProviderExit else {
+            return XCTFail("Expected cross-provider auto dispatch while running to queue, got \(crossProviderExit)")
+        }
+        let afterCrossProvider = await orchestration.thread(id: thread.id)
+        XCTAssertEqual(afterCrossProvider?.modelSelection.provider, .codex)
+        XCTAssertEqual(afterCrossProvider?.queuedMessages.count, 3)
+        XCTAssertEqual(afterCrossProvider?.queuedMessages.last?.modelSelection?.provider, .claude)
+        XCTAssertEqual(afterCrossProvider?.queuedMessages.last?.modelSelection?.modelID, "claude-sonnet-4-5")
+
+        // 6. queued-run.edit and queued-run.cancel mutate the queued runs by runId.
+        let editableRunID = try XCTUnwrap(afterCrossProvider?.queuedMessages.first?.id)
+        let cancelableRunID = try XCTUnwrap(afterCrossProvider?.queuedMessages.last?.id)
+        let editExit = try await invokeUnaryRPC(
+            router,
+            id: 506,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("queued-run.edit"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(thread.id.uuidString.lowercased()),
+                "runId": .string(editableRunID.uuidString.lowercased()),
+                "text": .string("/compact --edited"),
+            ]),
+            principal: principal
+        )
+        guard case .success = editExit else {
+            return XCTFail("Expected queued-run.edit to succeed, got \(editExit)")
+        }
+        let cancelExit = try await invokeUnaryRPC(
+            router,
+            id: 507,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("queued-run.cancel"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(thread.id.uuidString.lowercased()),
+                "runId": .string(cancelableRunID.uuidString.lowercased()),
+            ]),
+            principal: principal
+        )
+        guard case .success = cancelExit else {
+            return XCTFail("Expected queued-run.cancel to succeed, got \(cancelExit)")
+        }
+        let afterQueueMutate = await orchestration.thread(id: thread.id)
+        XCTAssertEqual(
+            afterQueueMutate?.queuedMessages.map(\.text),
+            ["/compact --edited", "Queued via start_immediately fallback"]
+        )
+
+        session.emit(.messageDelta("Done"))
+        session.finish()
     }
 }
 
@@ -3761,6 +3995,11 @@ private final class LocalStreamingMockSession: T3ProviderSession, @unchecked Sen
     private var startedContinuation: CheckedContinuation<Void, Never>?
     private var hasStarted = false
     private var isFinished = false
+    private var steeredPrompts: [String] = []
+
+    func steeredPromptsSnapshot() -> [String] {
+        lock.withLock { steeredPrompts }
+    }
 
     func waitUntilStarted() async {
         let alreadyStarted = lock.withLock { hasStarted }
@@ -3820,7 +4059,9 @@ private final class LocalStreamingMockSession: T3ProviderSession, @unchecked Sen
         }
     }
 
-    func steer(_ prompt: String) async throws {}
+    func steer(_ prompt: String) async throws {
+        lock.withLock { steeredPrompts.append(prompt) }
+    }
     func interrupt() async throws { finish() }
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
     func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}

@@ -448,7 +448,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         case .switchProvider(let threadID, let modelSelection):
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
 
-        case .dispatchMessage(let threadID, let text, let attachments, let mode, let clientMessageID, let composerContext):
+        case .dispatchMessage(let threadID, let text, let attachments, let mode, let clientMessageID, let composerContext, let modelSelection):
             return try await handleDispatchMessage(
                 threadID: threadID,
                 text: text,
@@ -456,7 +456,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 mode: mode,
                 turnID: nil,
                 clientMessageID: clientMessageID,
-                composerContext: composerContext
+                composerContext: composerContext,
+                modelSelection: modelSelection
             )
 
         case .interruptRun(let threadID, let clearQueue):
@@ -825,7 +826,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         mode: MessageDispatchMode,
         turnID: UUID? = nil,
         clientMessageID: String? = nil,
-        composerContext: JSONValue? = nil
+        composerContext: JSONValue? = nil,
+        modelSelection: ModelSelection? = nil
     ) async throws -> AgentThreadRecord {
         try await handleDispatchMessage(
             threadID: threadID,
@@ -834,8 +836,44 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             mode: mode,
             turnID: turnID,
             clientMessageID: clientMessageID,
-            composerContext: composerContext
+            composerContext: composerContext,
+            modelSelection: modelSelection
         )
+    }
+
+    private static func switchesProvider(from record: AgentThreadRecord, to requested: ModelSelection) -> Bool {
+        let existingInstanceID = ProviderRegistry.effectiveInstanceID(
+            record.providerInstanceID ?? record.modelSelection.instanceID,
+            for: record.modelSelection.provider
+        )
+        let nextInstanceID = ProviderRegistry.effectiveInstanceID(
+            requested.instanceID,
+            for: requested.provider
+        )
+        return record.modelSelection.provider != requested.provider
+            || existingInstanceID != nextInstanceID
+    }
+
+    private func enqueueQueuedMessage(
+        threadID: UUID,
+        text: String,
+        attachments: [ChatAttachment],
+        clientMessageID: String?,
+        composerContext: JSONValue?,
+        modelSelection: ModelSelection?
+    ) async throws -> AgentThreadRecord {
+        try await updateThread(id: threadID) { record in
+            let queued = QueuedThreadMessage(
+                clientMessageID: clientMessageID,
+                text: text,
+                attachments: attachments,
+                composerContext: composerContext,
+                interactionMode: record.interactionMode,
+                modelSelection: modelSelection ?? record.modelSelection
+            )
+            record.queuedMessages.append(queued)
+            record.updatedAt = Date()
+        }
     }
 
     private func handleDispatchMessage(
@@ -845,7 +883,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         mode: MessageDispatchMode,
         turnID explicitTurnID: UUID? = nil,
         clientMessageID: String? = nil,
-        composerContext: JSONValue? = nil
+        composerContext: JSONValue? = nil,
+        modelSelection: ModelSelection? = nil
     ) async throws -> AgentThreadRecord {
         guard !AppEnvironment.isAppStore else {
             throw OrchestrationError.unsupportedInAppStore
@@ -870,21 +909,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if isBusy {
             switch mode {
             case .queueAfterActive:
-                return try await updateThread(id: threadID) { record in
-                    let queued = QueuedThreadMessage(
-                        clientMessageID: clientMessageID,
-                        text: text,
-                        attachments: attachments,
-                        composerContext: composerContext,
-                        interactionMode: record.interactionMode,
-                        modelSelection: record.modelSelection
-                    )
-                    record.queuedMessages.append(queued)
-                    record.updatedAt = Date()
-                }
+                return try await enqueueQueuedMessage(
+                    threadID: threadID,
+                    text: text,
+                    attachments: attachments,
+                    clientMessageID: clientMessageID,
+                    composerContext: composerContext,
+                    modelSelection: modelSelection
+                )
 
             case .steerActive:
                 if let session = activeSessions[threadID] {
+                    if let modelSelection, !Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
+                        _ = try? await handleSetModelSelection(threadID: threadID, modelSelection: modelSelection)
+                    }
                     do {
                         try await session.steer(extracted.fullPrompt ?? extracted.userMessage, attachments: attachments)
                         let activeTurnID = activeRuns[threadID]?.turnID
@@ -915,33 +953,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                         let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
                         let stillBusy = activeRuns[threadID] != nil || storedRunning
                         if stillBusy {
-                            return try await updateThread(id: threadID) { record in
-                                let queued = QueuedThreadMessage(
-                                    clientMessageID: clientMessageID,
-                                    text: text,
-                                    attachments: attachments,
-                                    composerContext: composerContext,
-                                    interactionMode: record.interactionMode,
-                                    modelSelection: record.modelSelection
-                                )
-                                record.queuedMessages.append(queued)
-                                record.updatedAt = Date()
-                            }
+                            return try await enqueueQueuedMessage(
+                                threadID: threadID,
+                                text: text,
+                                attachments: attachments,
+                                clientMessageID: clientMessageID,
+                                composerContext: composerContext,
+                                modelSelection: modelSelection
+                            )
                         }
                     }
                 } else {
-                    return try await updateThread(id: threadID) { record in
-                        let queued = QueuedThreadMessage(
-                            clientMessageID: clientMessageID,
-                            text: text,
-                            attachments: attachments,
-                            composerContext: composerContext,
-                            interactionMode: record.interactionMode,
-                            modelSelection: record.modelSelection
-                        )
-                        record.queuedMessages.append(queued)
-                        record.updatedAt = Date()
-                    }
+                    return try await enqueueQueuedMessage(
+                        threadID: threadID,
+                        text: text,
+                        attachments: attachments,
+                        clientMessageID: clientMessageID,
+                        composerContext: composerContext,
+                        modelSelection: modelSelection
+                    )
                 }
 
             case .restartActive:
@@ -951,7 +981,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
 
             case .startImmediately:
-                throw OrchestrationError.threadBusy(threadID)
+                // Mirror t3code: dispatching while a turn is active queues behind the running turn instead of failing.
+                return try await enqueueQueuedMessage(
+                    threadID: threadID,
+                    text: text,
+                    attachments: attachments,
+                    clientMessageID: clientMessageID,
+                    composerContext: composerContext,
+                    modelSelection: modelSelection
+                )
             }
         }
 
@@ -971,6 +1009,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
                 record.updatedAt = now
             }
+        }
+
+        if let modelSelection,
+           let preStartSnapshot = await threadStore.thread(id: threadID),
+           preStartSnapshot.modelSelection != modelSelection || Self.switchesProvider(from: preStartSnapshot, to: modelSelection) {
+            _ = try await handleSetModelSelection(threadID: threadID, modelSelection: modelSelection)
         }
 
         guard let fresh = await threadStore.thread(id: threadID) else {
@@ -2526,10 +2570,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
 
         if let nextQueued, !AppEnvironment.isAppStore {
-            if let freshRecord = await threadStore.thread(id: threadID),
+            if var freshRecord = await threadStore.thread(id: threadID),
                !freshRecord.isArchived,
                !freshRecord.isRunning,
                activeRuns[threadID] == nil {
+                if let queuedSelection = nextQueued.modelSelection,
+                   queuedSelection != freshRecord.modelSelection || Self.switchesProvider(from: freshRecord, to: queuedSelection) {
+                    if let switched = try? await handleSetModelSelection(threadID: threadID, modelSelection: queuedSelection) {
+                        freshRecord = switched
+                    }
+                }
                 _ = try? await startTurn(
                     on: freshRecord,
                     text: nextQueued.text,

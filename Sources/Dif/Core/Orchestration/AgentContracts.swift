@@ -2490,7 +2490,8 @@ enum OrchestrationCommand: Codable, Equatable, Sendable {
         attachments: [ChatAttachment],
         mode: MessageDispatchMode,
         clientMessageID: String? = nil,
-        composerContext: JSONValue? = nil
+        composerContext: JSONValue? = nil,
+        modelSelection: ModelSelection? = nil
     )
     case interruptRun(threadID: UUID, clearQueue: Bool)
     case stopThread(threadID: UUID)
