@@ -1880,7 +1880,7 @@ struct AgentWorkspaceView: View {
                         .liquidGlassControl(thread.isSettled ? .accent : .neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(
+                .difHelp(
                     thread.isSettled
                         ? L("Reopen Thread (Mark Active)", "重新标记为待处理")
                         : L("Settle Thread (Done for Now)", "标记为已沉淀")
@@ -1899,7 +1899,7 @@ struct AgentWorkspaceView: View {
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
-            .help(L("New Thread", "新建会话"))
+            .difHelp(L("New Thread", "新建会话"))
 
             Button {
                 if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
@@ -1916,7 +1916,7 @@ struct AgentWorkspaceView: View {
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
-            .help(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
+            .difHelp(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
 
             Button {
                 if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
@@ -1940,7 +1940,7 @@ struct AgentWorkspaceView: View {
                 .liquidGlassControl(viewModel.isConnectRunning ? .accent : .neutral, in: Capsule())
             }
             .buttonStyle(.plain)
-            .help(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
+            .difHelp(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
 
             if viewModel.layoutMode != .rightPane {
                 AgentChatWidthSwitcher(
@@ -1969,7 +1969,7 @@ struct AgentWorkspaceView: View {
                         .liquidGlassControl(.neutral, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(L("Close Agent Pane", "关闭 Agent 面板"))
+                .difHelp(L("Close Agent Pane", "关闭 Agent 面板"))
             }
         }
         .padding(.horizontal, 8)
@@ -3124,7 +3124,7 @@ struct AgentLayoutModeSwitcher: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(label(for: mode))
+                .difHelp(label(for: mode))
             }
         }
         .padding(2)
@@ -3176,7 +3176,7 @@ struct AgentChatWidthSwitcher: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help(L("Thread Width: \(shortTitle(for: currentMode))", "会话显示宽度：\(shortTitle(for: currentMode))"))
+        .difHelp(L("Thread Width: \(shortTitle(for: currentMode))", "会话显示宽度：\(shortTitle(for: currentMode))"))
     }
 
     private func symbol(for mode: AgentChatWidthMode) -> String {
@@ -3328,7 +3328,7 @@ struct AgentChangedFilesPopoverButton: View {
         }
         .buttonStyle(.plain)
         .fixedSize()
-        .help(L("Modified files across this thread (+\(totalAdded) -\(totalDeleted))", "本会话已修改文件 (+\(totalAdded) -\(totalDeleted))"))
+        .difHelp(L("Modified files across this thread (+\(totalAdded) -\(totalDeleted))", "本会话已修改文件 (+\(totalAdded) -\(totalDeleted))"))
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             popoverContent(totalAdded: totalAdded, totalDeleted: totalDeleted)
                 .modifier(LiquidGlassPopoverSurfaceModifier())
@@ -3396,7 +3396,7 @@ struct AgentChangedFilesPopoverButton: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(isAICommitRunning)
-                        .help(L("Generate a commit message and commit these files automatically", "自动生成提交信息并提交本会话修改的文件"))
+                        .difHelp(L("Generate a commit message and commit these files automatically", "自动生成提交信息并提交本会话修改的文件"))
                     }
 
                     if let onGenerateCommitMessage {
@@ -3428,7 +3428,7 @@ struct AgentChangedFilesPopoverButton: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(isDraftRunning)
-                        .help(L("Generate commit message in background; click badge when ready to edit and commit", "后台生成提交信息，完成后可查看编辑并提交"))
+                        .difHelp(L("Generate commit message in background; click badge when ready to edit and commit", "后台生成提交信息，完成后可查看编辑并提交"))
                     }
 
                     if let onReview {
@@ -3460,7 +3460,7 @@ struct AgentChangedFilesPopoverButton: View {
                         }
                         .buttonStyle(.plain)
                         .disabled(isReviewRunning)
-                        .help(L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
+                        .difHelp(L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
                     }
                 }
                 .padding(.horizontal, 10)
@@ -6304,7 +6304,7 @@ struct AgentTimelineTurnPreviewCard: View {
             .buttonStyle(.plain)
             .padding(.top, 11)
             .padding(.trailing, 12)
-            .help(L("Quote turn into composer", "引用本轮内容到输入框"))
+            .difHelp(L("Quote turn into composer", "引用本轮内容到输入框"))
         }
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -6477,7 +6477,7 @@ struct AgentQueuedMessagesStrip: View {
                     .almaGlassChip(tint: .difAccent)
                 }
                 .buttonStyle(.plain)
-                .help(L("Send next queued message now", "立即插队发送第一条消息"))
+                .difHelp(L("Send next queued message now", "立即插队发送第一条消息"))
             }
 
             if queued.count == 1, let only = queued.first {
@@ -6492,7 +6492,7 @@ struct AgentQueuedMessagesStrip: View {
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .help(L("Edit queued message", "编辑排队消息"))
+                .difHelp(L("Edit queued message", "编辑排队消息"))
 
                 Button {
                     viewModel.onRemoveQueuedMessage?(thread.id, only.id)
@@ -6503,7 +6503,7 @@ struct AgentQueuedMessagesStrip: View {
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .help(L("Delete queued message", "删除排队消息"))
+                .difHelp(L("Delete queued message", "删除排队消息"))
             } else {
                 Button {
                     withAnimation(.almaDisclosureSpring) {
@@ -6516,7 +6516,7 @@ struct AgentQueuedMessagesStrip: View {
                         .frame(width: 20, height: 20)
                 }
                 .buttonStyle(.plain)
-                .help(L("Expand queued messages", "展开排队消息列表"))
+                .difHelp(L("Expand queued messages", "展开排队消息列表"))
             }
         }
         .padding(.horizontal, 9)
@@ -6553,7 +6553,7 @@ struct AgentQueuedMessagesStrip: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(L("Collapse to summary bar", "折叠为单行摘要统计"))
+                .difHelp(L("Collapse to summary bar", "折叠为单行摘要统计"))
 
                 Spacer(minLength: 4)
 
@@ -6570,7 +6570,7 @@ struct AgentQueuedMessagesStrip: View {
                         .almaGlassChip()
                 }
                 .buttonStyle(.plain)
-                .help(L("Collapse queue into a single summary line", "折叠为单行简略统计"))
+                .difHelp(L("Collapse queue into a single summary line", "折叠为单行简略统计"))
             }
             .padding(.horizontal, 2)
         }
@@ -6609,7 +6609,7 @@ struct AgentQueuedMessagesStrip: View {
                         .frame(width: 14, height: 18)
                 }
                 .buttonStyle(.plain)
-                .help(L("Collapse queue into a single summary line", "折叠为单行简略统计"))
+                .difHelp(L("Collapse queue into a single summary line", "折叠为单行简略统计"))
 
                 HStack(spacing: 4) {
                     Image(systemName: "text.line.first.and.arrowtriangle.forward")
@@ -6661,7 +6661,7 @@ struct AgentQueuedMessagesStrip: View {
                         .frame(width: 18, height: 20)
                 }
                 .buttonStyle(.plain)
-                .help(L("Cancel editing", "取消编辑"))
+                .difHelp(L("Cancel editing", "取消编辑"))
             } else {
                 Text(Self.singleLinePreview(for: item.text))
                     .font(.ui(size: 11))
@@ -6669,7 +6669,7 @@ struct AgentQueuedMessagesStrip: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    .help(AgentPromptContextEnvelope.extract(from: item.text).userMessage)
+                    .difHelp(AgentPromptContextEnvelope.extract(from: item.text).userMessage)
 
                 if !item.attachments.isEmpty {
                     Text("+\(item.attachments.count)")
@@ -6702,7 +6702,7 @@ struct AgentQueuedMessagesStrip: View {
                             .frame(width: 16, height: 18)
                     }
                     .buttonStyle(.plain)
-                    .help(L("Move earlier", "前移"))
+                    .difHelp(L("Move earlier", "前移"))
                 }
 
                 if idx + 1 < queued.count {
@@ -6715,7 +6715,7 @@ struct AgentQueuedMessagesStrip: View {
                             .frame(width: 16, height: 18)
                     }
                     .buttonStyle(.plain)
-                    .help(L("Move later", "后移"))
+                    .difHelp(L("Move later", "后移"))
                 }
             }
 
@@ -6734,7 +6734,7 @@ struct AgentQueuedMessagesStrip: View {
                 .almaGlassChip(tint: .difAccent)
             }
             .buttonStyle(.plain)
-            .help(L("Send now as steering prompt", "立即插队发送"))
+            .difHelp(L("Send now as steering prompt", "立即插队发送"))
 
             Button {
                 editingQueuedID = item.id
@@ -6747,7 +6747,7 @@ struct AgentQueuedMessagesStrip: View {
                     .almaGlassChip()
             }
             .buttonStyle(.plain)
-            .help(L("Edit queued message", "编辑排队消息"))
+            .difHelp(L("Edit queued message", "编辑排队消息"))
 
             Button {
                 viewModel.onRemoveQueuedMessage?(thread.id, item.id)
@@ -6759,7 +6759,7 @@ struct AgentQueuedMessagesStrip: View {
                     .almaGlassChip()
             }
             .buttonStyle(.plain)
-            .help(L("Delete queued message", "删除排队消息"))
+            .difHelp(L("Delete queued message", "删除排队消息"))
         }
     }
 }
@@ -7656,7 +7656,7 @@ struct AgentComposerPanel: View {
                 .liquidGlassControl(isPlan ? .accent : .neutral, in: Circle())
         }
         .buttonStyle(.plain)
-        .help(isPlan ? L("Plan Mode (click to switch to Build)", "规划模式（点击切为直接执行）") : L("Build Mode (click to switch to Plan)", "直接执行模式（点击切为规划）"))
+        .difHelp(isPlan ? L("Plan Mode (click to switch to Build)", "规划模式（点击切为直接执行）") : L("Build Mode (click to switch to Plan)", "直接执行模式（点击切为规划）"))
     }
 
     private var attachmentButtons: some View {
@@ -7671,7 +7671,7 @@ struct AgentComposerPanel: View {
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
-            .help(L("Capture screenshot", "截取屏幕区域"))
+            .difHelp(L("Capture screenshot", "截取屏幕区域"))
 
             Button {
                 viewModel.onAttachFiles?()
@@ -7683,7 +7683,7 @@ struct AgentComposerPanel: View {
                     .liquidGlassControl(.neutral, in: Capsule())
             }
             .buttonStyle(.plain)
-            .help(L("Attach files", "添加附件"))
+            .difHelp(L("Attach files", "添加附件"))
         }
     }
 
@@ -7714,7 +7714,7 @@ struct AgentComposerPanel: View {
                         .liquidGlassControl(.destructive, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(L("Stop active turn", "停止当前轮次"))
+                .difHelp(L("Stop active turn", "停止当前轮次"))
             }
 
             GlassTextSegmentedPicker(
@@ -7740,10 +7740,6 @@ struct AgentComposerPanel: View {
                     .queue: L("Queue: wait above composer until active turn finishes", "排队：先叠放在输入框上方，等当前轮次结束后发送"),
                 ]
             )
-            .difHelp(L(
-                "Mid-turn dispatch mode: Steer sends directly into the active turn; Queue stacks above the input until done",
-                "运行中发送策略：插队直接继续当前轮次；排队将消息叠放在输入框上方等待"
-            ))
 
             Button {
                 dispatchComposerMessage(mode: activeDispatch)
@@ -7759,7 +7755,7 @@ struct AgentComposerPanel: View {
             .opacity(canSend ? 1 : 0.55)
             .scaleEffect(sendButtonPulse ? 0.90 : 1.0)
             .animation(.almaEaseOut(duration: 0.16), value: sendButtonPulse)
-            .help(sendTooltip)
+            .difHelp(sendTooltip)
         }
     }
 
@@ -7845,7 +7841,7 @@ struct AgentComposerPanel: View {
             .liquidGlassControl(.neutral, in: Capsule())
         }
         .buttonStyle(.plain)
-        .help(helpText)
+        .difHelp(helpText)
         .popover(isPresented: $showContextPopover, arrowEdge: .top) {
             contextUsagePopover(
                 usage: usage,
@@ -10963,7 +10959,7 @@ struct AgentSubagentHeaderBanner: View {
                         .liquidGlassControl(.accent, in: Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help(L("Return to parent conversation (⌘W)", "返回父会话 (⌘W)"))
+                    .difHelp(L("Return to parent conversation (⌘W)", "返回父会话 (⌘W)"))
                 }
 
                 Image(systemName: "point.3.connected.trianglepath.dotted")

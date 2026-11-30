@@ -1823,6 +1823,30 @@ final class ProviderAPIAndUXTests: XCTestCase {
                 NSColor(AlmaGlassWellRole.toolInput.colors(isDark: dark).fill),
                 NSColor(AlmaGlassWellRole.toolOutput.colors(isDark: dark).fill)
             )
+            // Tool row status wells (running, success, error) keep distinct tints in both light and dark modes.
+            let rowWellFills = Set([
+                NSColor(AlmaGlassWellRole.toolRunningRow.colors(isDark: dark).fill),
+                NSColor(AlmaGlassWellRole.toolSuccessRow.colors(isDark: dark).fill),
+                NSColor(AlmaGlassWellRole.toolErrorOutput.colors(isDark: dark).fill),
+                NSColor(AlmaGlassWellRole.toolRow.colors(isDark: dark).fill),
+            ])
+            XCTAssertEqual(rowWellFills.count, 4)
+
+            XCTAssertEqual(ToolCallStatus.outputError.almaWellRole, .toolErrorOutput)
+            XCTAssertEqual(ToolCallStatus.outputDenied.almaWellRole, .toolErrorOutput)
+            XCTAssertEqual(ToolCallStatus.permissionDenied.almaWellRole, .toolErrorOutput)
+            XCTAssertEqual(ToolCallStatus.inputStreaming.almaWellRole, .toolRunningRow)
+            XCTAssertEqual(ToolCallStatus.inputAvailable.almaWellRole, .toolRunningRow)
+            XCTAssertEqual(ToolCallStatus.permissionRequested.almaWellRole, .toolRunningRow)
+            XCTAssertEqual(ToolCallStatus.approvalRequested.almaWellRole, .toolRunningRow)
+            XCTAssertEqual(ToolCallStatus.outputAvailable.almaWellRole, .toolSuccessRow)
+            XCTAssertEqual(ToolCallStatus.approvalResponded.almaWellRole, .toolSuccessRow)
+            XCTAssertEqual(ToolCallStatus.cancelled.almaWellRole, .toolRow)
+
+            XCTAssertNotEqual(ToolCallStatus.outputError.almaRowBackgroundTint(isDark: dark), .clear)
+            XCTAssertNotEqual(ToolCallStatus.inputAvailable.almaRowBackgroundTint(isDark: dark), .clear)
+            XCTAssertNotEqual(ToolCallStatus.outputAvailable.almaRowBackgroundTint(isDark: dark), .clear)
+            XCTAssertEqual(ToolCallStatus.cancelled.almaRowBackgroundTint(isDark: dark), .clear)
         }
     }
 

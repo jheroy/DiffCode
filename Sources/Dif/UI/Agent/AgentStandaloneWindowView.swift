@@ -407,7 +407,7 @@ struct AgentStandaloneWindowView: View {
                 .liquidGlassControl(.neutral, in: Capsule())
         }
         .buttonStyle(.plain)
-        .help(L("New Thread", "新建会话"))
+        .difHelp(L("New Thread", "新建会话"))
     }
 
     private func createThread(in projectID: UUID, createNewWorktree: Bool) {
@@ -485,7 +485,7 @@ struct AgentStandaloneWindowView: View {
                                     .foregroundStyle(Color.difText3)
                             }
                             .buttonStyle(.plain)
-                            .help(L("Discard Draft", "丢弃草稿"))
+                            .difHelp(L("Discard Draft", "丢弃草稿"))
                         }
                         .padding(.horizontal, 4)
                     }
@@ -576,7 +576,7 @@ struct AgentStandaloneWindowView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(L("New Thread", "新建会话"))
+                .difHelp(L("New Thread", "新建会话"))
             }
         }
         .padding(.horizontal, 6)
@@ -714,7 +714,7 @@ struct AgentStandaloneWindowView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.trailing, 7)
-                .help(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已沉淀"))
+                .difHelp(settled ? L("Reopen as Active", "重新标记为待处理") : L("Settle Thread", "标记为已沉淀"))
             }
         }
         .background(
@@ -777,7 +777,7 @@ struct AgentStandaloneWindowView: View {
                     .foregroundStyle(Color.difText2)
             }
             .buttonStyle(.plain)
-            .help(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
+            .difHelp(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
 
             Button {
                 if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
@@ -791,7 +791,7 @@ struct AgentStandaloneWindowView: View {
                     .foregroundStyle(viewModel.isConnectRunning ? Color.difAccent : Color.difText2)
             }
             .buttonStyle(.plain)
-            .help(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
+            .difHelp(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
 
             if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
                 Button {
@@ -802,7 +802,7 @@ struct AgentStandaloneWindowView: View {
                         .foregroundStyle(Color.difText2)
                 }
                 .buttonStyle(.plain)
-                .help(L("Providers & Model Instances Settings", "Providers 与模型实例设置"))
+                .difHelp(L("Providers & Model Instances Settings", "Providers 与模型实例设置"))
             }
         }
         .padding(.horizontal, 12)
@@ -1121,7 +1121,7 @@ struct AgentStandaloneWindowView: View {
                 .liquidGlassControl(showInspectorDrawer ? .accent : .neutral, in: Capsule())
             }
             .buttonStyle(.plain)
-            .help(L("Toggle Session Changed Files Drawer", "切换会话改动文件抽屉"))
+            .difHelp(L("Toggle Session Changed Files Drawer", "切换会话改动文件抽屉"))
 
             AgentChatWidthSwitcher(
                 currentMode: viewModel.chatWidthMode,

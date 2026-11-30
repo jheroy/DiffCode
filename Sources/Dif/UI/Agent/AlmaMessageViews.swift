@@ -1822,7 +1822,7 @@ struct AlmaThreadTurnView: View, Equatable {
             .almaGlassChip(tint: statusColor, cornerRadius: 7)
         }
         .buttonStyle(.plain)
-        .help(file.path)
+        .difHelp(file.path)
     }
 
     // MARK: - User Bubble
@@ -1988,7 +1988,7 @@ private struct AlmaUserBubbleBlock: View {
                                 .almaGlassChip()
                         }
                         .buttonStyle(.plain)
-                        .help(contextHelp)
+                        .difHelp(contextHelp)
                     }
 
                     if hasText || !attachments.isEmpty {
@@ -2003,7 +2003,7 @@ private struct AlmaUserBubbleBlock: View {
                                 .almaGlassChip(tint: copiedPrompt ? .difAdded : nil)
                         }
                         .buttonStyle(.plain)
-                        .help(
+                        .difHelp(
                             copiedPrompt
                                 ? L("Copied", "已复制")
                                 : (imageAttachments.isEmpty
@@ -2021,7 +2021,7 @@ private struct AlmaUserBubbleBlock: View {
                                 .almaGlassChip()
                         }
                         .buttonStyle(.plain)
-                        .help(L("Rewind conversation to this turn (files untouched)", "回滚会话到此轮（不修改磁盘上的文件）"))
+                        .difHelp(L("Rewind conversation to this turn (files untouched)", "回滚会话到此轮（不修改磁盘上的文件）"))
                     }
 
                     if let onRollbackFiles {
@@ -2033,7 +2033,7 @@ private struct AlmaUserBubbleBlock: View {
                                 .almaGlassChip(tint: .difRemoved)
                         }
                         .buttonStyle(.plain)
-                        .help(L("Rollback Files… (inspect modified files to restore)", "回滚文件…（预览修改的文件并确认恢复）"))
+                        .difHelp(L("Rollback Files… (inspect modified files to restore)", "回滚文件…（预览修改的文件并确认恢复）"))
                     }
                 }
 
@@ -2045,7 +2045,7 @@ private struct AlmaUserBubbleBlock: View {
                 Text(footerLabel)
                     .font(.code(9.5))
                     .foregroundStyle(Color.difText3)
-                    .help(formatFullDateTime(timestamp))
+                    .difHelp(formatFullDateTime(timestamp))
             }
             .frame(height: UI.s(20))
             .opacity(isHiddenForFlight ? 0 : 1)
@@ -2831,16 +2831,6 @@ struct AlmaActiveToolPanelView: View, Equatable {
             && lhs.keepExpandedIDs == rhs.keepExpandedIDs
     }
 
-    private var panelRole: AlmaGlassPanelRole {
-        if entries.contains(where: \.isRunning) { return .toolRunning }
-        if entries.contains(where: {
-            $0.status == .outputError || $0.status == .outputDenied || $0.status == .permissionDenied
-        }) {
-            return .toolError
-        }
-        return .toolCall
-    }
-
     var body: some View {
         let isMultiRow = entries.count > 1
         VStack(alignment: .leading, spacing: 0) {
@@ -2860,12 +2850,13 @@ struct AlmaActiveToolPanelView: View, Equatable {
                 .equatable()
             }
         }
-        .almaGlassPanel(panelRole, cornerRadius: 10)
+        .almaGlassPanel(.toolCall, cornerRadius: 10)
     }
 }
 
 /// Lightweight collapsible formatted text row inside `AlmaActiveToolPanelView` (no nested glass/shadow).
 private struct AlmaActiveToolRow: View, Equatable {
+    @Environment(\.colorScheme) private var colorScheme
     let entry: AlmaTimelineSegment.ToolCallEntry
     let repoRootPath: String?
     let keepExpandedWhileActive: Bool
@@ -3050,6 +3041,7 @@ private struct AlmaActiveToolRow: View, Equatable {
                 }
             }
         }
+        .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
         .onAppear {
             let mode = Settings.shared.agentToolDisclosureMode
             if !userPinnedOpen {
@@ -3112,6 +3104,7 @@ private struct AlmaActiveToolRow: View, Equatable {
 }
 
 struct AlmaActiveOperationCard: View, Equatable {
+    @Environment(\.colorScheme) private var colorScheme
     let entry: AlmaTimelineSegment.ToolCallEntry
     var repoRootPath: String? = nil
     var keepExpandedWhileActive: Bool = false
@@ -3180,12 +3173,6 @@ struct AlmaActiveOperationCard: View, Equatable {
         entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
     }
 
-    private var activeOperationPanelRole: AlmaGlassPanelRole {
-        if entry.isRunning { return .toolRunning }
-        if isFailedOutput { return .toolError }
-        return .toolCall
-    }
-
     var body: some View {
         let hasPayload = (shortenedInput != nil || shortenedOutput != nil)
         return VStack(alignment: .leading, spacing: 0) {
@@ -3199,7 +3186,7 @@ struct AlmaActiveOperationCard: View, Equatable {
                 HStack(spacing: 8) {
                     Image(systemName: almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle))
                         .font(.ui(size: 11, weight: .semibold))
-                        .foregroundStyle(entry.isRunning ? Color.orange : Color.difAccent)
+                        .foregroundStyle(isFailedOutput ? Color.difRemoved : (entry.isRunning ? Color.orange : Color.difAccent))
 
                     Text(shortenedTitle)
                         .font(.code(11.5, weight: .medium))
@@ -3284,7 +3271,8 @@ struct AlmaActiveOperationCard: View, Equatable {
                 }
             }
         }
-        .almaGlassPanel(activeOperationPanelRole, cornerRadius: 10)
+        .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
+        .almaGlassPanel(.toolCall, cornerRadius: 10)
         .onAppear {
             let mode = Settings.shared.agentToolDisclosureMode
             if mode == .minimal {
@@ -3469,18 +3457,7 @@ struct AlmaToolGroupView: View, Equatable {
                 }
             }
         }
-        .almaGlassPanel(groupPanelRole, cornerRadius: 10)
-    }
-
-    private var groupPanelRole: AlmaGlassPanelRole {
-        switch aggregateStatus {
-        case .permissionRequested, .approvalRequested:
-            return .approvalPending
-        case .inputStreaming, .inputAvailable:
-            return .toolRunning
-        default:
-            return .toolCall
-        }
+        .almaGlassPanel(.toolCall, cornerRadius: 10)
     }
 }
 
@@ -3692,7 +3669,7 @@ private struct AlmaToolEntryRow: View, Equatable {
                 }
             }
         }
-        .almaGlassWell(isFailedOutput ? .toolErrorOutput : .toolRow, cornerRadius: 8)
+        .almaGlassWell(entry.status.almaWellRole, cornerRadius: 8)
         .onAppear {
             let mode = Settings.shared.agentToolDisclosureMode
             if !userPinnedOpen {
@@ -4177,7 +4154,7 @@ struct AlmaRuntimeRequestCard: View {
                     .buttonStyle(.plain)
                     .disabled(activeIdx <= 0)
                     .opacity(activeIdx > 0 ? 1 : 0.45)
-                    .help(L("Previous question", "上一题"))
+                    .difHelp(L("Previous question", "上一题"))
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
@@ -4207,7 +4184,7 @@ struct AlmaRuntimeRequestCard: View {
                                     .almaGlassChip(tint: isCurrent ? .difAccent : (answered ? .difAdded : nil))
                                 }
                                 .buttonStyle(.plain)
-                                .help(q.header ?? q.question)
+                                .difHelp(q.header ?? q.question)
                             }
                         }
                     }
@@ -4230,7 +4207,7 @@ struct AlmaRuntimeRequestCard: View {
                     .buttonStyle(.plain)
                     .disabled(activeIdx + 1 >= questions.count)
                     .opacity(activeIdx + 1 < questions.count ? 1 : 0.45)
-                    .help(L("Next question", "下一题"))
+                    .difHelp(L("Next question", "下一题"))
                 }
             }
 
@@ -5035,6 +5012,8 @@ enum AlmaGlassPanelRole: CaseIterable, Sendable {
 /// Nested inner well styles used inside glass cards (tool inputs, outputs, thinking body, nested rows).
 enum AlmaGlassWellRole: CaseIterable, Sendable {
     case toolRow
+    case toolRunningRow
+    case toolSuccessRow
     case toolInput
     case toolOutput
     case toolErrorOutput
@@ -5048,6 +5027,18 @@ enum AlmaGlassWellRole: CaseIterable, Sendable {
             return (
                 fill: isDark ? Color.white.opacity(0.055) : Color.white.opacity(0.50),
                 border: isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.08),
+                usesMaterial: false
+            )
+        case .toolRunningRow:
+            return (
+                fill: isDark ? Color(NSColor(hex: 0xF5B82E, alpha: 0.14)) : Color(NSColor(hex: 0xEAB308, alpha: 0.12)),
+                border: Color.orange.opacity(isDark ? 0.34 : 0.28),
+                usesMaterial: false
+            )
+        case .toolSuccessRow:
+            return (
+                fill: Color.difAdded.opacity(isDark ? 0.12 : 0.10),
+                border: Color.difAdded.opacity(isDark ? 0.28 : 0.22),
                 usesMaterial: false
             )
         case .toolInput:
@@ -5086,6 +5077,37 @@ enum AlmaGlassWellRole: CaseIterable, Sendable {
                 border: Color.difAccent.opacity(0.55),
                 usesMaterial: false
             )
+        }
+    }
+}
+
+extension ToolCallStatus {
+    /// Per-row background tint for tool panels so only the matching row reflects error/running/success status.
+    func almaRowBackgroundTint(isDark: Bool) -> Color {
+        switch self {
+        case .outputError, .outputDenied, .permissionDenied:
+            return Color.difRemoved.opacity(isDark ? 0.16 : 0.11)
+        case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested:
+            return isDark
+                ? Color(NSColor(hex: 0xF5B82E, alpha: 0.15))
+                : Color(NSColor(hex: 0xEAB308, alpha: 0.13))
+        case .outputAvailable, .approvalResponded:
+            return Color.difAdded.opacity(isDark ? 0.12 : 0.10)
+        case .cancelled:
+            return .clear
+        }
+    }
+
+    var almaWellRole: AlmaGlassWellRole {
+        switch self {
+        case .outputError, .outputDenied, .permissionDenied:
+            return .toolErrorOutput
+        case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested:
+            return .toolRunningRow
+        case .outputAvailable, .approvalResponded:
+            return .toolSuccessRow
+        case .cancelled:
+            return .toolRow
         }
     }
 }

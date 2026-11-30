@@ -2122,17 +2122,15 @@ extension View {
         return self.liquidGlassControl(role, in: Capsule(), isVisible: isSelected)
     }
 
-    /// Attaches a macOS hover tooltip across both SwiftUI buttons and AppKit-backed `Menu` controls
-    /// (such as `.menuStyle(.borderlessButton)` whose `SwiftUIPopupButton` ignores SwiftUI `.help`).
+    /// Attaches a floating Liquid Glass hover tooltip across SwiftUI buttons, `Menu` controls,
+    /// chips, and Liquid Glass surfaces where native SwiftUI `.help` is suppressed.
     @ViewBuilder
-    func difHelp(_ text: String?) -> some View {
+    func difHelp(_ text: String?, delay: Duration = .milliseconds(650)) -> some View {
         let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if trimmed.isEmpty {
             self
         } else {
-            self
-                .help(trimmed)
-                .background(DifControlToolTipBridge(text: trimmed))
+            self.delayedHoverTooltip(trimmed, delay: delay)
         }
     }
 
@@ -2155,14 +2153,11 @@ private struct OptionalDelayedHoverTooltipModifier: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
+        let _ = useDifHelpFallback
         if let delay {
             content.delayedHoverTooltip(text, delay: delay)
-        } else if useDifHelpFallback {
-            content.difHelp(text)
-        } else if let text, !text.isEmpty {
-            content.help(text)
         } else {
-            content
+            content.difHelp(text)
         }
     }
 }
@@ -2193,7 +2188,14 @@ private struct DelayedHoverTooltipModifier: ViewModifier {
                     hoverTask = Task { @MainActor in
                         try? await Task.sleep(for: currentDelay)
                         guard !Task.isCancelled else { return }
-                        guard let view = box.view, let window = view.window, window.isVisible else { return }
+                        guard NSApp.isActive,
+                              NSEvent.pressedMouseButtons == 0,
+                              RunLoop.main.currentMode != .eventTracking,
+                              let view = box.view,
+                              let window = view.window,
+                              window.isVisible,
+                              !view.isHiddenOrHasHiddenAncestor,
+                              !view.visibleRect.isEmpty else { return }
                         let rectInWindow = view.convert(view.bounds, to: nil)
                         let screenRect = window.convertToScreen(rectInWindow)
                         DelayedHoverTooltipPresenter.shared.show(
@@ -2206,6 +2208,11 @@ private struct DelayedHoverTooltipModifier: ViewModifier {
                 } else {
                     DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
                 }
+            }
+            .onChange(of: text) { _, _ in
+                hoverTask?.cancel()
+                hoverTask = nil
+                DelayedHoverTooltipPresenter.shared.hide(ownerID: ownerID)
             }
             .simultaneousGesture(
                 TapGesture().onEnded {
@@ -2288,6 +2295,7 @@ private final class DelayedHoverTooltipPresenter {
             targetPanel = created
         }
 
+        targetPanel.level = NSWindow.Level(rawValue: max(NSWindow.Level.statusBar.rawValue, parentWindow.level.rawValue + 1))
         targetPanel.contentView = hosting
         targetPanel.setContentSize(size)
 
@@ -2312,94 +2320,5 @@ private final class DelayedHoverTooltipPresenter {
         if let ownerID, currentOwnerID != ownerID { return }
         currentOwnerID = nil
         panel?.orderOut(nil)
-    }
-}
-
-/// Propagates tooltip text onto sibling AppKit `NSControl` hosts (e.g., `SwiftUIPopupButton`
-/// created by SwiftUI `.menuStyle(.borderlessButton)`) so menu triggers reliably display native
-/// macOS hover tooltips without intercepting clicks or hit-testing.
-private struct DifControlToolTipBridge: NSViewRepresentable {
-    let text: String
-
-    func makeNSView(context: Context) -> BridgeView {
-        BridgeView(text: text)
-    }
-
-    func updateNSView(_ view: BridgeView, context: Context) {
-        if view.text != text {
-            view.text = text
-        }
-        view.applyToolTipIfNeeded()
-    }
-
-    final class BridgeView: NSView {
-        var text: String
-
-        init(text: String) {
-            self.text = text
-            super.init(frame: .zero)
-        }
-
-        @available(*, unavailable)
-        required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
-        }
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            DispatchQueue.main.async { [weak self] in
-                self?.applyToolTipIfNeeded()
-            }
-        }
-
-        override func layout() {
-            super.layout()
-            applyToolTipIfNeeded()
-        }
-
-        func applyToolTipIfNeeded() {
-            guard let host = superview, let container = host.superview else { return }
-            let hostFrame = host.frame
-            guard !hostFrame.isEmpty else { return }
-
-            // Match the nearest sibling AppKit control container covering the same frame so
-            // adjacent buttons or menus never receive each other's tooltip text.
-            var bestMatch: (view: NSView, distance: CGFloat)?
-            for sibling in container.subviews where sibling !== host {
-                let sf = sibling.frame
-                guard abs(sf.width - hostFrame.width) <= 16,
-                      abs(sf.height - hostFrame.height) <= 16,
-                      sf.insetBy(dx: -8, dy: -6).intersects(hostFrame),
-                      Self.containsControl(in: sibling) else { continue }
-                let distance = hypot(sf.midX - hostFrame.midX, sf.midY - hostFrame.midY)
-                guard distance <= 12 else { continue }
-                if let current = bestMatch {
-                    if distance < current.distance {
-                        bestMatch = (sibling, distance)
-                    }
-                } else {
-                    bestMatch = (sibling, distance)
-                }
-            }
-            if let target = bestMatch?.view {
-                Self.assignToolTip(text, in: target)
-            }
-        }
-
-        private static func containsControl(in view: NSView) -> Bool {
-            if view is NSControl { return true }
-            return view.subviews.contains(where: containsControl(in:))
-        }
-
-        private static func assignToolTip(_ tip: String, in view: NSView) {
-            if let control = view as? NSControl, control.toolTip != tip {
-                control.toolTip = tip
-            }
-            for child in view.subviews {
-                assignToolTip(tip, in: child)
-            }
-        }
     }
 }
