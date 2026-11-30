@@ -37,6 +37,17 @@ actor ProviderRegistry {
         ]
     }
 
+    nonisolated static func defaultInstanceID(for kind: T3ProviderKind) -> String? {
+        defaultConfigs.first(where: { $0.kind == kind })?.id
+    }
+
+    nonisolated static func effectiveInstanceID(_ raw: String?, for kind: T3ProviderKind) -> String? {
+        if let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            return trimmed
+        }
+        return defaultInstanceID(for: kind)
+    }
+
     private struct ModelCacheEnvelope: Codable {
         var version: Int = 1
         var modelsByInstanceKey: [String: [ProviderModelDescriptor]]

@@ -3545,6 +3545,123 @@ final class ConnectProtocolTests: XCTestCase {
         let shellJSON = try JSONDecoder().decode(JSONValue.self, from: shellResp.body)
         XCTAssertEqual(shellJSON["threads"]?.arrayValue?.first?["branch"]?.stringValue, "feat/mobile-ready")
     }
+
+    func testNilThreadProviderInstanceIDFallsBackToDefaultInstanceIDWithoutSpuriousHandover() async throws {
+        let storeRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-default-instance-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storeRoot) }
+        let store = ThreadStore(directoryURL: storeRoot.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: storeRoot.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(threadStore: store, checkpointService: checkpoints)
+
+        let threadID = UUID()
+        let initialSelection = ModelSelection(provider: .agy, instanceID: nil, modelID: "gemini-4-neon", reasoningEffort: "high")
+        let initialTurn = AgentTurnRecord(
+            userMessage: "first",
+            modelSelection: initialSelection,
+            providerSessionID: "sess-orig",
+            status: .completed
+        )
+        try await store.save(AgentThreadRecord(
+            id: threadID,
+            title: "Native Thread",
+            repoRootPath: "/tmp/dif-ws",
+            providerSessionID: "sess-orig",
+            providerInstanceID: nil,
+            modelSelection: initialSelection,
+            turns: [initialTurn]
+        ))
+
+        let auth = ConnectAuthService(environmentID: "env-inst-1", persistToDisk: false)
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(orchestration: engine)
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-inst",
+            subject: "iphone-inst",
+            method: .dpopAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            proofKeyThumbprint: "tp-inst",
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        let shellResp = try await router.handleOrchestrationShell(
+            headers: [EffectRPCRouter.orchestrationProtocolHeader: "\(EffectRPCRouter.orchestrationProtocolVersion)"],
+            principal: principal
+        )
+        let shellJSON = try JSONDecoder().decode(JSONValue.self, from: shellResp.body)
+        let shellThread = try XCTUnwrap(shellJSON["threads"]?.arrayValue?.first)
+        XCTAssertEqual(shellThread["providerInstanceId"]?.stringValue, "agy-default")
+        XCTAssertEqual(shellThread["modelSelection"]?["instanceId"]?.stringValue, "agy-default")
+
+        // Sending back the default instanceId must not reset providerSessionID or mark provider_switch
+        let setModelExit = try await invokeUnaryRPC(
+            router,
+            id: 401,
+            tag: "orchestration.dispatchCommand",
+            payload: .object([
+                "type": .string("thread.model-selection.set"),
+                "commandId": .string(UUID().uuidString.lowercased()),
+                "threadId": .string(threadID.uuidString.lowercased()),
+                "modelSelection": .object([
+                    "instanceId": .string("agy-default"),
+                    "model": .string("gemini-4-neon"),
+                    "reasoningEffort": .string("high"),
+                ]),
+            ]),
+            principal: principal
+        )
+        guard case .success = setModelExit else {
+            return XCTFail("Expected success from thread.model-selection.set, got \(setModelExit)")
+        }
+        let updated = await engine.thread(id: threadID)
+        XCTAssertEqual(updated?.providerSessionID, "sess-orig")
+        XCTAssertNil(updated?.pendingSessionRebuildReason)
+        XCTAssertEqual(updated?.providerInstanceID, "agy-default")
+
+        // Cross-provider isolation: after switching thread to .claude, legacy .agy turn & .codex queued item with nil instanceID
+        // must keep their own provider defaults instead of inheriting thread.providerInstanceID ("claude-default").
+        let switchedThreadID = UUID()
+        let legacyAgyTurn = AgentTurnRecord(
+            userMessage: "legacy agy",
+            modelSelection: ModelSelection(provider: .agy, instanceID: nil, modelID: "gemini-4-neon"),
+            providerSessionID: "sess-agy",
+            status: .completed
+        )
+        let queuedCodex = QueuedThreadMessage(
+            text: "queued codex",
+            modelSelection: ModelSelection(provider: .codex, instanceID: nil, modelID: "gpt-5.4")
+        )
+        try await store.save(AgentThreadRecord(
+            id: switchedThreadID,
+            title: "Switched Thread",
+            repoRootPath: "/tmp/dif-ws",
+            providerSessionID: "sess-claude",
+            providerInstanceID: "claude-default",
+            modelSelection: ModelSelection(provider: .claude, instanceID: "claude-default", modelID: "claude-sonnet-4-5"),
+            turns: [legacyAgyTurn],
+            queuedMessages: [queuedCodex]
+        ))
+
+        let projectionExit = try await invokeUnaryRPC(
+            router,
+            id: 402,
+            tag: "orchestration.getThreadProjection",
+            payload: .object(["threadId": .string(switchedThreadID.uuidString.lowercased())]),
+            principal: principal
+        )
+        guard case let .success(projectionJSON) = projectionExit else {
+            return XCTFail("Expected success from orchestration.getThreadProjection, got \(projectionExit)")
+        }
+        XCTAssertEqual(projectionJSON["thread"]?["providerInstanceId"]?.stringValue, "claude-default")
+        let projectedRuns = projectionJSON["runs"]?.arrayValue ?? []
+        XCTAssertEqual(projectedRuns.count, 2)
+        XCTAssertEqual(projectedRuns[0]["providerInstanceId"]?.stringValue, "agy-default")
+        XCTAssertEqual(projectedRuns[0]["modelSelection"]?["instanceId"]?.stringValue, "agy-default")
+        XCTAssertEqual(projectedRuns[1]["providerInstanceId"]?.stringValue, "codex-default")
+        XCTAssertEqual(projectedRuns[1]["modelSelection"]?["instanceId"]?.stringValue, "codex-default")
+    }
 }
 
 private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {

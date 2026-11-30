@@ -1429,7 +1429,9 @@ struct TurnHandoverInfo: Codable, Equatable, Hashable, Sendable {
         let currEffort = normalizedNonEmpty(currentModel?.reasoningEffort)
 
         let providerChanged = prevProvider != nil && currProvider != nil && prevProvider != currProvider
-        let instanceChanged = previousModel != nil && currentModel != nil && previousModel?.instanceID != currentModel?.instanceID
+        let prevInstance = previousModel.flatMap { ProviderRegistry.effectiveInstanceID($0.instanceID, for: $0.provider) }
+        let currInstance = currentModel.flatMap { ProviderRegistry.effectiveInstanceID($0.instanceID, for: $0.provider) }
+        let instanceChanged = previousModel != nil && currentModel != nil && prevInstance != currInstance
         let modelChanged = prevModel != currModel && (prevModel != nil || currModel != nil)
         let effortChanged = prevEffort != currEffort && (prevEffort != nil || currEffort != nil)
         let selectionChanged = providerChanged || instanceChanged || modelChanged || effortChanged

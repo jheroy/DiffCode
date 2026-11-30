@@ -627,7 +627,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             projectID: projectID,
             repoRootPath: repoRootPath,
             worktreePath: worktreePath ?? repoRootPath,
-            providerInstanceID: modelSelection.instanceID,
+            providerInstanceID: ProviderRegistry.effectiveInstanceID(modelSelection.instanceID, for: modelSelection.provider),
             modelSelection: modelSelection,
             runtimeMode: runtimeMode,
             interactionMode: interactionMode,
@@ -713,8 +713,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard let initial = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
+        let previousInstanceID = ProviderRegistry.effectiveInstanceID(
+            initial.providerInstanceID ?? initial.modelSelection.instanceID,
+            for: initial.modelSelection.provider
+        )
+        let nextInstanceID = ProviderRegistry.effectiveInstanceID(
+            modelSelection.instanceID,
+            for: modelSelection.provider
+        )
         let providerChanged = initial.modelSelection.provider != modelSelection.provider
-            || initial.providerInstanceID != modelSelection.instanceID
+            || previousInstanceID != nextInstanceID
 
         if providerChanged {
             if activeRuns[threadID] != nil {
@@ -735,7 +743,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
             }
             record.modelSelection = modelSelection
-            record.providerInstanceID = modelSelection.instanceID
+            record.providerInstanceID = nextInstanceID
             record.updatedAt = Date()
         }
         return updated
@@ -745,8 +753,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard let existing = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
+        let existingInstanceID = ProviderRegistry.effectiveInstanceID(
+            existing.providerInstanceID ?? existing.modelSelection.instanceID,
+            for: existing.modelSelection.provider
+        )
+        let nextInstanceID = ProviderRegistry.effectiveInstanceID(
+            modelSelection.instanceID,
+            for: modelSelection.provider
+        )
         if existing.modelSelection.provider != modelSelection.provider
-            || existing.providerInstanceID != modelSelection.instanceID {
+            || existingInstanceID != nextInstanceID {
             return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
         }
         if let session = activeSessions[threadID] {
@@ -754,7 +770,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
         return try await updateThread(id: threadID) { record in
             record.modelSelection = modelSelection
-            record.providerInstanceID = modelSelection.instanceID
+            record.providerInstanceID = nextInstanceID
             record.updatedAt = Date()
         }
     }

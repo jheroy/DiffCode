@@ -3070,6 +3070,17 @@ extension ProviderAPIAndUXTests {
         let currTurn = AgentTurnRecord(userMessage: "second", modelSelection: m1, providerSessionID: "sess-2", status: .completed)
         let inferred = TurnHandoverInfo.inferHistoricalSwitch(previous: prevTurn, current: currTurn)
         XCTAssertEqual(inferred?.kind, .sessionRebuilt)
+
+        // Default instance equivalence: nil <-> "<kind>-default" should not trigger a handover
+        let agyNilInstance = ModelSelection(provider: .agy, instanceID: nil, modelID: "gemini-4-neon", reasoningEffort: "high")
+        let agyDefaultInstance = ModelSelection(provider: .agy, instanceID: "agy-default", modelID: "gemini-4-neon", reasoningEffort: "high")
+        XCTAssertNil(TurnHandoverInfo.resolve(previousModel: agyNilInstance, currentModel: agyDefaultInstance, sessionWasRecreated: false))
+
+        // Distinct custom instance still triggers handover
+        let agyCustomInstance = ModelSelection(provider: .agy, instanceID: "agy-work", modelID: "gemini-4-neon", reasoningEffort: "high")
+        let customHandover = TurnHandoverInfo.resolve(previousModel: agyDefaultInstance, currentModel: agyCustomInstance, sessionWasRecreated: false)
+        XCTAssertEqual(customHandover?.kind, .providerAndModelSwitch)
+        XCTAssertEqual(customHandover?.reason, "session_recreated")
     }
 
     func testChangedFilesAITaskStateIdleTracking() {

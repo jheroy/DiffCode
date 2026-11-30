@@ -2841,6 +2841,26 @@ actor EffectRPCRouter {
         }
     }
 
+    static func defaultWireInstanceID(for provider: T3ProviderKind) -> String {
+        ProviderRegistry.defaultInstanceID(for: provider) ?? wireDriverKind(provider)
+    }
+
+    static func wireThreadInstanceID(for thread: AgentThreadRecord) -> String {
+        let fallback = defaultWireInstanceID(for: thread.modelSelection.provider)
+        let rawID = thread.providerInstanceID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? thread.modelSelection.instanceID
+        return sanitizeProviderInstanceID(rawID, fallbackDriver: fallback)
+    }
+
+    static func wireRunInstanceID(selection: ModelSelection, thread: AgentThreadRecord) -> String {
+        let fallback = defaultWireInstanceID(for: selection.provider)
+        let explicitID = selection.instanceID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let sameProviderThreadID = (selection.provider == thread.modelSelection.provider)
+            ? thread.providerInstanceID
+            : nil
+        return sanitizeProviderInstanceID(explicitID ?? sameProviderThreadID, fallbackDriver: fallback)
+    }
+
     static func sanitizeProviderInstanceID(_ raw: String?, fallbackDriver: String) -> String {
         let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !trimmed.isEmpty,
@@ -2902,7 +2922,8 @@ actor EffectRPCRouter {
 
         let modelSelection = task.modelSelection ?? ModelSelection(provider: .agy)
         let driver = wireDriverKind(modelSelection.provider)
-        let instanceID = sanitizeProviderInstanceID(modelSelection.instanceID, fallbackDriver: driver)
+        let fallbackInstanceID = defaultWireInstanceID(for: modelSelection.provider)
+        let instanceID = sanitizeProviderInstanceID(modelSelection.instanceID, fallbackDriver: fallbackInstanceID)
         let modelName = modelSelection.modelID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? driver
         let threadModeStr: String = {
             switch task.threadMode {
@@ -3384,8 +3405,7 @@ actor EffectRPCRouter {
         let isThreadActivelyRunning = activeRunIDs?.contains(thread.id) ?? thread.isRunning
         let threadID = thread.id.uuidString.lowercased()
         let projectID = await resolveThreadProjectAssignment(for: thread).projectID
-        let driver = Self.wireDriverKind(thread.modelSelection.provider)
-        let instanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: driver)
+        let instanceID = Self.wireThreadInstanceID(for: thread)
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
         let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
         let nowISO = ConnectAuthService.isoString(now)
@@ -3463,8 +3483,7 @@ actor EffectRPCRouter {
             let userMsgID = turn.clientMessageID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                 ?? "msg-user-\(runID)"
             let turnModelSelection = turn.modelSelection ?? thread.modelSelection
-            let turnDriver = Self.wireDriverKind(turnModelSelection.provider)
-            let turnInstanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: turnDriver)
+            let turnInstanceID = Self.wireRunInstanceID(selection: turnModelSelection, thread: thread)
             let turnModelJSON = wireModelSelectionJSON(turnModelSelection, instanceID: turnInstanceID)
             let turnAttachmentsJSON = Self.wireAttachmentsJSON(turn.attachments)
 
@@ -4050,8 +4069,7 @@ actor EffectRPCRouter {
             let queuedMsgID = queued.clientMessageID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                 ?? "msg-queued-\(runID)"
             let queuedModelSelection = queued.modelSelection ?? thread.modelSelection
-            let queuedDriver = Self.wireDriverKind(queuedModelSelection.provider)
-            let queuedInstanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: queuedDriver)
+            let queuedInstanceID = Self.wireRunInstanceID(selection: queuedModelSelection, thread: thread)
             let queuedModelJSON = wireModelSelectionJSON(queuedModelSelection, instanceID: queuedInstanceID)
             runs.append(.object([
                 "id": .string(runID),
@@ -4158,8 +4176,7 @@ actor EffectRPCRouter {
         let threadID = thread.id.uuidString.lowercased()
         let projectID = resolvedProjectID
             ?? (thread.projectID ?? UUID(uuidString: "00000000-0000-0000-0000-000000000000")!).uuidString.lowercased()
-        let driver = Self.wireDriverKind(thread.modelSelection.provider)
-        let instanceID = Self.sanitizeProviderInstanceID(thread.providerInstanceID, fallbackDriver: driver)
+        let instanceID = Self.wireThreadInstanceID(for: thread)
         let createdAt = ConnectAuthService.isoString(thread.createdAt)
         let updatedAt = ConnectAuthService.isoString(thread.updatedAt)
         let latestRunID = thread.turns.last.map { JSONValue.string($0.id.uuidString.lowercased()) } ?? .null
