@@ -1771,6 +1771,186 @@ server.serve_forever()
         )
         XCTAssertFalse(sawMCPLookalike)
 
+        // Verify delegated child/swarm worker tool calls (`<childUUID>:<callID>` or foreign `sessionId`)
+        // are filtered from the parent timeline (including child `update_steps`) while flagging child activity.
+        let childSessionUUID = "ede4c122-0629-4304-909d-796f3ca9b722"
+        var sawDelegatedChild = false
+        var sawSwarmFromChild = false
+        let childToolDeltas = AntigravityDriver.parseSessionUpdate(
+            .object([
+                "sessionId": .string(rootID),
+                "update": .object([
+                    "sessionUpdate": .string("tool_call"),
+                    "toolCallId": .string("\(childSessionUUID):call_18183475732492316456"),
+                    "title": .string("定位草稿标题生成与顶部显示逻辑"),
+                    "kind": .string("execute"),
+                ])
+            ]),
+            rootSessionID: rootID,
+            knownTaskStepToolCallIDs: &knownTaskStepIDs,
+            sawSwarmActivity: &sawSwarmFromChild,
+            sawDelegatedChildActivity: &sawDelegatedChild
+        )
+        XCTAssertTrue(childToolDeltas.isEmpty)
+        XCTAssertTrue(sawDelegatedChild)
+
+        var sawChildStepsFlag = false
+        let childStepsDeltas = AntigravityDriver.parseSessionUpdate(
+            .object([
+                "sessionId": .string(rootID),
+                "update": .object([
+                    "sessionUpdate": .string("tool_call"),
+                    "toolCallId": .string("\(childSessionUUID):call_steps_1"),
+                    "title": .string("Run update_steps"),
+                    "kind": .string("other"),
+                    "rawInput": .object([
+                        "steps": .array([.object(["status": .string("in_progress"), "title": .string("Child step")])])
+                    ]),
+                ])
+            ]),
+            rootSessionID: rootID,
+            knownTaskStepToolCallIDs: &knownTaskStepIDs,
+            sawSwarmActivity: &sawSwarmFromChild,
+            sawDelegatedChildActivity: &sawChildStepsFlag
+        )
+        XCTAssertTrue(childStepsDeltas.isEmpty, "Child worker update_steps must not overwrite parent steps")
+        XCTAssertTrue(sawChildStepsFlag)
+
+        var sawForeignSession = false
+        let foreignSessionDeltas = AntigravityDriver.parseSessionUpdate(
+            .object([
+                "sessionId": .string(childSessionUUID),
+                "update": .object([
+                    "sessionUpdate": .string("agent_message_chunk"),
+                    "content": .object(["type": .string("text"), "text": .string("Worker chunk")]),
+                ])
+            ]),
+            rootSessionID: rootID,
+            knownTaskStepToolCallIDs: &knownTaskStepIDs,
+            sawSwarmActivity: &sawSwarmFromChild,
+            sawDelegatedChildActivity: &sawForeignSession
+        )
+        XCTAssertTrue(foreignSessionDeltas.isEmpty)
+        XCTAssertTrue(sawForeignSession)
+
+        // Parent's own tool call (even if prefixed with rootID) is preserved.
+        var sawParentOwnAsChild = false
+        let parentOwnDeltas = AntigravityDriver.parseSessionUpdate(
+            .object([
+                "sessionId": .string(rootID),
+                "update": .object([
+                    "sessionUpdate": .string("tool_call"),
+                    "toolCallId": .string("\(rootID):call_parent_1"),
+                    "title": .string("Coordinator check"),
+                    "kind": .string("execute"),
+                ])
+            ]),
+            rootSessionID: rootID,
+            knownTaskStepToolCallIDs: &knownTaskStepIDs,
+            sawSwarmActivity: &sawSwarmFromChild,
+            sawDelegatedChildActivity: &sawParentOwnAsChild
+        )
+        XCTAssertEqual(parentOwnDeltas.count, 1)
+        XCTAssertFalse(sawParentOwnAsChild)
+
+        // Verify AlmaSubagentLiveActivity resolves distinct semantic icons/phases for subagent actions.
+        XCTAssertEqual(AlmaSubagentLiveActivity.resolve(status: .pending, childThread: nil), .starting)
+        XCTAssertEqual(AlmaSubagentLiveActivity.resolve(status: .waiting, childThread: nil), .waiting)
+
+        let cmdChild = AgentThreadRecord(
+            title: "@typography",
+            origin: .subagent,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Fix typography",
+                    items: [
+                        AgentTurnItem(kind: .thinking(text: "Checking...", isStreaming: false, durationSeconds: 1)),
+                        AgentTurnItem(kind: .toolCall(id: "t1", title: "Run tests", kind: "execute", input: "swift test", output: nil, status: .inputAvailable, segmentKey: nil, durationMs: nil)),
+                    ],
+                    status: .running
+                )
+            ],
+            isRunning: true
+        )
+        if case let .tool(symbol, _, title) = AlmaSubagentLiveActivity.resolve(status: .running, childThread: cmdChild) {
+            XCTAssertEqual(symbol, "terminal")
+            XCTAssertEqual(title, "Run tests")
+        } else {
+            XCTFail("Expected .tool(terminal) for active execute tool call")
+        }
+
+        let readChild = AgentThreadRecord(
+            title: "@scroll-fix",
+            origin: .subagent,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Read file",
+                    items: [
+                        AgentTurnItem(kind: .toolCall(id: "t2", title: "AgentWorkspaceView.swift:1-50", kind: "read", input: nil, output: nil, status: .inputAvailable, segmentKey: nil, durationMs: nil)),
+                    ],
+                    status: .running
+                )
+            ],
+            isRunning: true
+        )
+        if case let .tool(symbol, _, _) = AlmaSubagentLiveActivity.resolve(status: .running, childThread: readChild) {
+            XCTAssertEqual(symbol, "doc.text")
+        } else {
+            XCTFail("Expected .tool(doc.text) for active read tool call")
+        }
+
+        let editChild = AgentThreadRecord(
+            title: "@edit",
+            origin: .subagent,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Edit file",
+                    items: [
+                        AgentTurnItem(kind: .toolCall(id: "t3", title: "Edit Theme.swift", kind: "edit", input: nil, output: nil, status: .inputStreaming, segmentKey: nil, durationMs: nil)),
+                    ],
+                    status: .running
+                )
+            ],
+            isRunning: true
+        )
+        if case let .tool(symbol, _, _) = AlmaSubagentLiveActivity.resolve(status: .running, childThread: editChild) {
+            XCTAssertEqual(symbol, "pencil.line")
+        } else {
+            XCTFail("Expected .tool(pencil.line) for active edit tool call")
+        }
+
+        let thinkingChild = AgentThreadRecord(
+            title: "@thinker",
+            origin: .subagent,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Analyze",
+                    items: [
+                        AgentTurnItem(kind: .thinking(text: "Reasoning...", isStreaming: true, durationSeconds: nil)),
+                    ],
+                    status: .running
+                )
+            ],
+            isRunning: true
+        )
+        XCTAssertEqual(AlmaSubagentLiveActivity.resolve(status: .running, childThread: thinkingChild), .thinking)
+
+        let respondingChild = AgentThreadRecord(
+            title: "@writer",
+            origin: .subagent,
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Reply",
+                    items: [
+                        AgentTurnItem(kind: .markdown(text: "Here is the summary")),
+                    ],
+                    status: .running
+                )
+            ],
+            isRunning: true
+        )
+        XCTAssertEqual(AlmaSubagentLiveActivity.resolve(status: .running, childThread: respondingChild), .responding)
+
         // Verify AgentThreadRecord backward-compatible decoding and swarmBoardState persistence.
         var record = AgentThreadRecord(title: "Swarm Thread", swarmBoardState: state)
         let encoded = try JSONEncoder().encode(record)

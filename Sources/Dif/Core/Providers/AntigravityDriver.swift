@@ -2393,6 +2393,31 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         knownTaskStepToolCallIDs: inout Set<String>,
         sawSwarmActivity: inout Bool
     ) -> [ProviderStreamDelta] {
+        var ignoredChildActivity = false
+        return parseSessionUpdate(
+            params,
+            rootSessionID: nil,
+            knownTaskStepToolCallIDs: &knownTaskStepToolCallIDs,
+            sawSwarmActivity: &sawSwarmActivity,
+            sawDelegatedChildActivity: &ignoredChildActivity
+        )
+    }
+
+    static func parseSessionUpdate(
+        _ params: JSONValue?,
+        rootSessionID: String?,
+        knownTaskStepToolCallIDs: inout Set<String>,
+        sawSwarmActivity: inout Bool,
+        sawDelegatedChildActivity: inout Bool
+    ) -> [ProviderStreamDelta] {
+        if let rootID = rootSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rootID.isEmpty,
+           let eventSessionID = params?["sessionId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !eventSessionID.isEmpty,
+           eventSessionID.caseInsensitiveCompare(rootID) != .orderedSame {
+            sawDelegatedChildActivity = true
+            return []
+        }
         guard let update = params?["update"],
               let kind = update["sessionUpdate"]?.stringValue else {
             return []
@@ -2420,6 +2445,12 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         case "tool_call", "tool_call_update":
             let rawID = (update["toolCallId"]?.stringValue ?? update["id"]?.stringValue ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
+            if delegatedChildSessionID(fromToolCallID: rawID, rootSessionID: rootSessionID) != nil {
+                // Subagent / Swarm workers' `transcript.jsonl` snapshots already populate their own child threads;
+                // drop `<childSessionID>:<callID>` updates from the parent timeline to avoid duplicate noise.
+                sawDelegatedChildActivity = true
+                return []
+            }
             let id = rawID.isEmpty ? "agy-tool-\(UUID().uuidString)" : rawID
             let rawTitle = (update["title"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let rawName = (update["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2553,6 +2584,23 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         default:
             return []
         }
+    }
+
+    static func delegatedChildSessionID(fromToolCallID toolCallID: String, rootSessionID: String?) -> String? {
+        guard let colonIdx = toolCallID.firstIndex(of: ":"),
+              colonIdx > toolCallID.startIndex else {
+            return nil
+        }
+        let prefix = String(toolCallID[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard UUID(uuidString: prefix) != nil else {
+            return nil
+        }
+        if let rootID = rootSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rootID.isEmpty,
+           prefix.caseInsensitiveCompare(rootID) == .orderedSame {
+            return nil
+        }
+        return prefix
     }
 
     private static func isUpdateStepsToolCall(title: String, name: String?, meta: JSONValue?) -> Bool {
@@ -3394,10 +3442,13 @@ private actor AntigravitySessionActor {
     private func handleNotification(method: String, params: JSONValue?) async {
         guard method == "session/update" else { return }
         var sawSwarmActivity = false
+        var sawDelegatedChildActivity = false
         let deltas = AntigravityDriver.parseSessionUpdate(
             params,
+            rootSessionID: sessionID,
             knownTaskStepToolCallIDs: &suppressedTaskStepToolCallIDs,
-            sawSwarmActivity: &sawSwarmActivity
+            sawSwarmActivity: &sawSwarmActivity,
+            sawDelegatedChildActivity: &sawDelegatedChildActivity
         )
         for delta in deltas {
             if case .slashCommandsUpdated(let cmds) = delta {
@@ -3437,7 +3488,7 @@ private actor AntigravitySessionActor {
                 onDelta(delta)
             }
         }
-        if sawSwarmActivity, activeDeltaHandler != nil {
+        if (sawSwarmActivity || sawDelegatedChildActivity), activeDeltaHandler != nil {
             startSubagentPollingIfNeeded()
         }
     }

@@ -928,6 +928,7 @@ struct AlmaThreadTurnView: View, Equatable {
             && lhs.availableContentWidth == rhs.availableContentWidth
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
             && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
+            && lhs.subagentLiveActivitiesByID == rhs.subagentLiveActivitiesByID
     }
 
     let turn: AgentTurnRecord
@@ -941,6 +942,7 @@ struct AlmaThreadTurnView: View, Equatable {
     var availableContentWidth: CGFloat? = nil
     var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
     var suppressInlineTraceFooter: Bool = false
+    var subagentLiveActivitiesByID: [String: AlmaSubagentLiveActivity] = [:]
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
     var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
@@ -1470,6 +1472,7 @@ struct AlmaThreadTurnView: View, Equatable {
         case .subagentGroup(_, let entries):
             AlmaSubagentGroupView(
                 entries: entries,
+                liveActivitiesBySubagentID: subagentLiveActivitiesByID,
                 onOpenSubagent: onOpenSubagent,
                 onPreviewSubagentSession: onPreviewSubagentSession,
                 onPreviewSubagentResult: onPreviewSubagentResult
@@ -1678,6 +1681,7 @@ struct AlmaThreadTurnView: View, Equatable {
                     usage: usage,
                     durationMs: durationMs
                 ),
+                liveActivity: subagentLiveActivitiesByID[id] ?? .resolve(status: status, childThread: nil),
                 onOpenSubagent: onOpenSubagent,
                 onPreviewSubagentSession: onPreviewSubagentSession,
                 onPreviewSubagentResult: onPreviewSubagentResult
@@ -6286,11 +6290,175 @@ private func formatTokenCount(_ count: Int) -> String {
     return "\(count)"
 }
 
-// MARK: - Subagent Cards (Liquid Glass)
+// MARK: - Subagent Live Activity & Cards (Liquid Glass)
+
+/// Semantic live activity derived from an active subagent's current turn items and status.
+enum AlmaSubagentLiveActivity: Equatable, Hashable, Sendable {
+    case starting
+    case thinking
+    case tool(symbol: String, kindLabel: String, title: String)
+    case responding
+    case waiting
+
+    var dotPhase: AlmaDotIndicatorPhase {
+        switch self {
+        case .starting: return .triangleMorph
+        case .thinking: return .particleSphere
+        case .responding: return .circleOrbit
+        case .tool, .waiting: return .triangleMorph
+        }
+    }
+
+    var compactLabel: String {
+        switch self {
+        case .starting: return L("Starting", "启动中")
+        case .thinking: return L("Thinking", "思考中")
+        case .tool(_, let kindLabel, _): return kindLabel
+        case .responding: return L("Writing", "输出中")
+        case .waiting: return L("Waiting", "等待中")
+        }
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .starting:
+            return L("Starting", "正在启动")
+        case .thinking:
+            return L("Thinking", "正在思考")
+        case .tool(_, let kindLabel, let title):
+            let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleanTitle.isEmpty ? kindLabel : "\(kindLabel)：\(cleanTitle)"
+        case .responding:
+            return L("Writing response", "正在生成回复")
+        case .waiting:
+            return L("Waiting for reply or approval", "等待唤醒或确认")
+        }
+    }
+
+    static func resolve(
+        status: AgentSubagentStatus,
+        childThread: AgentThreadRecord?
+    ) -> AlmaSubagentLiveActivity {
+        if status == .waiting {
+            return .waiting
+        }
+        guard let childThread else {
+            return .starting
+        }
+        let activeTurn = childThread.turns.last(where: { $0.status.isActive }) ?? childThread.turns.last
+        guard let activeTurn else {
+            return .starting
+        }
+
+        for item in activeTurn.items.reversed() {
+            switch item.kind {
+            case let .toolCall(_, title, kind, _, _, toolStatus, _, _):
+                if toolStatus == .inputStreaming
+                    || toolStatus == .inputAvailable
+                    || toolStatus == .permissionRequested
+                    || toolStatus == .approvalRequested
+                    || toolStatus == .approvalResponded {
+                    let symbol = almaToolSymbol(kind: kind, title: title)
+                    let label = localizedToolKindLabel(kind: kind, symbol: symbol)
+                    return .tool(symbol: symbol, kindLabel: label, title: title)
+                }
+            case let .thinking(_, isStreaming, _):
+                if isStreaming {
+                    return .thinking
+                }
+            case let .runtimeRequest(_, _, _, _, resolution):
+                if resolution == nil {
+                    return .waiting
+                }
+            default:
+                break
+            }
+        }
+
+        if let lastMeaningful = activeTurn.items.last(where: {
+            if case .statusNote = $0.kind { return false }
+            return true
+        }) {
+            switch lastMeaningful.kind {
+            case .markdown:
+                return .responding
+            case .thinking, .toolCall:
+                return .thinking
+            case .runtimeRequest(_, _, _, _, let resolution) where resolution == nil:
+                return .waiting
+            default:
+                break
+            }
+        }
+
+        let hasMarkdown = !activeTurn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasMarkdown {
+            return .responding
+        }
+        if !activeTurn.thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .thinking
+        }
+        return status == .pending ? .starting : .thinking
+    }
+
+    private static func localizedToolKindLabel(kind: String?, symbol: String) -> String {
+        switch symbol {
+        case "terminal": return L("Running cmd", "执行命令")
+        case "doc.text": return L("Reading", "读取文件")
+        case "pencil.line": return L("Editing", "编辑文件")
+        case "magnifyingglass": return L("Searching", "搜索代码")
+        case "globe": return L("Fetching", "网页请求")
+        default:
+            let lower = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if lower == "subagent" { return L("Delegating", "调度子代理") }
+            return L("Running tool", "运行工具")
+        }
+    }
+}
+
+/// Shared status icon for subagent pills, cards, banners, and overlays that adapts to the active step.
+struct AlmaSubagentStatusIcon: View {
+    let status: AgentSubagentStatus
+    var liveActivity: AlmaSubagentLiveActivity = .starting
+    var size: CGFloat = 11
+
+    var body: some View {
+        if !status.isActive {
+            Image(systemName: status == .completed
+                ? "checkmark.circle.fill"
+                : (status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
+                .font(.ui(size: max(9, size - 1.5), weight: .semibold))
+                .foregroundStyle(status == .completed ? Color.difAdded : (status == .failed ? Color.difRemoved : Color.difText3))
+                .frame(width: UI.s(size), height: UI.s(size))
+        } else {
+            switch liveActivity {
+            case .starting:
+                AlmaWorkingDotGrid(phase: .triangleMorph, size: size, tint: .indigo)
+            case .thinking:
+                AlmaWorkingDotGrid(phase: .particleSphere, size: size, tint: .indigo)
+            case .responding:
+                AlmaWorkingDotGrid(phase: .circleOrbit, size: size, tint: .indigo)
+            case .waiting:
+                Image(systemName: "clock.fill")
+                    .font(.ui(size: max(9, size - 1.5), weight: .semibold))
+                    .foregroundStyle(Color.orange)
+                    .symbolEffect(.pulse.byLayer, options: .repeating)
+                    .frame(width: UI.s(size), height: UI.s(size))
+            case .tool(let symbol, _, _):
+                Image(systemName: symbol)
+                    .font(.ui(size: max(9, size - 1.5), weight: .semibold))
+                    .foregroundStyle(Color.indigo)
+                    .symbolEffect(.pulse.byLayer, options: .repeating)
+                    .frame(width: UI.s(size), height: UI.s(size))
+            }
+        }
+    }
+}
 
 /// Compact Liquid Glass group wrapping one or more subagent sessions launched in a turn.
 struct AlmaSubagentGroupView: View {
     let entries: [AlmaTimelineSegment.SubagentEntry]
+    var liveActivitiesBySubagentID: [String: AlmaSubagentLiveActivity] = [:]
     var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
     var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -6299,6 +6467,7 @@ struct AlmaSubagentGroupView: View {
         if entries.count == 1, let entry = entries.first {
             AlmaSubagentCardView(
                 entry: entry,
+                liveActivity: liveActivitiesBySubagentID[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil),
                 onOpenSubagent: onOpenSubagent,
                 onPreviewSubagentSession: onPreviewSubagentSession,
                 onPreviewSubagentResult: onPreviewSubagentResult
@@ -6336,6 +6505,7 @@ struct AlmaSubagentGroupView: View {
                         AlmaSubagentCardView(
                             entry: entry,
                             isEmbeddedInGroup: true,
+                            liveActivity: liveActivitiesBySubagentID[entry.subagentID] ?? .resolve(status: entry.status, childThread: nil),
                             onOpenSubagent: onOpenSubagent,
                             onPreviewSubagentSession: onPreviewSubagentSession,
                             onPreviewSubagentResult: onPreviewSubagentResult
@@ -6355,6 +6525,7 @@ struct AlmaSubagentGroupView: View {
 struct AlmaSubagentCardView: View {
     let entry: AlmaTimelineSegment.SubagentEntry
     var isEmbeddedInGroup: Bool = false
+    var liveActivity: AlmaSubagentLiveActivity = .starting
     var onOpenSubagent: ((UUID?, String) -> Void)? = nil
     var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
     var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
@@ -6375,8 +6546,7 @@ struct AlmaSubagentCardView: View {
 
     private var statusLabel: String {
         switch entry.status {
-        case .pending: return L("Starting", "启动中")
-        case .running: return L("Running", "运行中")
+        case .pending, .running: return liveActivity.compactLabel
         case .waiting: return L("Waiting", "等待中")
         case .completed: return L("Completed", "已完成")
         case .failed: return L("Failed", "失败")
@@ -6420,16 +6590,11 @@ struct AlmaSubagentCardView: View {
                 }
             } label: {
                 HStack(spacing: 7) {
-                    if entry.status.isActive {
-                        AlmaWorkingDotGrid(phase: .triangleMorph, size: 13, tint: .indigo)
-                    } else {
-                        Image(systemName: entry.status == .completed
-                            ? "checkmark.circle.fill"
-                            : (entry.status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
-                            .font(.ui(size: 11.5, weight: .semibold))
-                            .foregroundStyle(statusColor)
-                            .frame(width: UI.s(13), height: UI.s(13))
-                    }
+                    AlmaSubagentStatusIcon(
+                        status: entry.status,
+                        liveActivity: liveActivity,
+                        size: 13
+                    )
 
                     Text(entry.title)
                         .font(.ui(size: 12, weight: .semibold))

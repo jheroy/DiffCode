@@ -1329,6 +1329,46 @@ final class AgentWorkspaceViewModel {
         })?.id
     }
 
+    func resolveSubagentChildThread(
+        parentThreadID: UUID?,
+        subagentID: String,
+        childThreadID: UUID?,
+        childSessionID: String? = nil
+    ) -> AgentThreadRecord? {
+        if let resolvedID = resolveSubagentThreadID(
+            parentThreadID: parentThreadID,
+            subagentID: subagentID,
+            childThreadID: childThreadID
+        ), let match = threads.first(where: { $0.id == resolvedID }) {
+            return match
+        }
+        if let sid = childSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+            return threads.first(where: {
+                $0.origin == .subagent
+                    && (parentThreadID == nil || $0.parentThreadID == parentThreadID)
+                    && $0.subagentMetadata?.childSessionID == sid
+            })
+        }
+        return nil
+    }
+
+    func subagentLiveActivity(
+        parentThreadID: UUID?,
+        subagentID: String,
+        childThreadID: UUID?,
+        childSessionID: String?,
+        status: AgentSubagentStatus
+    ) -> AlmaSubagentLiveActivity {
+        guard status.isActive else { return .starting }
+        let child = resolveSubagentChildThread(
+            parentThreadID: parentThreadID,
+            subagentID: subagentID,
+            childThreadID: childThreadID,
+            childSessionID: childSessionID
+        )
+        return AlmaSubagentLiveActivity.resolve(status: status, childThread: child)
+    }
+
     func presentSubagentSessionPreview(
         from entry: AgentThreadRecord.SubagentEntry,
         parentThread: AgentThreadRecord?
@@ -6785,6 +6825,22 @@ private struct AgentTimelineScrollBody: View, Equatable {
             ? thread.turns[turnNumber - 2]
             : nil
         let resolvedHandover = turn.handover ?? TurnHandoverInfo.inferHistoricalSwitch(previous: previousTurn, current: turn)
+        let subagentActivities: [String: AlmaSubagentLiveActivity] = {
+            var map: [String: AlmaSubagentLiveActivity] = [:]
+            for item in turn.items {
+                if case let .subagent(id, _, _, _, _, status, _, _, _, childThreadID, childSessionID, _, _) = item.kind,
+                   status.isActive {
+                    map[id] = viewModel.subagentLiveActivity(
+                        parentThreadID: thread.id,
+                        subagentID: id,
+                        childThreadID: childThreadID,
+                        childSessionID: childSessionID,
+                        status: status
+                    )
+                }
+            }
+            return map
+        }()
         AlmaThreadTurnView(
             turn: turn,
             turnNumber: turnNumber,
@@ -6797,6 +6853,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             availableContentWidth: currentMarkdownMaxWidth,
             toolDisclosureMode: toolDisclosureMode,
             suppressInlineTraceFooter: suppressInlineTraceFooter,
+            subagentLiveActivitiesByID: subagentActivities,
             onOpenURL: { url in viewModel.onOpenLink?(url) ?? .systemAction },
             onResolveRuntimeRequest: { reqID, resolution in
                 viewModel.onResolveRuntimeRequest?(thread.id, reqID, resolution)
@@ -12675,21 +12732,24 @@ struct AgentSubagentHeaderBanner: View {
                     HStack(spacing: 5) {
                         ForEach(siblings) { sibling in
                             let isCurrent = sibling.childThreadID == subagentThread.id
+                            let liveActivity = viewModel.subagentLiveActivity(
+                                parentThreadID: parentThread?.id,
+                                subagentID: sibling.id,
+                                childThreadID: sibling.childThreadID,
+                                childSessionID: sibling.childSessionID,
+                                status: sibling.status
+                            )
                             Button {
                                 if let cid = sibling.childThreadID {
                                     viewModel.onOpenSubagentThread?(cid)
                                 }
                             } label: {
                                 HStack(spacing: 4) {
-                                    if sibling.status.isActive {
-                                        AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
-                                    } else {
-                                        Image(systemName: sibling.status == .completed
-                                            ? "checkmark.circle.fill"
-                                            : (sibling.status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
-                                            .font(.ui(size: 9))
-                                            .foregroundStyle(sibling.status == .completed ? Color.difAdded : (sibling.status == .failed ? Color.difRemoved : Color.difText3))
-                                    }
+                                    AlmaSubagentStatusIcon(
+                                        status: sibling.status,
+                                        liveActivity: liveActivity,
+                                        size: 10
+                                    )
                                     Text(sibling.title)
                                         .font(.ui(size: 10.5, weight: isCurrent ? .semibold : .medium))
                                         .foregroundStyle(isCurrent ? Color.difText : Color.difText2)
@@ -12701,7 +12761,10 @@ struct AgentSubagentHeaderBanner: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(sibling.childThreadID == nil)
-                            .difHelp(sibling.role.map { "\($0) · \(sibling.title)" } ?? sibling.title)
+                            .difHelp({
+                                let base = sibling.role.map { "\($0) · \(sibling.title)" } ?? sibling.title
+                                return sibling.status.isActive ? "\(base) · \(liveActivity.detailDescription)" : base
+                            }())
                         }
                     }
                 }
@@ -12740,6 +12803,13 @@ struct AgentParentSubagentsStrip: View {
                                 subagentID: entry.id,
                                 childThreadID: entry.childThreadID
                             )
+                            let liveActivity = viewModel.subagentLiveActivity(
+                                parentThreadID: resolvedParent?.id,
+                                subagentID: entry.id,
+                                childThreadID: entry.childThreadID,
+                                childSessionID: entry.childSessionID,
+                                status: entry.status
+                            )
                             let canPreview = resolvedCID != nil
                                 || !(entry.childSessionID ?? "").isEmpty
                                 || !(entry.prompt ?? "").isEmpty
@@ -12749,15 +12819,11 @@ struct AgentParentSubagentsStrip: View {
                                 viewModel.presentSubagentSessionPreview(from: entry, parentThread: resolvedParent)
                             } label: {
                                 HStack(spacing: 5) {
-                                    if entry.status.isActive {
-                                        AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
-                                    } else {
-                                        Image(systemName: entry.status == .completed
-                                            ? "checkmark.circle.fill"
-                                            : (entry.status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
-                                            .font(.ui(size: 9.5))
-                                            .foregroundStyle(entry.status == .completed ? Color.difAdded : (entry.status == .failed ? Color.difRemoved : Color.difText3))
-                                    }
+                                    AlmaSubagentStatusIcon(
+                                        status: entry.status,
+                                        liveActivity: liveActivity,
+                                        size: 11
+                                    )
                                     Text(entry.title)
                                         .font(.ui(size: 11, weight: .medium))
                                         .foregroundStyle(Color.difText)
@@ -12769,7 +12835,10 @@ struct AgentParentSubagentsStrip: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(!canPreview)
-                            .difHelp(entry.role.map { "\($0) · \(entry.title)" } ?? entry.title)
+                            .difHelp({
+                                let base = entry.role.map { "\($0) · \(entry.title)" } ?? entry.title
+                                return entry.status.isActive ? "\(base) · \(liveActivity.detailDescription)" : base
+                            }())
                         }
                     } else if let boardState {
                         HStack(spacing: 4) {
@@ -12832,19 +12901,16 @@ struct AgentSubagentFooterBar: View {
     var body: some View {
         let meta = subagentThread.subagentMetadata
         let status = meta?.status ?? (subagentThread.isRunning ? .running : .completed)
+        let liveActivity = AlmaSubagentLiveActivity.resolve(status: status, childThread: subagentThread)
         let modelName = meta?.modelID
             ?? subagentThread.modelSelection.modelID
             ?? subagentThread.modelSelection.provider.displayName
         return HStack(spacing: 8) {
-            if status.isActive {
-                AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
-            } else {
-                Image(systemName: status == .completed
-                    ? "checkmark.circle.fill"
-                    : (status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
-                    .font(.ui(size: 12))
-                    .foregroundStyle(status == .completed ? Color.difAdded : (status == .failed ? Color.difRemoved : Color.difText3))
-            }
+            AlmaSubagentStatusIcon(
+                status: status,
+                liveActivity: liveActivity,
+                size: 13
+            )
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {

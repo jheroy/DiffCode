@@ -211,6 +211,10 @@ struct AgentSubagentPreviewOverlay: View {
         return ""
     }
 
+    private var liveActivity: AlmaSubagentLiveActivity {
+        AlmaSubagentLiveActivity.resolve(status: liveStatus, childThread: liveChildThread)
+    }
+
     private var statusColor: Color {
         switch liveStatus {
         case .pending, .running: return Color.indigo
@@ -304,15 +308,11 @@ struct AgentSubagentPreviewOverlay: View {
 
     private func headerBar(dark: Bool, compactHeader: Bool) -> some View {
         HStack(spacing: 8) {
-            if liveStatus.isActive {
-                AlmaWorkingDotGrid(phase: .triangleMorph, size: 13, tint: .indigo)
-            } else {
-                Image(systemName: liveStatus == .completed
-                    ? "checkmark.circle.fill"
-                    : (liveStatus == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
-                    .font(.ui(size: 12.5, weight: .semibold))
-                    .foregroundStyle(statusColor)
-            }
+            AlmaSubagentStatusIcon(
+                status: liveStatus,
+                liveActivity: liveActivity,
+                size: 13
+            )
 
             Text(liveTitle)
                 .font(.ui(size: 13, weight: .semibold))
@@ -508,10 +508,14 @@ struct AgentSubagentPreviewOverlay: View {
                 } else if liveErrorMessage == nil {
                     HStack(spacing: 8) {
                         if liveStatus.isActive {
-                            AlmaWorkingDotGrid(phase: .circleOrbit, size: 16, tint: .indigo)
+                            AlmaSubagentStatusIcon(
+                                status: liveStatus,
+                                liveActivity: liveActivity,
+                                size: 16
+                            )
                         }
                         Text(liveStatus.isActive
-                            ? L("Subagent is running…", "Subagent 正在运行中…")
+                            ? "\(liveActivity.detailDescription)…"
                             : L("No conversation content recorded yet.", "暂无可预览的会话内容。"))
                             .font(.ui(size: 12))
                             .foregroundStyle(Color.difText3)
