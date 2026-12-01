@@ -798,6 +798,72 @@ struct SwarmMemberSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable
         self.lastPostSeq = lastPostSeq
         self.killed = killed
     }
+
+    var isCoordinator: Bool {
+        let normalizedRole = role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedRole == "coordinator" {
+            return true
+        }
+        var normalizedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalizedName.hasPrefix("@") {
+            normalizedName.removeFirst()
+        }
+        return normalizedName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "coordinator"
+    }
+
+    var isKilledState: Bool {
+        killed
+            || phase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "KILLED"
+            || desiredState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "KILLED"
+    }
+
+    var isStoppedState: Bool {
+        let normalizedPhase = phase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let normalizedDesired = desiredState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let normalizedWake = wakeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return normalizedPhase == "STOPPED"
+            || normalizedDesired == "STOPPED"
+            || normalizedWake == "stopped"
+    }
+
+    var isWaitingState: Bool {
+        let normalizedWake = wakeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return normalizedWake == "mentions"
+            || normalizedWake == "anything"
+            || normalizedWake == "waiting"
+            || normalizedWake == "idle"
+    }
+
+    /// True only when this member is actively executing a turn (not killed, stopped, or waiting/parked on the board).
+    var isActivelyWorking: Bool {
+        guard !isKilledState, !isStoppedState, !isWaitingState else {
+            return false
+        }
+        let normalizedWake = wakeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        if normalizedWake == "working" {
+            return true
+        }
+        if normalizedWake.isEmpty {
+            return phase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "RUNNING"
+        }
+        return false
+    }
+
+    /// Returns a settled copy for ended/recovered Swarm sessions, preserving `killed` members.
+    func settledForEndedSession() -> SwarmMemberSnapshot {
+        guard !isKilledState else { return self }
+        var settled = self
+        let phaseUpper = settled.phase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let desiredUpper = settled.desiredState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if phaseUpper.isEmpty || phaseUpper == "RUNNING" {
+            settled.phase = "STOPPED"
+        }
+        if desiredUpper.isEmpty || desiredUpper == "RUNNING" {
+            settled.desiredState = "STOPPED"
+        }
+        settled.wakeMode = nil
+        return settled
+    }
 }
 
 /// Outcome-grouped topic thread declared in an Antigravity Swarm `plan.json`.
@@ -858,6 +924,29 @@ struct SwarmBoardState: Codable, Equatable, Hashable, Sendable {
         self.plan = plan
         self.members = members
         self.messages = messages
+    }
+
+    /// True when at least one non-coordinator Swarm worker is actively executing a turn.
+    var hasActiveWorkers: Bool {
+        members.contains { !$0.isCoordinator && $0.isActivelyWorking }
+    }
+
+    /// True only when the host thread is actively running and at least one Swarm worker is actively working.
+    func isRunning(in hostThread: AgentThreadRecord?) -> Bool {
+        guard let hostThread, hostThread.isSwarmHostActive else { return false }
+        return hasActiveWorkers
+    }
+
+    /// True when any non-killed member still retains in-flight/parked state (`RUNNING`/`working`/`mentions`) to settle.
+    var needsFinalization: Bool {
+        members.contains { $0.settledForEndedSession() != $0 }
+    }
+
+    /// Returns a copy whose non-killed members are transitioned to `STOPPED` when the host session has ended.
+    func finalizedForEndedSession() -> SwarmBoardState {
+        var copy = self
+        copy.members = members.map { $0.settledForEndedSession() }
+        return copy
     }
 }
 
@@ -2111,6 +2200,15 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var swarmBoardState: SwarmBoardState?
 
     var isChildThread: Bool { origin.isChildThread }
+
+    /// True while this thread itself has an active in-flight turn capable of hosting live Swarm workers.
+    var isSwarmHostActive: Bool {
+        guard isRunning, !isArchived else { return false }
+        if let lastTurn = turns.last {
+            return lastTurn.status.isActive
+        }
+        return true
+    }
 
     /// Structured task-progress steps from the latest turn in this thread (automatically reset when a new turn begins).
     var currentTurnTaskSteps: [AgentTaskStep] {

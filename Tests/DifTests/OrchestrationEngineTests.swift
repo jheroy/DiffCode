@@ -1927,6 +1927,134 @@ final class OrchestrationEngineTests: XCTestCase {
         }
     }
 
+    func testSwarmBoardStateFinalizesOnTurnFinishRecoverySettleAndViewModel() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let staleBoard = SwarmBoardState(
+            swarmID: "swarm-1",
+            title: "Swarm Session",
+            members: [
+                SwarmMemberSnapshot(
+                    name: "coordinator",
+                    role: "coordinator",
+                    phase: "RUNNING",
+                    desiredState: "RUNNING",
+                    wakeMode: "mentions",
+                    killed: false
+                ),
+                SwarmMemberSnapshot(
+                    name: "worker-1",
+                    role: "worker",
+                    phase: "RUNNING",
+                    desiredState: "RUNNING",
+                    wakeMode: "working",
+                    killed: false
+                ),
+                SwarmMemberSnapshot(
+                    name: "worker-2",
+                    role: "worker",
+                    phase: "KILLED",
+                    desiredState: "KILLED",
+                    killed: true
+                ),
+            ]
+        )
+        session.customDeltaEmitter = { onDelta in
+            onDelta(.swarmBoardUpdated(staleBoard))
+            onDelta(.messageDelta("All done"))
+        }
+
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (store, _, engine) = makeEngine(driver: driver)
+        let thread = try await engine.execute(.createThread(
+            id: nil,
+            title: "Swarm Host",
+            origin: .chat,
+            projectID: UUID(),
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        ))!
+
+        try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Run swarm",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil {
+            guard let latest = await engine.thread(id: thread.id) else { return false }
+            return !latest.isRunning && latest.turns.count == 1
+        }
+
+        let rawFinished = await engine.thread(id: thread.id)
+        let finished = try XCTUnwrap(rawFinished)
+        let finishedBoard = try XCTUnwrap(finished.swarmBoardState)
+        XCTAssertFalse(finishedBoard.hasActiveWorkers)
+        XCTAssertFalse(finishedBoard.needsFinalization)
+        XCTAssertFalse(finishedBoard.isRunning(in: finished))
+        XCTAssertEqual(finishedBoard.members.first(where: { $0.name == "worker-1" })?.phase, "STOPPED")
+        XCTAssertTrue(finishedBoard.members.first(where: { $0.name == "worker-2" })?.killed == true)
+
+        // Historical completed thread on disk with stale unfinalized `swarmBoardState` is settled by `recoverInterruptedRuns`
+        // without injecting an interruption note.
+        let historicalID = UUID()
+        let historicalTurn = AgentTurnRecord(
+            userMessage: "Historical prompt",
+            assistantMarkdown: "Historical response",
+            status: .completed,
+            finishedAt: Date()
+        )
+        let historicalThread = AgentThreadRecord(
+            id: historicalID,
+            title: "Historical Swarm",
+            turns: [historicalTurn],
+            isRunning: false,
+            latestTurnStatus: .completed,
+            swarmBoardState: staleBoard
+        )
+        try await store.save(historicalThread)
+        let recovery = await engine.recoverInterruptedRuns(prepareAutoResume: true)
+        XCTAssertTrue(recovery.autoResumeCandidates.isEmpty)
+        let rawRecovered = await engine.thread(id: historicalID)
+        let recoveredHistorical = try XCTUnwrap(rawRecovered)
+        XCTAssertEqual(recoveredHistorical.turns.count, 1)
+        XCTAssertEqual(recoveredHistorical.turns[0].status, .completed)
+        XCTAssertFalse(recoveredHistorical.turns[0].items.contains {
+            if case .statusNote = $0.kind { return true }
+            return false
+        })
+        let recoveredBoard = try XCTUnwrap(recoveredHistorical.swarmBoardState)
+        XCTAssertFalse(recoveredBoard.hasActiveWorkers)
+        XCTAssertFalse(recoveredBoard.needsFinalization)
+
+        // `ThreadStore.settle` also finalizes any stale `swarmBoardState`.
+        let settleID = UUID()
+        try await store.save(AgentThreadRecord(
+            id: settleID,
+            title: "Settle Swarm",
+            turns: [historicalTurn],
+            isRunning: false,
+            latestTurnStatus: .completed,
+            swarmBoardState: staleBoard
+        ))
+        let rawSettled = try await store.settle(id: settleID)
+        let settled = try XCTUnwrap(rawSettled)
+        let settledBoard = try XCTUnwrap(settled.swarmBoardState)
+        XCTAssertFalse(settledBoard.needsFinalization)
+
+        // UI ViewModel `effectiveSwarmBoardState(for:)` normalizes stale ended/historical snapshots immediately.
+        await MainActor.run {
+            let vm = AgentWorkspaceViewModel()
+            vm.threads = [historicalThread]
+            let effective = vm.effectiveSwarmBoardState(for: historicalThread)
+            XCTAssertNotNil(effective)
+            XCTAssertFalse(effective?.hasActiveWorkers ?? true)
+            XCTAssertFalse(effective?.isRunning(in: historicalThread) ?? true)
+        }
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

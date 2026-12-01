@@ -1464,6 +1464,9 @@ extension AppStore {
                 agentWorkspace.threads[idx].isRunning = false
                 agentWorkspace.threads[idx].latestTurnStatus = turn.status
                 agentWorkspace.threads[idx].questionDraftsByRequestID.removeAll()
+                if let boardState = agentWorkspace.threads[idx].swarmBoardState, boardState.needsFinalization {
+                    agentWorkspace.threads[idx].swarmBoardState = boardState.finalizedForEndedSession()
+                }
             }
             let finishedThread = self.agentWorkspace.threads.first(where: { $0.id == threadID })
             if finishedThread?.origin != .subagent,

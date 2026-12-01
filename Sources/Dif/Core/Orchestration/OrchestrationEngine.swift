@@ -1056,6 +1056,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 || record.latestTurnStatus?.isActive == true
                 || record.subagentMetadata?.status.isActive == true
                 || record.turns.contains { $0.status.isActive || Self.hasActiveItem(in: $0) }
+                || record.swarmBoardState?.needsFinalization == true
             if hasActiveWork {
                 record.isRunning = false
                 for idx in record.turns.indices where record.turns[idx].status.isActive || Self.hasActiveItem(in: record.turns[idx]) {
@@ -1072,6 +1073,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     meta.status = .cancelled
                     meta.finishedAt = meta.finishedAt ?? now
                     record.subagentMetadata = meta
+                }
+                if let boardState = record.swarmBoardState, boardState.needsFinalization {
+                    record.swarmBoardState = boardState.finalizedForEndedSession()
                 }
             }
             if clearQueue && !record.queuedMessages.isEmpty {
@@ -2461,6 +2465,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 if let lastStatus = record.latestTurnStatus, lastStatus.isActive {
                     record.latestTurnStatus = .cancelled
                 }
+                if let boardState = record.swarmBoardState, boardState.needsFinalization {
+                    record.swarmBoardState = boardState.finalizedForEndedSession()
+                }
                 return nil
             }
 
@@ -2519,6 +2526,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             record.latestTurnStatus = resolvedStatus
             record.hasUnread = true
             record.questionDraftsByRequestID.removeAll()
+            if let boardState = record.swarmBoardState, boardState.needsFinalization {
+                record.swarmBoardState = boardState.finalizedForEndedSession()
+            }
             if resolvedStatus.isFailed {
                 record.settledOverride = .active
                 record.unsettledAt = finishedAt
@@ -2809,6 +2819,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     private static func needsOrphanedRunRecovery(_ record: AgentThreadRecord) -> Bool {
+        if record.swarmBoardState?.needsFinalization == true {
+            return true
+        }
         if isAwaitingInteractiveQuestion(record) {
             if record.isRunning {
                 return true
@@ -2962,6 +2975,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             finalizeOpenThinkingItem(in: &record.turns[lastIdx], durationSeconds: nil)
             record.latestTurnStatus = record.turns[lastIdx].status
+            if let boardState = record.swarmBoardState, boardState.needsFinalization {
+                record.swarmBoardState = boardState.finalizedForEndedSession()
+            }
             record.updatedAt = now
             return true
         }
@@ -2995,6 +3011,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             meta.status = .cancelled
             meta.finishedAt = meta.finishedAt ?? now
             record.subagentMetadata = meta
+        }
+        if let boardState = record.swarmBoardState, boardState.needsFinalization {
+            record.swarmBoardState = boardState.finalizedForEndedSession()
         }
         record.updatedAt = now
         return true

@@ -2981,7 +2981,8 @@ private actor AntigravitySessionActor {
             )
             if let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
                 profileDirectory: profileDirectory,
-                rootSessionID: resolvedSessionID
+                rootSessionID: resolvedSessionID,
+                finalize: true
             ), boardState != emittedSwarmBoardState {
                 if let onDelta = activeDeltaHandler {
                     pendingSwarmBoardState = nil
@@ -3501,7 +3502,8 @@ private actor AntigravitySessionActor {
         }
         if let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
             profileDirectory: profileDirectory,
-            rootSessionID: rootSessionID
+            rootSessionID: rootSessionID,
+            finalize: finalize
         ), boardState != emittedSwarmBoardState {
             pendingSwarmBoardState = nil
             emittedSwarmBoardState = boardState

@@ -515,7 +515,8 @@ enum AntigravitySubagentSupport: Sendable {
     /// and returns the current `SwarmBoardState`, or `nil` when no swarm artifacts have been populated.
     static func scanSwarmBoardState(
         profileDirectory: URL,
-        rootSessionID: String
+        rootSessionID: String,
+        finalize: Bool = false
     ) -> SwarmBoardState? {
         guard isSafeSessionID(rootSessionID) else { return nil }
         let brainRoot = profileDirectory
@@ -541,7 +542,8 @@ enum AntigravitySubagentSupport: Sendable {
             membersJSON: membersData,
             planJSON: planData,
             boardJSONL: boardText,
-            fallbackSwarmID: rootSessionID
+            fallbackSwarmID: rootSessionID,
+            finalize: finalize
         )
     }
 
@@ -552,7 +554,8 @@ enum AntigravitySubagentSupport: Sendable {
         membersJSON: Data?,
         planJSON: Data?,
         boardJSONL: String?,
-        fallbackSwarmID: String
+        fallbackSwarmID: String,
+        finalize: Bool = false
     ) -> SwarmBoardState? {
         let swarmRoot = swarmJSON.flatMap { try? JSONValue.decode(from: $0) }
         let swarmID = stringValue(in: swarmRoot, keys: ["swarm_id", "swarmId"]) ?? fallbackSwarmID
@@ -567,7 +570,7 @@ enum AntigravitySubagentSupport: Sendable {
         }
 
         let resolvedMessages = resolveBoardReplies(rawMessages, explicitReplySeqs: explicitReplySeqs)
-        return SwarmBoardState(
+        let state = SwarmBoardState(
             swarmID: swarmID,
             title: title,
             createdAt: createdAt,
@@ -575,6 +578,7 @@ enum AntigravitySubagentSupport: Sendable {
             members: members,
             messages: resolvedMessages
         )
+        return finalize ? state.finalizedForEndedSession() : state
     }
 
     /// Extracts `@mentions`, leading `[statusTag]`, valid `#seq` references, and multi-level `inferredParentSeq`

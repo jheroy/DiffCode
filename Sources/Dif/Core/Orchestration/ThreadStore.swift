@@ -382,6 +382,10 @@ actor ThreadStore {
             record.subagentMetadata = meta
             mutated = true
         }
+        if let boardState = record.swarmBoardState, boardState.needsFinalization {
+            record.swarmBoardState = boardState.finalizedForEndedSession()
+            mutated = true
+        }
         if record.settledOverride != .settled {
             record.settledOverride = .settled
             record.settledAt = now

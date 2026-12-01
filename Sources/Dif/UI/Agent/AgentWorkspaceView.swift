@@ -1367,13 +1367,21 @@ final class AgentWorkspaceViewModel {
     }
 
     func effectiveSwarmBoardState(for thread: AgentThreadRecord?) -> SwarmBoardState? {
-        if let direct = thread?.swarmBoardState {
-            return direct
+        let resolvedParent = effectiveSwarmParentThread(for: thread)
+        let rawBoard: SwarmBoardState? = {
+            if let direct = thread?.swarmBoardState {
+                return direct
+            }
+            if thread?.origin == .subagent {
+                return resolvedParent?.swarmBoardState
+            }
+            return nil
+        }()
+        guard let rawBoard else { return nil }
+        if resolvedParent?.isSwarmHostActive == true {
+            return rawBoard
         }
-        if thread?.origin == .subagent {
-            return effectiveSwarmParentThread(for: thread)?.swarmBoardState
-        }
-        return nil
+        return rawBoard.finalizedForEndedSession()
     }
 
     func openSwarmBoardDrawer(highlightedSeq: Int? = nil) {
@@ -12778,14 +12786,14 @@ struct AgentParentSubagentsStrip: View {
             }
 
             if let boardState {
-                let hasActiveMembers = boardState.members.contains { !$0.killed && ($0.wakeMode == "working" || $0.phase == "RUNNING") }
+                let isSwarmActive = boardState.isRunning(in: resolvedParent)
                 Button {
                     withAnimation(.snappy(duration: 0.18)) {
                         viewModel.toggleSwarmBoardDrawer()
                     }
                 } label: {
                     HStack(spacing: 5) {
-                        if hasActiveMembers {
+                        if isSwarmActive {
                             AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
                         } else {
                             Image(systemName: "bubble.left.and.text.bubble.right.fill")

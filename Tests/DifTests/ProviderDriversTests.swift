@@ -1785,6 +1785,117 @@ server.serve_forever()
         let decodedLegacy = try JSONDecoder().decode(AgentThreadRecord.self, from: legacyCleanData)
         XCTAssertNil(decodedLegacy.swarmBoardState)
     }
+
+    func testSwarmBoardActiveVsEndedAndWaitingMemberStates() throws {
+        let profileDir = try makeTempDir("dif-agy-swarm-spinner")
+        let rootID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        let swarmDir = profileDir
+            .appendingPathComponent("antigravity-acp/brain/\(rootID)/.system_generated/swarm", isDirectory: true)
+        try FileManager.default.createDirectory(at: swarmDir, withIntermediateDirectories: true)
+
+        try """
+        {
+          "title": "Spinner Test Swarm",
+          "members": {
+            "coordinator": {
+              "conversation_id": "\(rootID)",
+              "role": "coordinator",
+              "desired_state": "RUNNING",
+              "phase": "RUNNING",
+              "wake_mode": "working",
+              "killed": false
+            },
+            "worker-working": {
+              "conversation_id": "11111111-1111-1111-1111-111111111111",
+              "role": "worker",
+              "desired_state": "RUNNING",
+              "phase": "RUNNING",
+              "wake_mode": "working",
+              "killed": false
+            },
+            "worker-waiting": {
+              "conversation_id": "22222222-2222-2222-2222-222222222222",
+              "role": "worker",
+              "desired_state": "RUNNING",
+              "phase": "RUNNING",
+              "wake_mode": "mentions",
+              "killed": false
+            },
+            "worker-killed": {
+              "conversation_id": "33333333-3333-3333-3333-333333333333",
+              "role": "worker",
+              "desired_state": "KILLED",
+              "phase": "KILLED",
+              "killed": true
+            }
+          }
+        }
+        """.write(to: swarmDir.appendingPathComponent("members.json"), atomically: true, encoding: .utf8)
+
+        let liveBoard = try XCTUnwrap(AntigravitySubagentSupport.scanSwarmBoardState(
+            profileDirectory: profileDir,
+            rootSessionID: rootID,
+            finalize: false
+        ))
+        XCTAssertTrue(liveBoard.hasActiveWorkers)
+
+        let runningTurn = AgentTurnRecord(userMessage: "Run swarm", status: .running)
+        let runningThread = AgentThreadRecord(
+            title: "Live Swarm",
+            turns: [runningTurn],
+            isRunning: true,
+            latestTurnStatus: .running,
+            swarmBoardState: liveBoard
+        )
+        XCTAssertTrue(liveBoard.isRunning(in: runningThread))
+
+        let completedTurn = AgentTurnRecord(userMessage: "Run swarm", status: .completed)
+        let endedThread = AgentThreadRecord(
+            title: "Ended Swarm",
+            turns: [completedTurn],
+            isRunning: false,
+            latestTurnStatus: .completed,
+            swarmBoardState: liveBoard
+        )
+        XCTAssertFalse(liveBoard.isRunning(in: endedThread), "Ended host thread must stop Swarm spinner even with stale board snapshot")
+        XCTAssertFalse(liveBoard.isRunning(in: nil))
+
+        // Waiting (`mentions`/`anything` even when phase == RUNNING), stopped, and coordinator-only working must NOT spin.
+        let waitingWorker = SwarmMemberSnapshot(name: "worker-wait", role: "worker", phase: "RUNNING", desiredState: "RUNNING", wakeMode: "mentions", killed: false)
+        let anythingWorker = SwarmMemberSnapshot(name: "worker-any", role: "worker", phase: "RUNNING", desiredState: "RUNNING", wakeMode: "anything", killed: false)
+        let stoppedWorker = SwarmMemberSnapshot(name: "worker-stop", role: "worker", phase: "STOPPED", desiredState: "STOPPED", wakeMode: nil, killed: false)
+        let killedWorker = SwarmMemberSnapshot(name: "worker-dead", role: "worker", phase: "RUNNING", desiredState: "RUNNING", wakeMode: "working", killed: true)
+        let coordinatorWorking = SwarmMemberSnapshot(name: "coordinator", role: "coordinator", phase: "RUNNING", desiredState: "RUNNING", wakeMode: "working", killed: false)
+
+        XCTAssertFalse(waitingWorker.isActivelyWorking)
+        XCTAssertFalse(anythingWorker.isActivelyWorking)
+        XCTAssertFalse(stoppedWorker.isActivelyWorking)
+        XCTAssertFalse(killedWorker.isActivelyWorking)
+        XCTAssertEqual(SwarmBoardFormatting.memberStatusLabel(waitingWorker), L("Waiting for mentions", "等待 @ 唤醒"))
+        XCTAssertEqual(SwarmBoardFormatting.memberStatusLabel(stoppedWorker), L("Stopped", "已停止"))
+
+        let idleBoard = SwarmBoardState(
+            swarmID: rootID,
+            members: [coordinatorWorking, waitingWorker, anythingWorker, stoppedWorker, killedWorker]
+        )
+        XCTAssertFalse(idleBoard.hasActiveWorkers)
+        XCTAssertFalse(idleBoard.isRunning(in: runningThread))
+
+        // Scanning with finalize: true settles active/parked non-killed members to STOPPED and preserves killed members.
+        let finalizedBoard = try XCTUnwrap(AntigravitySubagentSupport.scanSwarmBoardState(
+            profileDirectory: profileDir,
+            rootSessionID: rootID,
+            finalize: true
+        ))
+        XCTAssertFalse(finalizedBoard.hasActiveWorkers)
+        XCTAssertFalse(finalizedBoard.needsFinalization)
+        let finalizedWorking = try XCTUnwrap(finalizedBoard.members.first { $0.name == "worker-working" })
+        XCTAssertEqual(finalizedWorking.phase, "STOPPED")
+        XCTAssertEqual(finalizedWorking.desiredState, "STOPPED")
+        XCTAssertNil(finalizedWorking.wakeMode)
+        let finalizedKilled = try XCTUnwrap(finalizedBoard.members.first { $0.name == "worker-killed" })
+        XCTAssertTrue(finalizedKilled.killed)
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

@@ -144,46 +144,43 @@ enum SwarmBoardFormatting {
     }
 
     static func isCoordinatorMember(_ member: SwarmMemberSnapshot) -> Bool {
-        member.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "coordinator"
-            || normalizeAgentName(member.name) == "coordinator"
+        member.isCoordinator
     }
 
     static func isKilledMember(_ member: SwarmMemberSnapshot) -> Bool {
-        member.killed
-            || member.phase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "KILLED"
-            || member.desiredState.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "KILLED"
+        member.isKilledState
     }
 
     static func memberStatusColor(_ member: SwarmMemberSnapshot) -> Color {
-        if isKilledMember(member) {
+        if member.isKilledState {
             return Color.difText3
         }
-        let wake = member.wakeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if wake == "working" {
-            return Color.indigo
+        if member.isStoppedState {
+            return Color.difText3.opacity(0.65)
         }
-        if member.phase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "RUNNING" {
-            return Color.difAdded
-        }
-        if wake == "mentions" || wake == "anything" {
+        if member.isWaitingState {
             return Color.orange
+        }
+        if member.isActivelyWorking {
+            let wake = member.wakeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return wake == "working" ? Color.indigo : Color.difAdded
         }
         return Color.difText3.opacity(0.65)
     }
 
     static func memberStatusLabel(_ member: SwarmMemberSnapshot) -> String {
-        if isKilledMember(member) {
+        if member.isKilledState {
             return L("Killed", "已结束")
         }
-        let wake = member.wakeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-        if wake == "working" {
-            return L("Working", "工作中")
+        if member.isStoppedState {
+            return L("Stopped", "已停止")
         }
-        if member.phase.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() == "RUNNING" {
-            return L("Running", "运行中")
-        }
-        if wake == "mentions" || wake == "anything" {
+        if member.isWaitingState {
             return L("Waiting for mentions", "等待 @ 唤醒")
+        }
+        if member.isActivelyWorking {
+            let wake = member.wakeMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return wake == "working" ? L("Working", "工作中") : L("Running", "运行中")
         }
         return L("Idle", "空闲")
     }
