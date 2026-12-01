@@ -666,6 +666,7 @@ actor ProviderRegistry {
                                      .slashCommandsUpdated,
                                      .subagentUpdated,
                                      .subagentChildEvent,
+                                     .swarmBoardUpdated,
                                      .turnCompleted,
                                      .turnFailed:
                                     break

@@ -1640,6 +1640,151 @@ server.serve_forever()
         XCTAssertTrue(completedSummary.isAllCompleted)
         XCTAssertEqual(completedSummary.progressFraction, 1.0, accuracy: 0.001)
     }
+
+    func testSwarmBoardScanningReplyResolutionTreeBuildingAndPersistence() throws {
+        let profileDir = try makeTempDir("dif-agy-swarm-board")
+        let rootID = "93f8c8df-082a-4939-afe7-24402848a3c0"
+        let swarmDir = profileDir
+            .appendingPathComponent("antigravity-acp/brain/\(rootID)/.system_generated/swarm", isDirectory: true)
+        try FileManager.default.createDirectory(at: swarmDir, withIntermediateDirectories: true)
+
+        try """
+        {"version":1,"backend":"local","swarm_id":"\(rootID)","created_at":"2026-11-29T02:21:10Z"}
+        """.write(to: swarmDir.appendingPathComponent("swarm.json"), atomically: true, encoding: .utf8)
+
+        try """
+        {
+          "title": "DiffCode Swarm Board",
+          "members": {
+            "worker-a": {
+              "conversation_id": "11111111-1111-1111-1111-111111111111",
+              "role": "worker",
+              "desired_state": "RUNNING",
+              "phase": "RUNNING",
+              "wake_mode": "working",
+              "last_read_seq": 4,
+              "killed": false,
+              "model": "gemini-4-hydrogen-high"
+            },
+            "coordinator": {
+              "conversation_id": "\(rootID)",
+              "role": "coordinator",
+              "desired_state": "RUNNING",
+              "phase": "RUNNING",
+              "wake_mode": "mentions",
+              "last_read_seq": 5,
+              "killed": false,
+              "model": "gemini-4-hydrogen-high"
+            }
+          }
+        }
+        """.write(to: swarmDir.appendingPathComponent("members.json"), atomically: true, encoding: .utf8)
+
+        try """
+        {
+          "goal": {"title": "Build Swarm Board", "line": "Forum drawer for board messages"},
+          "tasks": {"worker-a": "Implement parser", "worker-b": "Build UI"},
+          "threads": [{"id": "t-board", "title": "Board UI", "goal": "Threaded replies", "tasks": ["worker-a", "worker-b"]}]
+        }
+        """.write(to: swarmDir.appendingPathComponent("plan.json"), atomically: true, encoding: .utf8)
+
+        let boardLines = [
+            #"{"seq":1,"agent":"coordinator","text":"@worker-a Implement parser in Sources/Foo.swift#L12 with color #1a2b3c.\n# Heading ignored","time":"2026-11-29 10:21:11","kind":"brief","request_id":"req-1"}"#,
+            #"{"seq":2,"agent":"worker-a","text":"@worker-b Need UI callback signature?","time":"2026-11-29 10:22:00","request_id":"req-2"}"#,
+            #"{"seq":3,"agent":"worker-b","text":"@worker-a Here is the signature!","time":"2026-11-29 10:23:00","request_id":"req-3"}"#,
+            #"{"seq":4,"agent":"coordinator","text":"@worker-a Please finish verification and report back.","time":"2026-11-29 10:25:00","request_id":"req-4"}"#,
+            #"{"seq":5,"agent":"worker-a","text":"@coordinator [done] Completed parser and tests.","time":"2026-11-29 10:26:00","request_id":"req-5"}"#,
+            #"{"seq":6,"agent":"monitor","text":"@coordinator [stall] Follow up on #4 and #5.","time":"2026-11-29 10:27:00","request_id":"req-6"}"#,
+        ].joined(separator: "\n")
+        try boardLines.write(to: swarmDir.appendingPathComponent("board.jsonl"), atomically: true, encoding: .utf8)
+
+        let state = try XCTUnwrap(AntigravitySubagentSupport.scanSwarmBoardState(
+            profileDirectory: profileDir,
+            rootSessionID: rootID
+        ))
+        XCTAssertEqual(state.swarmID, rootID)
+        XCTAssertEqual(state.title, "DiffCode Swarm Board")
+        XCTAssertEqual(state.members.first?.name, "coordinator")
+        XCTAssertEqual(state.plan?.goalTitle, "Build Swarm Board")
+        XCTAssertEqual(state.plan?.threads.first?.tasks, ["worker-a", "worker-b"])
+        XCTAssertEqual(state.messages.count, 6)
+
+        let msg1 = state.messages[0]
+        XCTAssertNil(msg1.inferredParentSeq)
+        XCTAssertEqual(msg1.statusTag, "brief")
+        XCTAssertTrue(msg1.referencedSeqs.isEmpty, "Must ignore #L12, #1a2b3c, and markdown heading")
+        XCTAssertEqual(msg1.mentions, ["worker-a"])
+
+        let msg3 = state.messages[2]
+        XCTAssertEqual(msg3.inferredParentSeq, 2, "worker-b replying to worker-a should thread under #2")
+
+        let msg4 = state.messages[3]
+        XCTAssertEqual(msg4.inferredParentSeq, 1, "Coordinator follow-up to worker-a should thread under brief #1")
+
+        let msg5 = state.messages[4]
+        XCTAssertEqual(msg5.inferredParentSeq, 4, "worker-a [done] should reply to coordinator's latest prompt #4")
+        XCTAssertEqual(msg5.statusTag, "done")
+
+        let msg6 = state.messages[5]
+        XCTAssertEqual(msg6.referencedSeqs, [4, 5])
+        XCTAssertEqual(msg6.inferredParentSeq, 4, "Explicit #4 citation takes precedence as primary reply target")
+        XCTAssertEqual(msg6.statusTag, "stall")
+
+        // Verify SwarmBoardTreeBuilder builds nested forum threads without losing any node.
+        let threads = SwarmBoardTreeBuilder.buildThreads(from: state.messages)
+        XCTAssertEqual(threads.map(\.root.seq), [1, 2])
+        XCTAssertEqual(threads[0].replies.map(\.message.seq), [4, 5, 6])
+        XCTAssertEqual(threads[0].replies.map(\.depth), [1, 2, 2])
+        XCTAssertEqual(threads[1].replies.map(\.message.seq), [3])
+
+        // Verify AntigravityDriver detects swarm board tool calls and skips MCP lookalikes.
+        var knownTaskStepIDs: Set<String> = []
+        var sawSwarm = false
+        _ = AntigravityDriver.parseSessionUpdate(
+            .object([
+                "update": .object([
+                    "sessionUpdate": .string("tool_call"),
+                    "toolCallId": .string("call_post_1"),
+                    "title": .string("Run post_message"),
+                    "kind": .string("other"),
+                    "rawInput": .object(["text": .string("@coordinator [done]")]),
+                ])
+            ]),
+            knownTaskStepToolCallIDs: &knownTaskStepIDs,
+            sawSwarmActivity: &sawSwarm
+        )
+        XCTAssertTrue(sawSwarm)
+
+        var sawMCPLookalike = false
+        _ = AntigravityDriver.parseSessionUpdate(
+            .object([
+                "update": .object([
+                    "sessionUpdate": .string("tool_call"),
+                    "toolCallId": .string("call_mcp_post"),
+                    "title": .string("post_message"),
+                    "kind": .string("other"),
+                    "_meta": .object(["is_mcp_tool_call": .bool(true)]),
+                ])
+            ]),
+            knownTaskStepToolCallIDs: &knownTaskStepIDs,
+            sawSwarmActivity: &sawMCPLookalike
+        )
+        XCTAssertFalse(sawMCPLookalike)
+
+        // Verify AgentThreadRecord backward-compatible decoding and swarmBoardState persistence.
+        var record = AgentThreadRecord(title: "Swarm Thread", swarmBoardState: state)
+        let encoded = try JSONEncoder().encode(record)
+        let decoded = try JSONDecoder().decode(AgentThreadRecord.self, from: encoded)
+        XCTAssertEqual(decoded.swarmBoardState, state)
+
+        record.swarmBoardState = nil
+        let legacyData = try JSONEncoder().encode(record)
+        var legacyDict = try XCTUnwrap(JSONSerialization.jsonObject(with: legacyData) as? [String: Any])
+        legacyDict.removeValue(forKey: "swarmBoardState")
+        let legacyCleanData = try JSONSerialization.data(withJSONObject: legacyDict)
+        let decodedLegacy = try JSONDecoder().decode(AgentThreadRecord.self, from: legacyCleanData)
+        XCTAssertNil(decodedLegacy.swarmBoardState)
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

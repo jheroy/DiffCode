@@ -2380,6 +2380,19 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         _ params: JSONValue?,
         knownTaskStepToolCallIDs: inout Set<String>
     ) -> [ProviderStreamDelta] {
+        var ignoredSwarmActivity = false
+        return parseSessionUpdate(
+            params,
+            knownTaskStepToolCallIDs: &knownTaskStepToolCallIDs,
+            sawSwarmActivity: &ignoredSwarmActivity
+        )
+    }
+
+    static func parseSessionUpdate(
+        _ params: JSONValue?,
+        knownTaskStepToolCallIDs: inout Set<String>,
+        sawSwarmActivity: inout Bool
+    ) -> [ProviderStreamDelta] {
         guard let update = params?["update"],
               let kind = update["sessionUpdate"]?.stringValue else {
             return []
@@ -2429,6 +2442,10 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 return []
             }
 
+            if isSwarmToolCall(title: rawTitle, name: rawName, meta: update["_meta"]) {
+                sawSwarmActivity = true
+            }
+
             if let launches = AntigravitySubagentSupport.classifyToolCall(
                 toolCallID: id,
                 title: title,
@@ -2438,6 +2455,9 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 meta: update["_meta"],
                 status: mappedStatus
             ) {
+                if launches.contains(where: { $0.isSwarm }) {
+                    sawSwarmActivity = true
+                }
                 return launches.map { launch in
                     let resolvedStatus: AgentSubagentStatus = {
                         switch mappedStatus {
@@ -2549,6 +2569,38 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             return true
         }
         return false
+    }
+
+    static func isSwarmToolCall(title: String, name: String?, meta: JSONValue?) -> Bool {
+        if meta?["is_mcp_tool_call"]?.boolValue == true {
+            return false
+        }
+        if let swarmMetaTool = meta?["antigravity"]?["swarm"]?["tool"]?.stringValue?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased(),
+           !swarmMetaTool.isEmpty {
+            return true
+        }
+        if let antigravityTool = meta?["antigravity"]?["tool"]?.stringValue,
+           isSwarmToolIdentifier(antigravityTool) {
+            return true
+        }
+        if isSwarmToolIdentifier(title) {
+            return true
+        }
+        if let name, isSwarmToolIdentifier(name) {
+            return true
+        }
+        return false
+    }
+
+    private static func isSwarmToolIdentifier(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return false }
+        return lower.contains("post_message")
+            || lower.contains("read_board")
+            || lower.contains("swarm_wait")
+            || lower.contains("swarm")
     }
 
     static func parseUpdateSteps(from update: JSONValue) -> [AgentTaskStep]? {
@@ -2824,6 +2876,8 @@ private actor AntigravitySessionActor {
     private var turnCancelled = false
     private var trackedSubagentLaunches: [String: AntigravitySubagentSupport.LaunchDescriptor] = [:]
     private var emittedSubagentSnapshots: [String: AntigravitySubagentSupport.ScannedSubagentSnapshot] = [:]
+    private var emittedSwarmBoardState: SwarmBoardState?
+    private var pendingSwarmBoardState: SwarmBoardState?
     private var preExistingChildTranscriptSizes: [String: Int64] = [:]
     private var subagentPollTask: Task<Void, Never>?
     private var suppressedTaskStepToolCallIDs: Set<String> = []
@@ -2925,8 +2979,22 @@ private actor AntigravitySessionActor {
                 profileDirectory: profileDirectory,
                 rootSessionID: resolvedSessionID
             )
+            if let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
+                profileDirectory: profileDirectory,
+                rootSessionID: resolvedSessionID
+            ), boardState != emittedSwarmBoardState {
+                if let onDelta = activeDeltaHandler {
+                    pendingSwarmBoardState = nil
+                    emittedSwarmBoardState = boardState
+                    onDelta(.swarmBoardUpdated(boardState))
+                } else {
+                    pendingSwarmBoardState = boardState
+                }
+            }
         } else {
             self.preExistingChildTranscriptSizes = [:]
+            self.emittedSwarmBoardState = nil
+            self.pendingSwarmBoardState = nil
         }
         recordSessionCatalogMetadata(from: sessionResult)
 
@@ -2984,6 +3052,8 @@ private actor AntigravitySessionActor {
         }
         self.sessionID = sid
         self.preExistingChildTranscriptSizes = [:]
+        self.emittedSwarmBoardState = nil
+        self.pendingSwarmBoardState = nil
         recordSessionCatalogMetadata(from: forked)
         if let modelSelection {
             try await applyModelSelection(modelSelection, on: conn, sessionID: sid)
@@ -3044,6 +3114,13 @@ private actor AntigravitySessionActor {
             let buffered = pendingSlashCommands
             pendingSlashCommands = []
             onDelta(.slashCommandsUpdated(buffered))
+        }
+        if let pendingBoard = pendingSwarmBoardState {
+            pendingSwarmBoardState = nil
+            if pendingBoard != emittedSwarmBoardState {
+                emittedSwarmBoardState = pendingBoard
+                onDelta(.swarmBoardUpdated(pendingBoard))
+            }
         }
 
         if let modelSelection, modelSelection != self.modelSelection {
@@ -3315,7 +3392,12 @@ private actor AntigravitySessionActor {
 
     private func handleNotification(method: String, params: JSONValue?) async {
         guard method == "session/update" else { return }
-        let deltas = AntigravityDriver.parseSessionUpdate(params, knownTaskStepToolCallIDs: &suppressedTaskStepToolCallIDs)
+        var sawSwarmActivity = false
+        let deltas = AntigravityDriver.parseSessionUpdate(
+            params,
+            knownTaskStepToolCallIDs: &suppressedTaskStepToolCallIDs,
+            sawSwarmActivity: &sawSwarmActivity
+        )
         for delta in deltas {
             if case .slashCommandsUpdated(let cmds) = delta {
                 onSlashCommandsUpdated?(cmds)
@@ -3331,9 +3413,20 @@ private actor AntigravitySessionActor {
                     thinkingStart = Date()
                 }
                 onDelta(delta)
-            case .messageDelta, .toolCallStarted, .taskStepsUpdated:
+            case .messageDelta, .taskStepsUpdated:
                 finishThinkingIfNeeded(onDelta: onDelta)
                 onDelta(delta)
+            case .toolCallStarted:
+                finishThinkingIfNeeded(onDelta: onDelta)
+                onDelta(delta)
+                if sawSwarmActivity {
+                    startSubagentPollingIfNeeded()
+                }
+            case .toolCallUpdated:
+                onDelta(delta)
+                if sawSwarmActivity {
+                    startSubagentPollingIfNeeded()
+                }
             case .subagentUpdated(let payload):
                 finishThinkingIfNeeded(onDelta: onDelta)
                 recordTrackedSubagentLaunch(payload)
@@ -3342,6 +3435,9 @@ private actor AntigravitySessionActor {
             default:
                 onDelta(delta)
             }
+        }
+        if sawSwarmActivity, activeDeltaHandler != nil {
+            startSubagentPollingIfNeeded()
         }
     }
 
@@ -3402,6 +3498,14 @@ private actor AntigravitySessionActor {
                 childSessionID: snap.update.childSessionID,
                 event: .snapshot(snap.transcript)
             ))
+        }
+        if let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
+            profileDirectory: profileDirectory,
+            rootSessionID: rootSessionID
+        ), boardState != emittedSwarmBoardState {
+            pendingSwarmBoardState = nil
+            emittedSwarmBoardState = boardState
+            onDelta(.swarmBoardUpdated(boardState))
         }
     }
 

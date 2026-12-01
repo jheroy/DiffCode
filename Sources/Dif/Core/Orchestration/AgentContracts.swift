@@ -717,6 +717,150 @@ enum SubagentChildEventPayload: Codable, Equatable, Hashable, Sendable {
     case snapshot(SubagentChildSnapshot)
 }
 
+/// One message posted on an Antigravity Swarm shared board (`board.jsonl`).
+struct SwarmBoardMessage: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var seq: Int
+    var agent: String
+    var text: String
+    var timestamp: Date?
+    var kind: String?
+    var channel: String?
+    var requestID: String?
+    var mentions: [String]
+    var referencedSeqs: [Int]
+    var inferredParentSeq: Int?
+    var statusTag: String?
+
+    var id: Int { seq }
+
+    init(
+        seq: Int,
+        agent: String,
+        text: String,
+        timestamp: Date? = nil,
+        kind: String? = nil,
+        channel: String? = nil,
+        requestID: String? = nil,
+        mentions: [String] = [],
+        referencedSeqs: [Int] = [],
+        inferredParentSeq: Int? = nil,
+        statusTag: String? = nil
+    ) {
+        self.seq = seq
+        self.agent = agent
+        self.text = text
+        self.timestamp = timestamp
+        self.kind = kind
+        self.channel = channel
+        self.requestID = requestID
+        self.mentions = mentions
+        self.referencedSeqs = referencedSeqs
+        self.inferredParentSeq = inferredParentSeq
+        self.statusTag = statusTag
+    }
+}
+
+/// One member entry from an Antigravity Swarm roster (`members.json`).
+struct SwarmMemberSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var name: String
+    var conversationID: String?
+    var role: String
+    var phase: String
+    var desiredState: String
+    var model: String?
+    var wakeMode: String?
+    var lastReadSeq: Int?
+    var lastPostSeq: Int?
+    var killed: Bool
+
+    var id: String { name }
+
+    init(
+        name: String,
+        conversationID: String? = nil,
+        role: String = "worker",
+        phase: String = "",
+        desiredState: String = "",
+        model: String? = nil,
+        wakeMode: String? = nil,
+        lastReadSeq: Int? = nil,
+        lastPostSeq: Int? = nil,
+        killed: Bool = false
+    ) {
+        self.name = name
+        self.conversationID = conversationID
+        self.role = role
+        self.phase = phase
+        self.desiredState = desiredState
+        self.model = model
+        self.wakeMode = wakeMode
+        self.lastReadSeq = lastReadSeq
+        self.lastPostSeq = lastPostSeq
+        self.killed = killed
+    }
+}
+
+/// Outcome-grouped topic thread declared in an Antigravity Swarm `plan.json`.
+struct SwarmPlanThread: Identifiable, Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var goal: String?
+    var tasks: [String]
+
+    init(id: String, title: String, goal: String? = nil, tasks: [String] = []) {
+        self.id = id
+        self.title = title
+        self.goal = goal
+        self.tasks = tasks
+    }
+}
+
+/// Overview plan parsed from an Antigravity Swarm `plan.json`.
+struct SwarmPlanSnapshot: Codable, Equatable, Hashable, Sendable {
+    var goalTitle: String?
+    var goalLine: String?
+    var tasks: [String: String]
+    var threads: [SwarmPlanThread]
+
+    init(
+        goalTitle: String? = nil,
+        goalLine: String? = nil,
+        tasks: [String: String] = [:],
+        threads: [SwarmPlanThread] = []
+    ) {
+        self.goalTitle = goalTitle
+        self.goalLine = goalLine
+        self.tasks = tasks
+        self.threads = threads
+    }
+}
+
+/// Complete snapshot of an Antigravity Swarm session's shared board, roster, and plan.
+struct SwarmBoardState: Codable, Equatable, Hashable, Sendable {
+    var swarmID: String
+    var title: String?
+    var createdAt: Date?
+    var plan: SwarmPlanSnapshot?
+    var members: [SwarmMemberSnapshot]
+    var messages: [SwarmBoardMessage]
+
+    init(
+        swarmID: String,
+        title: String? = nil,
+        createdAt: Date? = nil,
+        plan: SwarmPlanSnapshot? = nil,
+        members: [SwarmMemberSnapshot] = [],
+        messages: [SwarmBoardMessage] = []
+    ) {
+        self.swarmID = swarmID
+        self.title = title
+        self.createdAt = createdAt
+        self.plan = plan
+        self.members = members
+        self.messages = messages
+    }
+}
+
 /// Incremental runtime events emitted by a `T3ProviderSession`.
 enum ProviderStreamDelta: Codable, Equatable, Hashable, Sendable {
     case sessionStarted(sessionID: String, metadata: [String: String])
@@ -733,6 +877,7 @@ enum ProviderStreamDelta: Codable, Equatable, Hashable, Sendable {
     case taskStepsUpdated([AgentTaskStep])
     case subagentUpdated(SubagentUpdatePayload)
     case subagentChildEvent(subagentID: String, childSessionID: String?, event: SubagentChildEventPayload)
+    case swarmBoardUpdated(SwarmBoardState)
     case statusNote(String)
     case turnCompleted(stopReason: String?)
     case turnFailed(String)
@@ -1962,6 +2107,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var sideChatUsedNativeFork: Bool?
     /// Provider-native assistant message UUID to pass to `--resume-session-at` on the next turn after a Claude rollback.
     var pendingNativeRollbackAssistantMessageID: String?
+    /// Latest Antigravity Swarm board state captured for this parent thread.
+    var swarmBoardState: SwarmBoardState?
 
     var isChildThread: Bool { origin.isChildThread }
 
@@ -2196,6 +2343,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case sideChatForkBoundaryTurnCount
         case sideChatUsedNativeFork
         case pendingNativeRollbackAssistantMessageID
+        case swarmBoardState
     }
 
     init(
@@ -2234,7 +2382,8 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         pendingSessionRebuildReason: String? = nil,
         sideChatForkBoundaryTurnCount: Int? = nil,
         sideChatUsedNativeFork: Bool? = nil,
-        pendingNativeRollbackAssistantMessageID: String? = nil
+        pendingNativeRollbackAssistantMessageID: String? = nil,
+        swarmBoardState: SwarmBoardState? = nil
     ) {
         self.id = id
         self.title = title
@@ -2272,6 +2421,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.sideChatForkBoundaryTurnCount = sideChatForkBoundaryTurnCount
         self.sideChatUsedNativeFork = sideChatUsedNativeFork
         self.pendingNativeRollbackAssistantMessageID = pendingNativeRollbackAssistantMessageID
+        self.swarmBoardState = swarmBoardState
     }
 
     init(from decoder: Decoder) throws {
@@ -2312,6 +2462,7 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         sideChatForkBoundaryTurnCount = try container.decodeIfPresent(Int.self, forKey: .sideChatForkBoundaryTurnCount)
         sideChatUsedNativeFork = try container.decodeIfPresent(Bool.self, forKey: .sideChatUsedNativeFork)
         pendingNativeRollbackAssistantMessageID = try container.decodeIfPresent(String.self, forKey: .pendingNativeRollbackAssistantMessageID)
+        swarmBoardState = try container.decodeIfPresent(SwarmBoardState.self, forKey: .swarmBoardState)
     }
 }
 

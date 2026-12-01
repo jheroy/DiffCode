@@ -41,6 +41,8 @@ enum AntigravitySubagentSupport: Sendable {
     ]
 
     private static let maxTranscriptReadBytes = 1024 * 1024
+    private static let maxSwarmBoardReadBytes = 2 * 1024 * 1024
+    private static let maxSwarmMetadataReadBytes = 512 * 1024
     private static let maxInboxFiles = 256
     private static let maxDetachedChildren = 64
     private static let maxSwarmLaunches = 64
@@ -505,6 +507,458 @@ enum AntigravitySubagentSupport: Sendable {
         }
 
         return snapshots
+    }
+
+    // MARK: - Swarm Board Scanner & Reply Attribution
+
+    /// Scans `<profileDirectory>/antigravity-acp/brain/<rootSessionID>/.system_generated/swarm/`
+    /// and returns the current `SwarmBoardState`, or `nil` when no swarm artifacts have been populated.
+    static func scanSwarmBoardState(
+        profileDirectory: URL,
+        rootSessionID: String
+    ) -> SwarmBoardState? {
+        guard isSafeSessionID(rootSessionID) else { return nil }
+        let brainRoot = profileDirectory
+            .appendingPathComponent("antigravity-acp", isDirectory: true)
+            .appendingPathComponent("brain", isDirectory: true)
+            .resolvingSymlinksInPath()
+        guard let rootDir = safeSubpath(brainRoot, components: [rootSessionID], expectingDirectory: true),
+              let swarmDir = safeSubpath(rootDir, components: [".system_generated", "swarm"], expectingDirectory: true) else {
+            return nil
+        }
+
+        let swarmData = safeSubpath(swarmDir, components: ["swarm.json"], expectingDirectory: false)
+            .flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
+        let membersData = safeSubpath(swarmDir, components: ["members.json"], expectingDirectory: false)
+            .flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
+        let planData = safeSubpath(swarmDir, components: ["plan.json"], expectingDirectory: false)
+            .flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
+        let boardText = safeSubpath(swarmDir, components: ["board.jsonl"], expectingDirectory: false)
+            .flatMap { readTailUTF8(at: $0, maxBytes: maxSwarmBoardReadBytes) }
+
+        return parseSwarmBoard(
+            swarmJSON: swarmData,
+            membersJSON: membersData,
+            planJSON: planData,
+            boardJSONL: boardText,
+            fallbackSwarmID: rootSessionID
+        )
+    }
+
+    /// Parses raw Swarm metadata and `board.jsonl` content into a normalized `SwarmBoardState`.
+    /// Returns `nil` if `members.json`, `plan.json`, and `board.jsonl` are all empty or absent.
+    static func parseSwarmBoard(
+        swarmJSON: Data?,
+        membersJSON: Data?,
+        planJSON: Data?,
+        boardJSONL: String?,
+        fallbackSwarmID: String
+    ) -> SwarmBoardState? {
+        let swarmRoot = swarmJSON.flatMap { try? JSONValue.decode(from: $0) }
+        let swarmID = stringValue(in: swarmRoot, keys: ["swarm_id", "swarmId"]) ?? fallbackSwarmID
+        let createdAt = stringValue(in: swarmRoot, keys: ["created_at", "createdAt"]).flatMap(parseSwarmTimestamp)
+
+        let (title, members) = parseSwarmRoster(membersJSON: membersJSON)
+        let plan = parseSwarmPlan(planJSON: planJSON)
+        let (rawMessages, explicitReplySeqs) = parseBoardJSONL(boardJSONL)
+
+        if members.isEmpty && plan == nil && rawMessages.isEmpty {
+            return nil
+        }
+
+        let resolvedMessages = resolveBoardReplies(rawMessages, explicitReplySeqs: explicitReplySeqs)
+        return SwarmBoardState(
+            swarmID: swarmID,
+            title: title,
+            createdAt: createdAt,
+            plan: plan,
+            members: members,
+            messages: resolvedMessages
+        )
+    }
+
+    /// Extracts `@mentions`, leading `[statusTag]`, valid `#seq` references, and multi-level `inferredParentSeq`
+    /// links across an ordered list of swarm board messages.
+    static func resolveBoardReplies(
+        _ messages: [SwarmBoardMessage],
+        explicitReplySeqs: [Int: Int] = [:]
+    ) -> [SwarmBoardMessage] {
+        guard !messages.isEmpty else { return [] }
+        let sorted = messages.sorted { $0.seq < $1.seq }
+        let existingSeqs = Set(sorted.map(\.seq))
+
+        var resolved: [SwarmBoardMessage] = []
+        resolved.reserveCapacity(sorted.count)
+        var rootSeqBySeq: [Int: Int] = [:]
+        var participantsByRootSeq: [Int: Set<String>] = [:]
+
+        for var msg in sorted {
+            let mentions = extractBoardMentions(from: msg.text)
+            let statusTag = extractBoardStatusTag(from: msg.text, kind: msg.kind)
+            let referencedSeqs = extractReferencedSeqs(
+                from: msg.text,
+                currentSeq: msg.seq,
+                existingSeqs: existingSeqs
+            )
+
+            let inferredParentSeq = inferBoardParentSeq(
+                msg: msg,
+                mentions: mentions,
+                referencedSeqs: referencedSeqs,
+                explicitReplySeqs: explicitReplySeqs,
+                existingSeqs: existingSeqs,
+                priorResolved: resolved,
+                rootSeqBySeq: rootSeqBySeq,
+                participantsByRootSeq: participantsByRootSeq
+            )
+
+            msg.mentions = mentions
+            msg.statusTag = statusTag
+            msg.referencedSeqs = referencedSeqs
+            msg.inferredParentSeq = inferredParentSeq
+            resolved.append(msg)
+
+            let rootSeq = inferredParentSeq.flatMap { rootSeqBySeq[$0] } ?? msg.seq
+            rootSeqBySeq[msg.seq] = rootSeq
+            var participants = participantsByRootSeq[rootSeq] ?? []
+            participants.insert(msg.agent.lowercased())
+            for mention in mentions where mention.lowercased() != "all" {
+                participants.insert(mention.lowercased())
+            }
+            participantsByRootSeq[rootSeq] = participants
+        }
+
+        return resolved
+    }
+
+    private static func parseSwarmRoster(membersJSON: Data?) -> (title: String?, members: [SwarmMemberSnapshot]) {
+        guard let membersJSON,
+              let root = try? JSONValue.decode(from: membersJSON) else {
+            return (nil, [])
+        }
+        let title = stringValue(in: root, keys: ["title"])
+        guard let membersObj = root["members"]?.objectValue else {
+            return (title, [])
+        }
+
+        var members: [SwarmMemberSnapshot] = []
+        members.reserveCapacity(membersObj.count)
+        for (name, entry) in membersObj {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { continue }
+            let role = stringValue(in: entry, keys: ["role"]) ?? (trimmedName == "coordinator" ? "coordinator" : "worker")
+            let phase = stringValue(in: entry, keys: ["phase"]) ?? ""
+            let desiredState = stringValue(in: entry, keys: ["desired_state", "desiredState"]) ?? ""
+            let model = stringValue(in: entry, keys: ["model", "applied_model", "desired_model", "appliedModel", "desiredModel"])
+            let wakeMode = stringValue(in: entry, keys: ["wake_mode", "wakeMode"])
+            let conversationID = stringValue(in: entry, keys: ["conversation_id", "conversationId"])
+            let lastReadSeq = intValue(in: entry, keys: ["last_read_seq", "lastReadSeq"])
+            let lastPostSeq = intValue(in: entry, keys: ["last_post_seq", "lastPostSeq"])
+            let killed = entry["killed"]?.boolValue
+                ?? (phase.uppercased() == "KILLED" || desiredState.uppercased() == "KILLED")
+
+            members.append(SwarmMemberSnapshot(
+                name: trimmedName,
+                conversationID: conversationID,
+                role: role,
+                phase: phase,
+                desiredState: desiredState,
+                model: model,
+                wakeMode: wakeMode,
+                lastReadSeq: lastReadSeq,
+                lastPostSeq: lastPostSeq,
+                killed: killed
+            ))
+        }
+
+        members.sort { lhs, rhs in
+            let lCoord = lhs.role.lowercased() == "coordinator" || lhs.name.lowercased() == "coordinator"
+            let rCoord = rhs.role.lowercased() == "coordinator" || rhs.name.lowercased() == "coordinator"
+            if lCoord != rCoord { return lCoord }
+            return lhs.name < rhs.name
+        }
+        return (title, members)
+    }
+
+    private static func parseSwarmPlan(planJSON: Data?) -> SwarmPlanSnapshot? {
+        guard let planJSON,
+              let root = try? JSONValue.decode(from: planJSON) else {
+            return nil
+        }
+        let goalObj = root["goal"]
+        let goalTitle = stringValue(in: goalObj, keys: ["title"])
+        let goalLine = stringValue(in: goalObj, keys: ["line"])
+
+        var tasks: [String: String] = [:]
+        if let tasksObj = root["tasks"]?.objectValue {
+            for (k, v) in tasksObj {
+                let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty,
+                      let val = v.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !val.isEmpty else {
+                    continue
+                }
+                tasks[key] = val
+            }
+        }
+
+        var threads: [SwarmPlanThread] = []
+        if let rawThreads = root["threads"]?.arrayValue {
+            threads.reserveCapacity(rawThreads.count)
+            for (idx, item) in rawThreads.enumerated() {
+                let explicitID = stringValue(in: item, keys: ["id"])
+                let threadTitle = stringValue(in: item, keys: ["title"])
+                guard let resolvedTitle = threadTitle ?? explicitID else { continue }
+                let resolvedID = explicitID ?? "thread-\(idx)"
+                let threadGoal = stringValue(in: item, keys: ["goal"])
+                let threadTasks = (item["tasks"]?.arrayValue ?? [])
+                    .compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                threads.append(SwarmPlanThread(
+                    id: resolvedID,
+                    title: resolvedTitle,
+                    goal: threadGoal,
+                    tasks: threadTasks
+                ))
+            }
+        }
+
+        if goalTitle == nil && goalLine == nil && tasks.isEmpty && threads.isEmpty {
+            return nil
+        }
+        return SwarmPlanSnapshot(
+            goalTitle: goalTitle,
+            goalLine: goalLine,
+            tasks: tasks,
+            threads: threads
+        )
+    }
+
+    private static func parseBoardJSONL(
+        _ rawContents: String?
+    ) -> (messages: [SwarmBoardMessage], explicitReplySeqs: [Int: Int]) {
+        guard let rawContents, !rawContents.isEmpty else {
+            return ([], [:])
+        }
+        var seenIndexBySeq: [Int: Int] = [:]
+        var messages: [SwarmBoardMessage] = []
+        var explicitReplySeqs: [Int: Int] = [:]
+
+        for rawLine in rawContents.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty,
+                  let data = line.data(using: .utf8),
+                  let json = try? JSONValue.decode(from: data),
+                  let seq = intValue(in: json, keys: ["seq"]),
+                  let agent = stringValue(in: json, keys: ["agent"]),
+                  let text = json["text"]?.stringValue else {
+                continue
+            }
+
+            let timestamp = stringValue(in: json, keys: ["time", "timestamp", "created_at"])
+                .flatMap(parseSwarmTimestamp)
+            let kind = stringValue(in: json, keys: ["kind"])
+            let channel = stringValue(in: json, keys: ["channel"])
+            let requestID = stringValue(in: json, keys: ["request_id", "requestId"])
+
+            if let explicitReply = intValue(in: json, keys: ["reply_to_seq", "reply_to", "parent_seq"]) {
+                explicitReplySeqs[seq] = explicitReply
+            } else {
+                explicitReplySeqs.removeValue(forKey: seq)
+            }
+
+            let message = SwarmBoardMessage(
+                seq: seq,
+                agent: agent,
+                text: text,
+                timestamp: timestamp,
+                kind: kind,
+                channel: channel,
+                requestID: requestID
+            )
+            if let existingIndex = seenIndexBySeq[seq] {
+                messages[existingIndex] = message
+            } else {
+                seenIndexBySeq[seq] = messages.count
+                messages.append(message)
+            }
+        }
+
+        messages.sort { $0.seq < $1.seq }
+        return (messages, explicitReplySeqs)
+    }
+
+    private static func extractBoardMentions(from text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])@([A-Za-z0-9_-]+)"#) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var seen: Set<String> = []
+        var mentions: [String] = []
+        for match in regex.matches(in: text, range: range) {
+            guard match.numberOfRanges >= 2,
+                  let captureRange = Range(match.range(at: 1), in: text) else {
+                continue
+            }
+            let name = String(text[captureRange])
+            if seen.insert(name.lowercased()).inserted {
+                mentions.append(name)
+            }
+        }
+        return mentions
+    }
+
+    private static func extractBoardStatusTag(from text: String, kind: String?) -> String? {
+        var idx = text.startIndex
+        while idx < text.endIndex && text[idx].isWhitespace {
+            idx = text.index(after: idx)
+        }
+        while idx < text.endIndex && text[idx] == "@" {
+            let afterAt = text.index(after: idx)
+            var end = afterAt
+            while end < text.endIndex {
+                let ch = text[end]
+                if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-") {
+                    end = text.index(after: end)
+                } else {
+                    break
+                }
+            }
+            guard end > afterAt else { break }
+            idx = end
+            while idx < text.endIndex && (text[idx].isWhitespace || text[idx] == "," || text[idx] == ":" || text[idx] == ";") {
+                idx = text.index(after: idx)
+            }
+        }
+
+        if idx < text.endIndex && text[idx] == "[" {
+            let innerStart = text.index(after: idx)
+            if let closeBracket = text[innerStart...].firstIndex(of: "]") {
+                let candidate = String(text[innerStart..<closeBracket])
+                let afterBracket = text.index(after: closeBracket)
+                let followedByParen = afterBracket < text.endIndex && text[afterBracket] == "("
+                if !followedByParen && isValidStatusTagToken(candidate) {
+                    return candidate.lowercased()
+                }
+            }
+        }
+
+        if kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "brief" {
+            return "brief"
+        }
+        return nil
+    }
+
+    private static func isValidStatusTagToken(_ candidate: String) -> Bool {
+        guard candidate.count >= 2 && candidate.count <= 24,
+              let first = candidate.first,
+              first.isASCII && first.isLetter else {
+            return false
+        }
+        return candidate.allSatisfy { ch in
+            ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-")
+        }
+    }
+
+    private static func extractReferencedSeqs(
+        from text: String,
+        currentSeq: Int,
+        existingSeqs: Set<Int>
+    ) -> [Int] {
+        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_&/])#(\d+)(?![A-Za-z0-9_])"#) else {
+            return []
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        var seen: Set<Int> = []
+        var refs: [Int] = []
+        for match in regex.matches(in: text, range: range) {
+            guard match.numberOfRanges >= 2,
+                  let captureRange = Range(match.range(at: 1), in: text),
+                  let num = Int(text[captureRange]),
+                  num < currentSeq,
+                  existingSeqs.contains(num),
+                  seen.insert(num).inserted else {
+                continue
+            }
+            refs.append(num)
+        }
+        return refs
+    }
+
+    private static func inferBoardParentSeq(
+        msg: SwarmBoardMessage,
+        mentions: [String],
+        referencedSeqs: [Int],
+        explicitReplySeqs: [Int: Int],
+        existingSeqs: Set<Int>,
+        priorResolved: [SwarmBoardMessage],
+        rootSeqBySeq: [Int: Int],
+        participantsByRootSeq: [Int: Set<String>]
+    ) -> Int? {
+        if let explicit = explicitReplySeqs[msg.seq],
+           explicit < msg.seq,
+           existingSeqs.contains(explicit) {
+            return explicit
+        }
+        if let firstRef = referencedSeqs.first {
+            return firstRef
+        }
+
+        let lowerKind = msg.kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let lowerAgent = msg.agent.lowercased()
+        let lowerMentions = mentions.map { $0.lowercased() }
+        if lowerKind == "brief" || lowerMentions.isEmpty || lowerMentions.contains("all") {
+            return nil
+        }
+
+        let specificTargets = lowerMentions.filter { $0 != "all" && $0 != lowerAgent }
+        guard let target = specificTargets.first else {
+            return nil
+        }
+
+        if lowerAgent != "coordinator" {
+            let trimmedChannel = msg.channel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let match = priorResolved.reversed().first(where: { candidate in
+                guard candidate.agent.lowercased() == target else { return false }
+                if candidate.mentions.contains(where: { $0.lowercased() == lowerAgent }) {
+                    return true
+                }
+                if let trimmedChannel, !trimmedChannel.isEmpty, candidate.channel == trimmedChannel {
+                    return true
+                }
+                if let root = rootSeqBySeq[candidate.seq],
+                   participantsByRootSeq[root]?.contains(lowerAgent) == true {
+                    return true
+                }
+                return false
+            }) {
+                return match.seq
+            }
+            if target == "coordinator",
+               let briefFallback = priorResolved.reversed().first(where: { candidate in
+                candidate.agent.lowercased() == "coordinator"
+                    && candidate.kind?.lowercased() == "brief"
+                    && candidate.mentions.contains(where: { $0.lowercased() == lowerAgent })
+            }) {
+                return briefFallback.seq
+            }
+            return nil
+        }
+
+        if let workerPost = priorResolved.reversed().first(where: { candidate in
+            candidate.agent.lowercased() == target
+                && candidate.mentions.contains(where: { $0.lowercased() == "coordinator" })
+        }) {
+            return workerPost.seq
+        }
+        if let targetBrief = priorResolved.reversed().first(where: { candidate in
+            candidate.agent.lowercased() == "coordinator"
+                && candidate.kind?.lowercased() == "brief"
+                && candidate.mentions.contains(where: { $0.lowercased() == target })
+        }) {
+            return targetBrief.seq
+        }
+        return nil
     }
 
     // MARK: - Child transcript.jsonl Parser
@@ -1083,6 +1537,20 @@ enum AntigravitySubagentSupport: Sendable {
         return nil
     }
 
+    private static func intValue(in json: JSONValue?, keys: [String]) -> Int? {
+        guard let json else { return nil }
+        for key in keys {
+            if let value = json[key]?.intValue {
+                return value
+            }
+            if let str = json[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let parsed = Int(str) {
+                return parsed
+            }
+        }
+        return nil
+    }
+
     private static func isSafeSessionID(_ value: String) -> Bool {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
@@ -1161,6 +1629,23 @@ enum AntigravitySubagentSupport: Sendable {
         let plain = ISO8601DateFormatter()
         plain.formatOptions = [.withInternetDateTime]
         return plain.date(from: raw)
+    }
+
+    private static func parseSwarmTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let iso = parseISO8601Date(trimmed) {
+            return iso
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        if let date = formatter.date(from: trimmed) {
+            return date
+        }
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return formatter.date(from: trimmed)
     }
 
     /// Generates a stable UUID v5-like deterministic identifier so transcript polls update items in place without SwiftUI identity churn.

@@ -164,6 +164,9 @@ final class AgentWorkspaceViewModel {
     var pendingRollbackTurnTarget: RollbackFilesSheetTarget? = nil
     var activeImagePreview: AgentImageLightboxTarget? = nil
     var activeSubagentPreview: AgentSubagentPreviewTarget? = nil
+    var isSwarmBoardDrawerPresented: Bool = false
+    var swarmBoardHighlightedSeq: Int? = nil
+    var swarmBoardDrawerWidth: Double = 390
     var newThreadProjectPickerPresented: Bool = false
     var newThreadProjectPickerFocusToken: Int = 0
     var recentSentTurnIDs: Set<UUID> = []
@@ -1299,6 +1302,104 @@ final class AgentWorkspaceViewModel {
         )
     }
 
+    func effectiveSwarmParentThread(for thread: AgentThreadRecord?) -> AgentThreadRecord? {
+        guard let thread else { return nil }
+        if thread.origin == .subagent, let parentID = thread.parentThreadID {
+            return threads.first(where: { $0.id == parentID }) ?? thread
+        }
+        return thread
+    }
+
+    func effectiveSwarmBoardState(for thread: AgentThreadRecord?) -> SwarmBoardState? {
+        if let direct = thread?.swarmBoardState {
+            return direct
+        }
+        if thread?.origin == .subagent {
+            return effectiveSwarmParentThread(for: thread)?.swarmBoardState
+        }
+        return nil
+    }
+
+    func openSwarmBoardDrawer(highlightedSeq: Int? = nil) {
+        swarmBoardHighlightedSeq = highlightedSeq
+        isSwarmBoardDrawerPresented = true
+    }
+
+    func toggleSwarmBoardDrawer() {
+        if isSwarmBoardDrawerPresented {
+            isSwarmBoardDrawerPresented = false
+        } else {
+            swarmBoardHighlightedSeq = nil
+            isSwarmBoardDrawerPresented = true
+        }
+    }
+
+    func presentSwarmMemberSession(
+        memberName: String,
+        conversationID: String?,
+        for thread: AgentThreadRecord?
+    ) {
+        let parent = effectiveSwarmParentThread(for: thread)
+        let normalizedMember = memberName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "^@", with: "", options: .regularExpression)
+            .lowercased()
+        let entries = parent?.subagentEntries ?? []
+
+        if let cid = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cid.isEmpty,
+           let matchedByCID = entries.first(where: { $0.childSessionID == cid }) {
+            presentSubagentSessionPreview(from: matchedByCID, parentThread: parent)
+            return
+        }
+
+        if let matchedByHandle = entries.first(where: { entry in
+            let roleLower = (entry.role ?? "").lowercased()
+            let titleLower = entry.title.lowercased()
+            return roleLower == "@\(normalizedMember)"
+                || roleLower.hasPrefix("@\(normalizedMember) ")
+                || roleLower == normalizedMember
+                || titleLower == "@\(normalizedMember)"
+                || titleLower.hasPrefix("@\(normalizedMember) ")
+                || titleLower == normalizedMember
+        }) {
+            presentSubagentSessionPreview(from: matchedByHandle, parentThread: parent)
+            return
+        }
+
+        if let cid = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines), !cid.isEmpty {
+            let matchedChild = threads.first(where: {
+                $0.origin == .subagent
+                    && (parent == nil || $0.parentThreadID == parent?.id)
+                    && $0.subagentMetadata?.childSessionID == cid
+            })
+            let meta = matchedChild?.subagentMetadata
+            activeSubagentPreview = AgentSubagentPreviewTarget(
+                mode: .session,
+                parentThreadID: parent?.id,
+                subagentID: meta?.providerSubagentID ?? "swarm:\(memberName)",
+                childThreadID: matchedChild?.id,
+                childSessionID: cid,
+                title: matchedChild?.title ?? "@\(memberName)",
+                role: meta?.role ?? "@\(memberName)",
+                agentType: meta?.agentType ?? "swarm",
+                modelID: meta?.modelID ?? matchedChild?.modelSelection.modelID,
+                status: meta?.status ?? (matchedChild?.isRunning == true ? .running : .completed),
+                prompt: meta?.prompt,
+                resultText: meta?.resultText,
+                errorMessage: meta?.errorMessage,
+                usage: matchedChild?.turns.last?.trace,
+                durationMs: {
+                    if let s = meta?.startedAt, let e = meta?.finishedAt {
+                        return max(0, Int(e.timeIntervalSince(s) * 1000))
+                    }
+                    return nil
+                }(),
+                repoRootPath: matchedChild?.worktreePath ?? parent?.worktreePath ?? parent?.repoRootPath ?? activeRepoOrWorktreeRoot
+            )
+        }
+    }
+
     func presentSubagentSessionPreview(
         from entry: AlmaTimelineSegment.SubagentEntry,
         parentThread: AgentThreadRecord?
@@ -1806,44 +1907,133 @@ struct AgentWorkspaceView: View {
 
     var body: some View {
         GeometryReader { geo in
-            VStack(spacing: 0) {
-                threadHeaderBar
-                    .frame(minWidth: 0, maxWidth: .infinity)
-                Rectangle().fill(Color.difHairline).frame(height: 1)
-                mainConversationColumn(availableWidth: geo.size.width)
-            }
-            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
-            .clipped()
-            .overlay(alignment: .bottom) {
-                AgentTaskStepsOverlay(
-                    threadID: thread?.id,
-                    turnID: thread?.turns.last?.id,
-                    steps: thread?.currentTurnTaskSteps ?? [],
-                    isTurnActive: thread?.turns.last?.status.isActive ?? (thread?.isRunning ?? false),
-                    containerWidth: geo.size.width,
-                    containerHeight: geo.size.height,
-                    chatWidthMode: viewModel.effectiveChatWidthMode,
-                    composerDockHeight: composerPlusAttachmentsInset,
-                    onHeightChange: { newHeight in
-                        if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
-                            taskStepsOverlayHeight = newHeight
+            let parentThread = viewModel.effectiveSwarmParentThread(for: thread)
+            let swarmBoardState = viewModel.effectiveSwarmBoardState(for: thread)
+            let showSwarmDrawer = viewModel.isSwarmBoardDrawerPresented && swarmBoardState != nil
+            let useSideBySideDrawer = showSwarmDrawer && geo.size.width >= 760
+            let sideBySideDrawerWidth: CGFloat = useSideBySideDrawer
+                ? min(max(300, CGFloat(viewModel.swarmBoardDrawerWidth)), max(300, geo.size.width * 0.48))
+                : 0
+            let mainColumnWidth = useSideBySideDrawer
+                ? max(320, geo.size.width - sideBySideDrawerWidth - 1)
+                : geo.size.width
+            let drawerOpenURL = viewModel.onOpenLink
+
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    threadHeaderBar
+                        .frame(minWidth: 0, maxWidth: .infinity)
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                    mainConversationColumn(availableWidth: mainColumnWidth)
+                }
+                .frame(width: mainColumnWidth, height: geo.size.height, alignment: .top)
+                .clipped()
+                .overlay(alignment: .bottom) {
+                    AgentTaskStepsOverlay(
+                        threadID: thread?.id,
+                        turnID: thread?.turns.last?.id,
+                        steps: thread?.currentTurnTaskSteps ?? [],
+                        isTurnActive: thread?.turns.last?.status.isActive ?? (thread?.isRunning ?? false),
+                        containerWidth: mainColumnWidth,
+                        containerHeight: geo.size.height,
+                        chatWidthMode: viewModel.effectiveChatWidthMode,
+                        composerDockHeight: composerPlusAttachmentsInset,
+                        onHeightChange: { newHeight in
+                            if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
+                                taskStepsOverlayHeight = newHeight
+                            }
                         }
+                    )
+                }
+                .overlay(alignment: .bottom) {
+                    AgentFloatingQuestionOverlay(
+                        viewModel: viewModel,
+                        thread: thread,
+                        containerSize: CGSize(width: mainColumnWidth, height: geo.size.height),
+                        composerDockHeight: totalBottomDockInset
+                    )
+                }
+                .overlay {
+                    AgentSideChatOverlayHost(
+                        viewModel: viewModel,
+                        containerSize: CGSize(width: mainColumnWidth, height: geo.size.height)
+                    )
+                }
+
+                if useSideBySideDrawer, let swarmBoardState {
+                    ResizeHandle(
+                        width: $viewModel.swarmBoardDrawerWidth,
+                        range: 300...max(340, Double(geo.size.width * 0.48)),
+                        invertDirection: true
+                    )
+
+                    AgentSwarmBoardDrawer(
+                        boardState: swarmBoardState,
+                        subagentEntries: parentThread?.subagentEntries ?? [],
+                        repoRootPath: parentThread?.worktreePath ?? parentThread?.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+                        initialHighlightedSeq: viewModel.swarmBoardHighlightedSeq,
+                        isCompactOverlay: false,
+                        onOpenMemberSession: { memberName, conversationID in
+                            viewModel.presentSwarmMemberSession(
+                                memberName: memberName,
+                                conversationID: conversationID,
+                                for: thread
+                            )
+                        },
+                        onOpenURL: drawerOpenURL,
+                        onClose: {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                viewModel.isSwarmBoardDrawerPresented = false
+                            }
+                        }
+                    )
+                    .frame(width: sideBySideDrawerWidth, height: geo.size.height)
+                    .background(Color.difSidebar.opacity(0.62))
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+            .clipped()
+            .overlay(alignment: .trailing) {
+                if showSwarmDrawer && !useSideBySideDrawer, let swarmBoardState {
+                    let overlayWidth = min(max(300, geo.size.width * 0.90), 420)
+                    ZStack(alignment: .trailing) {
+                        Color.black.opacity(0.16)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    viewModel.isSwarmBoardDrawerPresented = false
+                                }
+                            }
+
+                        AgentSwarmBoardDrawer(
+                            boardState: swarmBoardState,
+                            subagentEntries: parentThread?.subagentEntries ?? [],
+                            repoRootPath: parentThread?.worktreePath ?? parentThread?.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+                            initialHighlightedSeq: viewModel.swarmBoardHighlightedSeq,
+                            isCompactOverlay: true,
+                            onOpenMemberSession: { memberName, conversationID in
+                                viewModel.presentSwarmMemberSession(
+                                    memberName: memberName,
+                                    conversationID: conversationID,
+                                    for: thread
+                                )
+                            },
+                            onOpenURL: drawerOpenURL,
+                            onClose: {
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    viewModel.isSwarmBoardDrawerPresented = false
+                                }
+                            }
+                        )
+                        .frame(width: overlayWidth)
+                        .frame(maxHeight: .infinity)
+                        .popupPanel(cornerRadius: 14)
+                        .padding(.vertical, 6)
+                        .padding(.trailing, 6)
                     }
-                )
-            }
-            .overlay(alignment: .bottom) {
-                AgentFloatingQuestionOverlay(
-                    viewModel: viewModel,
-                    thread: thread,
-                    containerSize: geo.size,
-                    composerDockHeight: totalBottomDockInset
-                )
-            }
-            .overlay {
-                AgentSideChatOverlayHost(
-                    viewModel: viewModel,
-                    containerSize: geo.size
-                )
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
             .overlay {
                 if viewModel.layoutMode != .detachedWindow,
@@ -1905,7 +2095,7 @@ struct AgentWorkspaceView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-            } else if let thread, !thread.subagentEntries.isEmpty {
+            } else if let thread, !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
                 AgentParentSubagentsStrip(
                     viewModel: viewModel,
                     entries: thread.subagentEntries,
@@ -12167,6 +12357,31 @@ struct AgentSubagentHeaderBanner: View {
                 }
 
                 Spacer(minLength: 4)
+
+                if let boardState = viewModel.effectiveSwarmBoardState(for: subagentThread) {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            viewModel.toggleSwarmBoardDrawer()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                                .font(.ui(size: 10, weight: .semibold))
+                            Text(L("Swarm Board", "Swarm 论坛"))
+                                .font(.ui(size: 10.5, weight: .semibold))
+                            if !boardState.messages.isEmpty {
+                                Text("\(boardState.messages.count)")
+                                    .font(.code(9.5, weight: .bold))
+                            }
+                        }
+                        .foregroundStyle(viewModel.isSwarmBoardDrawerPresented ? Color.difAccent : Color.difText2)
+                        .padding(.horizontal, 8)
+                        .frame(height: UI.s(21))
+                        .liquidGlassControl(viewModel.isSwarmBoardDrawerPresented ? .accent : .neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .difHelp(L("Toggle Swarm Board forum drawer", "切换 Swarm Board 论坛抽屉"))
+                }
             }
 
             if siblings.count > 1 {
@@ -12219,58 +12434,107 @@ struct AgentParentSubagentsStrip: View {
 
     var body: some View {
         let resolvedParent = parentThread ?? viewModel.selectedThread
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                        .font(.ui(size: 10, weight: .semibold))
-                        .foregroundStyle(Color.indigo)
-                    Text(L("Subagents (\(entries.count))", "Subagent (\(entries.count))"))
-                        .font(.ui(size: 10.5, weight: .semibold))
-                        .foregroundStyle(Color.difText2)
-                }
+        let boardState = viewModel.effectiveSwarmBoardState(for: resolvedParent)
+        HStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if !entries.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "point.3.connected.trianglepath.dotted")
+                                .font(.ui(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.indigo)
+                            Text(L("Subagents (\(entries.count))", "Subagent (\(entries.count))"))
+                                .font(.ui(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.difText2)
+                        }
 
-                ForEach(entries) { entry in
-                    let resolvedCID = viewModel.resolveSubagentThreadID(
-                        parentThreadID: resolvedParent?.id,
-                        subagentID: entry.id,
-                        childThreadID: entry.childThreadID
-                    )
-                    let canPreview = resolvedCID != nil
-                        || !(entry.childSessionID ?? "").isEmpty
-                        || !(entry.prompt ?? "").isEmpty
-                        || !(entry.resultText ?? "").isEmpty
-                        || !(entry.errorMessage ?? "").isEmpty
-                    Button {
-                        viewModel.presentSubagentSessionPreview(from: entry, parentThread: resolvedParent)
-                    } label: {
-                        HStack(spacing: 5) {
-                            if entry.status.isActive {
-                                AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
-                            } else {
-                                Image(systemName: entry.status == .completed
-                                    ? "checkmark.circle.fill"
-                                    : (entry.status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
-                                    .font(.ui(size: 9.5))
-                                    .foregroundStyle(entry.status == .completed ? Color.difAdded : (entry.status == .failed ? Color.difRemoved : Color.difText3))
+                        ForEach(entries) { entry in
+                            let resolvedCID = viewModel.resolveSubagentThreadID(
+                                parentThreadID: resolvedParent?.id,
+                                subagentID: entry.id,
+                                childThreadID: entry.childThreadID
+                            )
+                            let canPreview = resolvedCID != nil
+                                || !(entry.childSessionID ?? "").isEmpty
+                                || !(entry.prompt ?? "").isEmpty
+                                || !(entry.resultText ?? "").isEmpty
+                                || !(entry.errorMessage ?? "").isEmpty
+                            Button {
+                                viewModel.presentSubagentSessionPreview(from: entry, parentThread: resolvedParent)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if entry.status.isActive {
+                                        AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
+                                    } else {
+                                        Image(systemName: entry.status == .completed
+                                            ? "checkmark.circle.fill"
+                                            : (entry.status == .failed ? "exclamationmark.triangle.fill" : "slash.circle"))
+                                            .font(.ui(size: 9.5))
+                                            .foregroundStyle(entry.status == .completed ? Color.difAdded : (entry.status == .failed ? Color.difRemoved : Color.difText3))
+                                    }
+                                    Text(entry.title)
+                                        .font(.ui(size: 11, weight: .medium))
+                                        .foregroundStyle(Color.difText)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(21))
+                                .liquidGlassControl(entry.status.isActive ? .accent : .neutral, in: Capsule())
                             }
-                            Text(entry.title)
-                                .font(.ui(size: 11, weight: .medium))
-                                .foregroundStyle(Color.difText)
+                            .buttonStyle(.plain)
+                            .disabled(!canPreview)
+                            .difHelp(entry.role.map { "\($0) · \(entry.title)" } ?? entry.title)
+                        }
+                    } else if let boardState {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.3.sequence.fill")
+                                .font(.ui(size: 10, weight: .semibold))
+                                .foregroundStyle(Color.indigo)
+                            Text(boardState.title?.isEmpty == false ? boardState.title! : "Swarm")
+                                .font(.ui(size: 10.5, weight: .semibold))
+                                .foregroundStyle(Color.difText2)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 8)
-                        .frame(height: UI.s(21))
-                        .liquidGlassControl(entry.status.isActive ? .accent : .neutral, in: Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canPreview)
-                    .difHelp(entry.role.map { "\($0) · \(entry.title)" } ?? entry.title)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+
+            if let boardState {
+                let hasActiveMembers = boardState.members.contains { !$0.killed && ($0.wakeMode == "working" || $0.phase == "RUNNING") }
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        viewModel.toggleSwarmBoardDrawer()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if hasActiveMembers {
+                            AlmaWorkingDotGrid(phase: .triangleMorph, tint: .indigo)
+                        } else {
+                            Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                                .font(.ui(size: 10, weight: .semibold))
+                        }
+                        Text(L("Swarm Board", "Swarm 论坛"))
+                            .font(.ui(size: 10.5, weight: .semibold))
+                        if !boardState.messages.isEmpty {
+                            Text("\(boardState.messages.count)")
+                                .font(.code(9.5, weight: .bold))
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.difChip))
+                        }
+                    }
+                    .foregroundStyle(viewModel.isSwarmBoardDrawerPresented ? Color.difAccent : Color.difText)
+                    .padding(.horizontal, 9)
+                    .frame(height: UI.s(21))
+                    .liquidGlassControl(viewModel.isSwarmBoardDrawerPresented ? .accent : .neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
+                .difHelp(L("Toggle Swarm Board forum drawer", "切换 Swarm Board 论坛抽屉"))
+            }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
     }
 }
 

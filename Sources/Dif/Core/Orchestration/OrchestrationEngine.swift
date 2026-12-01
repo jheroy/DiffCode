@@ -2271,6 +2271,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             case .slashCommandsUpdated, .subagentUpdated, .subagentChildEvent:
                 break
 
+            case .swarmBoardUpdated(let boardState):
+                record.swarmBoardState = boardState
+
             case .statusNote(let note):
                 let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {

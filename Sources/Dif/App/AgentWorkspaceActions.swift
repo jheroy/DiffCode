@@ -1203,8 +1203,15 @@ extension AppStore {
     }
 
     private func applyDeltaToViewModel(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID) {
-        guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }),
-              let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) else {
+        guard let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) else {
+            return
+        }
+        if case .swarmBoardUpdated(let boardState) = delta {
+            agentWorkspace.threads[idx].swarmBoardState = boardState
+            agentWorkspace.threads[idx].updatedAt = Date()
+            return
+        }
+        guard let tIdx = agentWorkspace.threads[idx].turns.firstIndex(where: { $0.id == turnID }) else {
             return
         }
         if case .slashCommandsUpdated(let commands) = delta, !commands.isEmpty {
@@ -1336,7 +1343,7 @@ extension AppStore {
                 }
             }
             turn.taskSteps = steps
-        case .slashCommandsUpdated:
+        case .slashCommandsUpdated, .swarmBoardUpdated:
             break
         case .statusNote(let note):
             if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

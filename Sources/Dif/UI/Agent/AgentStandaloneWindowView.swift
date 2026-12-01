@@ -77,6 +77,38 @@ struct AgentStandaloneWindowView: View {
                     rightInspectorDrawer
                         .frame(width: 280)
                         .islandCard(background: .difSidebar)
+                } else if viewModel.isSwarmBoardDrawerPresented,
+                          let boardState = viewModel.effectiveSwarmBoardState(for: thread) {
+                    let parentThread = viewModel.effectiveSwarmParentThread(for: thread)
+                    ResizeHandle(
+                        width: $viewModel.swarmBoardDrawerWidth,
+                        range: 300...520,
+                        islandGap: true,
+                        invertDirection: true
+                    )
+                    AgentSwarmBoardDrawer(
+                        boardState: boardState,
+                        subagentEntries: parentThread?.subagentEntries ?? [],
+                        repoRootPath: parentThread?.worktreePath ?? parentThread?.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+                        initialHighlightedSeq: viewModel.swarmBoardHighlightedSeq,
+                        isCompactOverlay: false,
+                        onOpenMemberSession: { memberName, conversationID in
+                            viewModel.presentSwarmMemberSession(
+                                memberName: memberName,
+                                conversationID: conversationID,
+                                for: thread
+                            )
+                        },
+                        onOpenURL: viewModel.onOpenLink,
+                        onClose: {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                viewModel.isSwarmBoardDrawerPresented = false
+                            }
+                        }
+                    )
+                    .frame(width: CGFloat(viewModel.swarmBoardDrawerWidth))
+                    .islandCard(background: .difSidebar)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
             .padding(IslandStyle.outerPadding)
@@ -911,7 +943,7 @@ struct AgentStandaloneWindowView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-            } else if let thread, !thread.subagentEntries.isEmpty {
+            } else if let thread, !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
                 AgentParentSubagentsStrip(
                     viewModel: viewModel,
                     entries: thread.subagentEntries,
@@ -1105,8 +1137,39 @@ struct AgentStandaloneWindowView: View {
                 AgentThreadActionsMenu(viewModel: viewModel, thread: thread)
             }
 
+            if let boardState = viewModel.effectiveSwarmBoardState(for: thread) {
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        if !viewModel.isSwarmBoardDrawerPresented {
+                            showInspectorDrawer = false
+                        }
+                        viewModel.toggleSwarmBoardDrawer()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                            .font(.ui(size: 10.5))
+                        Text(L("Board", "论坛"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                        if !boardState.messages.isEmpty {
+                            Text("\(boardState.messages.count)")
+                                .font(.code(9.5, weight: .bold))
+                        }
+                    }
+                    .foregroundStyle(viewModel.isSwarmBoardDrawerPresented ? Color.difAccent : Color.difText2)
+                    .padding(.horizontal, 7)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(viewModel.isSwarmBoardDrawerPresented ? .accent : .neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Toggle Swarm Board Forum Drawer", "切换 Swarm Board 论坛抽屉"))
+            }
+
             Button {
                 withAnimation(.snappy(duration: 0.18)) {
+                    if !showInspectorDrawer {
+                        viewModel.isSwarmBoardDrawerPresented = false
+                    }
                     showInspectorDrawer.toggle()
                 }
             } label: {
