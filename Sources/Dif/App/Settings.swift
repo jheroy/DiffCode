@@ -1105,16 +1105,29 @@ final class Settings {
         }
     }
 
+    /// Persists only a single scalar typography setting key so continuous slider drags do not
+    /// re-encode `markdownSlotStyles` JSON or rewrite all ~80 UserDefaults keys (including icon blobs).
+    func saveSingleKey(_ value: Double, forKey key: String) {
+        defaults.set(value, forKey: key)
+    }
+
     func setMarkdownBrightness(_ value: Double, for role: MarkdownTextToneRole) {
         let clamped = Self.clampedMarkdownBrightness(value)
         guard clamped != markdownBrightness(for: role) else { return }
         switch role {
-        case .body: markdownBodyBrightness = clamped
-        case .heading: markdownHeadingBrightness = clamped
-        case .bold: markdownBoldBrightness = clamped
-        case .emphasis: markdownEmphasisBrightness = clamped
+        case .body:
+            markdownBodyBrightness = clamped
+            defaults.set(clamped, forKey: "markdownBodyBrightness")
+        case .heading:
+            markdownHeadingBrightness = clamped
+            defaults.set(clamped, forKey: "markdownHeadingBrightness")
+        case .bold:
+            markdownBoldBrightness = clamped
+            defaults.set(clamped, forKey: "markdownBoldBrightness")
+        case .emphasis:
+            markdownEmphasisBrightness = clamped
+            defaults.set(clamped, forKey: "markdownEmphasisBrightness")
         }
-        save()
     }
 
     func applyMarkdownBrightnessPreset(_ preset: MarkdownTextBrightnessPreset) {

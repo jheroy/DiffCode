@@ -1306,7 +1306,7 @@ private struct SidebarActiveThreadRow: View {
     @State private var hovering = false
 
     private var liveThread: AgentThreadRecord {
-        store.agentWorkspace.threads.first(where: { $0.id == thread.id }) ?? thread
+        thread
     }
 
     private var isWaiting: Bool {

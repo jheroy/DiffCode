@@ -2704,8 +2704,6 @@ struct SettingsView: View {
     private func markdownSlotRow(_ slot: MarkdownFontSlot, settings: Settings) -> some View {
         let slotStyle = settings.markdownSlotStyle(for: slot)
         let isExpanded = expandedMarkdownSlots.contains(slot)
-        let effectiveFamily = effectiveFamilyForWeightLookup(slot: slot, settings: settings)
-        let weightOptions = SystemFonts.availableWeights(for: effectiveFamily)
         let summary = slotDetailSummary(slotStyle)
 
         return VStack(alignment: .leading, spacing: 6) {
@@ -2758,6 +2756,8 @@ struct SettingsView: View {
             }
 
             if isExpanded {
+                let effectiveFamily = effectiveFamilyForWeightLookup(slot: slot, settings: settings)
+                let weightOptions = SystemFonts.availableWeights(for: effectiveFamily)
                 markdownSlotDetailCard(
                     slot: slot,
                     slotStyle: slotStyle,

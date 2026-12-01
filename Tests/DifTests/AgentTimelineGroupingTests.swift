@@ -1339,4 +1339,101 @@ final class AgentTimelineGroupingTests: XCTestCase {
 
         XCTAssertEqual(cleanHost.fittingSize.height, trailingNewlineHost.fittingSize.height, accuracy: 0.5)
     }
+
+    func testCollectTailMarkdownsAvoidsDoubleCollectingAndSkipsFoldedPreamble() {
+        var denseItems: [AgentTurnItem] = []
+        for idx in 0..<12 {
+            denseItems.append(AgentTurnItem(kind: .thinking(text: "step \(idx)", isStreaming: false, durationSeconds: 0.4)))
+            denseItems.append(AgentTurnItem(kind: .toolCall(
+                id: "t-\(idx)",
+                title: "Read file \(idx)",
+                kind: "read",
+                input: nil,
+                output: "ok",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 10
+            )))
+            if idx == 4 {
+                denseItems.append(AgentTurnItem(kind: .markdown(text: "Checking intermediate step")))
+            }
+        }
+        let finalReply = "## Final Report\n\nAll checks passed cleanly."
+        denseItems.append(AgentTurnItem(kind: .markdown(text: finalReply)))
+
+        let structuredTurn = AgentTurnRecord(
+            userMessage: "Run checks",
+            items: denseItems,
+            assistantMarkdown: "Checking intermediate step\n\n\(finalReply)",
+            status: .completed
+        )
+        let fallbackTurn = AgentTurnRecord(
+            userMessage: "Fallback turn",
+            items: [],
+            assistantMarkdown: "Legacy fallback markdown body",
+            status: .completed
+        )
+        let thread = AgentThreadRecord(
+            title: "Prewarm dedupe test",
+            turns: [fallbackTurn, structuredTurn]
+        )
+
+        let collected = AgentTimelineScrollView.collectTailMarkdowns(for: thread, windowCount: 2)
+        XCTAssertEqual(collected, ["Legacy fallback markdown body", finalReply])
+    }
+
+    func testSplitWindowPrefixAndTailCountRespectsBudgetBeyondThreshold() {
+        let heavyItems = (0..<30).map { idx in
+            AgentTurnItem(kind: .toolCall(
+                id: "heavy-\(idx)",
+                title: "Read \(idx)",
+                kind: "read",
+                input: nil,
+                output: "x",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: nil
+            ))
+        }
+        let heavyTurns = (0..<32).map { i in
+            AgentTurnRecord(userMessage: "heavy \(i)", items: heavyItems, assistantMarkdown: "reply \(i)", status: .completed)
+        }
+        let heavySplit = AgentTimelineScrollView.splitWindowPrefixAndTailCount(for: heavyTurns[0..<32])
+        XCTAssertEqual(heavySplit.lazyPrefixCount, 30)
+        XCTAssertEqual(heavySplit.eagerStartIndex, 30)
+
+        let lightTurns = (0..<32).map { i in
+            AgentTurnRecord(userMessage: "q\(i)", assistantMarkdown: "a\(i)", status: .completed)
+        }
+        let lightSplit = AgentTimelineScrollView.splitWindowPrefixAndTailCount(for: lightTurns[0..<32])
+        XCTAssertEqual(lightSplit.lazyPrefixCount, 24)
+        XCTAssertEqual(lightSplit.eagerStartIndex, 24)
+    }
+
+    @MainActor
+    func testTimelineScrollMemoryOnlyPersistsUnsettledIdleThreads() {
+        let vm = AgentWorkspaceViewModel()
+        let activeThread = AgentThreadRecord(title: "Active", isRunning: false, settledOverride: .active)
+        var runningThread = activeThread
+        runningThread.isRunning = true
+        var settledThread = activeThread
+        settledThread.settledOverride = .settled
+        var archivedThread = activeThread
+        archivedThread.isArchived = true
+
+        XCTAssertTrue(AgentTimelineScrollView.isScrollMemoryEligible(for: activeThread))
+        XCTAssertFalse(AgentTimelineScrollView.isScrollMemoryEligible(for: runningThread))
+        XCTAssertFalse(AgentTimelineScrollView.isScrollMemoryEligible(for: settledThread))
+        XCTAssertFalse(AgentTimelineScrollView.isScrollMemoryEligible(for: archivedThread))
+
+        let savedMid = AgentWorkspaceViewModel.TimelineScrollMemory(offsetY: 640, wasAtBottom: false)
+        vm.threads = [activeThread]
+        vm.recordTimelineScrollMemory(savedMid, for: activeThread.id)
+        XCTAssertTrue(AgentTimelineScrollView.shouldRestoreSavedScroll(for: activeThread, memory: vm.timelineScrollMemoryByThreadID[activeThread.id], hasTimelineJump: false))
+        XCTAssertFalse(AgentTimelineScrollView.shouldRestoreSavedScroll(for: activeThread, memory: vm.timelineScrollMemoryByThreadID[activeThread.id], hasTimelineJump: true))
+        XCTAssertFalse(AgentTimelineScrollView.shouldRestoreSavedScroll(for: settledThread, memory: vm.timelineScrollMemoryByThreadID[activeThread.id], hasTimelineJump: false))
+
+        vm.clearTimelineScrollMemory(for: activeThread.id)
+        XCTAssertNil(vm.timelineScrollMemoryByThreadID[activeThread.id])
+    }
 }

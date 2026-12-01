@@ -383,10 +383,22 @@ enum MermaidDiagramParser {
     }
 
     /// Pre-parses and pre-computes layout for a Mermaid block off the main thread.
-    static func prewarm(source: String, availableWidth: CGFloat? = nil) {
+    static func prewarm(
+        source: String,
+        availableWidth: CGFloat? = nil,
+        textStyle: MermaidTextStyle = .default
+    ) {
         guard case let .parsed(diagram) = inspect(source) else { return }
-        let responsive = MermaidDiagramView.responsiveDiagram(for: diagram, availableWidth: availableWidth)
-        _ = MermaidDiagramView.preferredContentSize(for: responsive, zoomScale: 1.0)
+        let responsive = MermaidDiagramView.responsiveDiagram(
+            for: diagram,
+            availableWidth: availableWidth,
+            textStyle: textStyle
+        )
+        _ = MermaidDiagramView.preferredContentSize(
+            for: responsive,
+            zoomScale: 1.0,
+            textStyle: textStyle
+        )
     }
 
     private static func computeInspect(_ source: String) -> MermaidParseStatus {
@@ -3162,18 +3174,22 @@ struct MermaidDiagramView: View {
 
     /// Converts overflowing horizontal flowcharts/state diagrams (`LR`/`RL`) into vertical (`TD`/`BT`)
     /// so inline diagrams fit constrained chat widths cleanly instead of clipping horizontally.
-    nonisolated static func responsiveDiagram(for diagram: MermaidDiagram, availableWidth: CGFloat?) -> MermaidDiagram {
+    nonisolated static func responsiveDiagram(
+        for diagram: MermaidDiagram,
+        availableWidth: CGFloat?,
+        textStyle: MermaidTextStyle = .default
+    ) -> MermaidDiagram {
         guard let availableWidth, availableWidth > 60 else { return diagram }
         switch diagram {
         case .flowchart(var fc) where fc.direction.isHorizontal:
-            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0).width
+            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0, textStyle: textStyle).width
             if naturalWidth + 24 > availableWidth {
                 fc.direction = (fc.direction == .rl) ? .bt : .td
                 return .flowchart(fc)
             }
             return diagram
         case .state(var sd) where sd.flowchart.direction.isHorizontal:
-            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0).width
+            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0, textStyle: textStyle).width
             if naturalWidth + 24 > availableWidth {
                 sd.flowchart.direction = (sd.flowchart.direction == .rl) ? .bt : .td
                 return .state(sd)
@@ -3206,6 +3222,7 @@ private struct MermaidGraphCanvasView: View {
             context.scaleBy(x: zoomScale, y: zoomScale)
 
             // 1. Subgraph containers
+            let subgraphTitleFont = MermaidTypography.font(size: 10.5, weight: .semibold, family: fontFamily, textStyle: textStyle)
             for sg in layout.subgraphs where !sg.frame.isEmpty {
                 let sgPath = Path(roundedRect: sg.frame, cornerRadius: 9)
                 context.fill(sgPath, with: .color(Color.difChip.opacity(0.38)))
@@ -3215,7 +3232,7 @@ private struct MermaidGraphCanvasView: View {
                     style: StrokeStyle(lineWidth: 1, dash: [5, 4])
                 )
                 let titleText = Text(sg.title)
-                    .font(MermaidTypography.font(size: 10.5, weight: .semibold, family: fontFamily, textStyle: textStyle))
+                    .font(subgraphTitleFont)
                     .foregroundStyle(Color.difText2)
                 context.draw(
                     titleText,
@@ -3253,6 +3270,7 @@ private struct MermaidGraphCanvasView: View {
 
             // 3. Edge Label Pills (drawn above lines, collision-resolved during layout)
             let pillNSFont = MermaidTypography.nsFont(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle)
+            let pillFont = MermaidTypography.font(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle)
             let pillLineHeight = ceil(pillNSFont.ascender - pillNSFont.descender + pillNSFont.leading + 2)
             for routed in layout.routedEdges {
                 guard let label = routed.wrappedLabel ?? routed.label,
@@ -3265,7 +3283,7 @@ private struct MermaidGraphCanvasView: View {
                 let lines = label.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
                 if lines.count <= 1 {
                     let text = Text(label)
-                        .font(MermaidTypography.font(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle))
+                        .font(pillFont)
                         .foregroundStyle(Color.difText)
                     context.draw(context.resolve(text), at: point, anchor: .center)
                 } else {
@@ -3273,7 +3291,7 @@ private struct MermaidGraphCanvasView: View {
                     let firstCenterY = point.y - totalH * 0.5 + pillLineHeight * 0.5
                     for (lineIdx, line) in lines.enumerated() {
                         let lineText = Text(line)
-                            .font(MermaidTypography.font(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle))
+                            .font(pillFont)
                             .foregroundStyle(Color.difText)
                         context.draw(
                             context.resolve(lineText),

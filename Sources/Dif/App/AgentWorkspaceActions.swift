@@ -1440,6 +1440,7 @@ extension AppStore {
             }
         case .turnStarted(let threadID, let turn):
             coordinator.lastAgentTurnActivityAt = Date()
+            agentWorkspace.clearTimelineScrollMemory(for: threadID)
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
                 if !agentWorkspace.threads[idx].turns.contains(where: { $0.id == turn.id }) {
                     agentWorkspace.threads[idx].turns.append(turn)
@@ -1626,8 +1627,11 @@ extension AppStore {
                 normalized.latestTurnStatus = pending.status
             }
         }
-        if normalized.isSettled || normalized.isArchived {
+        if normalized.isRunning || normalized.isSettled || normalized.isArchived {
             agentWorkspace.clearTimelineScrollMemory(for: normalized.id)
+        }
+        if normalized.isSettled || normalized.isArchived {
+            agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: normalized.id)
         }
         if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == normalized.id }) {
             if agentWorkspace.threads[idx] != normalized {
@@ -2531,6 +2535,11 @@ extension AppStore {
         agentWorkspace.onSetThreadSettled = { [weak self, weak coordinator] threadID, settled in
             if settled {
                 self?.agentWorkspace.clearTimelineScrollMemory(for: threadID)
+                self?.agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: threadID)
+                if let idx = self?.agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
+                    self?.agentWorkspace.threads[idx].settledOverride = .settled
+                    self?.agentWorkspace.threads[idx].settledAt = Date()
+                }
             }
             guard let coordinator else { return }
             Task {
@@ -3294,6 +3303,7 @@ extension AppStore {
                 startedAt: now
             )
             agentServices?.pendingOptimisticTurnsByThreadID[threadID] = optimisticTurn
+            agentWorkspace.clearTimelineScrollMemory(for: threadID)
             agentWorkspace.threads[existingIdx].turns.append(optimisticTurn)
             agentWorkspace.threads[existingIdx].isRunning = true
             agentWorkspace.threads[existingIdx].latestTurnStatus = .running

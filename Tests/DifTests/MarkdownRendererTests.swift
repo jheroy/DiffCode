@@ -1521,6 +1521,228 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(tv.selectedRange().length, 0)
         XCTAssertEqual(captured.count, 1)
     }
+
+    func testFontResolutionCacheMatchesUncachedAndSurvivesClear() {
+        SystemFonts.clearCaches()
+        let f1 = SystemFonts.resolveCTFont(family: "Helvetica Neue", size: 14, weight: .bold, italic: false)
+        let f2 = SystemFonts.resolveCTFont(family: "Helvetica Neue", size: 14, weight: .bold, italic: false)
+        XCTAssertEqual(CTFontCopyPostScriptName(f1) as String, CTFontCopyPostScriptName(f2) as String)
+
+        let boldDiff1 = SystemFonts.canRenderBoldDifference(family: "Helvetica Neue", baseWeight: .regular, boldWeight: .bold)
+        let boldDiff2 = SystemFonts.canRenderBoldDifference(family: "Helvetica Neue", baseWeight: .regular, boldWeight: .bold)
+        XCTAssertEqual(boldDiff1, boldDiff2)
+        XCTAssertTrue(boldDiff1)
+
+        let code1 = CodeFont.resolveFont(family: "Menlo", size: 13, weight: .regular, italic: false, ligatures: true)
+        let code2 = CodeFont.resolveFont(family: "Menlo", size: 13, weight: .regular, italic: false, ligatures: true)
+        XCTAssertEqual(CTFontCopyPostScriptName(code1) as String, CTFontCopyPostScriptName(code2) as String)
+
+        SystemFonts.clearCaches()
+        let f3 = SystemFonts.resolveCTFont(family: "Helvetica Neue", size: 14, weight: .bold, italic: false)
+        XCTAssertEqual(CTFontCopyPostScriptName(f1) as String, CTFontCopyPostScriptName(f3) as String)
+    }
+
+    func testInlineParserFastPathAndMarkupPreservation() {
+        let plain = "这是一段没有任何特殊符号的纯中文和英文混合文本 Plain text 12345"
+        let plainRuns = MarkdownInlineRichParser.parse(plain)
+        XCTAssertEqual(plainRuns.count, 1)
+        XCTAssertEqual(plainRuns.first?.text, plain)
+        XCTAssertEqual(plainRuns.first?.style, MarkdownInlineSpanStyle())
+
+        let rich = "前文 **加粗（中文）** 与 `code_span` 和 [链接](https://example.com) 以及 <u>下划线</u>"
+        let richRuns1 = MarkdownInlineRichParser.parse(rich)
+        let richRuns2 = MarkdownInlineRichParser.parse(rich)
+        XCTAssertEqual(richRuns1, richRuns2)
+        XCTAssertTrue(richRuns1.contains { $0.style.isBold && $0.text.contains("加粗（中文）") })
+        XCTAssertTrue(richRuns1.contains { $0.style.isCode && $0.text == "code_span" })
+        XCTAssertTrue(richRuns1.contains { $0.style.link?.absoluteString == "https://example.com" })
+        XCTAssertTrue(richRuns1.contains { $0.style.isUnderline && $0.text == "下划线" })
+
+        let autoLink = "访问 https://example.com/docs 查看详情"
+        let autoRuns = MarkdownInlineRichParser.parse(autoLink)
+        XCTAssertTrue(autoRuns.contains { $0.style.link?.absoluteString == "https://example.com/docs" })
+    }
+
+    func testInlineTypographyKeyIsolatesUnrelatedSlots() {
+        var styleA = MarkdownTypographyStyle(
+            bodyFontFamily: "PingFang SC",
+            headingFontFamily: "Helvetica Neue",
+            codeFontFamily: "Menlo",
+            baseFontSize: 14,
+            bodyWeight: .regular,
+            boldWeight: .bold,
+            lineSpacing: 3,
+            codeLineSpacing: 2,
+            slotOverrides: [:],
+            slotStyles: [:],
+            scaleWithUI: false,
+            uiScale: 1.0
+        )
+        var styleB = styleA
+        styleB.slotStyles[.mermaid] = MarkdownSlotStyle(fontFamily: "Georgia", fontSize: 16, fontWeight: .bold, emphasis: .italic)
+        styleB.slotStyles[.h1] = MarkdownSlotStyle(fontFamily: "Georgia", fontSize: 28, fontWeight: .black, emphasis: .bold)
+
+        // Changing unrelated slots (.mermaid, .h1) must NOT invalidate body inline cache keys.
+        XCTAssertEqual(
+            styleA.inlineSignatureKey(for: .body, isHeading: false),
+            styleB.inlineSignatureKey(for: .body, isHeading: false)
+        )
+        // Changing .h1 MUST invalidate heading(level: 1) key.
+        XCTAssertNotEqual(
+            styleA.inlineSignatureKey(for: .heading(level: 1), isHeading: true),
+            styleB.inlineSignatureKey(for: .heading(level: 1), isHeading: true)
+        )
+        // Changing .code MUST invalidate body key (since body can contain inline code spans).
+        styleA.slotStyles[.code] = MarkdownSlotStyle(fontFamily: "Courier", fontSize: 12, fontWeight: .medium, emphasis: .regular)
+        XCTAssertNotEqual(
+            styleA.inlineSignatureKey(for: .body, isHeading: false),
+            styleB.inlineSignatureKey(for: .body, isHeading: false)
+        )
+    }
+
+    func testSourceLocatorCachedIndexMatchesHeadingsListsAndMultiLineSelections() {
+        let doc = """
+        # 第一章 系统架构
+        普通段落文本
+        - **关键步骤**：点击 [迁移文档](https://example.com/doc) 开始执行
+        - 第二步校验 `cross_server_state` 状态
+        第五行收尾内容
+        """
+        XCTAssertEqual(MarkdownDocumentSourceLocator.lineRange(forSelectedText: "第一章 系统架构", in: doc), 1...1)
+        XCTAssertEqual(MarkdownDocumentSourceLocator.lineRange(forSelectedText: "关键步骤：点击 迁移文档 开始执行", in: doc), 3...3)
+        XCTAssertEqual(
+            MarkdownDocumentSourceLocator.lineRange(
+                forSelectedText: "关键步骤：点击 迁移文档 开始执行\n第二步校验 cross_server_state 状态",
+                in: doc
+            ),
+            3...4
+        )
+        // Repeated queries hit cached index and return identical line ranges.
+        XCTAssertEqual(MarkdownDocumentSourceLocator.lineRange(forSelectedText: "第五行收尾内容", in: doc), 5...5)
+    }
+
+    func testTimelineSegmentGroupCacheDistinguishesMutatedToolOutput() {
+        let fixedID = UUID()
+        let itemA = AgentTurnItem(
+            id: fixedID,
+            kind: .toolCall(
+                id: "call-1",
+                title: "bash",
+                kind: "command",
+                input: "echo hi",
+                output: "short",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 10
+            )
+        )
+        let itemB = AgentTurnItem(
+            id: fixedID,
+            kind: .toolCall(
+                id: "call-1",
+                title: "bash",
+                kind: "command",
+                input: "echo hi",
+                output: "much longer output payload",
+                status: .outputAvailable,
+                segmentKey: nil,
+                durationMs: 12
+            )
+        )
+        let segA = AlmaTimelineSegment.group([itemA], isTurnActive: false)
+        let segB = AlmaTimelineSegment.group([itemB], isTurnActive: false)
+        func firstToolOutput(in segments: [AlmaTimelineSegment]) -> String? {
+            for seg in segments {
+                switch seg {
+                case .item(let item):
+                    if case let .toolCall(_, _, _, _, out, _, _, _) = item.kind { return out }
+                case .toolGroup(_, let entries):
+                    if let out = entries.first?.output { return out }
+                case .activityGroup(_, let steps):
+                    for step in steps {
+                        if case .toolCall(let entry) = step { return entry.output }
+                    }
+                case .subagentGroup:
+                    break
+                }
+            }
+            return nil
+        }
+        XCTAssertEqual(firstToolOutput(in: segA), "short")
+        XCTAssertEqual(firstToolOutput(in: segB), "much longer output payload")
+    }
+
+    @MainActor
+    func testAnchorBoxBridgeUpdatesBoxWithoutStateBinding() {
+        let box = AlmaMarkdownAnchorBox()
+        let coordinator = AlmaMarkdownSelectionCoordinator()
+        coordinator.externalAnchorBox = box
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        box.view = host
+        XCTAssertTrue(coordinator.externalAnchorBox?.view === host)
+    }
+
+    func testMarkdownBlockCacheIsCachedReflectsPrewarmState() {
+        let unique = "# Cache Check \(UUID().uuidString)\n\nParagraph with **bold**."
+        XCTAssertFalse(MarkdownBlockCache.shared.isCached(unique))
+        MarkdownBlockCache.shared.prewarm(markdowns: [unique], repoRootPath: nil)
+        XCTAssertTrue(MarkdownBlockCache.shared.isCached(unique))
+    }
+
+    @MainActor
+    func testViewerMarkdownPreviewScrollMemoryCapturesRestoresAndIsolatesFiles() {
+        let viewer = ViewerModel()
+        let root = URL(fileURLWithPath: "/tmp")
+        let reqA = DiffRequest(root: root, path: "diffcode-md-scroll-test-a-\(UUID().uuidString).md", source: .file)
+        let reqB = DiffRequest(root: root, path: "diffcode-md-scroll-test-b-\(UUID().uuidString).md", source: .file)
+        let keyA = ViewerModel.markdownDocumentKey(for: reqA)
+        let keyB = ViewerModel.markdownDocumentKey(for: reqB)
+
+        let savedA = ViewerModel.MarkdownPreviewScrollState(
+            offsetY: 1420.5,
+            anchorRowIndex: 18,
+            anchorRowDeltaY: 14.0
+        )
+        viewer.recordMarkdownPreviewScroll(savedA, forKey: keyA)
+
+        // Different document never inherits previous document's scroll offset.
+        XCTAssertNil(viewer.consumeMarkdownPreviewRestoreTarget(forKey: keyB))
+        // Target document restores exact recorded state.
+        XCTAssertEqual(viewer.consumeMarkdownPreviewRestoreTarget(forKey: keyA), savedA)
+
+        // Active provider capture feeds worktree snapshot (used on project switch).
+        let mdBuf = TextBuffer(lines: ["# Title", "", "Body paragraph"])
+        viewer.request = reqA
+        viewer.document = DiffDocument(
+            left: mdBuf,
+            right: mdBuf,
+            hunks: [],
+            language: LanguageSpec.detect(path: reqA.path),
+            content: .text,
+            isPlainFile: true
+        )
+        viewer.isMarkdownRendered = true
+        viewer.loadedMarkdownDocumentKey = keyA
+        viewer.activeMarkdownScrollProvider = {
+            (keyA, ViewerModel.MarkdownPreviewScrollState(offsetY: 2048, anchorRowIndex: 26, anchorRowDeltaY: 6))
+        }
+        let captured = viewer.captureWorktreeState()
+        XCTAssertEqual(captured?.markdownPreviewScroll?.offsetY, 2048)
+        XCTAssertEqual(captured?.markdownPreviewScroll?.anchorRowIndex, 26)
+        XCTAssertEqual(viewer.consumeMarkdownPreviewRestoreTarget(forKey: keyA)?.offsetY, 2048)
+
+        // Pending worktree restore takes priority when matching the active document.
+        viewer.pendingWorktreeRestore = ViewerModel.PendingWorktreeRestore(
+            request: reqA,
+            scrollOrigin: nil,
+            caret: nil,
+            focusedHunk: nil,
+            expandedFoldSegments: [],
+            markdownPreviewScroll: ViewerModel.MarkdownPreviewScrollState(offsetY: 3120, anchorRowIndex: 42, anchorRowDeltaY: 3)
+        )
+        XCTAssertEqual(viewer.consumeMarkdownPreviewRestoreTarget(forKey: keyA)?.offsetY, 3120)
+        XCTAssertNil(viewer.pendingWorktreeRestore)
+    }
 }
 
 private extension NSColor {

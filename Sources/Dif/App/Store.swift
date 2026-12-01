@@ -2003,7 +2003,7 @@ final class AppStore {
         let clamped = min(range.upperBound, max(range.lowerBound, (value * 2).rounded() / 2))
         guard clamped != settings.markdownLineSpacing else { return }
         settings.markdownLineSpacing = clamped
-        settings.save()
+        settings.saveSingleKey(clamped, forKey: "markdownLineSpacing")
     }
 
     func changeMarkdownCodeLineSpacing(by delta: Double) {
@@ -2015,7 +2015,7 @@ final class AppStore {
         let clamped = min(range.upperBound, max(range.lowerBound, (value * 2).rounded() / 2))
         guard clamped != settings.markdownCodeLineSpacing else { return }
         settings.markdownCodeLineSpacing = clamped
-        settings.save()
+        settings.saveSingleKey(clamped, forKey: "markdownCodeLineSpacing")
     }
 
     func changeMarkdownFauxBoldStrength(by delta: Double) {
@@ -2027,7 +2027,7 @@ final class AppStore {
         let clamped = min(range.upperBound, max(range.lowerBound, (value * 2).rounded() / 2))
         guard clamped != settings.markdownFauxBoldStrength else { return }
         settings.markdownFauxBoldStrength = clamped
-        settings.save()
+        settings.saveSingleKey(clamped, forKey: "markdownFauxBoldStrength")
     }
 
     func chooseMarkdownSlotFont(_ family: String?, for slot: MarkdownFontSlot) {

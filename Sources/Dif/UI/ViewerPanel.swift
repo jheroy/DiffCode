@@ -71,33 +71,14 @@ struct ViewerPanel: View {
                     AnnotationCard(hover: hover, lineHeight: (store.settings.fontSize * 1.5).rounded())
                 }
                 if !AppEnvironment.isAppStore,
-                   store.mergeSession == nil,
-                   (viewer.selectionOverlay != nil || quickAskDraftTarget != nil) {
-                    SelectionQuickAskOverlay(
-                        selection: viewer.selectionOverlay,
-                        draftTarget: $quickAskDraftTarget,
-                        questionText: $quickAskQuestion,
-                        filePath: viewer.request?.path ?? "selection",
-                        isDiff: viewer.document?.isPlainFile == false,
-                        providerName: store.agentWorkspace.selectedModelSelection.provider.displayName,
-                        runtimeMode: store.agentWorkspace.selectedRuntimeMode,
-                        onAskInNewThread: { target, question in
-                            store.createAgentThreadFromViewerSelection(
-                                overlay: target,
-                                question: question,
-                                targetProject: project
-                            )
-                            quickAskQuestion = ""
-                            quickAskDraftTarget = nil
-                        },
-                        onQuoteToCurrentThread: { target in
-                            store.quoteViewerSelectionIntoCurrentThread(
-                                overlay: target,
-                                targetProject: project
-                            )
-                            quickAskQuestion = ""
-                            quickAskDraftTarget = nil
-                        }
+                   store.mergeSession == nil {
+                    ViewerSelectionOverlayHost(
+                        viewer: viewer,
+                        project: project,
+                        store: store,
+                        quickAskDraftTarget: $quickAskDraftTarget,
+                        quickAskQuestion: $quickAskQuestion,
+                        markdownSelectionClearToken: $markdownSelectionClearToken
                     )
                 }
             }
@@ -137,11 +118,6 @@ struct ViewerPanel: View {
             viewer.selectionOverlay = nil
             markdownSelectionClearToken &+= 1
         }
-        .onChange(of: viewer.selectionOverlay) { _, newValue in
-            if newValue == nil {
-                markdownSelectionClearToken &+= 1
-            }
-        }
         .onChange(of: store.settings.semanticDiffOptions) { _, _ in
             viewer.syncSemanticOptions()
         }
@@ -175,7 +151,12 @@ struct ViewerPanel: View {
             case .text:
                 let _ = viewer.diffRevision
                 if viewer.isShowingRenderedMarkdown {
+                    let previewDocKey = viewer.loadedMarkdownDocumentKey
+                        ?? viewer.request.map(ViewerModel.markdownDocumentKey(for:))
+                        ?? ""
                     MarkdownFilePreviewView(
+                        viewer: viewer,
+                        documentKey: previewDocKey,
                         markdown: viewer.renderedMarkdownSource(for: doc),
                         repoRootPath: viewer.request?.root.path,
                         note: doc.note,
@@ -892,8 +873,424 @@ private struct ViewerEmptyState: View {
     }
 }
 
+/// Isolates observation of `viewer.selectionOverlay` so selection changes and scroll-driven
+/// popup repositioning never trigger `ViewerPanel` or `MarkdownFilePreviewView` re-evaluation.
+private struct ViewerSelectionOverlayHost: View {
+    let viewer: ViewerModel
+    let project: Project
+    let store: AppStore
+    @Binding var quickAskDraftTarget: ViewerSelectionOverlay?
+    @Binding var quickAskQuestion: String
+    @Binding var markdownSelectionClearToken: Int
+
+    var body: some View {
+        Group {
+            if viewer.selectionOverlay != nil || quickAskDraftTarget != nil {
+                SelectionQuickAskOverlay(
+                    selection: viewer.selectionOverlay,
+                    draftTarget: $quickAskDraftTarget,
+                    questionText: $quickAskQuestion,
+                    filePath: viewer.request?.path ?? "selection",
+                    isDiff: viewer.document?.isPlainFile == false,
+                    providerName: store.agentWorkspace.selectedModelSelection.provider.displayName,
+                    runtimeMode: store.agentWorkspace.selectedRuntimeMode,
+                    onAskInNewThread: { target, question in
+                        store.createAgentThreadFromViewerSelection(
+                            overlay: target,
+                            question: question,
+                            targetProject: project
+                        )
+                        quickAskQuestion = ""
+                        quickAskDraftTarget = nil
+                    },
+                    onQuoteToCurrentThread: { target in
+                        store.quoteViewerSelectionIntoCurrentThread(
+                            overlay: target,
+                            targetProject: project
+                        )
+                        quickAskQuestion = ""
+                        quickAskDraftTarget = nil
+                    }
+                )
+            }
+        }
+        .onChange(of: viewer.selectionOverlay) { _, newValue in
+            if newValue == nil {
+                markdownSelectionClearToken &+= 1
+            }
+        }
+    }
+}
+
+/// AppKit `NSScrollView` bridge that synchronously captures and flicker-free restores scroll positions
+/// for `MarkdownFilePreviewView` (compatible with both eager `VStack` and large `LazyVStack` previews).
+private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
+    let viewer: ViewerModel
+    let documentKey: String
+    let anchorRegistry: AlmaMarkdownRowAnchorRegistry
+    let scrollProxy: ScrollViewProxy
+
+    @MainActor
+    final class Coordinator {
+        weak var viewer: ViewerModel?
+        weak var scrollView: NSScrollView?
+        weak var anchorRegistry: AlmaMarkdownRowAnchorRegistry?
+        var scrollProxy: ScrollViewProxy?
+        var documentKey: String = ""
+        var isRestoring = false
+        var hasUserScrolledSinceAttach = false
+        var pendingTarget: ViewerModel.MarkdownPreviewScrollState?
+        var boundsObserver: NSObjectProtocol?
+        var liveScrollStartObserver: NSObjectProtocol?
+        var liveScrollEndObserver: NSObjectProtocol?
+        var docFrameObserver: NSObjectProtocol?
+        var restoreTask: Task<Void, Never>?
+        var recordDebounceTask: Task<Void, Never>?
+
+        func detachObservers() {
+            restoreTask?.cancel()
+            restoreTask = nil
+            recordDebounceTask?.cancel()
+            recordDebounceTask = nil
+            if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs); boundsObserver = nil }
+            if let obs = liveScrollStartObserver { NotificationCenter.default.removeObserver(obs); liveScrollStartObserver = nil }
+            if let obs = liveScrollEndObserver { NotificationCenter.default.removeObserver(obs); liveScrollEndObserver = nil }
+            if let obs = docFrameObserver { NotificationCenter.default.removeObserver(obs); docFrameObserver = nil }
+        }
+
+        static func topOffsetY(of scrollView: NSScrollView) -> CGFloat? {
+            guard let docView = scrollView.documentView else { return nil }
+            let clipView = scrollView.contentView
+            let clipBounds = clipView.bounds
+            let docHeight = docView.bounds.height
+            let visibleHeight = clipBounds.height
+            let maxY = max(0, docHeight - visibleHeight)
+            let raw: CGFloat = clipView.isFlipped
+                ? clipBounds.origin.y
+                : max(0, docHeight - visibleHeight - clipBounds.origin.y)
+            return min(maxY, max(0, raw))
+        }
+
+        @discardableResult
+        static func scrollToTopOffsetY(_ offsetY: CGFloat, in scrollView: NSScrollView) -> Bool {
+            guard let docView = scrollView.documentView else { return false }
+            let clipView = scrollView.contentView
+            let clipBounds = clipView.bounds
+            let docHeight = docView.bounds.height
+            let visibleHeight = clipBounds.height
+            guard docHeight > 1, visibleHeight > 1 else { return false }
+            let maxY = max(0, docHeight - visibleHeight)
+            let clamped = min(maxY, max(0, offsetY))
+            let desiredOriginY: CGFloat = clipView.isFlipped
+                ? clamped
+                : max(0, docHeight - visibleHeight - clamped)
+            let currentOrigin = clipBounds.origin
+            if abs(currentOrigin.y - desiredOriginY) > 0.5 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                clipView.setBoundsOrigin(NSPoint(x: currentOrigin.x, y: desiredOriginY))
+                scrollView.reflectScrolledClipView(clipView)
+                CATransaction.commit()
+            }
+            return maxY + 1 >= offsetY
+        }
+
+        func captureCurrentState() -> ViewerModel.MarkdownPreviewScrollState? {
+            guard !isRestoring, let scrollView, let offsetY = Self.topOffsetY(of: scrollView) else {
+                return nil
+            }
+            let anchor = anchorRegistry?.topmostVisibleRow(in: scrollView)
+            return ViewerModel.MarkdownPreviewScrollState(
+                offsetY: offsetY,
+                anchorRowIndex: anchor?.rowIndex,
+                anchorRowDeltaY: anchor?.deltaY ?? 0
+            )
+        }
+
+        func attach(to newScrollView: NSScrollView, key: String) {
+            let scrollViewChanged = (scrollView !== newScrollView)
+            let keyChanged = (documentKey != key)
+            guard scrollViewChanged || keyChanged else { return }
+
+            if keyChanged, !documentKey.isEmpty, !isRestoring, let state = captureCurrentState() {
+                viewer?.recordMarkdownPreviewScroll(state, forKey: documentKey)
+            }
+
+            detachObservers()
+            revealDocumentImmediately()
+
+            scrollView = newScrollView
+            documentKey = key
+            hasUserScrolledSinceAttach = false
+
+            let clipView = newScrollView.contentView
+            clipView.postsBoundsChangedNotifications = true
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleBoundsChanged()
+                }
+            }
+            liveScrollStartObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: newScrollView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.handleUserScrollStart()
+                }
+            }
+            liveScrollEndObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: newScrollView,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.flushRecordNow()
+                }
+            }
+            if let docView = newScrollView.documentView {
+                docView.postsFrameChangedNotifications = true
+                docFrameObserver = NotificationCenter.default.addObserver(
+                    forName: NSView.frameDidChangeNotification,
+                    object: docView,
+                    queue: .main
+                ) { [weak self] _ in
+                    Task { @MainActor in
+                        self?.reapplyPendingRestoreIfNeeded()
+                    }
+                }
+            }
+
+            registerProvider()
+            beginRestoreIfNeeded(forKey: key)
+        }
+
+        func registerProvider() {
+            viewer?.activeMarkdownScrollProvider = { [weak self] in
+                guard let self, !self.documentKey.isEmpty, let state = self.captureCurrentState() else {
+                    return nil
+                }
+                return (self.documentKey, state)
+            }
+        }
+
+        func handleUserScrollStart() {
+            hasUserScrolledSinceAttach = true
+            if isRestoring {
+                finishRestoration()
+            }
+        }
+
+        func handleBoundsChanged() {
+            guard !isRestoring, !documentKey.isEmpty else { return }
+            recordDebounceTask?.cancel()
+            recordDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard !Task.isCancelled else { return }
+                self?.flushRecordNow()
+            }
+        }
+
+        func flushRecordNow() {
+            recordDebounceTask?.cancel()
+            recordDebounceTask = nil
+            guard !isRestoring, !documentKey.isEmpty, let state = captureCurrentState() else { return }
+            viewer?.recordMarkdownPreviewScroll(state, forKey: documentKey)
+        }
+
+        private func revealDocumentImmediately() {
+            guard let docView = scrollView?.documentView else { return }
+            if docView.alphaValue < 0.99 {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                docView.alphaValue = 1
+                CATransaction.commit()
+            }
+        }
+
+        private func finishRestoration() {
+            restoreTask?.cancel()
+            restoreTask = nil
+            isRestoring = false
+            pendingTarget = nil
+            revealDocumentImmediately()
+        }
+
+        private func applyExactTarget(_ target: ViewerModel.MarkdownPreviewScrollState, in scrollView: NSScrollView) -> Bool {
+            // Prefer row-anchor alignment when that row is mounted (immune to width/font reflow drift in LazyVStack).
+            if let rowIndex = target.anchorRowIndex,
+               let currentDelta = anchorRegistry?.verticalDelta(forRowIndex: rowIndex, in: scrollView),
+               let currentTop = Self.topOffsetY(of: scrollView) {
+                let desiredTop = currentTop + (currentDelta - target.anchorRowDeltaY)
+                if abs(desiredTop - currentTop) > 0.5 {
+                    _ = Self.scrollToTopOffsetY(desiredTop, in: scrollView)
+                }
+                return true
+            }
+            return Self.scrollToTopOffsetY(target.offsetY, in: scrollView)
+        }
+
+        private func reapplyPendingRestoreIfNeeded() {
+            guard isRestoring, !hasUserScrolledSinceAttach, let scrollView, let target = pendingTarget else { return }
+            _ = applyExactTarget(target, in: scrollView)
+        }
+
+        private func beginRestoreIfNeeded(forKey key: String) {
+            guard !key.isEmpty, let scrollView, let viewer else { return }
+            guard let target = viewer.consumeMarkdownPreviewRestoreTarget(forKey: key),
+                  target.offsetY > 1 || (target.anchorRowIndex ?? 0) > 0 else {
+                finishRestoration()
+                return
+            }
+
+            isRestoring = true
+            pendingTarget = target
+
+            // Hide document layer in the same transaction before first paint so top-of-doc never flashes.
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            scrollView.documentView?.alphaValue = 0
+            CATransaction.commit()
+
+            // Try immediate synchronous layout + positioning on the current pass.
+            scrollView.layoutSubtreeIfNeeded()
+            scrollView.documentView?.layoutSubtreeIfNeeded()
+
+            var reachedImmediately = false
+            if let anchorIndex = target.anchorRowIndex,
+               anchorRegistry?.verticalDelta(forRowIndex: anchorIndex, in: scrollView) != nil {
+                reachedImmediately = applyExactTarget(target, in: scrollView)
+            } else if target.anchorRowIndex == nil {
+                reachedImmediately = Self.scrollToTopOffsetY(target.offsetY, in: scrollView)
+            }
+
+            if reachedImmediately {
+                // Keep a tiny 1-tick settle check for LazyVStack/text reflow, then reveal cleanly.
+                restoreTask = Task { @MainActor [weak self] in
+                    await Task.yield()
+                    guard let self, !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv = self.scrollView else {
+                        self?.finishRestoration()
+                        return
+                    }
+                    _ = self.applyExactTarget(target, in: sv)
+                    self.finishRestoration()
+                }
+                return
+            }
+
+            // LazyVStack target row isn't materialized yet: ask ScrollViewReader to materialize it, then fine-tune pixel offset.
+            if let anchorIndex = target.anchorRowIndex, let proxy = scrollProxy {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    proxy.scrollTo(AlmaMarkdownRowAnchorID(index: anchorIndex), anchor: .top)
+                }
+            }
+
+            restoreTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                guard let self, !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv = self.scrollView else {
+                    self?.finishRestoration()
+                    return
+                }
+                sv.layoutSubtreeIfNeeded()
+                sv.documentView?.layoutSubtreeIfNeeded()
+                _ = self.applyExactTarget(target, in: sv)
+
+                try? await Task.sleep(for: .milliseconds(32))
+                guard !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv2 = self.scrollView else {
+                    self.finishRestoration()
+                    return
+                }
+                _ = self.applyExactTarget(target, in: sv2)
+                self.finishRestoration()
+            }
+        }
+
+        func dismantle() {
+            if !isRestoring, !documentKey.isEmpty, let state = captureCurrentState() {
+                viewer?.recordMarkdownPreviewScroll(state, forKey: documentKey)
+            }
+            revealDocumentImmediately()
+            detachObservers()
+            scrollView = nil
+            if let viewer, viewer.activeMarkdownScrollProvider != nil {
+                // Keep any newer preview's provider intact; clear only if this view was the last active one.
+                if viewer.loadedMarkdownDocumentKey == documentKey {
+                    viewer.activeMarkdownScrollProvider = nil
+                }
+            }
+        }
+    }
+
+    final class ProbeView: NSView {
+        weak var coordinator: Coordinator?
+        var pendingKey: String = ""
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            tryAttach()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            tryAttach()
+        }
+
+        override func layout() {
+            super.layout()
+            tryAttach()
+        }
+
+        func tryAttach() {
+            if let sv = enclosingScrollView {
+                coordinator?.attach(to: sv, key: pendingKey)
+            } else if window != nil {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let sv = self.enclosingScrollView else { return }
+                    self.coordinator?.attach(to: sv, key: self.pendingKey)
+                }
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let coord = context.coordinator
+        coord.viewer = viewer
+        coord.anchorRegistry = anchorRegistry
+        coord.scrollProxy = scrollProxy
+        let view = ProbeView(frame: .zero)
+        view.coordinator = coord
+        view.pendingKey = documentKey
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        let coord = context.coordinator
+        coord.viewer = viewer
+        coord.anchorRegistry = anchorRegistry
+        coord.scrollProxy = scrollProxy
+        nsView.pendingKey = documentKey
+        nsView.tryAttach()
+    }
+
+    static func dismantleNSView(_ nsView: ProbeView, coordinator: Coordinator) {
+        coordinator.dismantle()
+    }
+}
+
 /// Rendered Markdown preview overlay for directly opened `.md` / `.markdown` / `.mdx` files.
 private struct MarkdownFilePreviewView: View {
+    let viewer: ViewerModel
+    let documentKey: String
     let markdown: String
     let repoRootPath: String?
     var fontSize: CGFloat? = nil
@@ -904,10 +1301,35 @@ private struct MarkdownFilePreviewView: View {
     var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
     var onQuoteSelection: (ViewerSelectionOverlay) -> Void = { _ in }
 
-    @State private var anchorHostView: NSView? = nil
+    @MainActor
+    private final class LineRangeMemoBox {
+        var lastMarkdownCount: Int = -1
+        var lastMarkdownPrefix: Substring = ""
+        var lastSelectedText: String = ""
+        var lastRange: ClosedRange<Int> = 1...1
+
+        func resolve(selectedText: String, in markdown: String) -> ClosedRange<Int> {
+            let prefix = markdown.prefix(64)
+            if lastMarkdownCount == markdown.count,
+               lastMarkdownPrefix == prefix,
+               lastSelectedText == selectedText {
+                return lastRange
+            }
+            let computed = MarkdownDocumentSourceLocator.lineRange(forSelectedText: selectedText, in: markdown)
+            lastMarkdownCount = markdown.count
+            lastMarkdownPrefix = prefix
+            lastSelectedText = selectedText
+            lastRange = computed
+            return computed
+        }
+    }
+
+    @State private var anchorBox = AlmaMarkdownAnchorBox()
+    @State private var rowAnchorRegistry = AlmaMarkdownRowAnchorRegistry()
+    @State private var lineRangeMemo = LineRangeMemoBox()
 
     private func makeOverlay(text: String, anchorRect: CGRect) -> ViewerSelectionOverlay {
-        let range = MarkdownDocumentSourceLocator.lineRange(forSelectedText: text, in: markdown)
+        let range = lineRangeMemo.resolve(selectedText: text, in: markdown)
         return ViewerSelectionOverlay(
             text: text,
             lineRange: range,
@@ -921,73 +1343,95 @@ private struct MarkdownFilePreviewView: View {
             let horizontalPadding: CGFloat = geo.size.width < 560 ? 18 : 28
             let contentWidth = min(920, max(240, geo.size.width - horizontalPadding * 2))
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if let note, !note.isEmpty {
-                        Text(note)
-                            .font(.ui(size: 11.5, weight: .medium))
-                            .foregroundStyle(Color.difText2)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(Color.difElevated))
-                            .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
-                    }
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if let note, !note.isEmpty {
+                            Text(note)
+                                .font(.ui(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.difElevated))
+                                .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
+                        }
 
-                    if markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        EmptyListState(
-                            symbol: "doc.richtext",
-                            title: L("Empty Markdown File", "Markdown 文件内容为空"),
-                            detail: L("Switch to plain text to start writing.", "可点击右上角按钮切换回纯文本进行编辑。")
-                        )
-                        .frame(maxWidth: .infinity, minHeight: max(180, geo.size.height - 96))
-                    } else {
-                        AlmaMarkdownView(
-                            markdown: markdown,
-                            repoRootPath: repoRootPath,
-                            fontSize: fontSize,
-                            isStreaming: false,
-                            useLazyLayout: markdown.count > 120_000,
-                            showsBuiltInSelectionPill: false,
-                            enableMultiBlockSelection: true,
-                            externalSelectionClearToken: clearSelectionToken,
-                            onOpenURL: onOpenURL,
-                            onExternalSelectionChanged: { update in
-                                if let update {
-                                    onSelectionChange(makeOverlay(text: update.text, anchorRect: update.anchorRect))
-                                } else {
-                                    onSelectionChange(nil)
-                                }
-                            },
-                            onViewerAskSelection: { text, rect in
-                                onAskSelection(makeOverlay(text: text, anchorRect: rect))
-                            },
-                            onViewerQuoteSelection: { text, rect in
-                                onQuoteSelection(makeOverlay(text: text, anchorRect: rect))
-                            }
-                        )
-                        .environment(\.almaMarkdownMaxWidth, contentWidth)
-                        .environment(\.almaMarkdownExternalAnchorView, anchorHostView)
+                        if markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            EmptyListState(
+                                symbol: "doc.richtext",
+                                title: L("Empty Markdown File", "Markdown 文件内容为空"),
+                                detail: L("Switch to plain text to start writing.", "可点击右上角按钮切换回纯文本进行编辑。")
+                            )
+                            .frame(maxWidth: .infinity, minHeight: max(180, geo.size.height - 96))
+                        } else {
+                            AlmaMarkdownView(
+                                markdown: markdown,
+                                repoRootPath: repoRootPath,
+                                fontSize: fontSize,
+                                isStreaming: false,
+                                useLazyLayout: markdown.utf8.count > 2_000,
+                                showsBuiltInSelectionPill: false,
+                                enableMultiBlockSelection: true,
+                                externalSelectionClearToken: clearSelectionToken,
+                                onOpenURL: onOpenURL,
+                                onExternalSelectionChanged: { update in
+                                    if let update {
+                                        onSelectionChange(makeOverlay(text: update.text, anchorRect: update.anchorRect))
+                                    } else {
+                                        onSelectionChange(nil)
+                                    }
+                                },
+                                onViewerAskSelection: { text, rect in
+                                    onAskSelection(makeOverlay(text: text, anchorRect: rect))
+                                },
+                                onViewerQuoteSelection: { text, rect in
+                                    onQuoteSelection(makeOverlay(text: text, anchorRect: rect))
+                                },
+                                rowAnchorRegistry: rowAnchorRegistry
+                            )
+                            .equatable()
+                            .environment(\.almaMarkdownMaxWidth, contentWidth)
+                            .environment(\.almaMarkdownExternalAnchorBox, anchorBox)
+                        }
                     }
+                    .frame(maxWidth: 920, alignment: .leading)
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.vertical, 22)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .background(
+                        MarkdownPreviewScrollBridge(
+                            viewer: viewer,
+                            documentKey: documentKey,
+                            anchorRegistry: rowAnchorRegistry,
+                            scrollProxy: scrollProxy
+                        )
+                        .allowsHitTesting(false)
+                    )
                 }
-                .frame(maxWidth: 920, alignment: .leading)
-                .padding(.horizontal, horizontalPadding)
-                .padding(.vertical, 22)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .id(documentKey)
+                .frame(width: geo.size.width, height: geo.size.height)
             }
-            .frame(width: geo.size.width, height: geo.size.height)
             .background(
-                AlmaMarkdownAnchorCoordinateBridge(anchorView: $anchorHostView)
+                AlmaMarkdownAnchorBoxBridge(box: anchorBox)
                     .allowsHitTesting(false)
             )
-            .task(id: PrewarmKey(markdown: markdown, repoRootPath: repoRootPath, width: Int(contentWidth))) {
+            .task(id: PrewarmKey(
+                markdownCount: markdown.utf8.count,
+                markdownPrefix: String(markdown.prefix(64)),
+                markdownSuffix: String(markdown.suffix(64)),
+                repoRootPath: repoRootPath,
+                widthBucket: Int(contentWidth / 64)
+            )) {
                 let source = markdown
                 let root = repoRootPath
                 let width = contentWidth
+                let mermaidStyle = MarkdownTypographyStyle.current(fontSizeOverride: fontSize).mermaidTextStyle
                 await Task.detached(priority: .utility) {
                     MarkdownBlockCache.shared.prewarm(
                         markdowns: [source],
                         repoRootPath: root,
-                        mermaidAvailableWidth: width
+                        mermaidAvailableWidth: width,
+                        mermaidTextStyle: mermaidStyle
                     )
                 }.value
             }
@@ -996,9 +1440,11 @@ private struct MarkdownFilePreviewView: View {
     }
 
     private struct PrewarmKey: Hashable {
-        let markdown: String
+        let markdownCount: Int
+        let markdownPrefix: String
+        let markdownSuffix: String
         let repoRootPath: String?
-        let width: Int
+        let widthBucket: Int
     }
 }
 

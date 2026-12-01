@@ -297,6 +297,13 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var signature: String?
     @ObservationIgnored private var magnification: CGFloat = 0
 
+    /// Captured scroll viewport state for rendered Markdown preview (supports both eager and `LazyVStack` documents).
+    struct MarkdownPreviewScrollState: Equatable, Sendable {
+        var offsetY: CGFloat
+        var anchorRowIndex: Int? = nil
+        var anchorRowDeltaY: CGFloat = 0
+    }
+
     /// Captured viewer viewport state used to restore a worktree's exact scroll/caret/hunk/folds on switch.
     struct PendingWorktreeRestore {
         var request: DiffRequest
@@ -304,10 +311,20 @@ final class ViewerModel: CodeCanvasDelegate {
         var caret: TextPosition?
         var focusedHunk: Int?
         var expandedFoldSegments: Set<Int>
+        var markdownPreviewScroll: MarkdownPreviewScrollState? = nil
     }
 
     @ObservationIgnored var pendingWorktreeRestore: PendingWorktreeRestore?
     @ObservationIgnored private var lastDetachedState: PendingWorktreeRestore?
+    /// Per-file scroll memory for rendered Markdown previews (keyed by canonical file path), covering project switches,
+    /// file-to-file switches, and preview <-> plain-text toggles.
+    @ObservationIgnored var markdownPreviewScrollMemory: [String: MarkdownPreviewScrollState] = [:]
+    @ObservationIgnored private var markdownPreviewScrollOrder: [String] = []
+    private static let maxMarkdownPreviewScrollEntries = 64
+    /// Live synchronous scroll-state provider registered by the currently mounted `MarkdownFilePreviewView`.
+    @ObservationIgnored var activeMarkdownScrollProvider: (() -> (documentKey: String, state: MarkdownPreviewScrollState)?)?
+    /// Canonical document key matching the currently loaded `document` (updated in `apply`, never stale during async loads).
+    var loadedMarkdownDocumentKey: String? = nil
 
     // Editing the file on screen (see ViewerEditing.swift). Observed only where the header shows it.
     /// The text on screen has changes that are not in the file yet.
@@ -400,11 +417,77 @@ final class ViewerModel: CodeCanvasDelegate {
         isDirectMarkdownDocument && isMarkdownRendered
     }
 
+    /// Deferred `CodeCanvas` sync payload when a directly opened Markdown file loads straight into rendered preview mode.
+    @ObservationIgnored private var pendingCanvasSync: (doc: DiffDocument, preserveScroll: Bool, caret: EditorSession.Selection?, previousFocus: Int?)? = nil
+
     func syncMarkdownPreviewSettings() {
         guard let settings else { return }
         if isMarkdownRendered != settings.renderMarkdownPreview {
             isMarkdownRendered = settings.renderMarkdownPreview
+            if !isMarkdownRendered {
+                flushPendingCanvasSyncIfNeeded()
+            }
         }
+    }
+
+    static func markdownDocumentKey(for request: DiffRequest) -> String {
+        LSPURI.canonicalFileURL(request.fileURL).path
+    }
+
+    func recordMarkdownPreviewScroll(_ state: MarkdownPreviewScrollState, forKey key: String) {
+        guard !key.isEmpty, state.offsetY.isFinite else { return }
+        let normalized = MarkdownPreviewScrollState(
+            offsetY: max(0, state.offsetY),
+            anchorRowIndex: state.anchorRowIndex,
+            anchorRowDeltaY: state.anchorRowDeltaY.isFinite ? state.anchorRowDeltaY : 0
+        )
+        markdownPreviewScrollMemory[key] = normalized
+        if let idx = markdownPreviewScrollOrder.firstIndex(of: key) {
+            markdownPreviewScrollOrder.remove(at: idx)
+        }
+        markdownPreviewScrollOrder.append(key)
+        if markdownPreviewScrollOrder.count > Self.maxMarkdownPreviewScrollEntries {
+            let oldest = markdownPreviewScrollOrder.removeFirst()
+            markdownPreviewScrollMemory.removeValue(forKey: oldest)
+        }
+    }
+
+    /// Synchronously captures the currently visible rendered Markdown preview scroll position (if mounted and settled).
+    @discardableResult
+    func captureActiveMarkdownPreviewScroll() -> MarkdownPreviewScrollState? {
+        guard isShowingRenderedMarkdown, !isLoading else { return nil }
+        if let captured = activeMarkdownScrollProvider?() {
+            recordMarkdownPreviewScroll(captured.state, forKey: captured.documentKey)
+            return captured.state
+        }
+        if let key = loadedMarkdownDocumentKey {
+            return markdownPreviewScrollMemory[key]
+        }
+        return nil
+    }
+
+    /// Resolves and consumes the desired scroll restoration target when a rendered Markdown preview mounts.
+    func consumeMarkdownPreviewRestoreTarget(forKey key: String) -> MarkdownPreviewScrollState? {
+        guard !key.isEmpty else { return nil }
+        if pendingLine != nil {
+            return nil
+        }
+        if let pending = pendingWorktreeRestore,
+           Self.markdownDocumentKey(for: pending.request) == key {
+            let target = pending.markdownPreviewScroll ?? markdownPreviewScrollMemory[key]
+            pendingWorktreeRestore?.markdownPreviewScroll = nil
+            if pending.scrollOrigin == nil && pending.caret == nil && pending.focusedHunk == nil && pending.expandedFoldSegments.isEmpty {
+                pendingWorktreeRestore = nil
+            }
+            return target
+        }
+        if let detached = lastDetachedState,
+           Self.markdownDocumentKey(for: detached.request) == key,
+           let target = detached.markdownPreviewScroll {
+            lastDetachedState?.markdownPreviewScroll = nil
+            return target
+        }
+        return markdownPreviewScrollMemory[key]
     }
 
     func setMarkdownRendered(_ enabled: Bool) {
@@ -417,6 +500,8 @@ final class ViewerModel: CodeCanvasDelegate {
             if findVisible {
                 hideFind()
             }
+        } else if isShowingRenderedMarkdown {
+            captureActiveMarkdownPreviewScroll()
         }
         isMarkdownRendered = enabled
         if let settings, settings.renderMarkdownPreview != enabled {
@@ -424,8 +509,49 @@ final class ViewerModel: CodeCanvasDelegate {
             settings.save()
         }
         if !enabled && isDirectMarkdownDocument {
+            flushPendingCanvasSyncIfNeeded()
             focusCanvas()
         }
+    }
+
+    private func flushPendingCanvasSyncIfNeeded() {
+        guard let pending = pendingCanvasSync, document === pending.doc else {
+            pendingCanvasSync = nil
+            return
+        }
+        pendingCanvasSync = nil
+        syncDocumentToCanvas(
+            pending.doc,
+            preserveScroll: pending.preserveScroll,
+            caret: pending.caret,
+            previousFocus: pending.previousFocus
+        )
+    }
+
+    private func syncDocumentToCanvas(
+        _ doc: DiffDocument,
+        preserveScroll: Bool,
+        caret: EditorSession.Selection?,
+        previousFocus: Int?
+    ) {
+        container?.show(doc, mode: canvasMode, preserveScroll: preserveScroll)
+        container?.canvas.showsRevertButtons = canRevertHunks
+        if doc.isJSONNormalized {
+            readOnlyReason = doc.editing?.readOnlyReason ?? L("JSON normalized view · read-only", "JSON 语义归一化视图 · 只读")
+        } else if doc.isGroupFiltered {
+            readOnlyReason = doc.editing?.readOnlyReason ?? L("Group view · read-only", "分组视图 · 只读")
+        } else {
+            beginEditing(doc, caret: caret)
+        }
+        if preserveScroll && pendingLine == nil {
+            if let previousFocus, previousFocus < doc.hunks.count {
+                focusedHunk = previousFocus
+                container?.canvas.focusedHunk = previousFocus
+            }
+        } else {
+            position(doc)
+        }
+        refreshLineDiff()
     }
 
     func toggleMarkdownRendered() {
@@ -628,6 +754,12 @@ final class ViewerModel: CodeCanvasDelegate {
             self?.refreshLineDiff(side: side, line: line)
         }
         container.onUserScroll = { [weak self] in self?.detachedFromFocus = true }
+        if isShowingRenderedMarkdown && pendingCanvasSync != nil {
+            // Keep CodeCanvas sync deferred while rendered Markdown preview owns the viewport;
+            // do not consume `pendingWorktreeRestore` or push large files into the hidden canvas.
+            observeFocusChanges()
+            return
+        }
         if pendingWorktreeRestore == nil,
            let detached = lastDetachedState,
            detached.request == self.request,
@@ -658,12 +790,15 @@ final class ViewerModel: CodeCanvasDelegate {
     func detach(_ candidate: CodeScrollContainer) {
         if container === candidate {
             if let req = request, !isLoading, document != nil {
+                let mdScroll = captureActiveMarkdownPreviewScroll()
+                let hasSyncedCanvas = pendingCanvasSync == nil
                 lastDetachedState = PendingWorktreeRestore(
                     request: req,
-                    scrollOrigin: candidate.scrollOrigin,
-                    caret: isTextDocument ? currentCaretPosition() : nil,
+                    scrollOrigin: hasSyncedCanvas ? candidate.scrollOrigin : nil,
+                    caret: (hasSyncedCanvas && isTextDocument) ? currentCaretPosition() : nil,
                     focusedHunk: focusedHunk,
-                    expandedFoldSegments: expandedFoldSegments
+                    expandedFoldSegments: expandedFoldSegments,
+                    markdownPreviewScroll: mdScroll
                 )
             }
             container = nil
@@ -673,19 +808,40 @@ final class ViewerModel: CodeCanvasDelegate {
     /// Captures the active document request, scroll origin, caret, focused hunk, and expanded folds for worktree memory.
     func captureWorktreeState() -> PendingWorktreeRestore? {
         guard let req = request else { return nil }
+        let mdKey = Self.markdownDocumentKey(for: req)
+        let capturedMDScroll: MarkdownPreviewScrollState? = {
+            if isShowingRenderedMarkdown {
+                if !isLoading, let live = captureActiveMarkdownPreviewScroll() {
+                    return live
+                }
+                if let detached = lastDetachedState, detached.request == req, let s = detached.markdownPreviewScroll {
+                    return s
+                }
+                if let pending = pendingWorktreeRestore, pending.request == req, let s = pending.markdownPreviewScroll {
+                    return s
+                }
+                return markdownPreviewScrollMemory[mdKey]
+            }
+            return markdownPreviewScrollMemory[mdKey]
+        }()
+
         if let container, !isLoading, document != nil {
+            let hasSyncedCanvas = pendingCanvasSync == nil
             return PendingWorktreeRestore(
                 request: req,
-                scrollOrigin: container.scrollOrigin,
-                caret: isTextDocument ? currentCaretPosition() : nil,
+                scrollOrigin: hasSyncedCanvas ? container.scrollOrigin : nil,
+                caret: (hasSyncedCanvas && isTextDocument) ? currentCaretPosition() : nil,
                 focusedHunk: focusedHunk,
-                expandedFoldSegments: expandedFoldSegments
+                expandedFoldSegments: expandedFoldSegments,
+                markdownPreviewScroll: capturedMDScroll
             )
         }
-        if let detached = lastDetachedState, detached.request == req {
+        if var detached = lastDetachedState, detached.request == req {
+            if detached.markdownPreviewScroll == nil { detached.markdownPreviewScroll = capturedMDScroll }
             return detached
         }
-        if let pending = pendingWorktreeRestore, pending.request == req {
+        if var pending = pendingWorktreeRestore, pending.request == req {
+            if pending.markdownPreviewScroll == nil { pending.markdownPreviewScroll = capturedMDScroll }
             return pending
         }
         return PendingWorktreeRestore(
@@ -693,7 +849,8 @@ final class ViewerModel: CodeCanvasDelegate {
             scrollOrigin: nil,
             caret: nil,
             focusedHunk: focusedHunk,
-            expandedFoldSegments: expandedFoldSegments
+            expandedFoldSegments: expandedFoldSegments,
+            markdownPreviewScroll: capturedMDScroll
         )
     }
 
@@ -800,6 +957,7 @@ final class ViewerModel: CodeCanvasDelegate {
             let prevURL = LSPURI.canonicalFileURL(previousRequest.fileURL)
             let nextURL = LSPURI.canonicalFileURL(request.fileURL)
             if prevURL != nextURL {
+                captureActiveMarkdownPreviewScroll()
                 let pos = currentCaretPosition()
                 onWillSwitchFile?(previousRequest, pos.row, pos.column)
             } else if let line {
@@ -855,6 +1013,7 @@ final class ViewerModel: CodeCanvasDelegate {
     }
 
     func clear() {
+        captureActiveMarkdownPreviewScroll()
         saveEdits()
         loadTask?.cancel()
         blameTask?.cancel()
@@ -867,6 +1026,8 @@ final class ViewerModel: CodeCanvasDelegate {
         selectionOverlay = nil
         annotationHover = nil
         request = nil
+        pendingCanvasSync = nil
+        loadedMarkdownDocumentKey = nil
         endEditing()
         document = nil
         cachedRenderedMarkdown = nil
@@ -916,6 +1077,17 @@ final class ViewerModel: CodeCanvasDelegate {
         loadTask = Task { @MainActor [weak self] in
             let doc = await DiffLoader.load(request, includedGroupHunks: groupFilter)
             guard let self, !Task.isCancelled, self.request == request, self.loadedGroupHunks == groupFilter else { return }
+            if request.isDirectFile,
+               self.isMarkdownRendered,
+               case .text = doc.content,
+               doc.isPlainFile,
+               doc.language.family == .markdown {
+                let source = self.renderedMarkdownSource(for: doc)
+                await Task.detached(priority: .userInitiated) {
+                    _ = MarkdownBlockCache.shared.blocks(for: source)
+                }.value
+                guard !Task.isCancelled, self.request == request, self.loadedGroupHunks == groupFilter else { return }
+            }
             self.signature = Self.signature(for: request, base: stamp)
             self.loadedStamp = stamp
             self.apply(doc, preserveScroll: preserveScroll)
@@ -959,6 +1131,7 @@ final class ViewerModel: CodeCanvasDelegate {
         }
         clearSymbolOccurrenceState()
         document = doc
+        loadedMarkdownDocumentKey = request.map(Self.markdownDocumentKey(for:))
         activeLineDiffLocation = preservedLineDiffLocation
         isLoading = false
         hunkCount = doc.hunks.count
@@ -966,14 +1139,11 @@ final class ViewerModel: CodeCanvasDelegate {
         let previousFocus = focusedHunk
         focusedHunk = nil
         armed = nil
-        container?.show(doc, mode: canvasMode, preserveScroll: preserveScroll)
-        container?.canvas.showsRevertButtons = canRevertHunks
-        if doc.isJSONNormalized {
-            readOnlyReason = doc.editing?.readOnlyReason ?? L("JSON normalized view · read-only", "JSON 语义归一化视图 · 只读")
-        } else if doc.isGroupFiltered {
-            readOnlyReason = doc.editing?.readOnlyReason ?? L("Group view · read-only", "分组视图 · 只读")
+        pendingCanvasSync = nil
+        if isShowingRenderedMarkdown {
+            pendingCanvasSync = (doc, preserveScroll, caret, previousFocus)
         } else {
-            beginEditing(doc, caret: caret)
+            syncDocumentToCanvas(doc, preserveScroll: preserveScroll, caret: caret, previousFocus: previousFocus)
         }
         refreshChangedSymbols(for: doc)
         syncLSPForCurrentDocument()
@@ -999,16 +1169,7 @@ final class ViewerModel: CodeCanvasDelegate {
                 }
             }
         }
-        if preserveScroll && pendingLine == nil {
-            if let previousFocus, previousFocus < doc.hunks.count {
-                focusedHunk = previousFocus
-                container?.canvas.focusedHunk = previousFocus
-            }
-        } else {
-            position(doc)
-        }
-        refreshLineDiff()
-        if findVisible, !findQuery.isEmpty { runFind(reveal: false) }
+        if !isShowingRenderedMarkdown, findVisible, !findQuery.isEmpty { runFind(reveal: false) }
         onDocumentChanged?()
     }
 

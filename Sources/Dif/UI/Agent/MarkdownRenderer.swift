@@ -200,8 +200,10 @@ enum MarkdownDocumentParser {
         static let shared = LinkRewriteCache()
         private let lock = NSLock()
         private var inlineLinkCache: [String: String] = [:]
-        private var inlineLinkOrder: [String] = []
         private var fileExistsCache: [String: (exists: Bool, at: CFAbsoluteTime)] = [:]
+        private let maxInlineLinkEntries = 4096
+        private let maxFileExistsEntries = 8192
+        private let fileExistsTTL: CFAbsoluteTime = 30.0
 
         func rewrite(in text: String, repoRootPath: String?) -> String {
             guard let repoRootPath, !repoRootPath.isEmpty else { return text }
@@ -217,7 +219,7 @@ enum MarkdownDocumentParser {
             let now = CFAbsoluteTimeGetCurrent()
             let rewritten = MarkdownDocumentParser.rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
                 lock.lock()
-                if let cached = fileExistsCache[path], (now - cached.at) < 5.0 {
+                if let cached = fileExistsCache[path], (now - cached.at) < fileExistsTTL {
                     lock.unlock()
                     return cached.exists
                 }
@@ -225,7 +227,7 @@ enum MarkdownDocumentParser {
 
                 let exists = FileManager.default.fileExists(atPath: path)
                 lock.lock()
-                if fileExistsCache.count >= 2048 {
+                if fileExistsCache.count >= maxFileExistsEntries {
                     fileExistsCache.removeAll(keepingCapacity: true)
                 }
                 fileExistsCache[path] = (exists, now)
@@ -235,12 +237,10 @@ enum MarkdownDocumentParser {
 
             lock.lock()
             if inlineLinkCache[cacheKey] == nil {
-                if inlineLinkOrder.count >= 1024 {
-                    let oldest = inlineLinkOrder.removeFirst()
-                    inlineLinkCache.removeValue(forKey: oldest)
+                if inlineLinkCache.count >= maxInlineLinkEntries {
+                    inlineLinkCache.removeAll(keepingCapacity: true)
                 }
                 inlineLinkCache[cacheKey] = rewritten
-                inlineLinkOrder.append(cacheKey)
             }
             lock.unlock()
             return rewritten
@@ -988,6 +988,14 @@ final class MarkdownBlockCache: @unchecked Sendable {
     private var order: [String] = []
     private let maxEntries = 4096
 
+    func isCached(_ text: String) -> Bool {
+        guard !text.isEmpty else { return true }
+        lock.lock()
+        let hit = entries[text] != nil
+        lock.unlock()
+        return hit
+    }
+
     func blocks(for text: String) -> [MarkdownBlock] {
         guard !text.isEmpty else { return [] }
         lock.lock()
@@ -1014,21 +1022,23 @@ final class MarkdownBlockCache: @unchecked Sendable {
 
     /// Pre-parses a batch of markdown strings (safe to invoke from background threads before mounting a long thread).
     func prewarm(markdowns: [String]) {
-        prewarm(markdowns: markdowns, repoRootPath: nil, mermaidAvailableWidth: nil)
+        prewarm(markdowns: markdowns, repoRootPath: nil, mermaidAvailableWidth: nil, mermaidTextStyle: .default)
     }
 
-    /// Pre-parses blocks and warms inline link rewriting, syntax lexer spans, and Mermaid diagram layouts off the main thread.
+    /// Pre-parses blocks and warms inline link rewriting, inline rich parsing, syntax lexer spans, and Mermaid diagram layouts off the main thread.
     func prewarm(
         markdowns: [String],
         repoRootPath: String?,
-        mermaidAvailableWidth: CGFloat? = nil
+        mermaidAvailableWidth: CGFloat? = nil,
+        mermaidTextStyle: MermaidTextStyle = .default
     ) {
         for text in markdowns where !text.isEmpty {
             let parsedBlocks = blocks(for: text)
             prewarmNestedBlocks(
                 parsedBlocks,
                 repoRootPath: repoRootPath,
-                mermaidAvailableWidth: mermaidAvailableWidth
+                mermaidAvailableWidth: mermaidAvailableWidth,
+                mermaidTextStyle: mermaidTextStyle
             )
         }
     }
@@ -1036,19 +1046,20 @@ final class MarkdownBlockCache: @unchecked Sendable {
     private func prewarmNestedBlocks(
         _ blocks: [MarkdownBlock],
         repoRootPath: String?,
-        mermaidAvailableWidth: CGFloat?
+        mermaidAvailableWidth: CGFloat?,
+        mermaidTextStyle: MermaidTextStyle
     ) {
         for block in blocks {
             switch block {
             case .heading(_, let text), .paragraph(let text):
                 prewarmInlineText(text, repoRootPath: repoRootPath)
             case .blockquote(let inner):
-                prewarmNestedBlocks(inner, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth)
+                prewarmNestedBlocks(inner, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth, mermaidTextStyle: mermaidTextStyle)
             case .list(_, _, let items):
                 for item in items {
                     prewarmInlineText(item.text, repoRootPath: repoRootPath)
                     if !item.children.isEmpty {
-                        prewarmNestedBlocks(item.children, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth)
+                        prewarmNestedBlocks(item.children, repoRootPath: repoRootPath, mermaidAvailableWidth: mermaidAvailableWidth, mermaidTextStyle: mermaidTextStyle)
                     }
                 }
             case .table(let headers, _, let rows):
@@ -1063,7 +1074,11 @@ final class MarkdownBlockCache: @unchecked Sendable {
             case .codeBlock(let lang, let code):
                 let normalizedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 if normalizedLang == "mermaid" {
-                    MermaidDiagramParser.prewarm(source: code, availableWidth: mermaidAvailableWidth)
+                    MermaidDiagramParser.prewarm(
+                        source: code,
+                        availableWidth: mermaidAvailableWidth,
+                        textStyle: mermaidTextStyle
+                    )
                 } else {
                     MarkdownSyntaxSpanCache.shared.prewarm(code: code, rawLang: lang)
                 }
@@ -1076,7 +1091,8 @@ final class MarkdownBlockCache: @unchecked Sendable {
     private func prewarmInlineText(_ text: String, repoRootPath: String?) {
         guard !text.isEmpty else { return }
         let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: text)
-        _ = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
+        let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
+        _ = MarkdownInlineRichParser.parse(linked)
     }
 }
 
@@ -1133,7 +1149,6 @@ private final class MarkdownAttributedRenderCache {
     static let shared = MarkdownAttributedRenderCache()
 
     private var entries: [AlmaSelectableMarkdownText.Coordinator.RenderSignature: NSAttributedString] = [:]
-    private var order: [AlmaSelectableMarkdownText.Coordinator.RenderSignature] = []
     private let maxEntries = 4096
 
     func get(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> NSAttributedString? {
@@ -1141,12 +1156,27 @@ private final class MarkdownAttributedRenderCache {
     }
 
     func set(_ value: NSAttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
-        if entries[key] == nil {
-            if order.count >= maxEntries {
-                let oldest = order.removeFirst()
-                entries.removeValue(forKey: oldest)
-            }
-            order.append(key)
+        if entries.count >= maxEntries, entries[key] == nil {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = value
+    }
+}
+
+@MainActor
+private final class MarkdownSwiftUIAttributedCache {
+    static let shared = MarkdownSwiftUIAttributedCache()
+
+    private var entries: [AlmaSelectableMarkdownText.Coordinator.RenderSignature: AttributedString] = [:]
+    private let maxEntries = 4096
+
+    func get(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> AttributedString? {
+        entries[key]
+    }
+
+    func set(_ value: AttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
+        if entries.count >= maxEntries, entries[key] == nil {
+            entries.removeAll(keepingCapacity: true)
         }
         entries[key] = value
     }
@@ -1257,22 +1287,91 @@ struct MarkdownTypographyStyle: Equatable, Hashable, Sendable {
         return copy
     }
 
+    /// Compact, dictionary-free signature capturing only the typography properties that actually affect
+    /// rendering an inline block of `role`, avoiding 19-slot dictionary hashing and cross-slot cache invalidation.
+    struct InlineTypographyKey: Hashable, Sendable {
+        let contextFamily: String?
+        let contextSlot: MarkdownSlotStyle
+        let codeFamily: String?
+        let codeSlot: MarkdownSlotStyle
+        let linkFamily: String?
+        let linkSlot: MarkdownSlotStyle
+        let bodyWeight: CodeFontWeight
+        let boldWeight: CodeFontWeight
+        let lineSpacingCentis: Int
+        let uiScaleCentis: Int
+        let fauxBoldCentis: Int
+        let bodyBrightnessCentis: Int
+        let headingBrightnessCentis: Int
+        let boldBrightnessCentis: Int
+        let emphasisBrightnessCentis: Int
+    }
+
+    func inlineSignatureKey(for role: MarkdownTextRole, isHeading: Bool) -> InlineTypographyKey {
+        let contextRole: MarkdownTextRole = (role == .body && isHeading) ? .heading(level: 1) : role
+        return InlineTypographyKey(
+            contextFamily: resolvedFamily(for: contextRole),
+            contextSlot: resolvedSlotStyle(for: contextRole),
+            codeFamily: resolvedFamily(for: .code),
+            codeSlot: resolvedSlotStyle(for: .code),
+            linkFamily: resolvedFamily(for: .link),
+            linkSlot: resolvedSlotStyle(for: .link),
+            bodyWeight: bodyWeight,
+            boldWeight: boldWeight,
+            lineSpacingCentis: Int((lineSpacing * 100).rounded()),
+            uiScaleCentis: Int((uiScaleFactor * 100).rounded()),
+            fauxBoldCentis: Int((fauxBoldStrength * 100).rounded()),
+            bodyBrightnessCentis: Int((bodyBrightness * 100).rounded()),
+            headingBrightnessCentis: Int((headingBrightness * 100).rounded()),
+            boldBrightnessCentis: Int((boldBrightness * 100).rounded()),
+            emphasisBrightnessCentis: Int((emphasisBrightness * 100).rounded())
+        )
+    }
+
+    @MainActor
+    private static var cachedSlotDictionaries: (
+        rawOverrides: [String: String],
+        rawStyles: [String: MarkdownSlotStyle],
+        bodyFamily: String?,
+        headingFamily: String?,
+        overrides: [MarkdownFontSlot: String],
+        styles: [MarkdownFontSlot: MarkdownSlotStyle]
+    )?
+
     @MainActor
     static func current(fontSizeOverride: CGFloat? = nil, settings: Settings = .shared) -> MarkdownTypographyStyle {
-        let bodyFamily = settings.markdownFontFamily ?? settings.uiFontFamily
-        let headingFamily = settings.markdownHeadingFontFamily ?? bodyFamily
-        var overrides: [MarkdownFontSlot: String] = [:]
-        var styles: [MarkdownFontSlot: MarkdownSlotStyle] = [:]
-        for slot in MarkdownFontSlot.allCases {
-            let slotStyle = settings.markdownSlotStyle(for: slot)
-            if !slotStyle.isEmpty {
-                styles[slot] = slotStyle
+        let rawBodyFamily = settings.markdownFontFamily
+        let rawHeadingFamily = settings.markdownHeadingFontFamily
+        let bodyFamily = rawBodyFamily ?? settings.uiFontFamily
+        let headingFamily = rawHeadingFamily ?? bodyFamily
+        let rawOverrides = settings.markdownFontOverrides
+        let rawStyles = settings.markdownSlotStyles
+        let overrides: [MarkdownFontSlot: String]
+        let styles: [MarkdownFontSlot: MarkdownSlotStyle]
+        if let cached = cachedSlotDictionaries,
+           cached.rawOverrides == rawOverrides,
+           cached.rawStyles == rawStyles,
+           cached.bodyFamily == rawBodyFamily,
+           cached.headingFamily == rawHeadingFamily {
+            overrides = cached.overrides
+            styles = cached.styles
+        } else {
+            var builtOverrides: [MarkdownFontSlot: String] = [:]
+            var builtStyles: [MarkdownFontSlot: MarkdownSlotStyle] = [:]
+            for slot in MarkdownFontSlot.allCases {
+                let slotStyle = settings.markdownSlotStyle(for: slot)
+                if !slotStyle.isEmpty {
+                    builtStyles[slot] = slotStyle
+                }
+                if let family = slotStyle.fontFamily, slot != .body && slot != .headingDefault {
+                    builtOverrides[slot] = family
+                }
             }
-            if let family = slotStyle.fontFamily, slot != .body && slot != .headingDefault {
-                overrides[slot] = family
-            }
+            cachedSlotDictionaries = (rawOverrides, rawStyles, rawBodyFamily, rawHeadingFamily, builtOverrides, builtStyles)
+            overrides = builtOverrides
+            styles = builtStyles
         }
-        let bodySlot = settings.markdownSlotStyle(for: .body)
+        let bodySlot = styles[.body] ?? MarkdownSlotStyle()
         return MarkdownTypographyStyle(
             bodyFontFamily: bodyFamily,
             headingFontFamily: headingFamily,
@@ -1798,8 +1897,62 @@ enum MarkdownInlineRichParser {
         var pairID: Int?
     }
 
+    private final class InlineParseCache: @unchecked Sendable {
+        static let shared = InlineParseCache()
+        private let lock = NSLock()
+        private var entries: [String: [MarkdownInlineStyledRun]] = [:]
+        private let maxEntries = 8192
+
+        func get(_ key: String) -> [MarkdownInlineStyledRun]? {
+            lock.lock()
+            let hit = entries[key]
+            lock.unlock()
+            return hit
+        }
+
+        func set(_ runs: [MarkdownInlineStyledRun], for key: String) {
+            lock.lock()
+            if entries.count >= maxEntries, entries[key] == nil {
+                entries.removeAll(keepingCapacity: true)
+            }
+            entries[key] = runs
+            lock.unlock()
+        }
+    }
+
+    private static func mayContainInlineMarkup(_ text: String) -> Bool {
+        for byte in text.utf8 {
+            switch byte {
+            case 0x2A, // *
+                 0x5F, // _
+                 0x60, // `
+                 0x5B, // [
+                 0x5D, // ]
+                 0x3C, // <
+                 0x3E, // >
+                 0x7E, // ~
+                 0x5C, // \
+                 0x26, // &
+                 0x3A: // : (auto-links such as https://, file://, mailto:)
+                return true
+            default:
+                continue
+            }
+        }
+        return text.contains("www.")
+    }
+
     static func parse(_ linkedMarkdown: String) -> [MarkdownInlineStyledRun] {
         guard !linkedMarkdown.isEmpty else { return [] }
+
+        // Fast-path: pure plain text without any inline Markdown/HTML/autolink triggers bypasses cmark-gfm completely.
+        if !mayContainInlineMarkup(linkedMarkdown) {
+            return [MarkdownInlineStyledRun(text: linkedMarkdown, style: MarkdownInlineSpanStyle())]
+        }
+
+        if let hit = InlineParseCache.shared.get(linkedMarkdown) {
+            return hit
+        }
 
         let htmlPrepared = preparePairedHTMLTags(in: linkedMarkdown)
         let (prepared, deltasByID, sentinel) = prepareCJKFriendlyAsteriskEmphasis(
@@ -1808,15 +1961,19 @@ enum MarkdownInlineRichParser {
             existingSentinel: htmlPrepared.sentinel
         )
 
+        let runs: [MarkdownInlineStyledRun]
         if let attr = try? AttributedString(
             markdown: prepared,
             options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
-            return expandRuns(from: attr, deltasByID: deltasByID, sentinel: sentinel)
+            runs = expandRuns(from: attr, deltasByID: deltasByID, sentinel: sentinel)
+        } else {
+            // Fallback if Foundation Markdown parsing rejects an unusual sequence.
+            runs = [MarkdownInlineStyledRun(text: linkedMarkdown, style: MarkdownInlineSpanStyle())]
         }
 
-        // Fallback if Foundation Markdown parsing rejects an unusual sequence.
-        return [MarkdownInlineStyledRun(text: linkedMarkdown, style: MarkdownInlineSpanStyle())]
+        InlineParseCache.shared.set(runs, for: linkedMarkdown)
+        return runs
     }
 
     private static func pickSentinel(avoiding text: String) -> Character {
@@ -2593,6 +2750,59 @@ enum MarkdownInlineRichParser {
 
 /// Maps rendered Markdown selections back to approximate 1-based line ranges in raw `.md` source.
 enum MarkdownDocumentSourceLocator {
+    private static let headingPrefixRegex = try? NSRegularExpression(pattern: #"^#{1,6}\s+"#)
+    private static let listPrefixRegex = try? NSRegularExpression(pattern: #"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?"#)
+    private static let markdownLinkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+    private static let htmlTagRegex = try? NSRegularExpression(pattern: #"<[^>]+>"#)
+
+    private final class IndexCache: @unchecked Sendable {
+        static let shared = IndexCache()
+        private let lock = NSLock()
+        private var cachedSource: String?
+        private var cachedSourceLines: [String] = []
+        private var cachedStrippedLines: [String]?
+
+        func sourceLines(for markdownSource: String) -> [String] {
+            lock.lock()
+            if cachedSource == markdownSource {
+                let lines = cachedSourceLines
+                lock.unlock()
+                return lines
+            }
+            lock.unlock()
+
+            let normalizedSource = markdownSource
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            let lines = normalizedSource.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
+            lock.lock()
+            cachedSource = markdownSource
+            cachedSourceLines = lines
+            cachedStrippedLines = nil
+            lock.unlock()
+            return lines
+        }
+
+        func strippedLines(for markdownSource: String, sourceLines: [String]) -> [String] {
+            lock.lock()
+            if cachedSource == markdownSource, let hit = cachedStrippedLines {
+                lock.unlock()
+                return hit
+            }
+            lock.unlock()
+
+            let stripped = sourceLines.map(MarkdownDocumentSourceLocator.stripInlineAndBlockSyntax)
+
+            lock.lock()
+            if cachedSource == markdownSource {
+                cachedStrippedLines = stripped
+            }
+            lock.unlock()
+            return stripped
+        }
+    }
+
     static func lineRange(forSelectedText selectedText: String, in markdownSource: String) -> ClosedRange<Int> {
         let trimmedSelection = selectedText
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -2600,13 +2810,9 @@ enum MarkdownDocumentSourceLocator {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSelection.isEmpty, !markdownSource.isEmpty else { return 1...1 }
 
-        let normalizedSource = markdownSource
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let sourceLines = normalizedSource.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let sourceLines = IndexCache.shared.sourceLines(for: markdownSource)
         guard !sourceLines.isEmpty else { return 1...1 }
 
-        let strippedLines = sourceLines.map(stripInlineAndBlockSyntax)
         let selectionLines = trimmedSelection
             .split(separator: "\n", omittingEmptySubsequences: true)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -2614,15 +2820,15 @@ enum MarkdownDocumentSourceLocator {
         guard let firstSeg = selectionLines.first else { return 1...1 }
 
         if selectionLines.count == 1 {
-            if let idx = findLineIndex(matching: firstSeg, in: sourceLines, strippedLines: strippedLines, from: 0) {
+            if let idx = findLineIndex(matching: firstSeg, in: sourceLines, markdownSource: markdownSource, from: 0) {
                 return (idx + 1)...(idx + 1)
             }
             return 1...1
         }
 
         let lastSeg = selectionLines.last ?? firstSeg
-        if let startIdx = findLineIndex(matching: firstSeg, in: sourceLines, strippedLines: strippedLines, from: 0) {
-            if let endIdx = findLineIndex(matching: lastSeg, in: sourceLines, strippedLines: strippedLines, from: startIdx) {
+        if let startIdx = findLineIndex(matching: firstSeg, in: sourceLines, markdownSource: markdownSource, from: 0) {
+            if let endIdx = findLineIndex(matching: lastSeg, in: sourceLines, markdownSource: markdownSource, from: startIdx) {
                 return (startIdx + 1)...(endIdx + 1)
             }
             return (startIdx + 1)...(startIdx + 1)
@@ -2633,7 +2839,7 @@ enum MarkdownDocumentSourceLocator {
     private static func findLineIndex(
         matching needle: String,
         in sourceLines: [String],
-        strippedLines: [String],
+        markdownSource: String,
         from startIndex: Int
     ) -> Int? {
         guard startIndex < sourceLines.count else { return nil }
@@ -2645,6 +2851,7 @@ enum MarkdownDocumentSourceLocator {
                 return idx
             }
         }
+        let strippedLines = IndexCache.shared.strippedLines(for: markdownSource, sourceLines: sourceLines)
         for idx in startIndex..<strippedLines.count {
             let stripped = strippedLines[idx]
             if !stripped.isEmpty && (stripped.contains(normalizedNeedle) || (normalizedNeedle.count >= 6 && normalizedNeedle.contains(stripped))) {
@@ -2658,21 +2865,29 @@ enum MarkdownDocumentSourceLocator {
         text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
+    private static func replacingRegex(_ regex: NSRegularExpression?, in text: String, with template: String) -> String {
+        guard let regex, !text.isEmpty else { return text }
+        let range = NSRange(location: 0, length: (text as NSString).length)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+
     private static func stripInlineAndBlockSyntax(_ line: String) -> String {
         var s = line.trimmingCharacters(in: .whitespaces)
         // Strip blockquote prefixes (`> `)
         while s.hasPrefix(">") {
             s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
         }
-        // Strip ATX heading markers (`# `)
-        s = s.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
-        // Strip task/list markers (`- [x] `, `* `, `1. `)
-        s = s.replacingOccurrences(of: #"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?"#, with: "", options: .regularExpression)
-        // Strip markdown links `[label](url)` -> `label`
-        s = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
-        // Strip emphasis, code backticks, strikethrough, and simple HTML tags
-        s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
-        for token in ["***", "**", "__", "~~", "`"] {
+        if s.hasPrefix("#") {
+            s = replacingRegex(headingPrefixRegex, in: s, with: "")
+        }
+        s = replacingRegex(listPrefixRegex, in: s, with: "")
+        if s.contains("[") {
+            s = replacingRegex(markdownLinkRegex, in: s, with: "$1")
+        }
+        if s.contains("<") {
+            s = replacingRegex(htmlTagRegex, in: s, with: "")
+        }
+        for token in ["***", "**", "__", "~~", "`"] where s.contains(token) {
             s = s.replacingOccurrences(of: token, with: "")
         }
         return collapseWhitespace(s)
@@ -2680,6 +2895,153 @@ enum MarkdownDocumentSourceLocator {
 }
 
 // MARK: - SwiftUI Markdown Renderer
+
+/// Stable scroll-target identifier for rows inside `AlmaMarkdownView` when anchor-assisted
+/// scroll restoration is enabled (used by `MarkdownFilePreviewView`).
+struct AlmaMarkdownRowAnchorID: Hashable {
+    let index: Int
+}
+
+/// Lightweight registry tracking currently mounted row anchor views inside a preview `ScrollView`
+/// so leaving a `LazyVStack` document captures the exact topmost visible row in O(visible rows)
+/// without per-frame SwiftUI `PreferenceKey` churn.
+@MainActor
+final class AlmaMarkdownRowAnchorRegistry {
+    private struct WeakView {
+        weak var view: NSView?
+    }
+
+    private var anchorsByIndex: [Int: WeakView] = [:]
+
+    func register(_ view: NSView, for index: Int) {
+        anchorsByIndex[index] = WeakView(view: view)
+    }
+
+    func unregister(_ view: NSView, for index: Int) {
+        if anchorsByIndex[index]?.view === view || anchorsByIndex[index]?.view == nil {
+            anchorsByIndex.removeValue(forKey: index)
+        }
+    }
+
+    func reset() {
+        anchorsByIndex.removeAll(keepingCapacity: true)
+    }
+
+    /// Returns the topmost visible (or straddling viewport top) mounted row and its vertical delta
+    /// relative to the clip view's visual top edge (`> 0` means the row starts below viewport top,
+    /// `< 0` means the row's top edge is scrolled above viewport top).
+    func topmostVisibleRow(in scrollView: NSScrollView) -> (rowIndex: Int, deltaY: CGFloat)? {
+        let clipView = scrollView.contentView
+        let clipBounds = clipView.bounds
+        let isFlipped = clipView.isFlipped
+        var best: (index: Int, deltaY: CGFloat, score: CGFloat)? = nil
+        var deadKeys: [Int] = []
+
+        for (index, box) in anchorsByIndex {
+            guard let view = box.view, view.window === scrollView.window else {
+                deadKeys.append(index)
+                continue
+            }
+            let rectInClip = clipView.convert(view.bounds, from: view)
+            let deltaFromTop: CGFloat = isFlipped
+                ? (rectInClip.minY - clipBounds.minY)
+                : (clipBounds.maxY - rectInClip.maxY)
+            // Prefer the last row whose top is at or slightly above viewport top, else the first visible row below top.
+            if deltaFromTop <= 8 {
+                let score = -deltaFromTop // smaller is closer to viewport top
+                if let current = best {
+                    if current.deltaY > 8 || score < current.score {
+                        best = (index, deltaFromTop, score)
+                    }
+                } else {
+                    best = (index, deltaFromTop, score)
+                }
+            } else if deltaFromTop < clipBounds.height {
+                let score = deltaFromTop + 10_000
+                if best == nil || (best!.deltaY > 8 && score < best!.score) {
+                    best = (index, deltaFromTop, score)
+                }
+            }
+        }
+        for key in deadKeys {
+            anchorsByIndex.removeValue(forKey: key)
+        }
+        guard let best else { return nil }
+        return (best.index, best.deltaY)
+    }
+
+    /// Current vertical delta of a mounted row relative to the clip view's visual top edge.
+    func verticalDelta(forRowIndex index: Int, in scrollView: NSScrollView) -> CGFloat? {
+        guard let view = anchorsByIndex[index]?.view,
+              view.window === scrollView.window else {
+            return nil
+        }
+        let clipView = scrollView.contentView
+        let rectInClip = clipView.convert(view.bounds, from: view)
+        return clipView.isFlipped
+            ? (rectInClip.minY - clipView.bounds.minY)
+            : (clipView.bounds.maxY - rectInClip.maxY)
+    }
+}
+
+private struct AlmaMarkdownRowAnchorMarker: NSViewRepresentable {
+    let index: Int
+    let registry: AlmaMarkdownRowAnchorRegistry
+
+    final class MarkerView: NSView {
+        var rowIndex: Int = 0
+        weak var registry: AlmaMarkdownRowAnchorRegistry?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                registry?.register(self, for: rowIndex)
+            } else {
+                registry?.unregister(self, for: rowIndex)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> MarkerView {
+        let view = MarkerView(frame: .zero)
+        view.rowIndex = index
+        view.registry = registry
+        registry.register(view, for: index)
+        return view
+    }
+
+    func updateNSView(_ nsView: MarkerView, context: Context) {
+        if nsView.rowIndex != index || nsView.registry !== registry {
+            nsView.registry?.unregister(nsView, for: nsView.rowIndex)
+            nsView.rowIndex = index
+            nsView.registry = registry
+            registry.register(nsView, for: index)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: MarkerView, coordinator: ()) {
+        nsView.registry?.unregister(nsView, for: nsView.rowIndex)
+    }
+}
+
+private struct OptionalRowAnchorModifier: ViewModifier {
+    let index: Int
+    let registry: AlmaMarkdownRowAnchorRegistry?
+
+    func body(content: Content) -> some View {
+        if let registry {
+            content
+                .id(AlmaMarkdownRowAnchorID(index: index))
+                .background(alignment: .topLeading) {
+                    AlmaMarkdownRowAnchorMarker(index: index, registry: registry)
+                        .frame(width: 1, height: 1)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            content
+        }
+    }
+}
 
 /// Native, zero-dependency Alma-style GFM renderer with DiffCode syntax highlighting and `diffcode://` link dispatch.
 struct AlmaMarkdownView: View, Equatable {
@@ -2698,9 +3060,11 @@ struct AlmaMarkdownView: View, Equatable {
     var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)? = nil
     var onViewerAskSelection: ((String, CGRect) -> Void)? = nil
     var onViewerQuoteSelection: ((String, CGRect) -> Void)? = nil
+    var rowAnchorRegistry: AlmaMarkdownRowAnchorRegistry? = nil
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
     @Environment(\.almaMarkdownExternalAnchorView) private var externalAnchorView
+    @Environment(\.almaMarkdownExternalAnchorBox) private var externalAnchorBox
     @Environment(\.almaSelectionPillHost) private var selectionPillHost
 
     nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
@@ -2726,6 +3090,42 @@ struct AlmaMarkdownView: View, Equatable {
         onAskSelection != nil || onCiteSelection != nil || onSideChatSelection != nil
     }
 
+    private enum LazyDisplayRow: Equatable {
+        case block(MarkdownBlock, topSpacing: CGFloat)
+        case listItem(
+            item: MarkdownListItem,
+            ordered: Bool,
+            ordinal: Int,
+            topSpacing: CGFloat
+        )
+    }
+
+    private static func flattenedLazyRows(
+        from blocks: [MarkdownBlock],
+        blockSpacing: CGFloat,
+        listItemSpacing: CGFloat
+    ) -> [LazyDisplayRow] {
+        var rows: [LazyDisplayRow] = []
+        rows.reserveCapacity(blocks.count)
+        for (blockIndex, block) in blocks.enumerated() {
+            let blockTop: CGFloat = blockIndex == 0 ? 0 : blockSpacing
+            if case let .list(ordered, startIndex, items) = block, items.count > 4 {
+                for (itemOffset, item) in items.enumerated() {
+                    let top: CGFloat = itemOffset == 0 ? blockTop : listItemSpacing
+                    rows.append(.listItem(
+                        item: item,
+                        ordered: ordered,
+                        ordinal: startIndex + itemOffset,
+                        topSpacing: top
+                    ))
+                }
+            } else {
+                rows.append(.block(block, topSpacing: blockTop))
+            }
+        }
+        return rows
+    }
+
     var body: some View {
         let _ = syncSelectionCallbacks()
         let typography = MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
@@ -2745,24 +3145,53 @@ struct AlmaMarkdownView: View, Equatable {
             return (prefix, [])
         }()
 
-        let showsInlineSelectionPill = selectionPillHost == nil
+        let canShowInlineSelectionPill = selectionPillHost == nil
             && showsBuiltInSelectionPill
             && hasBuiltInPillActions
-            && !selectionCoordinator.selectedText.isEmpty
 
         Group {
             if useLazyLayout && !isStreaming && tailBlocks.isEmpty {
-                LazyVStack(alignment: .leading, spacing: typography.blockSpacing) {
-                    ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
-                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
+                let lazyRows = Self.flattenedLazyRows(
+                    from: prefixBlocks,
+                    blockSpacing: typography.blockSpacing,
+                    listItemSpacing: typography.listItemSpacing
+                )
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(lazyRows.enumerated()), id: \.offset) { rowIndex, row in
+                        switch row {
+                        case let .block(block, topSpacing):
+                            MarkdownBlockView(
+                                block: block,
+                                repoRootPath: repoRootPath,
+                                fontSize: resolvedFontSize,
+                                typography: typography
+                            )
                             .equatable()
+                            .padding(.top, topSpacing)
+                            .modifier(OptionalRowAnchorModifier(index: rowIndex, registry: rowAnchorRegistry))
+                        case let .listItem(item, ordered, ordinal, topSpacing):
+                            MarkdownListItemView(
+                                item: item,
+                                ordered: ordered,
+                                ordinal: ordinal,
+                                listDepth: 1,
+                                inBlockquote: false,
+                                repoRootPath: repoRootPath,
+                                fontSize: resolvedFontSize,
+                                typography: typography
+                            )
+                            .padding(.leading, 2)
+                            .padding(.top, topSpacing)
+                            .modifier(OptionalRowAnchorModifier(index: rowIndex, registry: rowAnchorRegistry))
+                        }
                     }
                 }
             } else {
                 VStack(alignment: .leading, spacing: typography.blockSpacing) {
-                    ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
+                    ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { blockIndex, block in
                         MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
                             .equatable()
+                            .modifier(OptionalRowAnchorModifier(index: blockIndex, registry: rowAnchorRegistry))
                     }
                     ForEach(Array(tailBlocks.enumerated()), id: \.offset) { index, block in
                         MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
@@ -2783,11 +3212,10 @@ struct AlmaMarkdownView: View, Equatable {
         .environment(\.almaMarkdownSelectionCoordinator, selectionEnabled ? selectionCoordinator : nil)
         .environment(\.almaMarkdownTypography, typography)
         .overlay(alignment: .topLeading) {
-            if showsInlineSelectionPill {
-                AlmaMarkdownSelectionOverlay(coordinator: selectionCoordinator, clampToVisibleBounds: false)
+            if canShowInlineSelectionPill {
+                AlmaMarkdownInlinePillOverlay(coordinator: selectionCoordinator)
             }
         }
-        .zIndex(showsInlineSelectionPill ? 300 : 0)
         .onChange(of: externalSelectionClearToken) { _, _ in
             if !selectionCoordinator.selectedText.isEmpty {
                 selectionCoordinator.clearSelection()
@@ -2806,6 +3234,7 @@ struct AlmaMarkdownView: View, Equatable {
         selectionCoordinator.onSideChatSelection = onSideChatSelection
         selectionCoordinator.supportsMultiBlockSelection = enableMultiBlockSelection
         selectionCoordinator.externalAnchorCoordinateView = externalAnchorView
+        selectionCoordinator.externalAnchorBox = externalAnchorBox
         let hostToBind = (showsBuiltInSelectionPill && hasBuiltInPillActions) ? selectionPillHost : nil
         if selectionCoordinator.pillHostController !== hostToBind {
             selectionCoordinator.pillHostController?.deactivateIfActive(selectionCoordinator)
@@ -2817,6 +3246,18 @@ struct AlmaMarkdownView: View, Equatable {
         selectionCoordinator.onExternalSelectionChanged = onExternalSelectionChanged
         selectionCoordinator.onViewerAskSelection = onViewerAskSelection
         selectionCoordinator.onViewerQuoteSelection = onViewerQuoteSelection
+    }
+}
+
+/// Isolates observation of `selectionCoordinator.selectedText` so selecting text never re-evaluates `AlmaMarkdownView.body`.
+private struct AlmaMarkdownInlinePillOverlay: View {
+    let coordinator: AlmaMarkdownSelectionCoordinator
+
+    var body: some View {
+        if !coordinator.selectedText.isEmpty {
+            AlmaMarkdownSelectionOverlay(coordinator: coordinator, clampToVisibleBounds: false)
+                .zIndex(300)
+        }
     }
 }
 
@@ -3003,7 +3444,8 @@ private struct MarkdownListItemView: View {
                     weight: .regular,
                     color: item.isTask && item.isChecked ? .difText2 : .difText,
                     role: textRole,
-                    typography: typography
+                    typography: typography,
+                    needsFirstTextBaseline: true
                 )
                 .environment(\.almaMarkdownMaxWidth, envMaxWidth.map { max(100, $0 - UI.s(15) - 7) })
             }
@@ -3249,6 +3691,19 @@ struct MarkdownTableView: View {
 /// Deterministic column width allocator so standard Markdown tables wrap long description columns instead of clipping horizontally.
 @MainActor
 enum MarkdownTableColumnLayout {
+    private static let linkRegex = try? NSRegularExpression(pattern: #"\[([^\]]+)\]\([^)]+\)"#)
+
+    private struct CacheKey: Hashable {
+        let headers: [String]
+        let rows: [[String]]
+        let availableWidthHalfPt: Int
+        let fontSizeCentis: Int
+        let scaleCentis: Int
+    }
+
+    private static var cache: [CacheKey: [CGFloat]?] = [:]
+    private static let maxCacheEntries = 512
+
     static func resolveColumnWidths(
         headers: [String],
         rows: [[String]],
@@ -3258,6 +3713,41 @@ enum MarkdownTableColumnLayout {
     ) -> [CGFloat]? {
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         guard colCount > 0, availableWidth > 1 else { return nil }
+
+        let key = CacheKey(
+            headers: headers,
+            rows: rows,
+            availableWidthHalfPt: Int((availableWidth * 2).rounded()),
+            fontSizeCentis: Int((fontSize * 100).rounded()),
+            scaleCentis: Int(((uiScaleFactor ?? 1.0) * 100).rounded())
+        )
+        if let hit = cache[key] {
+            return hit
+        }
+
+        let computed = computeColumnWidths(
+            headers: headers,
+            rows: rows,
+            colCount: colCount,
+            availableWidth: availableWidth,
+            fontSize: fontSize,
+            uiScaleFactor: uiScaleFactor
+        )
+        if cache.count >= maxCacheEntries {
+            cache.removeAll(keepingCapacity: true)
+        }
+        cache[key] = computed
+        return computed
+    }
+
+    private static func computeColumnWidths(
+        headers: [String],
+        rows: [[String]],
+        colCount: Int,
+        availableWidth: CGFloat,
+        fontSize: CGFloat,
+        uiScaleFactor: CGFloat?
+    ) -> [CGFloat]? {
 
         let minColumnFloor: CGFloat = colCount <= 4 ? 64 : 76
         if CGFloat(colCount) * minColumnFloor > availableWidth {
@@ -3410,12 +3900,22 @@ enum MarkdownTableColumnLayout {
     private static func estimatedCellWidth(_ rawMarkdown: String, fontSize: CGFloat) -> CGFloat {
         // Strip markdown link destinations `[label](url)` and inline backticks so long file URLs don't skew width estimates.
         var visible = rawMarkdown
-            .replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
-            .replacingOccurrences(of: "`", with: "")
-            .replacingOccurrences(of: "<br>", with: "\n", options: .caseInsensitive)
-            .replacingOccurrences(of: "<br/>", with: "\n", options: .caseInsensitive)
-            .replacingOccurrences(of: "<br />", with: "\n", options: .caseInsensitive)
-        visible = visible.components(separatedBy: .newlines).max(by: { $0.count < $1.count }) ?? visible
+        if visible.contains("["), let linkRegex {
+            let range = NSRange(location: 0, length: (visible as NSString).length)
+            visible = linkRegex.stringByReplacingMatches(in: visible, options: [], range: range, withTemplate: "$1")
+        }
+        if visible.contains("`") {
+            visible = visible.replacingOccurrences(of: "`", with: "")
+        }
+        if visible.contains("<") {
+            visible = visible
+                .replacingOccurrences(of: "<br>", with: "\n", options: .caseInsensitive)
+                .replacingOccurrences(of: "<br/>", with: "\n", options: .caseInsensitive)
+                .replacingOccurrences(of: "<br />", with: "\n", options: .caseInsensitive)
+        }
+        if visible.contains("\n") {
+            visible = visible.components(separatedBy: .newlines).max(by: { $0.count < $1.count }) ?? visible
+        }
 
         var units: CGFloat = 0
         for scalar in visible.unicodeScalars {
@@ -3510,6 +4010,7 @@ struct MarkdownTableGridContent: View {
         }
         // Use native SwiftUI Text layout inside Grid cells so row heights never desync from AppKit NSTextView bounds.
         .environment(\.almaMarkdownSelectionCoordinator, nil)
+        .environment(\.almaUseLightweightText, true)
     }
 
     private func swiftAlignment(for column: Int) -> Alignment {
@@ -3561,6 +4062,62 @@ private final class MarkdownCodeHighlightCache {
     }
 }
 
+@MainActor
+private final class MarkdownCodeNSAttributedCache {
+    static let shared = MarkdownCodeNSAttributedCache()
+
+    struct Key: Hashable {
+        let kind: Int // 0 = code, 1 = diff
+        let code: String
+        let lang: String
+        let isDark: Bool
+        let fontSizeCentis: Int
+        let codeFamily: String?
+        let codeSlot: MarkdownSlotStyle
+        let codeLineSpacingCentis: Int
+        let boldWeight: CodeFontWeight
+        let uiScaleCentis: Int
+        let fauxBoldCentis: Int
+    }
+
+    private var entries: [Key: NSAttributedString] = [:]
+    private let maxEntries = 1024
+
+    func get(_ key: Key) -> NSAttributedString? {
+        entries[key]
+    }
+
+    func set(_ value: NSAttributedString, for key: Key) {
+        if entries.count >= maxEntries, entries[key] == nil {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = value
+    }
+
+    static func makeKey(
+        kind: Int,
+        code: String,
+        lang: String,
+        isDark: Bool,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle
+    ) -> Key {
+        Key(
+            kind: kind,
+            code: code,
+            lang: lang,
+            isDark: isDark,
+            fontSizeCentis: Int((fontSize * 100).rounded()),
+            codeFamily: typography.resolvedFamily(for: .code),
+            codeSlot: typography.resolvedSlotStyle(for: .code),
+            codeLineSpacingCentis: Int((typography.codeLineSpacing * 100).rounded()),
+            boldWeight: typography.boldWeight,
+            uiScaleCentis: Int((typography.uiScaleFactor * 100).rounded()),
+            fauxBoldCentis: Int((typography.fauxBoldStrength * 100).rounded())
+        )
+    }
+}
+
 private struct MarkdownCodeBlockView: View {
     let lang: String?
     let code: String
@@ -3605,7 +4162,8 @@ private struct MarkdownCodeBlockView: View {
         let effectiveMermaid: MermaidDiagram? = rawMermaid.map {
             MermaidDiagramView.responsiveDiagram(
                 for: $0,
-                availableWidth: isSnapshotRender ? nil : effectiveAvailableWidth
+                availableWidth: isSnapshotRender ? nil : effectiveAvailableWidth,
+                textStyle: mermaidStyle
             )
         }
         let parsedMermaid = effectiveMermaid
@@ -3806,10 +4364,11 @@ private struct MarkdownCodeBlockView: View {
                     .padding(.top, 7)
                 }
 
-                let codeFont = activeTypography.swiftUICodeFont(pointSize: fontSize * 0.92)
-                let fauxBoldShadow = activeTypography.codeBlockNeedsFauxBold ? Color.difText.opacity(0.65) : .clear
-                let fauxBoldOffset = activeTypography.codeBlockNeedsFauxBold ? activeTypography.fauxBoldShadowOffset : 0
                 if isSnapshotRender {
+                    let codeFont = activeTypography.swiftUICodeFont(pointSize: fontSize * 0.92)
+                    let needsFauxBold = activeTypography.codeBlockNeedsFauxBold
+                    let fauxBoldShadow = needsFauxBold ? Color.difText.opacity(0.65) : .clear
+                    let fauxBoldOffset = needsFauxBold ? activeTypography.fauxBoldShadowOffset : 0
                     Text(highlightedAttributedCode)
                         .font(codeFont)
                         .shadow(color: fauxBoldShadow, radius: 0, x: fauxBoldOffset, y: 0)
@@ -3818,9 +4377,11 @@ private struct MarkdownCodeBlockView: View {
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
+                    let (nsCode, cacheKey) = highlightedNSAttributedCode(using: activeTypography)
                     ScrollView(.horizontal, showsIndicators: true) {
                         AlmaSelectablePrestyledText(
-                            attributedString: highlightedNSAttributedCode,
+                            attributedString: nsCode,
+                            contentKey: cacheKey,
                             selectionCoordinator: selectionCoordinator,
                             horizontalPadding: 10,
                             verticalPadding: 10,
@@ -3927,14 +4488,28 @@ private struct MarkdownCodeBlockView: View {
         return result
     }
 
-    private var highlightedNSAttributedCode: NSAttributedString {
-        let activeTypography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+    private func highlightedNSAttributedCode(using activeTypography: MarkdownTypographyStyle) -> (NSAttributedString, Int) {
         let isDark = colorScheme == .dark
+        let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
+            kind: 0,
+            code: code,
+            lang: normalizedLang,
+            isDark: isDark,
+            fontSize: fontSize,
+            typography: activeTypography
+        )
+        let keyHash = cacheKey.hashValue
+        if let hit = MarkdownCodeNSAttributedCache.shared.get(cacheKey) {
+            return (hit, keyHash)
+        }
+
         let theme: CanvasTheme = isDark ? .dark : .light
         let nsFont = activeTypography.nsCodeFont(pointSize: fontSize * 0.92)
         let lineSpacing = max(0, activeTypography.codeLineSpacing)
         let halfSpacing = lineSpacing * 0.5
         let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
+        let needsFauxBold = activeTypography.codeBlockNeedsFauxBold
+        let baseTextColor = NSColor(cgColor: theme.text) ?? NSColor.labelColor
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 0
@@ -3942,12 +4517,12 @@ private struct MarkdownCodeBlockView: View {
 
         var baseAttrs: [NSAttributedString.Key: Any] = [
             .font: nsFont,
-            .foregroundColor: NSColor(cgColor: theme.text) ?? NSColor.labelColor,
+            .foregroundColor: baseTextColor,
             .paragraphStyle: paragraph,
         ]
-        if activeTypography.codeBlockNeedsFauxBold {
+        if needsFauxBold {
             baseAttrs[.strokeWidth] = NSNumber(value: Double(activeTypography.fauxBoldStrokeWidthPercent))
-            baseAttrs[.strokeColor] = NSColor(cgColor: theme.text) ?? NSColor.labelColor
+            baseAttrs[.strokeColor] = baseTextColor
         }
         if halfSpacing > 0.001 {
             baseAttrs[.baselineOffset] = halfSpacing
@@ -3956,15 +4531,18 @@ private struct MarkdownCodeBlockView: View {
         let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
         guard spec.family != .plain, lines.count <= 450 else {
-            return NSAttributedString(string: code, attributes: baseAttrs)
+            let plain = NSAttributedString(string: code, attributes: baseAttrs)
+            MarkdownCodeNSAttributedCache.shared.set(plain, for: cacheKey)
+            return (plain, keyHash)
         }
 
         let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
         let output = NSMutableAttributedString()
+        let newlineAttr = NSAttributedString(string: "\n", attributes: baseAttrs)
 
         for index in lines.indices {
             if index > 0 {
-                output.append(NSAttributedString(string: "\n", attributes: baseAttrs))
+                output.append(newlineAttr)
             }
             let line = lines[index]
             let attrLine = NSMutableAttributedString(string: line, attributes: baseAttrs)
@@ -3975,16 +4553,17 @@ private struct MarkdownCodeBlockView: View {
                 let end = min(utf16Count, start + max(0, Int(span.length)))
                 guard start < end else { continue }
                 let style = theme.style(for: span.kind, language: spec)
-                let color = NSColor(cgColor: style.color) ?? (NSColor(cgColor: theme.text) ?? NSColor.labelColor)
+                let color = NSColor(cgColor: style.color) ?? baseTextColor
                 let range = NSRange(location: start, length: end - start)
                 attrLine.addAttribute(.foregroundColor, value: color, range: range)
-                if activeTypography.codeBlockNeedsFauxBold {
+                if needsFauxBold {
                     attrLine.addAttribute(.strokeColor, value: color, range: range)
                 }
             }
             output.append(attrLine)
         }
-        return output
+        MarkdownCodeNSAttributedCache.shared.set(output, for: cacheKey)
+        return (output, keyHash)
     }
 
     private func copyToPasteboard(_ value: String, kind: String = "text") {
@@ -4144,8 +4723,10 @@ private struct MarkdownDiffBlockView: View {
                 .padding(.vertical, 4)
             } else {
                 ScrollView(.horizontal, showsIndicators: true) {
+                    let (nsDiff, cacheKey) = diffNSAttributedString(lines: lines)
                     AlmaSelectablePrestyledText(
-                        attributedString: diffNSAttributedString(lines: lines),
+                        attributedString: nsDiff,
+                        contentKey: cacheKey,
                         selectionCoordinator: selectionCoordinator,
                         horizontalPadding: 10,
                         verticalPadding: 4,
@@ -4159,10 +4740,26 @@ private struct MarkdownDiffBlockView: View {
         .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
     }
 
-    private func diffNSAttributedString(lines: [MarkdownDiffLine]) -> NSAttributedString {
-        let nsFont = activeTypography.nsCodeFont(pointSize: fontSize * 0.91)
+    private func diffNSAttributedString(lines: [MarkdownDiffLine]) -> (NSAttributedString, Int) {
+        let typography = activeTypography
+        let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
+            kind: 1,
+            code: code,
+            lang: "diff",
+            isDark: colorScheme == .dark,
+            fontSize: fontSize,
+            typography: typography
+        )
+        let keyHash = cacheKey.hashValue
+        if let hit = MarkdownCodeNSAttributedCache.shared.get(cacheKey) {
+            return (hit, keyHash)
+        }
+
+        let nsFont = typography.nsCodeFont(pointSize: fontSize * 0.91)
         let extraLineHeight = diffLineVerticalPadding * 2
         let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
+        let needsFauxBold = typography.codeBlockNeedsFauxBold
+        let strokeWidthNum: NSNumber? = needsFauxBold ? NSNumber(value: Double(typography.fauxBoldStrokeWidthPercent)) : nil
 
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = 0
@@ -4176,8 +4773,8 @@ private struct MarkdownDiffBlockView: View {
                 .foregroundColor: lineColor,
                 .paragraphStyle: paragraph,
             ]
-            if activeTypography.codeBlockNeedsFauxBold {
-                attrs[.strokeWidth] = NSNumber(value: Double(activeTypography.fauxBoldStrokeWidthPercent))
+            if let strokeWidthNum {
+                attrs[.strokeWidth] = strokeWidthNum
                 attrs[.strokeColor] = lineColor
             }
             if diffLineVerticalPadding > 0.001 {
@@ -4187,7 +4784,8 @@ private struct MarkdownDiffBlockView: View {
             let displayLine = (line.text.isEmpty ? " " : line.text) + suffix
             output.append(NSAttributedString(string: displayLine, attributes: attrs))
         }
-        return output
+        MarkdownCodeNSAttributedCache.shared.set(output, for: cacheKey)
+        return (output, keyHash)
     }
 
     private func nsForeground(for kind: MarkdownDiffLineKind) -> NSColor {
@@ -4242,10 +4840,12 @@ struct AlmaInlineMarkdownText: View {
     var isHeading: Bool = false
     var role: MarkdownTextRole? = nil
     var typography: MarkdownTypographyStyle? = nil
+    var needsFirstTextBaseline: Bool = false
 
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaUseLightweightText) private var useLightweightText
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
     @Environment(\.almaMarkdownTypography) private var envTypography
@@ -4260,22 +4860,8 @@ struct AlmaInlineMarkdownText: View {
         case .center: .center
         case .trailing: .trailing
         }
-        if !isSnapshotRender {
-            let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
-            let baseline = MarkdownAttributedMeasurer.firstBaseline(
-                linkedMarkdown: linked,
-                rawFallbackText: text,
-                fontSize: fontSize,
-                weight: weight,
-                color: color,
-                colorScheme: colorScheme,
-                maxWidth: maxWidth,
-                textAlignment: textAlignment,
-                isHeading: isHeading,
-                role: resolvedRole,
-                typography: resolvedTypography
-            )
-            AlmaSelectableMarkdownText(
+        if !isSnapshotRender && !useLightweightText {
+            let selectable = AlmaSelectableMarkdownText(
                 linkedMarkdown: linked,
                 rawFallbackText: text,
                 fontSize: fontSize,
@@ -4288,9 +4874,27 @@ struct AlmaInlineMarkdownText: View {
                 selectionCoordinator: selectionCoordinator,
                 onOpenURL: { url in openURL(url) }
             )
-            .alignmentGuide(.firstTextBaseline) { _ in baseline }
+            if needsFirstTextBaseline {
+                let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+                let baseline = MarkdownAttributedMeasurer.firstBaseline(
+                    linkedMarkdown: linked,
+                    rawFallbackText: text,
+                    fontSize: fontSize,
+                    weight: weight,
+                    color: color,
+                    colorScheme: colorScheme,
+                    maxWidth: maxWidth,
+                    textAlignment: textAlignment,
+                    isHeading: isHeading,
+                    role: resolvedRole,
+                    typography: resolvedTypography
+                )
+                selectable.alignmentGuide(.firstTextBaseline) { _ in baseline }
+            } else {
+                selectable
+            }
         } else {
-            let attr = buildSwiftUIAttributedString(from: linked, role: resolvedRole, typography: resolvedTypography)
+            let attr = cachedSwiftUIAttributedString(from: linked, role: resolvedRole, typography: resolvedTypography)
             Text(attr)
                 .foregroundStyle(color)
                 .tint(Color.difAccent)
@@ -4300,6 +4904,36 @@ struct AlmaInlineMarkdownText: View {
                 .frame(maxWidth: .infinity, alignment: horizontalAlignment)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func cachedSwiftUIAttributedString(
+        from linked: String,
+        role: MarkdownTextRole,
+        typography: MarkdownTypographyStyle
+    ) -> AttributedString {
+        let alignmentRaw: Int = switch textAlignment {
+        case .leading: 0
+        case .center: 1
+        case .trailing: 2
+        }
+        let sig = AlmaSelectableMarkdownText.Coordinator.RenderSignature(
+            linkedMarkdown: linked,
+            rawFallbackText: text,
+            fontSize: fontSize,
+            weight: CodeFontWeight.from(weight),
+            color: color,
+            colorScheme: colorScheme,
+            alignmentRaw: alignmentRaw,
+            isHeading: isHeading,
+            role: role,
+            typographyKey: typography.inlineSignatureKey(for: role, isHeading: isHeading)
+        )
+        if let hit = MarkdownSwiftUIAttributedCache.shared.get(sig) {
+            return hit
+        }
+        let built = buildSwiftUIAttributedString(from: linked, role: role, typography: typography)
+        MarkdownSwiftUIAttributedCache.shared.set(built, for: sig)
+        return built
     }
 
     private func buildSwiftUIAttributedString(
@@ -4480,7 +5114,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored weak var pillHostController: AlmaSelectionPillHost?
     @ObservationIgnored weak var documentHostView: NSView?
     @ObservationIgnored weak var externalAnchorCoordinateView: NSView?
-    @ObservationIgnored private var registeredTextViews: [WeakTextView] = []
+    @ObservationIgnored var externalAnchorBox: AlmaMarkdownAnchorBox?
+    @ObservationIgnored private var registeredTextViews: [ObjectIdentifier: WeakTextView] = [:]
     @ObservationIgnored private var selectedTextViews: [WeakTextView] = []
     @ObservationIgnored private var isMultiBlockSelectionActive = false
     @ObservationIgnored nonisolated(unsafe) private var eventMonitor: Any?
@@ -4506,12 +5141,11 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     func registerTextView(_ textView: AlmaSelectableMarkdownText.SelectableTextView) {
-        registeredTextViews.removeAll { $0.view == nil || $0.view === textView }
-        registeredTextViews.append(WeakTextView(view: textView))
+        registeredTextViews[ObjectIdentifier(textView)] = WeakTextView(view: textView)
     }
 
     func unregisterTextView(_ textView: AlmaSelectableMarkdownText.SelectableTextView) {
-        registeredTextViews.removeAll { $0.view == nil || $0.view === textView }
+        registeredTextViews.removeValue(forKey: ObjectIdentifier(textView))
     }
 
     deinit {
@@ -4929,23 +5563,29 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     private func discoverSelectableTextViews(in root: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
-        registeredTextViews.removeAll { $0.view == nil }
+        var deadKeys: [ObjectIdentifier] = []
         let targetWindow = root.window
-        let live = registeredTextViews.compactMap(\.view).filter { tv in
-            guard !tv.isHidden, tv.alphaValue > 0.01, !tv.bounds.isEmpty else { return false }
-            if let targetWindow {
-                return tv.window === targetWindow
+        var entries: [(view: AlmaSelectableMarkdownText.SelectableTextView, frame: CGRect)] = []
+        entries.reserveCapacity(registeredTextViews.count)
+        for (id, box) in registeredTextViews {
+            guard let tv = box.view else {
+                deadKeys.append(id)
+                continue
             }
-            return true
+            guard !tv.isHidden, tv.alphaValue > 0.01, !tv.bounds.isEmpty else { continue }
+            if let targetWindow, tv.window !== targetWindow { continue }
+            entries.append((tv, root.convert(tv.bounds, from: tv)))
         }
-        return live.sorted { lhs, rhs in
-            let lf = root.convert(lhs.bounds, from: lhs)
-            let rf = root.convert(rhs.bounds, from: rhs)
-            if abs(lf.minY - rf.minY) > 3 {
-                return lf.minY < rf.minY
+        for id in deadKeys {
+            registeredTextViews.removeValue(forKey: id)
+        }
+        entries.sort { lhs, rhs in
+            if abs(lhs.frame.minY - rhs.frame.minY) > 3 {
+                return lhs.frame.minY < rhs.frame.minY
             }
-            return lf.minX < rf.minX
+            return lhs.frame.minX < rhs.frame.minX
         }
+        return entries.map(\.view)
     }
 
     private func autoScrollHostIfNeeded(host: NSView, event: NSEvent) {
@@ -4974,11 +5614,15 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         for box in selectedTextViews {
             guard let tv = box.view, tv !== keeping else { continue }
             tv.applyUnifiedSelectionAppearance(false)
-            tv.setSelectedRange(NSRange(location: 0, length: 0))
+            if tv.selectedRange().length > 0 {
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            }
         }
-        for box in registeredTextViews {
+        for box in registeredTextViews.values {
             guard let tv = box.view, tv !== keeping else { continue }
-            tv.applyUnifiedSelectionAppearance(false)
+            if tv.isUsingUnifiedSelectionAppearance {
+                tv.applyUnifiedSelectionAppearance(false)
+            }
             if tv.selectedRange().length > 0 {
                 tv.setSelectedRange(NSRange(location: 0, length: 0))
             }
@@ -4987,7 +5631,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
     func resolvedAnchorRectInExternalSpace() -> CGRect? {
         guard !selectedText.isEmpty,
-              let coordView = externalAnchorCoordinateView ?? documentHostView,
+              let coordView = externalAnchorBox?.view ?? externalAnchorCoordinateView ?? documentHostView,
               coordView.window != nil else {
             return nil
         }
@@ -5201,6 +5845,21 @@ private struct AlmaMarkdownExternalAnchorViewKey: EnvironmentKey {
     static let defaultValue: NSView? = nil
 }
 
+/// Non-reactive weak reference container for an external anchor coordinate `NSView`,
+/// avoiding an initial `@State` mutation that would force a second full-tree SwiftUI pass.
+@MainActor
+final class AlmaMarkdownAnchorBox {
+    weak var view: NSView?
+}
+
+private struct AlmaMarkdownExternalAnchorBoxKey: EnvironmentKey {
+    static let defaultValue: AlmaMarkdownAnchorBox? = nil
+}
+
+private struct AlmaUseLightweightTextKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
 private struct AlmaSelectionPillHostKey: EnvironmentKey {
     static let defaultValue: AlmaSelectionPillHost? = nil
 }
@@ -5221,6 +5880,16 @@ extension EnvironmentValues {
         set { self[AlmaMarkdownExternalAnchorViewKey.self] = newValue }
     }
 
+    var almaMarkdownExternalAnchorBox: AlmaMarkdownAnchorBox? {
+        get { self[AlmaMarkdownExternalAnchorBoxKey.self] }
+        set { self[AlmaMarkdownExternalAnchorBoxKey.self] = newValue }
+    }
+
+    fileprivate var almaUseLightweightText: Bool {
+        get { self[AlmaUseLightweightTextKey.self] }
+        set { self[AlmaUseLightweightTextKey.self] = newValue }
+    }
+
     var almaSelectionPillHost: AlmaSelectionPillHost? {
         get { self[AlmaSelectionPillHostKey.self] }
         set { self[AlmaSelectionPillHostKey.self] = newValue }
@@ -5239,18 +5908,30 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
         guard range.location != NSNotFound,
               range.length > 0,
               range.location + range.length <= text.length else { return false }
-        let slice = text.substring(with: range)
-        for scalar in slice.unicodeScalars {
-            let v = scalar.value
-            if (0x4E00...0x9FFF).contains(v)
-                || (0x3400...0x4DBF).contains(v)
-                || (0x20000...0x2EBEF).contains(v)
-                || (0xF900...0xFAFF).contains(v)
-                || (0x3000...0x31FF).contains(v)
-                || (0xFF00...0xFFEF).contains(v)
-                || (0xAC00...0xD7AF).contains(v) {
+        let end = range.location + range.length
+        var i = range.location
+        while i < end {
+            let unit = text.character(at: i)
+            if (unit >= 0x4E00 && unit <= 0x9FFF)
+                || (unit >= 0x3400 && unit <= 0x4DBF)
+                || (unit >= 0xF900 && unit <= 0xFAFF)
+                || (unit >= 0x3000 && unit <= 0x31FF)
+                || (unit >= 0xFF00 && unit <= 0xFFEF)
+                || (unit >= 0xAC00 && unit <= 0xD7AF) {
                 return true
             }
+            // Check CJK Extension B-F surrogate pairs (U+20000...U+2EBEF -> high surrogate 0xD840...0xD87A).
+            if unit >= 0xD840 && unit <= 0xD87A && i + 1 < end {
+                let low = text.character(at: i + 1)
+                if low >= 0xDC00 && low <= 0xDFFF {
+                    let scalar = 0x10000 + ((UInt32(unit) - 0xD800) << 10) + (UInt32(low) - 0xDC00)
+                    if scalar >= 0x20000 && scalar <= 0x2EBEF {
+                        return true
+                    }
+                    i += 1
+                }
+            }
+            i += 1
         }
         return false
     }
@@ -5437,13 +6118,17 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var isUpdatingFromSwiftUI = false
         var lastAppliedSignature: Coordinator.RenderSignature?
         var lastAppliedEnvMaxWidth: CGFloat?
-        var lastAppliedPrestyledKey: String?
+        var lastAppliedPrestyledKey: Int?
+        var cachedPrestyledNaturalSize: CGSize?
+        var lastLaidOutWidth: CGFloat?
+        var isUsingUnifiedSelectionAppearance = false
         var prestyledLineBackgrounds: [NSColor?] = []
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         private var isPublishScheduled = false
 
         override init(frame frameRect: NSRect = .zero) {
             let textStorage = NSTextStorage()
+            markdownLayoutManager.allowsNonContiguousLayout = true
             textStorage.addLayoutManager(markdownLayoutManager)
             let width = frameRect.width > 0 ? frameRect.width : 400
             let textContainer = NSTextContainer(size: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude))
@@ -5458,6 +6143,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         func applyUnifiedSelectionAppearance(_ unified: Bool) {
+            guard isUsingUnifiedSelectionAppearance != unified else { return }
+            isUsingUnifiedSelectionAppearance = unified
             if unified {
                 selectedTextAttributes = [
                     .backgroundColor: NSColor.controlAccentColor.withAlphaComponent(0.28),
@@ -5536,13 +6223,16 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             if widthChanged,
                newSize.width > 1,
                let textContainer,
-               let layoutManager,
                textContainer.widthTracksTextView {
+                let targetContainerWidth = max(1, newSize.width - textContainerInset.width * 2)
+                if let prev = lastLaidOutWidth, abs(prev - targetContainerWidth) <= 0.5 {
+                    return
+                }
                 textContainer.containerSize = NSSize(
-                    width: max(1, newSize.width - textContainerInset.width * 2),
+                    width: targetContainerWidth,
                     height: .greatestFiniteMagnitude
                 )
-                layoutManager.ensureLayout(for: textContainer)
+                lastLaidOutWidth = targetContainerWidth
                 needsDisplay = true
             }
         }
@@ -5847,13 +6537,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             let linkedMarkdown: String
             let rawFallbackText: String
             let fontSize: CGFloat
-            let weightRaw: String
+            let weight: CodeFontWeight
             let color: Color
             let colorScheme: ColorScheme
             let alignmentRaw: Int
             let isHeading: Bool
             let role: MarkdownTextRole
-            let typography: MarkdownTypographyStyle
+            let typographyKey: MarkdownTypographyStyle.InlineTypographyKey
         }
 
         init(_ parent: AlmaSelectableMarkdownText) {
@@ -5868,24 +6558,32 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             }
         }
 
-        func makeSignature(for parent: AlmaSelectableMarkdownText, colorScheme: ColorScheme) -> RenderSignature {
+        func makeSignature(
+            for parent: AlmaSelectableMarkdownText,
+            colorScheme: ColorScheme
+        ) -> (signature: RenderSignature, typography: MarkdownTypographyStyle) {
             let resolvedTypography = parent.typography ?? MarkdownTypographyStyle.current(fontSizeOverride: parent.fontSize)
             let resolvedRole = parent.role ?? (parent.isHeading ? .heading(level: 1) : .body)
-            return RenderSignature(
+            let sig = RenderSignature(
                 linkedMarkdown: parent.linkedMarkdown,
                 rawFallbackText: parent.rawFallbackText,
                 fontSize: parent.fontSize,
-                weightRaw: "\(parent.weight)",
+                weight: CodeFontWeight.from(parent.weight),
                 color: parent.color,
                 colorScheme: colorScheme,
                 alignmentRaw: Self.alignmentKey(parent.textAlignment),
                 isHeading: parent.isHeading,
                 role: resolvedRole,
-                typography: resolvedTypography
+                typographyKey: resolvedTypography.inlineSignatureKey(for: resolvedRole, isHeading: parent.isHeading)
             )
+            return (sig, resolvedTypography)
         }
 
-        func attributedString(for parent: AlmaSelectableMarkdownText, signature: RenderSignature) -> NSAttributedString {
+        func attributedString(
+            for parent: AlmaSelectableMarkdownText,
+            signature: RenderSignature,
+            typography: MarkdownTypographyStyle
+        ) -> NSAttributedString {
             if signature == cachedSignature {
                 return cachedAttributed
             }
@@ -5903,7 +6601,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 textAlignment: parent.textAlignment,
                 isHeading: parent.isHeading,
                 role: signature.role,
-                typography: signature.typography,
+                typography: typography,
                 colorScheme: signature.colorScheme
             )
             cachedSignature = signature
@@ -6076,11 +6774,19 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
             .cursor: NSCursor.pointingHand,
         ]
-        let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
-        tv.markdownLayoutManager.verticalChipInset = sig.typography.chipVerticalInset
-        let attr = context.coordinator.attributedString(for: self, signature: sig)
+        let (sig, resolvedTypography) = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
+        tv.markdownLayoutManager.verticalChipInset = resolvedTypography.chipVerticalInset
+        let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
         tv.textStorage?.setAttributedString(attr)
         tv.lastAppliedSignature = sig
+        tv.lastAppliedEnvMaxWidth = envMaxWidth
+        if let targetWidth = envMaxWidth.flatMap({ $0 > 1 ? $0 : nil }),
+           let textContainer = tv.textContainer {
+            textContainer.containerSize = NSSize(
+                width: max(1, targetWidth - tv.textContainerInset.width * 2),
+                height: .greatestFiniteMagnitude
+            )
+        }
         return tv
     }
 
@@ -6088,15 +6794,15 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         context.coordinator.parent = self
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
-        let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
+        let (sig, resolvedTypography) = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
         let signatureChanged = nsView.lastAppliedSignature != sig
-        let insetChanged = abs(nsView.markdownLayoutManager.verticalChipInset - sig.typography.chipVerticalInset) > 0.1
+        let insetChanged = abs(nsView.markdownLayoutManager.verticalChipInset - resolvedTypography.chipVerticalInset) > 0.1
         if insetChanged {
-            nsView.markdownLayoutManager.verticalChipInset = sig.typography.chipVerticalInset
+            nsView.markdownLayoutManager.verticalChipInset = resolvedTypography.chipVerticalInset
             nsView.needsDisplay = true
         }
         if signatureChanged {
-            let attr = context.coordinator.attributedString(for: self, signature: sig)
+            let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
             nsView.isUpdatingFromSwiftUI = true
             let prevSelection = nsView.selectedRange()
             nsView.textStorage?.setAttributedString(attr)
@@ -6104,6 +6810,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 nsView.setSelectedRange(prevSelection)
             }
             nsView.lastAppliedSignature = sig
+            nsView.lastLaidOutWidth = nil
             nsView.isUpdatingFromSwiftUI = false
         }
         let maxWidthChanged: Bool = switch (nsView.lastAppliedEnvMaxWidth, envMaxWidth) {
@@ -6117,11 +6824,15 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 let targetWidth = (nsView.bounds.width > 1 ? nsView.bounds.width : nil)
                     ?? envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
                 if let targetWidth {
-                    textContainer.containerSize = NSSize(
-                        width: max(1, targetWidth - nsView.textContainerInset.width * 2),
-                        height: .greatestFiniteMagnitude
-                    )
-                    layoutManager.ensureLayout(for: textContainer)
+                    let containerWidth = max(1, targetWidth - nsView.textContainerInset.width * 2)
+                    if signatureChanged || nsView.lastLaidOutWidth.map({ abs($0 - containerWidth) > 0.5 }) ?? true {
+                        textContainer.containerSize = NSSize(
+                            width: containerWidth,
+                            height: .greatestFiniteMagnitude
+                        )
+                        layoutManager.ensureLayout(for: textContainer)
+                        nsView.lastLaidOutWidth = containerWidth
+                    }
                 }
             }
             nsView.invalidateIntrinsicContentSize()
@@ -6131,9 +6842,14 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableTextView, context: Context) -> CGSize? {
-        let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
-        let attr = context.coordinator.attributedString(for: self, signature: sig)
+        let (sig, resolvedTypography) = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
         if let w = proposal.width {
+            if w <= 0 {
+                // Minimum-width probe (e.g. inside HStack/Grid) must not trigger a 1pt per-character full TextKit layout.
+                let minHeight = max(1, ceil(resolvedTypography.scaledPointSize(fontSize) + resolvedTypography.lineSpacing))
+                return CGSize(width: 1, height: minHeight)
+            }
+            let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
             if !w.isFinite {
                 return MarkdownAttributedMeasurer.measure(
                     attr,
@@ -6141,14 +6857,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                     maxWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
                 )
             }
-            if w <= 0 {
-                // Minimum-width probe (e.g. inside HStack/Grid) must not fall back to unbounded single-line width.
-                let measured = MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: 1)
-                return CGSize(width: 1, height: measured.height)
-            }
             let capped = envMaxWidth.flatMap { $0 > 1 ? min(w, $0) : nil } ?? w
             return MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: capped)
         }
+        let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
         return MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: nil, maxMeasuredWidth: envMaxWidth)
     }
 }
@@ -6169,7 +6881,6 @@ enum MarkdownAttributedMeasurer {
     }
 
     private static var cache: [CacheKey: Measurement] = [:]
-    private static var cacheOrder: [CacheKey] = []
     private static let maxCacheEntries = 8192
 
     private static let textStorage = NSTextStorage()
@@ -6218,13 +6929,13 @@ enum MarkdownAttributedMeasurer {
             linkedMarkdown: linkedMarkdown,
             rawFallbackText: rawFallbackText,
             fontSize: fontSize,
-            weightRaw: "\(weight)",
+            weight: CodeFontWeight.from(weight),
             color: color,
             colorScheme: colorScheme,
             alignmentRaw: alignmentRaw,
             isHeading: isHeading,
             role: resolvedRole,
-            typography: resolvedTypography
+            typographyKey: resolvedTypography.inlineSignatureKey(for: resolvedRole, isHeading: isHeading)
         )
         let attr: NSAttributedString
         if let hit = MarkdownAttributedRenderCache.shared.get(sig) {
@@ -6346,12 +7057,8 @@ enum MarkdownAttributedMeasurer {
 
         let measurement = Measurement(size: size, firstBaseline: baseline)
         if let cacheKey {
-            if cache[cacheKey] == nil {
-                if cacheOrder.count >= maxCacheEntries {
-                    let oldest = cacheOrder.removeFirst()
-                    cache.removeValue(forKey: oldest)
-                }
-                cacheOrder.append(cacheKey)
+            if cache.count >= maxCacheEntries, cache[cacheKey] == nil {
+                cache.removeAll(keepingCapacity: true)
             }
             cache[cacheKey] = measurement
         }
@@ -6854,6 +7561,7 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
 
 private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     let attributedString: NSAttributedString
+    let contentKey: Int
     let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
     var horizontalPadding: CGFloat = 10
     var verticalPadding: CGFloat = 10
@@ -6909,6 +7617,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         tv.isHorizontallyResizable = false
         tv.prestyledLineBackgrounds = lineBackgrounds
         tv.textStorage?.setAttributedString(attributedString)
+        tv.lastAppliedPrestyledKey = contentKey
         return tv
     }
 
@@ -6918,13 +7627,15 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         nsView.onOpenURL = onOpenURL
         nsView.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
         nsView.prestyledLineBackgrounds = lineBackgrounds
-        if nsView.attributedString() != attributedString {
+        if nsView.lastAppliedPrestyledKey != contentKey {
             nsView.isUpdatingFromSwiftUI = true
             let prevSelection = nsView.selectedRange()
             nsView.textStorage?.setAttributedString(attributedString)
             if prevSelection.length > 0 && prevSelection.location + prevSelection.length <= attributedString.length {
                 nsView.setSelectedRange(prevSelection)
             }
+            nsView.lastAppliedPrestyledKey = contentKey
+            nsView.cachedPrestyledNaturalSize = nil
             nsView.isUpdatingFromSwiftUI = false
             nsView.invalidateIntrinsicContentSize()
             nsView.needsLayout = true
@@ -6937,18 +7648,25 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         nsView: AlmaSelectableMarkdownText.SelectableTextView,
         context: Context
     ) -> CGSize? {
-        guard let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager else {
-            return nil
+        let naturalSize: CGSize
+        if nsView.lastAppliedPrestyledKey == contentKey, let cached = nsView.cachedPrestyledNaturalSize {
+            naturalSize = cached
+        } else {
+            guard let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager else {
+                return nil
+            }
+            textContainer.containerSize = NSSize(
+                width: CGFloat.greatestFiniteMagnitude,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            layoutManager.ensureLayout(for: textContainer)
+            let used = layoutManager.usedRect(for: textContainer)
+            naturalSize = CGSize(width: ceil(used.width), height: ceil(used.height))
+            nsView.cachedPrestyledNaturalSize = naturalSize
         }
-        textContainer.containerSize = NSSize(
-            width: CGFloat.greatestFiniteMagnitude,
-            height: CGFloat.greatestFiniteMagnitude
-        )
-        layoutManager.ensureLayout(for: textContainer)
-        let used = layoutManager.usedRect(for: textContainer)
-        let naturalWidth = ceil(used.width) + horizontalPadding * 2
+        let naturalWidth = naturalSize.width + horizontalPadding * 2
         let width = max(1, max(minWidth, max(proposal.width ?? 0, naturalWidth)))
-        let height = max(1, ceil(used.height) + verticalPadding * 2)
+        let height = max(1, naturalSize.height + verticalPadding * 2)
         return CGSize(width: width, height: height)
     }
 }
@@ -7024,6 +7742,29 @@ struct AlmaExternalSelectionPillHostBridge: NSViewRepresentable {
     func updateNSView(_ nsView: HostView, context: Context) {
         if nsView.window != nil {
             AlmaActiveSelectionRegistry.shared.registerExternalPillHost(nsView)
+        }
+    }
+}
+
+/// Provides a stable flipped `NSView` coordinate space for anchoring viewer selection popups
+/// without mutating SwiftUI `@State` (preventing a redundant second full-tree layout pass).
+struct AlmaMarkdownAnchorBoxBridge: NSViewRepresentable {
+    let box: AlmaMarkdownAnchorBox
+
+    final class HostView: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        let view = HostView()
+        box.view = view
+        return view
+    }
+
+    func updateNSView(_ nsView: HostView, context: Context) {
+        if box.view !== nsView {
+            box.view = nsView
         }
     }
 }

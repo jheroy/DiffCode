@@ -353,7 +353,7 @@ struct AgentStandaloneWindowView: View {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        return URL(fileURLWithPath: trimmed).standardizedFileURL.resolvingSymlinksInPath().path
+        return CanonicalPathCache.resolve(trimmed)
     }
 
     // MARK: - Left Column (Active Project -> Unsettled Threads Tree)
