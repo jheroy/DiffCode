@@ -54,6 +54,7 @@ struct RollbackFilesSheetTarget: Identifiable, Equatable, Sendable {
     let turnNumber: Int
     let turn: AgentTurnRecord
     let repoRootPath: String?
+    var rollbackConversationToo: Bool = false
 }
 
 /// Ephemeral side-chat draft kept out of persistent storage until the user sends a message.
@@ -6062,12 +6063,13 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     viewModel.onRollbackCheckpoint?(thread.id, turnID, filesOnly)
                 }
             },
-            onRequestRollbackFiles: { requestedTurn, requestedTurnNumber in
+            onRequestRollbackFiles: { requestedTurn, requestedTurnNumber, requestedRollbackConversationToo in
                 viewModel.pendingRollbackTurnTarget = RollbackFilesSheetTarget(
                     threadID: thread.id,
                     turnNumber: requestedTurnNumber,
                     turn: requestedTurn,
-                    repoRootPath: turnRepoRootPath(for: thread)
+                    repoRootPath: turnRepoRootPath(for: thread),
+                    rollbackConversationToo: requestedRollbackConversationToo
                 )
             },
             onAskSelectionInCurrentThread: { quote in

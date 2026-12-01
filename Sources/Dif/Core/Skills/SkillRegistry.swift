@@ -478,21 +478,6 @@ actor SkillRegistry {
 
     static let builtInSkills: [SkillDefinition] = [
         SkillDefinition(
-            name: "macos-glass-ui",
-            description: "Apply DiffCode liquid-glass styling (.glassEffect on macOS 26+ with NSVisualEffectView fallback), unified radii, and screencapture visual verification.",
-            source: .builtIn,
-            directoryPath: "builtin://macos-glass-ui",
-            skillFilePath: "builtin://macos-glass-ui/SKILL.md",
-            bodyMarkdown: """
-            # macOS Glass UI (DiffCode)
-            - Remove solid `Color.difWindow`, `Color.difPanel`, `Color.difElevated` behind glass surfaces.
-            - Use `.glassEffect(.regular.tint(...))` on macOS 26+ with `NSVisualEffectView` (`.hudWindow` / `.underWindowBackground`) fallback.
-            - Unified radii: Popups `14pt`, inline diff bar `12pt`, sticky line `10pt` (opacity ~0.95), diff ribbons `8pt`, word highlights `4pt`.
-            - Use a thin 1px top highlight edge; never wash out glass with large white gradients or hard junction outlines.
-            - Verify visually with `/usr/sbin/screencapture -x -t jpg` + `/usr/bin/sips --resampleWidth 1100 --setProperty formatOptions 75`.
-            """
-        ),
-        SkillDefinition(
             name: "plan-mode",
             description: "Structured read-only planning & confirmation contract before making mutating edits.",
             source: .builtIn,
@@ -564,19 +549,6 @@ actor SkillRegistry {
             # Screenshot & Focus Safety
             - Capture with `/usr/sbin/screencapture -x -t jpg` and resample with `/usr/bin/sips --resampleWidth 1024 --setProperty formatOptions 60`.
             - Never call `NSApp.activate` or `open -b` during background inspection.
-            """
-        ),
-        SkillDefinition(
-            name: "global-output-style",
-            description: "Chart-first responses (Mermaid/tables), concise prose (<=3 lines/paragraph), and standard file://<absPath>#L<line> links.",
-            source: .builtIn,
-            directoryPath: "builtin://global-output-style",
-            skillFilePath: "builtin://global-output-style/SKILL.md",
-            bodyMarkdown: """
-            # Global Output Style (DiffCode)
-            - Chart-first: use Mermaid diagrams for multi-branch flows and tables for comparisons/options.
-            - Concise prose: conclusions + essential reasons only; max 3 lines per paragraph; avoid filler transitions.
-            - Clickable links: format file/symbol citations with standard paths and line numbers, e.g. `[label](file://<absPath>#L<line>)` or `[label](<relativePath>#L<line>)`.
             """
         ),
     ]

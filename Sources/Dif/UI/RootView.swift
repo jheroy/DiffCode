@@ -185,6 +185,7 @@ struct RootView: View {
                 turnNumber: target.turnNumber,
                 files: target.turn.changedFiles,
                 repoRootPath: target.repoRootPath,
+                initialRollbackConversationToo: target.rollbackConversationToo,
                 onOpenFileDiff: { file in
                     agentWorkspace.onOpenTurnChangedFileDiff?(file)
                 },

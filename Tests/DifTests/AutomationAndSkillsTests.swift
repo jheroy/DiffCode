@@ -142,23 +142,23 @@ final class AutomationAndSkillsTests: XCTestCase {
         let skills = await registry.listSkills()
         let builtInNames = Set(skills.filter { $0.source == .builtIn }.map(\.name))
         let expected: Set<String> = [
-            "macos-glass-ui",
             "plan-mode",
             "plan-weave",
             "board",
             "thread-management",
             "scheduler",
             "screenshot",
-            "global-output-style",
         ]
         XCTAssertTrue(expected.isSubset(of: builtInNames))
+        XCTAssertFalse(builtInNames.contains("macos-glass-ui"))
+        XCTAssertFalse(builtInNames.contains("global-output-style"))
 
         let matches = await registry.matchingSkills(forInput: "/plan")
         XCTAssertTrue(matches.contains(where: { $0.name == "plan-mode" }))
         XCTAssertTrue(matches.contains(where: { $0.name == "plan-weave" }))
 
-        let preamble = await registry.buildContextPreamble(for: .codex, activeSkillNames: ["global-output-style"])
-        XCTAssertTrue(preamble.contains("file://<absPath>#L<line>"))
+        let preamble = await registry.buildContextPreamble(for: .codex, activeSkillNames: ["plan-mode"])
+        XCTAssertTrue(preamble.contains("interactionMode == .plan"))
     }
 
     func testAlmaPersonasBuiltInAndLocalDiscovery() async throws {
@@ -205,13 +205,14 @@ final class AutomationAndSkillsTests: XCTestCase {
 
         let combinedPrompt = await registry.personaPrompt(
             personaID: "soul-engineer",
-            activeSkillNames: ["global-output-style"],
+            activeSkillNames: ["plan-mode"],
             provider: .codex,
             repoRootPath: fakeRepo.path
         )
         XCTAssertTrue(combinedPrompt.contains("Alma Coding Partner"))
         XCTAssertTrue(combinedPrompt.contains("file://<absPath>#L<line>"))
         XCTAssertTrue(combinedPrompt.contains("Speak Before Acting"))
+        XCTAssertTrue(combinedPrompt.contains("interactionMode == .plan"))
 
         let reminder = await registry.buildPersonaTurnReminder(personaID: "soul-engineer", repoRootPath: fakeRepo.path)
         XCTAssertTrue(reminder.contains("Active SOUL Persona"))

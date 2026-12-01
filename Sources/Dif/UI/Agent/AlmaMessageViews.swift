@@ -948,7 +948,7 @@ struct AlmaThreadTurnView: View, Equatable {
     var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
     var onRewindConversation: ((UUID) -> Void)? = nil
     var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
-    var onRequestRollbackFiles: ((AgentTurnRecord, Int) -> Void)? = nil
+    var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
     var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
     var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?) -> Void)? = nil
     var onOpenSelectionInSideChat: ((String) -> Void)? = nil
@@ -964,6 +964,7 @@ struct AlmaThreadTurnView: View, Equatable {
     @State private var copiedAssistantReply = false
     @State private var changedFilesExpanded = true
     @State private var showRollbackFilesSheet = false
+    @State private var rollbackFilesConversationToo = false
     @State private var showHistoricalProcessFold = false
     @State private var knownItemIDs: Set<UUID> = []
     @State private var knownFallbackThinking = false
@@ -1338,6 +1339,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 turnNumber: turnNumber,
                 files: turn.changedFiles,
                 repoRootPath: repoRootPath,
+                initialRollbackConversationToo: rollbackFilesConversationToo,
                 onOpenFileDiff: onOpenChangedFileDiff,
                 onConfirm: { rollbackConversationToo in
                     if let onConfirmRollbackFiles {
@@ -1846,10 +1848,11 @@ struct AlmaThreadTurnView: View, Equatable {
     // MARK: - User Bubble
 
     private var userBubbleRow: some View {
-        let rollbackAction: (() -> Void)? = canOfferFileRollback ? {
+        let rollbackAction: ((Bool) -> Void)? = canOfferFileRollback ? { rollbackConversationToo in
             if let onRequestRollbackFiles {
-                onRequestRollbackFiles(turn, turnNumber)
+                onRequestRollbackFiles(turn, turnNumber, rollbackConversationToo)
             } else {
+                rollbackFilesConversationToo = rollbackConversationToo
                 showRollbackFilesSheet = true
             }
         } : nil
@@ -1900,7 +1903,7 @@ private struct AlmaUserBubbleBlock: View {
     var animateEntry: Bool = false
     var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
     var onRewind: (() -> Void)? = nil
-    var onRollbackFiles: (() -> Void)? = nil
+    var onRollbackFiles: ((_ rollbackConversationToo: Bool) -> Void)? = nil
     var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     var onOpenThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
 
@@ -2038,28 +2041,42 @@ private struct AlmaUserBubbleBlock: View {
                         )
                     }
 
-                    if let onRewind {
-                        Button(action: onRewind) {
+                    if onRewind != nil || onRollbackFiles != nil {
+                        Menu {
+                            Button {
+                                onRewind?()
+                            } label: {
+                                Label(L("Rewind Conversation", "回滚会话"), systemImage: "arrow.uturn.backward")
+                            }
+                            .disabled(onRewind == nil)
+
+                            Divider()
+
+                            Button {
+                                onRollbackFiles?(false)
+                            } label: {
+                                Label(L("Rollback Files…", "回滚文件…"), systemImage: "doc.badge.arrow.up")
+                            }
+                            .disabled(onRollbackFiles == nil)
+
+                            Button {
+                                onRollbackFiles?(true)
+                            } label: {
+                                Label(L("Rollback Files & Conversation…", "回滚文件和会话…"), systemImage: "arrow.uturn.backward.circle")
+                            }
+                            .disabled(onRollbackFiles == nil)
+                        } label: {
                             Image(systemName: "arrow.uturn.backward")
                                 .font(.ui(size: 10, weight: .medium))
                                 .foregroundStyle(Color.difText2)
                                 .frame(width: UI.s(22), height: UI.s(20))
                                 .almaGlassChip()
                         }
+                        .menuStyle(.button)
                         .buttonStyle(.plain)
-                        .difHelp(L("Rewind conversation to this turn (files untouched)", "回滚会话到此轮（不修改磁盘上的文件）"))
-                    }
-
-                    if let onRollbackFiles {
-                        Button(action: onRollbackFiles) {
-                            Image(systemName: "doc.badge.arrow.up")
-                                .font(.ui(size: 10, weight: .medium))
-                                .foregroundStyle(Color.difRemoved)
-                                .frame(width: UI.s(22), height: UI.s(20))
-                                .almaGlassChip(tint: .difRemoved)
-                        }
-                        .buttonStyle(.plain)
-                        .difHelp(L("Rollback Files… (inspect modified files to restore)", "回滚文件…（预览修改的文件并确认恢复）"))
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .difHelp(L("Rollback conversation or files…", "回滚会话或文件…"))
                     }
                 }
 

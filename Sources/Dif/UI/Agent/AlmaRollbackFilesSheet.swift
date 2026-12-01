@@ -9,10 +9,26 @@ struct AlmaRollbackFilesSheet: View {
     let onConfirm: (_ rollbackConversationToo: Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var rollbackConversationToo = false
+    @State private var rollbackConversationToo: Bool
     @State private var selectedFileID: String?
     @State private var previewDiffText: String = ""
     @State private var isLoadingPreview = false
+
+    init(
+        turnNumber: Int,
+        files: [TurnChangedFile],
+        repoRootPath: String? = nil,
+        initialRollbackConversationToo: Bool = false,
+        onOpenFileDiff: ((TurnChangedFile) -> Void)? = nil,
+        onConfirm: @escaping (_ rollbackConversationToo: Bool) -> Void
+    ) {
+        self.turnNumber = turnNumber
+        self.files = files
+        self.repoRootPath = repoRootPath
+        self.onOpenFileDiff = onOpenFileDiff
+        self.onConfirm = onConfirm
+        _rollbackConversationToo = State(initialValue: initialRollbackConversationToo)
+    }
 
     private var selectedFile: TurnChangedFile? {
         if let selectedFileID, let match = files.first(where: { $0.id == selectedFileID }) {
@@ -37,7 +53,11 @@ struct AlmaRollbackFilesSheet: View {
                     .foregroundStyle(Color.difRemoved)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(L("Confirm File Rollback", "确认回滚文件"))
+                    Text(
+                        rollbackConversationToo
+                            ? L("Confirm File & Conversation Rollback", "确认回滚文件和会话")
+                            : L("Confirm File Rollback", "确认回滚文件")
+                    )
                         .font(.ui(size: 14, weight: .semibold))
                         .foregroundStyle(Color.difText)
 
@@ -126,7 +146,11 @@ struct AlmaRollbackFilesSheet: View {
                     onConfirm(rollbackConversationToo)
                     dismiss()
                 } label: {
-                    Text(L("Confirm Rollback Files", "确认回滚文件"))
+                    Text(
+                        rollbackConversationToo
+                            ? L("Confirm Rollback Files & Conversation", "确认回滚文件和会话")
+                            : L("Confirm Rollback Files", "确认回滚文件")
+                    )
                         .font(.ui(size: 12, weight: .semibold))
                         .foregroundStyle(Color.difRemoved)
                         .padding(.horizontal, 14)
