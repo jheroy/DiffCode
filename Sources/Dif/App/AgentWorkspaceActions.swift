@@ -589,7 +589,11 @@ extension AppStore {
 
         let ownerProject = project.flatMap { p in p.worktreeOf.flatMap { self.project($0) } ?? p }
         let repoRootPath = ownerProject?.url.path ?? agentWorkspace.activeRepoRootPath
-        let worktreePath = createNewWorktree ? nil : (project?.url.path ?? repoRootPath)
+        let worktreePath = project?.url.path ?? repoRootPath
+        let baseBranch: String? = createNewWorktree
+            ? (ProviderInstanceConfig.nonEmpty(project?.status.branch)
+                ?? agentWorkspace.resolvedBranchName(forPath: worktreePath, projectID: project?.id ?? ownerProject?.id))
+            : nil
         let modelSelection = settings.defaultAgentModelSelection
         let runtimeMode = settings.runtimeMode(for: modelSelection.provider)
         let personaID = settings.defaultAgentPersonaID
@@ -602,11 +606,15 @@ extension AppStore {
             repoRootPath: repoRootPath,
             worktreePath: worktreePath,
             createNewWorktree: createNewWorktree,
+            baseBranch: baseBranch,
             modelSelection: modelSelection,
             runtimeMode: runtimeMode,
             interactionMode: agentWorkspace.selectedInteractionMode,
             personaID: personaID
         )
+        if let worktreePath {
+            refreshBranchesForAgent(at: worktreePath)
+        }
     }
 
     /// Opens a new Agent composer draft (or rebinds an existing empty thread to a random worktree).
@@ -665,6 +673,8 @@ extension AppStore {
     private func provisionRandomWorktree(
         from project: Project?,
         fallbackRepoPath: String?,
+        fallbackSourcePath: String? = nil,
+        baseRef: String? = nil,
         selectInMainWindow: Bool
     ) async -> (project: Project?, repoRootPath: String, worktreePath: String)? {
         guard !AppEnvironment.isAppStore, !gitMissing else { return nil }
@@ -684,6 +694,37 @@ extension AppStore {
         let mainProject = ownerProject ?? projects.first {
             LSPURI.canonicalFileURL($0.url).path == LSPURI.canonicalFileURL(mainURL).path
         }
+
+        let sourceURL: URL? = {
+            if let project { return project.url }
+            if let fallbackSourcePath, !fallbackSourcePath.isEmpty {
+                return URL(fileURLWithPath: fallbackSourcePath, isDirectory: true)
+            }
+            if let fallbackRepoPath, !fallbackRepoPath.isEmpty {
+                return URL(fileURLWithPath: fallbackRepoPath, isDirectory: true)
+            }
+            return mainURL
+        }()
+
+        let resolvedBaseRef: String? = await {
+            if let explicit = ProviderInstanceConfig.nonEmpty(baseRef) {
+                return explicit
+            }
+            if let projectBranch = ProviderInstanceConfig.nonEmpty(project?.status.branch) {
+                return projectBranch
+            }
+            if let sourceURL {
+                if let branch = await Worktree.currentBranch(in: sourceURL), !branch.isEmpty {
+                    return branch
+                }
+                if let headOID = try? await Git.runString(["rev-parse", "--verify", "--quiet", "HEAD"], in: sourceURL)
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !headOID.isEmpty {
+                    return headOID
+                }
+            }
+            return nil
+        }()
 
         let existingLocalBranches: Set<String> = Set(
             ((try? await Git.branches(in: mainURL)) ?? [])
@@ -717,7 +758,7 @@ extension AppStore {
                 at: destination,
                 branch: branchName,
                 createBranch: true,
-                baseRef: nil
+                baseRef: resolvedBaseRef
             )
             let createdProject = await registerCreatedWorktree(
                 at: destination,
@@ -1590,11 +1631,17 @@ extension AppStore {
                     return targetProj.url.path
                 }()
                 if currentThread == nil {
+                    let keepCreateNewWorktree = self.agentWorkspace.activeDraft?.createNewWorktree ?? false
+                    let baseBranch = keepCreateNewWorktree
+                        ? (ProviderInstanceConfig.nonEmpty(targetProj.status.branch)
+                            ?? self.agentWorkspace.resolvedBranchName(forPath: targetProj.url.path, projectID: targetProj.id))
+                        : nil
                     self.agentWorkspace.updateActiveDraftWorktree(
                         projectID: targetProj.id,
                         repoRootPath: mainRoot,
                         worktreePath: targetProj.url.path,
-                        createNewWorktree: false
+                        createNewWorktree: keepCreateNewWorktree,
+                        baseBranch: baseBranch
                     )
                     if selectMain {
                         if self.selectedProjectID != targetProj.id {
@@ -1602,6 +1649,7 @@ extension AppStore {
                         }
                         self.openAgentWorkspace(autoCollapseListIfNeeded: true)
                     }
+                    self.refreshBranchesForAgent(at: targetProj.url.path)
                     self.refreshAgentWorkspaceFiles()
                     return
                 }
@@ -1647,11 +1695,16 @@ extension AppStore {
             if currentThread == nil {
                 let mainRoot = baseProject.flatMap { p in p.worktreeOf.flatMap { self.project($0)?.url.path } ?? p.url.path }
                     ?? self.agentWorkspace.activeRepoRootPath
+                let currentPath = self.agentWorkspace.activeDraft?.worktreePath ?? baseProject?.url.path ?? mainRoot
+                let baseBranch = ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeDraft?.baseBranch)
+                    ?? self.agentWorkspace.resolvedBranchName(forPath: currentPath, projectID: baseProject?.id)
+                    ?? baseProject?.status.branch
                 self.agentWorkspace.updateActiveDraftWorktree(
                     projectID: baseProject?.id,
                     repoRootPath: mainRoot,
-                    worktreePath: nil,
-                    createNewWorktree: true
+                    worktreePath: currentPath,
+                    createNewWorktree: true,
+                    baseBranch: baseBranch
                 )
                 return
             }
@@ -1662,6 +1715,78 @@ extension AppStore {
                 selectProjectInMainWindow: selectMain,
                 rebindingThreadID: (currentThread?.turns.isEmpty == true) ? currentThread?.id : nil
             )
+        }
+
+        agentWorkspace.onSetDraftWorkspaceMode = { [weak self, weak coordinator] threadID, createNewWorktree in
+            guard let self else { return }
+            let currentThread = threadID.flatMap { tid in self.agentWorkspace.threads.first(where: { $0.id == tid }) }
+            if currentThread == nil {
+                let currentPath = self.agentWorkspace.activeDraft?.worktreePath
+                    ?? self.agentWorkspace.activeDraft?.repoRootPath
+                    ?? self.agentWorkspace.activeWorktreePath
+                    ?? self.agentWorkspace.activeRepoRootPath
+                let projectID = self.agentWorkspace.activeDraft?.projectID ?? self.agentWorkspace.activeProjectID
+                let baseBranch = createNewWorktree
+                    ? (ProviderInstanceConfig.nonEmpty(self.agentWorkspace.activeDraft?.baseBranch)
+                        ?? self.agentWorkspace.resolvedBranchName(forPath: currentPath, projectID: projectID)
+                        ?? projectID.flatMap { self.project($0)?.status.branch })
+                    : nil
+                self.agentWorkspace.updateActiveDraftWorkspaceMode(
+                    createNewWorktree: createNewWorktree,
+                    baseBranch: baseBranch
+                )
+                if let currentPath {
+                    self.refreshBranchesForAgent(at: currentPath)
+                }
+                return
+            }
+
+            guard createNewWorktree,
+                  let currentThread,
+                  currentThread.turns.isEmpty else { return }
+            let targetProject = currentThread.projectID.flatMap { self.project($0) }
+                ?? currentThread.worktreePath.flatMap { self.matchingOpenProject(forPath: $0) }
+                ?? self.currentProject
+            guard let targetProject else { return }
+            let baseBranch = self.agentWorkspace.resolvedBranchName(
+                forPath: currentThread.worktreePath ?? currentThread.repoRootPath,
+                projectID: targetProject.id
+            ) ?? targetProject.status.branch
+            let selectMain = self.settings.agentLayoutMode != .detachedWindow
+            let perform: @MainActor () async -> Void = { [weak self] in
+                guard let self,
+                      let provisioned = await self.provisionRandomWorktree(
+                        from: targetProject,
+                        fallbackRepoPath: currentThread.repoRootPath,
+                        fallbackSourcePath: currentThread.worktreePath,
+                        baseRef: baseBranch,
+                        selectInMainWindow: selectMain
+                      ) else { return }
+                if let coordinator,
+                   let existing = self.agentWorkspace.threads.first(where: { $0.id == currentThread.id }),
+                   existing.turns.isEmpty,
+                   let rebound = try? await coordinator.orchestration.execute(
+                       .setThreadWorktree(
+                           threadID: currentThread.id,
+                           projectID: provisioned.project?.id,
+                           repoRootPath: provisioned.repoRootPath,
+                           worktreePath: provisioned.worktreePath
+                       )
+                   ) {
+                    self.upsertThreadInViewModel(rebound)
+                    self.refreshAgentWorkspaceFiles()
+                }
+                self.agentWorkspace.composerFocusToken += 1
+            }
+            let activityTarget = targetProject.worktreeOf.flatMap { self.project($0) } ?? targetProject
+            self.runActivity(L("Creating worktree…", "正在创建 Worktree…"), in: activityTarget, perform)
+        }
+
+        agentWorkspace.onSelectWorktreeBaseBranch = { [weak self] threadID, branchChoice in
+            guard let self, threadID == nil else { return }
+            let branchName = branchChoice.shortName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !branchName.isEmpty else { return }
+            self.agentWorkspace.updateActiveDraftBaseBranch(branchName)
         }
 
         agentWorkspace.onRefreshBranches = { [weak self] worktreePath in
@@ -2792,10 +2917,13 @@ extension AppStore {
             } else {
                 let initialTitle = inputPrefix ?? "New Thread"
                 let draftProject = draftContext?.projectID.flatMap { self.project($0) }
+                    ?? draftContext?.worktreePath.flatMap { self.matchingOpenProject(forPath: $0) }
                 if draftContext?.createNewWorktree == true {
                     if let provisioned = await provisionRandomWorktree(
                         from: draftProject ?? currentProject,
                         fallbackRepoPath: draftContext?.repoRootPath,
+                        fallbackSourcePath: draftContext?.worktreePath,
+                        baseRef: draftContext?.baseBranch,
                         selectInMainWindow: settings.agentLayoutMode != .detachedWindow
                     ) {
                         thread = await createAgentThread(

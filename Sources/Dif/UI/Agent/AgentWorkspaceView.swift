@@ -72,6 +72,7 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     var repoRootPath: String?
     var worktreePath: String?
     var createNewWorktree: Bool
+    var baseBranch: String? = nil
     var draftText: String
     var pendingAttachments: [ChatAttachment]
     var modelSelection: ModelSelection
@@ -235,6 +236,8 @@ final class AgentWorkspaceViewModel {
     var onAddProject: (() -> Void)?
     var onSwitchThreadWorktree: ((UUID?, UUID?) -> Void)?
     var onSwitchToNoProject: ((UUID?) -> Void)?
+    var onSetDraftWorkspaceMode: ((UUID?, Bool) -> Void)?
+    var onSelectWorktreeBaseBranch: ((UUID?, WorkspaceBranchChoice) -> Void)?
     var onSwitchGitBranch: ((UUID?, WorkspaceBranchChoice) -> Void)?
     var onRefreshBranches: ((String) -> Void)?
     var onSelectProject: ((UUID) -> Void)?
@@ -492,6 +495,29 @@ final class AgentWorkspaceViewModel {
         CanonicalPathCache.resolve(path)
     }
 
+    /// Resolves the live or cached branch name for a given repository/worktree `path` or `projectID`.
+    func resolvedBranchName(forPath path: String?, projectID: UUID? = nil) -> String? {
+        if let ownerPath = ProviderInstanceConfig.nonEmpty(path) {
+            let key = Self.canonicalPath(ownerPath)
+            if let cached = branchCacheByWorktreePath[key], !cached.isEmpty {
+                return cached
+            }
+            if let projectMatch = projectsSnapshot.first(where: { Self.canonicalPath($0.path) == key }),
+               !projectMatch.branch.isEmpty {
+                return projectMatch.branch
+            }
+            if let liveHead = Self.readGitHeadBranch(atWorktreePath: ownerPath), !liveHead.isEmpty {
+                return liveHead
+            }
+        }
+        if let projectID,
+           let projectMatch = projectsSnapshot.first(where: { $0.id == projectID }),
+           !projectMatch.branch.isEmpty {
+            return projectMatch.branch
+        }
+        return nil
+    }
+
     /// Resolves the branch pill label pinned to `thread`'s owning worktree (or active draft target).
     func branchLabel(forThread thread: AgentThreadRecord?) -> String? {
         guard let thread else {
@@ -500,20 +526,19 @@ final class AgentWorkspaceViewModel {
                     return nil
                 }
                 if draft.createNewWorktree {
+                    if let base = ProviderInstanceConfig.nonEmpty(draft.baseBranch)
+                        ?? resolvedBranchName(
+                            forPath: ProviderInstanceConfig.nonEmpty(draft.worktreePath) ?? ProviderInstanceConfig.nonEmpty(draft.repoRootPath),
+                            projectID: draft.projectID
+                        ) {
+                        return L("New Worktree from \(base)", "从 \(base) 新建 Worktree")
+                    }
                     return L("New Worktree", "新建 Worktree")
                 }
                 if let ownerPath = ProviderInstanceConfig.nonEmpty(draft.worktreePath)
                     ?? ProviderInstanceConfig.nonEmpty(draft.repoRootPath) {
-                    let key = Self.canonicalPath(ownerPath)
-                    if let cached = branchCacheByWorktreePath[key], !cached.isEmpty {
-                        return cached
-                    }
-                    if let projectMatch = projectsSnapshot.first(where: { Self.canonicalPath($0.path) == key }),
-                       !projectMatch.branch.isEmpty {
-                        return projectMatch.branch
-                    }
-                    if let liveHead = Self.readGitHeadBranch(atWorktreePath: ownerPath), !liveHead.isEmpty {
-                        return liveHead
+                    if let resolved = resolvedBranchName(forPath: ownerPath, projectID: draft.projectID) {
+                        return resolved
                     }
                     return (ownerPath as NSString).lastPathComponent
                 }
@@ -656,6 +681,7 @@ final class AgentWorkspaceViewModel {
         repoRootPath: String?,
         worktreePath: String?,
         createNewWorktree: Bool,
+        baseBranch: String? = nil,
         modelSelection: ModelSelection,
         runtimeMode: RuntimeMode,
         interactionMode: InteractionMode,
@@ -668,12 +694,18 @@ final class AgentWorkspaceViewModel {
         }
 
         let now = Date()
+        let resolvedWorktreePath = worktreePath ?? repoRootPath
+        let resolvedBaseBranch: String? = createNewWorktree
+            ? (ProviderInstanceConfig.nonEmpty(baseBranch)
+                ?? resolvedBranchName(forPath: resolvedWorktreePath, projectID: projectID))
+            : nil
         let fresh = AgentDraftThread(
             id: UUID(),
             projectID: projectID,
             repoRootPath: repoRootPath,
-            worktreePath: createNewWorktree ? nil : (worktreePath ?? repoRootPath),
+            worktreePath: resolvedWorktreePath,
             createNewWorktree: createNewWorktree,
+            baseBranch: resolvedBaseBranch,
             draftText: "",
             pendingAttachments: [],
             modelSelection: modelSelection,
@@ -759,38 +791,93 @@ final class AgentWorkspaceViewModel {
         projectID: UUID?,
         repoRootPath: String?,
         worktreePath: String?,
-        createNewWorktree: Bool
+        createNewWorktree: Bool,
+        baseBranch: String? = nil
     ) {
         guard selectedThread == nil else { return }
+        let resolvedWorktreePath = worktreePath ?? repoRootPath
+        let resolvedBaseBranch: String? = createNewWorktree
+            ? (ProviderInstanceConfig.nonEmpty(baseBranch)
+                ?? resolvedBranchName(forPath: resolvedWorktreePath, projectID: projectID))
+            : nil
         if var draft = activeDraft {
             draft.projectID = projectID
             draft.repoRootPath = repoRootPath
-            draft.worktreePath = createNewWorktree ? nil : (worktreePath ?? repoRootPath)
+            draft.worktreePath = resolvedWorktreePath
             draft.createNewWorktree = createNewWorktree
+            draft.baseBranch = resolvedBaseBranch
             draft.updatedAt = Date()
-            if draft.hasUserContent {
-                if let idx = draftThreads.firstIndex(where: { $0.id == draft.id }) {
-                    draftThreads[idx] = draft
-                } else {
-                    draftThreads.insert(draft, at: 0)
-                }
-                pendingDraft = nil
-            } else {
-                pendingDraft = draft
-            }
-            notifyDraftStateChanged(immediate: false)
+            persistDraftUpdate(draft)
         } else {
             beginNewDraft(
                 projectID: projectID,
                 repoRootPath: repoRootPath,
                 worktreePath: worktreePath,
                 createNewWorktree: createNewWorktree,
+                baseBranch: resolvedBaseBranch,
                 modelSelection: selectedModelSelection,
                 runtimeMode: selectedRuntimeMode,
                 interactionMode: selectedInteractionMode,
                 personaID: selectedPersonaID
             )
         }
+    }
+
+    func updateActiveDraftWorkspaceMode(createNewWorktree: Bool, baseBranch: String? = nil) {
+        guard selectedThread == nil else { return }
+        if var draft = activeDraft {
+            draft.createNewWorktree = createNewWorktree
+            if createNewWorktree {
+                draft.baseBranch = ProviderInstanceConfig.nonEmpty(baseBranch)
+                    ?? ProviderInstanceConfig.nonEmpty(draft.baseBranch)
+                    ?? resolvedBranchName(
+                        forPath: ProviderInstanceConfig.nonEmpty(draft.worktreePath) ?? ProviderInstanceConfig.nonEmpty(draft.repoRootPath),
+                        projectID: draft.projectID
+                    )
+            } else {
+                draft.baseBranch = nil
+            }
+            draft.updatedAt = Date()
+            persistDraftUpdate(draft)
+        } else {
+            let targetPath = activeWorktreePath ?? activeRepoRootPath
+            let resolvedBase = createNewWorktree
+                ? (ProviderInstanceConfig.nonEmpty(baseBranch)
+                    ?? resolvedBranchName(forPath: targetPath, projectID: activeProjectID))
+                : nil
+            beginNewDraft(
+                projectID: activeProjectID,
+                repoRootPath: activeRepoRootPath,
+                worktreePath: activeWorktreePath,
+                createNewWorktree: createNewWorktree,
+                baseBranch: resolvedBase,
+                modelSelection: selectedModelSelection,
+                runtimeMode: selectedRuntimeMode,
+                interactionMode: selectedInteractionMode,
+                personaID: selectedPersonaID
+            )
+        }
+    }
+
+    func updateActiveDraftBaseBranch(_ baseBranch: String?) {
+        guard selectedThread == nil, var draft = activeDraft else { return }
+        draft.baseBranch = ProviderInstanceConfig.nonEmpty(baseBranch)
+        draft.updatedAt = Date()
+        persistDraftUpdate(draft)
+    }
+
+    private func persistDraftUpdate(_ draft: AgentDraftThread) {
+        if draft.hasUserContent {
+            if let idx = draftThreads.firstIndex(where: { $0.id == draft.id }) {
+                draftThreads[idx] = draft
+            } else {
+                draftThreads.insert(draft, at: 0)
+            }
+            pendingDraft = nil
+        } else {
+            pendingDraft = draft
+        }
+        notifyDraftStateChanged(immediate: false)
     }
 
     func selectRealThread(_ threadID: UUID) {
@@ -2112,10 +2199,6 @@ struct AgentComposerWorkspaceControls: View {
     }
 
     private var targetWorkspacePath: String? {
-        if isPendingNewWorktree {
-            return ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.repoRootPath)
-                ?? ProviderInstanceConfig.nonEmpty(viewModel.activeRepoRootPath)
-        }
         if isNoProjectWorkspace {
             return ProviderInstanceConfig.nonEmpty(thread?.worktreePath)
                 ?? ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.worktreePath)
@@ -2132,17 +2215,13 @@ struct AgentComposerWorkspaceControls: View {
         if isNoProjectWorkspace { return nil }
         let all = viewModel.projectsSnapshot
         guard !all.isEmpty else { return nil }
-        if !isPendingNewWorktree, let canon = canonical(targetWorkspacePath),
+        if let canon = canonical(targetWorkspacePath),
            let byPath = all.first(where: { canonical($0.path) == canon }) {
             return byPath
         }
         if let pid = thread?.projectID ?? viewModel.activeDraft?.projectID ?? viewModel.activeProjectID,
            let byID = all.first(where: { $0.id == pid }) {
             return byID
-        }
-        if let canon = canonical(targetWorkspacePath),
-           let byPath = all.first(where: { canonical($0.path) == canon }) {
-            return byPath
         }
         return all.first
     }
@@ -2163,11 +2242,24 @@ struct AgentComposerWorkspaceControls: View {
     }
 
     var body: some View {
-        let branchTargetPath = (isPendingNewWorktree || isNoProjectWorkspace) ? nil : targetWorkspacePath
+        let branchTargetPath = isNoProjectWorkspace ? nil : targetWorkspacePath
         let branchTargetKey = canonical(branchTargetPath)
-        let currentBranchText = isPendingNewWorktree
-            ? L("Auto New Branch", "自动新建分支")
-            : (viewModel.branchLabel(forThread: thread) ?? L("Branch", "分支"))
+        let resolvedBaseBranch: String? = isPendingNewWorktree
+            ? (ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.baseBranch)
+                ?? viewModel.resolvedBranchName(
+                    forPath: branchTargetPath,
+                    projectID: viewModel.activeDraft?.projectID ?? viewModel.activeProjectID
+                ))
+            : nil
+        let currentBranchText: String = {
+            if isPendingNewWorktree {
+                if let resolvedBaseBranch {
+                    return L("From \(resolvedBaseBranch)", "基于 \(resolvedBaseBranch)")
+                }
+                return L("Base Branch", "选择源分支")
+            }
+            return viewModel.branchLabel(forThread: thread) ?? L("Branch", "分支")
+        }()
         let showWorkspacePills = !viewModel.projectsSnapshot.isEmpty || thread != nil || viewModel.activeDraft != nil
         let activeSelection = thread?.modelSelection ?? viewModel.selectedModelSelection
         let activeInstance = viewModel.activeInstance(for: activeSelection)
@@ -2182,8 +2274,12 @@ struct AgentComposerWorkspaceControls: View {
                         branchSelectorPill(
                             targetPath: branchTargetPath,
                             targetKey: branchTargetKey,
-                            branchText: currentBranchText
+                            branchText: currentBranchText,
+                            resolvedBaseBranch: resolvedBaseBranch
                         )
+                        if canSwitchWorkspace {
+                            workspaceModePill(targetPath: branchTargetPath)
+                        }
                     }
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -2228,9 +2324,6 @@ struct AgentComposerWorkspaceControls: View {
         let workspaceTitle: String = {
             if isNoProjectWorkspace {
                 return L("No Project", "无项目")
-            }
-            if isPendingNewWorktree {
-                return "\(root?.name ?? L("Project", "项目")) / \(L("New Worktree", "新建 Worktree"))"
             }
             if let current, current.isWorktree {
                 if let root, root.id != current.id {
@@ -2305,7 +2398,7 @@ struct AgentComposerWorkspaceControls: View {
                 ForEach(listRoots) { rootProj in
                     let children = viewModel.projectsSnapshot.filter { $0.isWorktree && $0.parentID == rootProj.id }
                     let rootCanon = canonical(rootProj.path)
-                    let rootSelected = !isNoProjectWorkspace && !isPendingNewWorktree && rootCanon == canonical(targetWorkspacePath)
+                    let rootSelected = !isNoProjectWorkspace && rootCanon == canonical(targetWorkspacePath)
                     let rootIcon = EntityIconUtils.projectMenuNSImage(
                         name: rootProj.name,
                         repoPath: rootProj.path,
@@ -2325,7 +2418,7 @@ struct AgentComposerWorkspaceControls: View {
 
                     ForEach(children) { wt in
                         let wtCanon = canonical(wt.path)
-                        let wtSelected = !isNoProjectWorkspace && !isPendingNewWorktree && wtCanon == canonical(targetWorkspacePath)
+                        let wtSelected = !isNoProjectWorkspace && wtCanon == canonical(targetWorkspacePath)
                         let wtBranch = wt.branch.isEmpty ? "" : " · \(wt.branch)"
                         AlignedMenuChoiceRow(
                             title: "  \(rootProj.name) / \(wt.name)\(wtBranch)",
@@ -2335,22 +2428,6 @@ struct AgentComposerWorkspaceControls: View {
                         } icon: {
                             Image(nsImage: rootIcon)
                         }
-                    }
-                }
-
-                if root != nil {
-                    Divider()
-
-                    let baseTitle = root?.name ?? L("Current Project", "当前项目")
-                    AlignedMenuChoiceRow(
-                        title: thread == nil
-                            ? L("New Worktree under \(baseTitle) (On Send)", "在 \(baseTitle) 下新建 Worktree（发送时创建）")
-                            : L("New Worktree…", "新建 Worktree…"),
-                        isSelected: isPendingNewWorktree
-                    ) {
-                        viewModel.onSwitchThreadWorktree?(thread?.id, nil)
-                    } icon: {
-                        Image(systemName: "plus.circle")
                     }
                 }
             } label: {
@@ -2407,12 +2484,13 @@ struct AgentComposerWorkspaceControls: View {
     private func branchSelectorPill(
         targetPath: String?,
         targetKey: String?,
-        branchText: String
+        branchText: String,
+        resolvedBaseBranch: String?
     ) -> some View {
         let branches = targetKey.flatMap { viewModel.branchesByWorktreePath[$0] } ?? []
         let localBranches = branches.filter { !$0.isRemote }
         let remoteBranches = Array(branches.filter(\.isRemote).prefix(25))
-        let canSwitchBranch = !isRunning && !isPendingNewWorktree && targetPath != nil
+        let canSwitchBranch = !isRunning && targetPath != nil
 
         let labelView = HStack(spacing: 3.5) {
             Image(systemName: "arrow.triangle.branch")
@@ -2448,13 +2526,28 @@ struct AgentComposerWorkspaceControls: View {
                     }
                 } else {
                     if !localBranches.isEmpty {
-                        Section(L("Local Branches", "本地分支")) {
+                        Section(
+                            isPendingNewWorktree
+                                ? L("Base Branch (Local)", "源分支（本地）")
+                                : L("Local Branches", "本地分支")
+                        ) {
                             ForEach(localBranches) { branch in
+                                let isBranchSelected = isPendingNewWorktree
+                                    ? (resolvedBaseBranch != nil ? branch.shortName == resolvedBaseBranch : branch.isHead)
+                                    : (branch.isHead || branch.shortName == branchText)
                                 AlignedMenuChoiceRow(
                                     title: branch.shortName,
-                                    isSelected: branch.isHead || branch.shortName == branchText
+                                    isSelected: isBranchSelected
                                 ) {
-                                    viewModel.onSwitchGitBranch?(thread?.id, branch)
+                                    if isPendingNewWorktree {
+                                        if let onSelect = viewModel.onSelectWorktreeBaseBranch {
+                                            onSelect(thread?.id, branch)
+                                        } else {
+                                            viewModel.updateActiveDraftBaseBranch(branch.shortName)
+                                        }
+                                    } else {
+                                        viewModel.onSwitchGitBranch?(thread?.id, branch)
+                                    }
                                 } icon: {
                                     Image(systemName: "arrow.triangle.branch")
                                 }
@@ -2463,13 +2556,26 @@ struct AgentComposerWorkspaceControls: View {
                     }
 
                     if !remoteBranches.isEmpty {
-                        Section(L("Remote Branches", "远程分支")) {
+                        Section(
+                            isPendingNewWorktree
+                                ? L("Base Branch (Remote)", "源分支（远程）")
+                                : L("Remote Branches", "远程分支")
+                        ) {
                             ForEach(remoteBranches) { branch in
+                                let isBranchSelected = isPendingNewWorktree && resolvedBaseBranch == branch.shortName
                                 AlignedMenuChoiceRow(
                                     title: branch.shortName,
-                                    isSelected: false
+                                    isSelected: isBranchSelected
                                 ) {
-                                    viewModel.onSwitchGitBranch?(thread?.id, branch)
+                                    if isPendingNewWorktree {
+                                        if let onSelect = viewModel.onSelectWorktreeBaseBranch {
+                                            onSelect(thread?.id, branch)
+                                        } else {
+                                            viewModel.updateActiveDraftBaseBranch(branch.shortName)
+                                        }
+                                    } else {
+                                        viewModel.onSwitchGitBranch?(thread?.id, branch)
+                                    }
                                 } icon: {
                                     Image(systemName: "globe")
                                 }
@@ -2492,7 +2598,11 @@ struct AgentComposerWorkspaceControls: View {
             .menuIndicator(.hidden)
             .fixedSize(horizontal: false, vertical: true)
             .frame(minWidth: 52)
-            .difHelp(L("Switch branch of this worktree", "切换当前 Worktree 所在分支"))
+            .difHelp(
+                isPendingNewWorktree
+                    ? L("Choose base branch for the new worktree (created on send)", "选择新建 Worktree 所基于的源分支（发送时创建）")
+                    : L("Switch branch of this worktree", "切换当前 Worktree 所在分支")
+            )
         } else {
             labelView
                 .difHelp(
@@ -2501,6 +2611,63 @@ struct AgentComposerWorkspaceControls: View {
                         : (targetPath ?? branchText)
                 )
         }
+    }
+
+    @ViewBuilder
+    private func workspaceModePill(targetPath: String?) -> some View {
+        Menu {
+            AlignedMenuChoiceRow(
+                title: L("Current Directory", "当前目录"),
+                isSelected: !isPendingNewWorktree
+            ) {
+                if let onSetMode = viewModel.onSetDraftWorkspaceMode {
+                    onSetMode(thread?.id, false)
+                } else {
+                    viewModel.updateActiveDraftWorkspaceMode(createNewWorktree: false, baseBranch: nil)
+                }
+            } icon: {
+                Image(systemName: "folder")
+            }
+
+            AlignedMenuChoiceRow(
+                title: L("New Worktree", "新建 Worktree"),
+                isSelected: isPendingNewWorktree
+            ) {
+                if let onSetMode = viewModel.onSetDraftWorkspaceMode {
+                    onSetMode(thread?.id, true)
+                } else {
+                    viewModel.updateActiveDraftWorkspaceMode(createNewWorktree: true, baseBranch: nil)
+                }
+            } icon: {
+                Image(systemName: "square.on.square")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: isPendingNewWorktree ? "square.on.square" : "folder")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(isPendingNewWorktree ? Color.difAccent : Color.difText2)
+                    .fixedSize()
+                Text(isPendingNewWorktree ? L("New Worktree", "新建 Worktree") : L("Current Directory", "当前目录"))
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(isPendingNewWorktree ? Color.difAccent : Color.difText2)
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.ui(size: 7.5, weight: .bold))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 7)
+            .frame(height: UI.s(21))
+            .almaGlassChip()
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .difHelp(
+            isPendingNewWorktree
+                ? L("Will create a new worktree from the selected branch when sending", "发送时将基于当前选中分支新建 Worktree")
+                : L("Run directly in \(targetPath ?? "selected directory"), or switch to New Worktree", "直接在当前选中目录运行，或切换为新建 Worktree")
+        )
     }
 
     @State private var showQuotaDetailPopover = false
@@ -5699,8 +5866,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     emptyTitle
                 }
                 let resolvedEmptyDetail: String = if isPendingNewWorktree {
-                    L("Type a prompt below — a new worktree, branch, and thread will be created when you send.",
-                      "在下方输入任务 — 发送时将自动新建 Worktree、分支与会话。")
+                    L("Type a prompt below — a new worktree, branch, and thread will be created from the selected branch when you send.",
+                      "在下方输入任务 — 发送时将基于选中分支自动新建 Worktree、分支与会话。")
                 } else if let scratchWorkingPath, !scratchWorkingPath.isEmpty {
                     L("Ask questions unrelated to any project. Temporary working directory: \(scratchWorkingPath)",
                       "可询问与任何项目无关的问题，临时工作目录：\(scratchWorkingPath)")

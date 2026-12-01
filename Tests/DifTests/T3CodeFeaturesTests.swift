@@ -502,6 +502,142 @@ final class T3CodeFeaturesTests: XCTestCase {
         XCTAssertEqual(wtProject.selectedChangeID, ChangeRow.fileID("Sources/Foo.swift"))
     }
 
+    // MARK: - 6. Draft Worktree Mode & Base Branch Selection
+
+    @MainActor
+    func testDraftWorkspaceModePreservesWorktreeAndSelectsBaseBranch() throws {
+        let storageURL = tempRoot.appendingPathComponent("draft-wt-mode.json", isDirectory: false)
+        let storage = AgentDraftStorage(fileURL: storageURL)
+
+        let rootID = UUID()
+        let wtID = UUID()
+        let rootPath = tempRoot.appendingPathComponent("MyDiffCode", isDirectory: true).path
+        let wtPath = tempRoot.appendingPathComponent("MyDiffCode-feat", isDirectory: true).path
+
+        let vm = AgentWorkspaceViewModel()
+        vm.onDraftStateChanged = { state, _ in
+            storage.saveImmediately(state)
+        }
+        vm.projectsSnapshot = [
+            WorkspaceProjectItem(id: rootID, name: "MyDiffCode", branch: "main", path: rootPath),
+            WorkspaceProjectItem(
+                id: wtID,
+                name: "feat",
+                branch: "feature/t3-base",
+                path: wtPath,
+                isWorktree: true,
+                parentID: rootID
+            ),
+        ]
+
+        // Start a new draft in the linked worktree (Current Directory mode).
+        vm.beginNewDraft(
+            projectID: wtID,
+            repoRootPath: rootPath,
+            worktreePath: wtPath,
+            createNewWorktree: false,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            personaID: nil
+        )
+        XCTAssertEqual(vm.activeDraft?.worktreePath, wtPath)
+        XCTAssertFalse(vm.activeDraft?.createNewWorktree ?? true)
+        XCTAssertNil(vm.activeDraft?.baseBranch)
+        XCTAssertEqual(vm.branchLabel(forThread: nil), "feature/t3-base")
+
+        // Switch the right-side mode option to New Worktree: worktreePath stays intact and baseBranch captures the selected worktree's branch.
+        vm.updateActiveDraftWorkspaceMode(createNewWorktree: true)
+        XCTAssertTrue(vm.activeDraft?.createNewWorktree ?? false)
+        XCTAssertEqual(vm.activeDraft?.worktreePath, wtPath)
+        XCTAssertEqual(vm.activeDraft?.baseBranch, "feature/t3-base")
+        XCTAssertTrue((vm.branchLabel(forThread: nil) ?? "").contains("feature/t3-base"))
+
+        // Changing base branch updates only draft.baseBranch without clearing worktreePath.
+        vm.updateActiveDraftBaseBranch("release/2.0")
+        vm.draftText = "Implement from release/2.0"
+        vm.syncActiveDraftContent()
+        vm.flushDraftPersistence()
+
+        XCTAssertEqual(vm.activeDraft?.baseBranch, "release/2.0")
+        XCTAssertEqual(vm.activeDraft?.worktreePath, wtPath)
+
+        // Reload from disk and verify baseBranch survived persistence.
+        let reloaded = AgentWorkspaceViewModel()
+        reloaded.restorePersistedDraftState(AgentDraftStorage(fileURL: storageURL).load())
+        XCTAssertEqual(reloaded.activeDraft?.createNewWorktree, true)
+        XCTAssertEqual(reloaded.activeDraft?.worktreePath, wtPath)
+        XCTAssertEqual(reloaded.activeDraft?.baseBranch, "release/2.0")
+
+        // Switching back to Current Directory clears baseBranch while keeping the selected worktree.
+        reloaded.updateActiveDraftWorkspaceMode(createNewWorktree: false)
+        XCTAssertFalse(reloaded.activeDraft?.createNewWorktree ?? true)
+        XCTAssertEqual(reloaded.activeDraft?.worktreePath, wtPath)
+        XCTAssertNil(reloaded.activeDraft?.baseBranch)
+    }
+
+    func testDraftThreadDecodesLegacyPayloadWithoutBaseBranch() throws {
+        let legacyJSON = """
+        {
+          "id": "11111111-1111-1111-1111-111111111111",
+          "projectID": "22222222-2222-2222-2222-222222222222",
+          "repoRootPath": "/tmp/repo",
+          "worktreePath": "/tmp/repo-wt",
+          "createNewWorktree": true,
+          "draftText": "legacy draft",
+          "pendingAttachments": [],
+          "modelSelection": { "provider": "agy", "options": [] },
+          "runtimeMode": "fullAccess",
+          "interactionMode": "default",
+          "createdAt": "2026-01-01T00:00:00Z",
+          "updatedAt": "2026-01-01T00:00:00Z"
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(AgentDraftThread.self, from: Data(legacyJSON.utf8))
+        XCTAssertTrue(decoded.createNewWorktree)
+        XCTAssertEqual(decoded.worktreePath, "/tmp/repo-wt")
+        XCTAssertNil(decoded.baseBranch)
+    }
+
+    func testAddWorktreeFromSelectedBranchCreatesFromBaseRefInsteadOfMainHead() async throws {
+        let mainRepo = tempRoot.appendingPathComponent("main-repo", isDirectory: true)
+        try FileManager.default.createDirectory(at: mainRepo, withIntermediateDirectories: true)
+        try runGit(["init", "-b", "main"], in: mainRepo)
+        try writeFile("README.md", "main v1\n", in: mainRepo)
+        try runGit(["add", "."], in: mainRepo)
+        try runGit(["commit", "-m", "main initial"], in: mainRepo)
+
+        // Create a linked worktree on a separate branch with an extra commit.
+        let sourceWorktree = tempRoot.appendingPathComponent("source-wt", isDirectory: true)
+        try await Git.addWorktree(in: mainRepo, at: sourceWorktree, branch: "feature/selected-base", createBranch: true)
+        try writeFile("FEATURE.txt", "from feature\n", in: sourceWorktree)
+        try runGit(["add", "."], in: sourceWorktree)
+        try runGit(["commit", "-m", "feature commit"], in: sourceWorktree)
+
+        let mainHead = try await Git.runString(["rev-parse", "HEAD"], in: mainRepo)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let featureHead = try await Git.runString(["rev-parse", "HEAD"], in: sourceWorktree)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertNotEqual(mainHead, featureHead)
+
+        // Create a new worktree based on `feature/selected-base` even though `feature/selected-base` is checked out in `sourceWorktree`.
+        let newWorktree = tempRoot.appendingPathComponent("new-wt", isDirectory: true)
+        try await Git.addWorktree(
+            in: mainRepo,
+            at: newWorktree,
+            branch: "agent-wt-derived",
+            createBranch: true,
+            baseRef: "feature/selected-base"
+        )
+
+        let newHead = try await Git.runString(["rev-parse", "HEAD"], in: newWorktree)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(newHead, featureHead)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newWorktree.appendingPathComponent("FEATURE.txt").path))
+    }
+
     // MARK: - Helpers
 
     private func writeFile(_ relPath: String, _ content: String, in dir: URL) throws {
