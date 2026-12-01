@@ -495,6 +495,7 @@ struct AgentSettingsPanel: View {
     @State private var notifyDrafts: [DirectNotifyConfig] = DirectNotifyChannel.allCases.map {
         DirectNotifyConfig(channel: $0)
     }
+    @State private var routingDraft: NotificationRoutingConfig = NotificationRoutingConfig()
     @State private var editingCustomDefaultModelID = false
 
     private var activeSection: Section {
@@ -542,6 +543,12 @@ struct AgentSettingsPanel: View {
         .onChange(of: settings.directNotifyConfigsJSON) { _, _ in
             notifyDrafts = settings.directNotifyConfigs
         }
+        .onChange(of: settings.notifyRouteBySystemIdle) { _, _ in
+            routingDraft = settings.notificationRoutingConfig
+        }
+        .onChange(of: settings.notifyIdleThresholdSeconds) { _, _ in
+            routingDraft = settings.notificationRoutingConfig
+        }
         .task {
             guard !AppEnvironment.isAppStore else { return }
             store.startAgentServicesIfNeeded()
@@ -556,6 +563,7 @@ struct AgentSettingsPanel: View {
         connectPortText = settings.connectPort > 0 ? String(settings.connectPort) : ""
         relayDraft = settings.relayConfiguration
         notifyDrafts = settings.directNotifyConfigs
+        routingDraft = settings.notificationRoutingConfig
     }
 
     // MARK: Left Sub-Section Navigation
@@ -2013,6 +2021,14 @@ struct AgentSettingsPanel: View {
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+
+            AgentSettingsSectionHeader(title: L("Smart Notification Routing", "智能推送分流"))
+            NotificationRoutingSettingsCard(config: $routingDraft) { updated in
+                settings.notificationRoutingConfig = updated
+                settings.save()
+                viewModel.notificationRoutingConfig = settings.notificationRoutingConfig
+                viewModel.onUpdateNotificationRoutingConfig?(settings.notificationRoutingConfig)
+            }
 
             AgentSettingsSectionHeader(title: L("Direct Push Notifications (Zero-Account)", "直连推送通知（免账号）"))
             GlassTextSegmentedPicker(
@@ -4292,5 +4308,136 @@ struct ProvidersSettingsPanel: View {
 
     private static func splitArguments(_ raw: String) -> [String] {
         raw.split(whereSeparator: \.isWhitespace).map(String.init)
+    }
+}
+
+/// Shared card configuring keyboard/mouse idle-based routing between desktop notifications and mobile push channels.
+struct NotificationRoutingSettingsCard: View {
+    @Binding var config: NotificationRoutingConfig
+    var onChanged: (NotificationRoutingConfig) -> Void
+
+    @State private var thresholdSecondsText: String = ""
+
+    private static let presetSeconds: [(seconds: Int, en: String, zh: String)] = [
+        (30, "30s", "30 秒"),
+        (60, "1m", "1 分钟"),
+        (120, "2m", "2 分钟"),
+        (300, "5m", "5 分钟"),
+    ]
+
+    var body: some View {
+        let currentSeconds = Int(NotificationRoutingConfig.clampedThreshold(config.idleThresholdSeconds).rounded())
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(
+                L(
+                    "Route by system keyboard/mouse idle (Desktop when active, Mobile when idle)",
+                    "按系统键鼠空闲状态分流（有操作仅发桌面，空闲转手机推送）"
+                ),
+                isOn: Binding(
+                    get: { config.routeBySystemIdle },
+                    set: { enabled in
+                        var updated = config
+                        updated.routeBySystemIdle = enabled
+                        config = updated
+                        onChanged(updated)
+                    }
+                )
+            )
+            .font(.ui(size: 11.5, weight: .medium))
+
+            Text(
+                L(
+                    "When recent keyboard or mouse input is detected (< threshold), only macOS desktop notifications are shown and mobile pushes are skipped. After continuous idle reaches the threshold, alerts switch to mobile push (T3 Relay & Direct Push) without requiring Accessibility or Input Monitoring permissions.",
+                    "检测到系统键盘或鼠标有操作（空闲时间小于阈值）时，仅发 macOS 桌面通知并跳过手机推送；连续无操作达到阈值后，自动改为发送手机推送（同时适用于 T3 Relay 与直连推送，无需辅助功能或输入监控权限）。"
+                )
+            )
+            .font(.ui(size: 10.5))
+            .foregroundStyle(Color.difText3)
+            .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Text(L("Idle Threshold", "空闲阈值"))
+                    .font(.ui(size: 11.5))
+                    .foregroundStyle(Color.difText2)
+
+                HStack(spacing: 4) {
+                    ForEach(Self.presetSeconds, id: \.seconds) { preset in
+                        let selected = currentSeconds == preset.seconds
+                        Button {
+                            applyThresholdSeconds(preset.seconds)
+                        } label: {
+                            Text(L(preset.en, preset.zh))
+                                .font(.ui(size: 10.5, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.difAccent : Color.difText2)
+                                .padding(.horizontal, 8)
+                                .frame(height: UI.s(21))
+                                .liquidGlassControl(selected ? .accent : .neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 4) {
+                    TextField("60", text: $thresholdSecondsText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: UI.s(54))
+                        .onChange(of: thresholdSecondsText) { _, raw in
+                            let digits = raw.filter(\.isNumber)
+                            if digits != raw {
+                                thresholdSecondsText = digits
+                            }
+                            if let parsed = Int(digits), parsed >= Int(NotificationRoutingConfig.minimumIdleThresholdSeconds) {
+                                let clamped = Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(parsed)).rounded())
+                                if clamped != Int(config.idleThresholdSeconds.rounded()) {
+                                    var updated = config
+                                    updated.idleThresholdSeconds = TimeInterval(clamped)
+                                    config = updated
+                                    onChanged(updated)
+                                }
+                            }
+                        }
+                        .onSubmit {
+                            commitTypedThreshold()
+                        }
+
+                    Text(L("sec", "秒"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                }
+            }
+            .disabled(!config.routeBySystemIdle)
+            .opacity(config.routeBySystemIdle ? 1 : 0.55)
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+        .onAppear {
+            thresholdSecondsText = String(currentSeconds)
+        }
+        .onChange(of: config.idleThresholdSeconds) { _, newValue in
+            let clamped = Int(NotificationRoutingConfig.clampedThreshold(newValue).rounded())
+            let formatted = String(clamped)
+            if thresholdSecondsText != formatted {
+                thresholdSecondsText = formatted
+            }
+        }
+    }
+
+    private func applyThresholdSeconds(_ seconds: Int) {
+        let clamped = Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(seconds)).rounded())
+        var updated = config
+        updated.idleThresholdSeconds = TimeInterval(clamped)
+        config = updated
+        thresholdSecondsText = String(clamped)
+        onChanged(updated)
+    }
+
+    private func commitTypedThreshold() {
+        let parsed = Int(thresholdSecondsText) ?? Int(NotificationRoutingConfig.defaultIdleThresholdSeconds)
+        applyThresholdSeconds(parsed)
     }
 }

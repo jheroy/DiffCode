@@ -1267,6 +1267,13 @@ private struct AIGroupChangesPane: View {
             }
             menu.addItem(.separator())
             store.addAIGroupingBlacklistMenuItem(for: file.path, in: project, pruneActiveSession: true, to: menu)
+            if snapshot.isCommittable {
+                store.addGitignoreMenuItem(
+                    for: store.gitignoreTargets(for: row, in: project, allowMultiSelection: false),
+                    in: project,
+                    to: menu
+                )
+            }
             menu.addItem(.separator())
             let fileURL = project.url.appendingPathComponent(file.path)
             if FileManager.default.fileExists(atPath: fileURL.path) {
@@ -1280,6 +1287,14 @@ private struct AIGroupChangesPane: View {
                 store.copyText(file.path)
             })
             return menu
+        }
+        if snapshot.isCommittable,
+           store.addGitignoreMenuItem(
+               for: store.gitignoreTargets(for: row, in: project, allowMultiSelection: false),
+               in: project,
+               to: menu
+           ) {
+            menu.addItem(.separator())
         }
         menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) })
         menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { project.expandAllGroupFolders() })

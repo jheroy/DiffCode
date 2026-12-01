@@ -298,6 +298,8 @@ final class Settings {
     var connectPort: Int
     var relayConfigJSON: String
     var directNotifyConfigsJSON: String
+    var notifyRouteBySystemIdle: Bool
+    var notifyIdleThresholdSeconds: Int
     var disabledSkillIDs: [String]
     var defaultAgentProviderRaw: String
     var defaultAgentModelID: String?
@@ -343,6 +345,19 @@ final class Settings {
                let json = String(data: data, encoding: .utf8) {
                 directNotifyConfigsJSON = json
             }
+        }
+    }
+
+    var notificationRoutingConfig: NotificationRoutingConfig {
+        get {
+            NotificationRoutingConfig(
+                routeBySystemIdle: notifyRouteBySystemIdle,
+                idleThresholdSeconds: TimeInterval(notifyIdleThresholdSeconds)
+            )
+        }
+        set {
+            notifyRouteBySystemIdle = newValue.routeBySystemIdle
+            notifyIdleThresholdSeconds = Int(NotificationRoutingConfig.clampedThreshold(newValue.idleThresholdSeconds).rounded())
         }
     }
 
@@ -803,6 +818,10 @@ final class Settings {
         connectPort = min(65535, max(0, savedPort))
         relayConfigJSON = defaults.string(forKey: "relayConfigJSON") ?? ""
         directNotifyConfigsJSON = defaults.string(forKey: "directNotifyConfigsJSON") ?? ""
+        notifyRouteBySystemIdle = defaults.bool(forKey: "notifyRouteBySystemIdle")
+        let savedIdleThreshold = defaults.object(forKey: "notifyIdleThresholdSeconds") as? Int
+            ?? Int(NotificationRoutingConfig.defaultIdleThresholdSeconds)
+        notifyIdleThresholdSeconds = Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(savedIdleThreshold)).rounded())
         disabledSkillIDs = defaults.stringArray(forKey: "disabledSkillIDs") ?? []
         let rawProvider = defaults.string(forKey: "defaultAgentProviderRaw") ?? T3ProviderKind.agy.rawValue
         defaultAgentProviderRaw = T3ProviderKind(rawValue: rawProvider)?.rawValue ?? T3ProviderKind.agy.rawValue
@@ -904,6 +923,11 @@ final class Settings {
         defaults.set(min(65535, max(0, connectPort)), forKey: "connectPort")
         defaults.set(relayConfigJSON, forKey: "relayConfigJSON")
         defaults.set(directNotifyConfigsJSON, forKey: "directNotifyConfigsJSON")
+        defaults.set(notifyRouteBySystemIdle, forKey: "notifyRouteBySystemIdle")
+        defaults.set(
+            Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(notifyIdleThresholdSeconds)).rounded()),
+            forKey: "notifyIdleThresholdSeconds"
+        )
         defaults.set(disabledSkillIDs, forKey: "disabledSkillIDs")
         defaults.set(defaultAgentProviderRaw, forKey: "defaultAgentProviderRaw")
         defaults.set(defaultAgentModelID, forKey: "defaultAgentModelID")

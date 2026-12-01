@@ -2959,6 +2959,139 @@ struct DirectNotifyConfig: Identifiable, Codable, Equatable, Hashable, Sendable 
     }
 }
 
+/// Supplies elapsed seconds since the user's last system-wide keyboard, mouse, or trackpad input event.
+protocol SystemIdleTimeProviding: Sendable {
+    func systemIdleSeconds() -> TimeInterval?
+}
+
+/// Policy controlling how agent alerts are routed between local macOS desktop notifications and mobile push channels.
+struct NotificationRoutingConfig: Codable, Equatable, Hashable, Sendable {
+    static let defaultIdleThresholdSeconds: TimeInterval = 60
+    static let minimumIdleThresholdSeconds: TimeInterval = 5
+    static let maximumIdleThresholdSeconds: TimeInterval = 3600
+
+    /// When `true`, routes alerts by system keyboard/mouse idle time:
+    /// - `idle < idleThresholdSeconds`: desktop notification only (suppresses mobile push).
+    /// - `idle >= idleThresholdSeconds`: switches to mobile push (and skips desktop when a mobile target is active).
+    var routeBySystemIdle: Bool
+    /// Minimum system input idle duration (in seconds) before switching alerts from desktop to mobile push.
+    var idleThresholdSeconds: TimeInterval
+
+    init(
+        routeBySystemIdle: Bool = false,
+        idleThresholdSeconds: TimeInterval = NotificationRoutingConfig.defaultIdleThresholdSeconds
+    ) {
+        self.routeBySystemIdle = routeBySystemIdle
+        self.idleThresholdSeconds = Self.clampedThreshold(idleThresholdSeconds)
+    }
+
+    static func clampedThreshold(_ raw: TimeInterval) -> TimeInterval {
+        guard raw.isFinite else { return defaultIdleThresholdSeconds }
+        return min(maximumIdleThresholdSeconds, max(minimumIdleThresholdSeconds, raw))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case routeBySystemIdle
+        case idleThresholdSeconds
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.routeBySystemIdle = try c.decodeIfPresent(Bool.self, forKey: .routeBySystemIdle) ?? false
+        let rawThreshold = try c.decodeIfPresent(TimeInterval.self, forKey: .idleThresholdSeconds)
+            ?? Self.defaultIdleThresholdSeconds
+        self.idleThresholdSeconds = Self.clampedThreshold(rawThreshold)
+    }
+}
+
+/// Outcome of evaluating desktop vs. mobile notification delivery for a single agent event.
+struct NotificationRoutingDecision: Equatable, Sendable {
+    var deliverDesktop: Bool
+    var deliverMobile: Bool
+    var resolvedIdleSeconds: TimeInterval?
+
+    init(
+        deliverDesktop: Bool,
+        deliverMobile: Bool,
+        resolvedIdleSeconds: TimeInterval? = nil
+    ) {
+        self.deliverDesktop = deliverDesktop
+        self.deliverMobile = deliverMobile
+        self.resolvedIdleSeconds = resolvedIdleSeconds
+    }
+}
+
+/// Stateless evaluator for desktop vs. mobile notification routing decisions.
+enum NotificationRoutingEvaluator {
+    /// Returns `true` when at least one mobile push target (Direct Notify or linked T3 Relay) would handle `eventKind`.
+    static func hasActiveMobileChannel(
+        directNotifyConfigs: [DirectNotifyConfig],
+        relayConfig: RelayConfiguration,
+        eventKind: DirectNotifyEventKind
+    ) -> Bool {
+        let hasDirect = directNotifyConfigs.contains { config in
+            guard config.isEnabled else { return false }
+            let kindEnabled: Bool
+            switch eventKind {
+            case .completed:
+                kindEnabled = config.notifyOnCompletion
+            case .failed:
+                kindEnabled = config.notifyOnFailure
+            case .approvalRequested, .userInputRequested:
+                kindEnabled = config.notifyOnApproval
+            }
+            guard kindEnabled else { return false }
+            if config.channel == .pushover {
+                return true
+            }
+            return !config.endpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if hasDirect { return true }
+
+        let hasRelayURL = !(relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasRelayCred = !(relayConfig.environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return relayConfig.isEnabled && relayConfig.publishAgentActivity && hasRelayURL && hasRelayCred
+    }
+
+    /// Evaluates whether an alert should fire locally on desktop, push to mobile, or both.
+    static func evaluate(
+        config: NotificationRoutingConfig,
+        idleSeconds: TimeInterval?,
+        hasActiveMobileChannel: Bool = true
+    ) -> NotificationRoutingDecision {
+        guard config.routeBySystemIdle else {
+            return NotificationRoutingDecision(
+                deliverDesktop: true,
+                deliverMobile: true,
+                resolvedIdleSeconds: idleSeconds
+            )
+        }
+        guard let idleSeconds, idleSeconds.isFinite, idleSeconds >= 0 else {
+            // If system idle time cannot be determined, preserve delivery on both paths rather than silently dropping alerts.
+            return NotificationRoutingDecision(
+                deliverDesktop: true,
+                deliverMobile: true,
+                resolvedIdleSeconds: nil
+            )
+        }
+
+        let threshold = NotificationRoutingConfig.clampedThreshold(config.idleThresholdSeconds)
+        if idleSeconds < threshold {
+            return NotificationRoutingDecision(
+                deliverDesktop: true,
+                deliverMobile: false,
+                resolvedIdleSeconds: idleSeconds
+            )
+        }
+
+        return NotificationRoutingDecision(
+            deliverDesktop: !hasActiveMobileChannel,
+            deliverMobile: hasActiveMobileChannel,
+            resolvedIdleSeconds: idleSeconds
+        )
+    }
+}
+
 /// Discovery source of a programming skill (`SKILL.md`).
 enum SkillSourceKind: String, Codable, Hashable, Sendable {
     case builtIn

@@ -2701,6 +2701,7 @@ struct AlmaMarkdownView: View, Equatable {
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
     @Environment(\.almaMarkdownExternalAnchorView) private var externalAnchorView
+    @Environment(\.almaSelectionPillHost) private var selectionPillHost
 
     nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
         lhs.markdown == rhs.markdown
@@ -2744,6 +2745,11 @@ struct AlmaMarkdownView: View, Equatable {
             return (prefix, [])
         }()
 
+        let showsInlineSelectionPill = selectionPillHost == nil
+            && showsBuiltInSelectionPill
+            && hasBuiltInPillActions
+            && !selectionCoordinator.selectedText.isEmpty
+
         Group {
             if useLazyLayout && !isStreaming && tailBlocks.isEmpty {
                 LazyVStack(alignment: .leading, spacing: typography.blockSpacing) {
@@ -2777,12 +2783,17 @@ struct AlmaMarkdownView: View, Equatable {
         .environment(\.almaMarkdownSelectionCoordinator, selectionEnabled ? selectionCoordinator : nil)
         .environment(\.almaMarkdownTypography, typography)
         .overlay(alignment: .topLeading) {
-            if showsBuiltInSelectionPill && hasBuiltInPillActions && !selectionCoordinator.selectedText.isEmpty {
-                AlmaMarkdownSelectionOverlay(coordinator: selectionCoordinator)
+            if showsInlineSelectionPill {
+                AlmaMarkdownSelectionOverlay(coordinator: selectionCoordinator, clampToVisibleBounds: false)
             }
         }
-        .zIndex(showsBuiltInSelectionPill && hasBuiltInPillActions && !selectionCoordinator.selectedText.isEmpty ? 300 : 0)
+        .zIndex(showsInlineSelectionPill ? 300 : 0)
         .onChange(of: externalSelectionClearToken) { _, _ in
+            if !selectionCoordinator.selectedText.isEmpty {
+                selectionCoordinator.clearSelection()
+            }
+        }
+        .onDisappear {
             if !selectionCoordinator.selectedText.isEmpty {
                 selectionCoordinator.clearSelection()
             }
@@ -2795,6 +2806,14 @@ struct AlmaMarkdownView: View, Equatable {
         selectionCoordinator.onSideChatSelection = onSideChatSelection
         selectionCoordinator.supportsMultiBlockSelection = enableMultiBlockSelection
         selectionCoordinator.externalAnchorCoordinateView = externalAnchorView
+        let hostToBind = (showsBuiltInSelectionPill && hasBuiltInPillActions) ? selectionPillHost : nil
+        if selectionCoordinator.pillHostController !== hostToBind {
+            selectionCoordinator.pillHostController?.deactivateIfActive(selectionCoordinator)
+            selectionCoordinator.pillHostController = hostToBind
+            if !selectionCoordinator.selectedText.isEmpty {
+                hostToBind?.activate(selectionCoordinator)
+            }
+        }
         selectionCoordinator.onExternalSelectionChanged = onExternalSelectionChanged
         selectionCoordinator.onViewerAskSelection = onViewerAskSelection
         selectionCoordinator.onViewerQuoteSelection = onViewerQuoteSelection
@@ -4413,6 +4432,35 @@ final class AlmaActiveSelectionRegistry {
     }
 }
 
+/// Ancestor-level host coordinating floating selection pill rendering outside clipped message cards
+/// and sibling tool/thinking glass panels so the pill stays unobstructed and clickable.
+@Observable
+@MainActor
+final class AlmaSelectionPillHost {
+    private struct WeakCoordinatorBox {
+        weak var value: AlmaMarkdownSelectionCoordinator?
+    }
+
+    private var coordinatorBox = WeakCoordinatorBox(value: nil)
+
+    var activeCoordinator: AlmaMarkdownSelectionCoordinator? {
+        get { coordinatorBox.value }
+        set { coordinatorBox = WeakCoordinatorBox(value: newValue) }
+    }
+
+    func activate(_ coordinator: AlmaMarkdownSelectionCoordinator) {
+        if coordinatorBox.value !== coordinator {
+            coordinatorBox = WeakCoordinatorBox(value: coordinator)
+        }
+    }
+
+    func deactivateIfActive(_ coordinator: AlmaMarkdownSelectionCoordinator) {
+        if coordinatorBox.value === coordinator {
+            coordinatorBox = WeakCoordinatorBox(value: nil)
+        }
+    }
+}
+
 @Observable
 @MainActor
 final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
@@ -4428,12 +4476,15 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     weak var activeTextView: NSTextView?
 
     @ObservationIgnored weak var pillHostView: NSView?
+    @ObservationIgnored weak var pillHostController: AlmaSelectionPillHost?
     @ObservationIgnored weak var documentHostView: NSView?
     @ObservationIgnored weak var externalAnchorCoordinateView: NSView?
     @ObservationIgnored private var registeredTextViews: [WeakTextView] = []
     @ObservationIgnored private var selectedTextViews: [WeakTextView] = []
     @ObservationIgnored private var isMultiBlockSelectionActive = false
     @ObservationIgnored nonisolated(unsafe) private var eventMonitor: Any?
+    @ObservationIgnored private weak var observedClipView: NSClipView?
+    @ObservationIgnored nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
     @ObservationIgnored private var selectionActivationID: Int = 0
     @ObservationIgnored private var isScrollRefreshScheduled = false
 
@@ -4465,6 +4516,9 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     deinit {
         if let eventMonitor {
             NSEvent.removeMonitor(eventMonitor)
+        }
+        if let clipBoundsObserver {
+            NotificationCenter.default.removeObserver(clipBoundsObserver)
         }
     }
 
@@ -4509,6 +4563,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectionActivationID &+= 1
         selectionVersion &+= 1
         installEventMonitorIfNeeded()
+        installClipBoundsObserverIfNeeded(for: textView)
+        pillHostController?.activate(self)
         publishExternalSelectionIfNeeded()
     }
 
@@ -4540,6 +4596,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectionActivationID &+= 1
         selectionVersion &+= 1
         installEventMonitorIfNeeded()
+        installClipBoundsObserverIfNeeded(for: firstTV)
+        pillHostController?.activate(self)
         publishExternalSelectionIfNeeded()
     }
 
@@ -4553,6 +4611,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
     func clearSelection() {
         removeEventMonitor()
+        removeClipBoundsObserver()
         isScrollRefreshScheduled = false
         pillHostView = nil
         clearMultiBlockTextViewHighlights(except: nil)
@@ -4566,6 +4625,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectionLocalRect = .zero
         selectionActivationID &+= 1
         selectionVersion &+= 1
+        pillHostController?.deactivateIfActive(self)
         AlmaActiveSelectionRegistry.shared.deactivateIfActive(self)
         onExternalSelectionChanged?(nil)
     }
@@ -4951,6 +5011,36 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         }
     }
 
+    private func installClipBoundsObserverIfNeeded(for textView: NSTextView) {
+        guard let clipView = textView.enclosingScrollView?.contentView else {
+            removeClipBoundsObserver()
+            return
+        }
+        if observedClipView === clipView, clipBoundsObserver != nil {
+            return
+        }
+        removeClipBoundsObserver()
+        clipView.postsBoundsChangedNotifications = true
+        observedClipView = clipView
+        clipBoundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clipView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.scheduleScrollRefresh()
+            }
+        }
+    }
+
+    private func removeClipBoundsObserver() {
+        if let clipBoundsObserver {
+            NotificationCenter.default.removeObserver(clipBoundsObserver)
+            self.clipBoundsObserver = nil
+        }
+        observedClipView = nil
+    }
+
     private func handleMonitoredEvent(_ event: NSEvent) -> NSEvent? {
         guard !selectedText.isEmpty else {
             removeEventMonitor()
@@ -5069,6 +5159,10 @@ private struct AlmaMarkdownExternalAnchorViewKey: EnvironmentKey {
     static let defaultValue: NSView? = nil
 }
 
+private struct AlmaSelectionPillHostKey: EnvironmentKey {
+    static let defaultValue: AlmaSelectionPillHost? = nil
+}
+
 extension EnvironmentValues {
     fileprivate var almaMarkdownSelectionCoordinator: AlmaMarkdownSelectionCoordinator? {
         get { self[AlmaMarkdownSelectionKey.self] }
@@ -5083,6 +5177,11 @@ extension EnvironmentValues {
     var almaMarkdownExternalAnchorView: NSView? {
         get { self[AlmaMarkdownExternalAnchorViewKey.self] }
         set { self[AlmaMarkdownExternalAnchorViewKey.self] = newValue }
+    }
+
+    var almaSelectionPillHost: AlmaSelectionPillHost? {
+        get { self[AlmaSelectionPillHostKey.self] }
+        set { self[AlmaSelectionPillHostKey.self] = newValue }
     }
 }
 
@@ -6192,12 +6291,124 @@ enum MarkdownAttributedMeasurer {
     }
 }
 
+/// Pure layout helper computing the floating selection pill position within an overlay container.
+enum AlmaSelectionPillLayout {
+    struct Placement: Equatable {
+        let x: CGFloat
+        let y: CGFloat
+    }
+
+    /// Resolves the floating pill origin inside `containerSize` (flipped top-left coordinates).
+    /// Returns `nil` when `clampToVisibleBounds` is true and the selection is outside the unobstructed viewport.
+    static func resolvePlacement(
+        anchorRect: CGRect,
+        containerSize: CGSize,
+        pillSize: CGSize,
+        visibleTopY: CGFloat,
+        visibleBottomY: CGFloat,
+        bottomExclusionInset: CGFloat,
+        clampToVisibleBounds: Bool
+    ) -> Placement? {
+        let pillW = pillSize.width > 0 ? pillSize.width : 232
+        let pillH = pillSize.height > 0 ? pillSize.height : 28
+        let effectiveTop = max(0, visibleTopY)
+
+        if !clampToVisibleBounds {
+            let clampedX = max(4, min(max(4, containerSize.width - pillW - 4), anchorRect.midX - pillW * 0.5))
+            let clearanceAbove = anchorRect.minY - effectiveTop
+            let yPos = clearanceAbove < 38
+                ? anchorRect.maxY + 6
+                : anchorRect.minY - max(34, pillH + 6)
+            return Placement(x: clampedX, y: max(2, yPos))
+        }
+
+        let effectiveBottom = max(effectiveTop, min(containerSize.height, visibleBottomY) - max(0, bottomExclusionInset))
+        let visibleBounds = CGRect(
+            x: -10000,
+            y: effectiveTop,
+            width: 20000,
+            height: max(0, effectiveBottom - effectiveTop)
+        )
+        let visibleRect = anchorRect.intersection(visibleBounds)
+        guard !visibleRect.isNull, visibleRect.height >= 2 else {
+            return nil
+        }
+
+        let clampedX = max(4, min(max(4, containerSize.width - pillW - 4), visibleRect.midX - pillW * 0.5))
+        let gap: CGFloat = 6
+        let neededAbove = max(34, pillH + gap)
+        let neededBelow = pillH + gap
+        let clearanceAbove = visibleRect.minY - effectiveTop
+        let clearanceBelow = effectiveBottom - visibleRect.maxY
+
+        let rawY: CGFloat
+        if clearanceAbove >= neededAbove {
+            rawY = visibleRect.minY - neededAbove
+        } else if clearanceBelow >= neededBelow {
+            rawY = visibleRect.maxY + gap
+        } else if clearanceAbove >= clearanceBelow {
+            rawY = visibleRect.minY - neededAbove
+        } else {
+            rawY = visibleRect.maxY + gap
+        }
+
+        let maxAllowedY = max(effectiveTop + 2, effectiveBottom - pillH - 2)
+        let clampedY = min(maxAllowedY, max(effectiveTop + 2, rawY))
+        return Placement(x: clampedX, y: clampedY)
+    }
+}
+
+/// Top-level overlay rendering the active Markdown selection pill above sibling cards, glass panels, and clipped containers.
+struct AlmaSelectionPillHostOverlay: View {
+    let host: AlmaSelectionPillHost
+    var bottomExclusionInset: CGFloat = 0
+
+    var body: some View {
+        if let coordinator = host.activeCoordinator,
+           !coordinator.selectedText.isEmpty {
+            AlmaMarkdownSelectionOverlay(
+                coordinator: coordinator,
+                bottomExclusionInset: bottomExclusionInset,
+                clampToVisibleBounds: true
+            )
+            .id(ObjectIdentifier(coordinator))
+        }
+    }
+}
+
+private struct AlmaSelectionPillHostModifier: ViewModifier {
+    let bottomExclusionInset: CGFloat
+    @State private var host = AlmaSelectionPillHost()
+
+    func body(content: Content) -> some View {
+        ZStack(alignment: .bottom) {
+            content
+                .environment(\.almaSelectionPillHost, host)
+            AlmaSelectionPillHostOverlay(
+                host: host,
+                bottomExclusionInset: bottomExclusionInset
+            )
+            .zIndex(25)
+        }
+    }
+}
+
+extension View {
+    /// Installs an ancestor-level host overlay so Markdown selection pills render above clipped cards and glass panels.
+    func almaSelectionPillHost(bottomExclusionInset: CGFloat = 0) -> some View {
+        modifier(AlmaSelectionPillHostModifier(bottomExclusionInset: bottomExclusionInset))
+    }
+}
+
 private struct AlmaMarkdownSelectionOverlay: View {
     var coordinator: AlmaMarkdownSelectionCoordinator
+    var bottomExclusionInset: CGFloat = 0
+    var clampToVisibleBounds: Bool = false
 
     private struct ResolvedAnchor: Equatable {
         let rect: CGRect
         let visibleTopY: CGFloat
+        let visibleBottomY: CGFloat
     }
 
     @State private var resolvedAnchor: ResolvedAnchor? = nil
@@ -6209,25 +6420,35 @@ private struct AlmaMarkdownSelectionOverlay: View {
                 AlmaSelectionCoordinateBridge(
                     coordinator: coordinator,
                     selectionVersion: coordinator.selectionVersion,
-                    onResolveRect: { resolved, visibleTopY in
-                        let next = ResolvedAnchor(rect: resolved, visibleTopY: visibleTopY)
+                    onResolveRect: { resolved, visibleTopY, visibleBottomY in
+                        let next = ResolvedAnchor(
+                            rect: resolved,
+                            visibleTopY: visibleTopY,
+                            visibleBottomY: visibleBottomY
+                        )
                         if resolvedAnchor != next {
                             resolvedAnchor = next
+                        }
+                    },
+                    onClearAnchor: {
+                        if resolvedAnchor != nil {
+                            resolvedAnchor = nil
                         }
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .allowsHitTesting(false)
 
-                if let anchor = resolvedAnchor {
-                    let pillW = pillSize.width > 0 ? pillSize.width : 232
-                    let pillH = pillSize.height > 0 ? pillSize.height : 28
-                    let clampedX = max(4, min(max(4, proxy.size.width - pillW - 4), anchor.rect.midX - pillW * 0.5))
-                    let clearanceAbove = anchor.rect.minY - anchor.visibleTopY
-                    let yPos = clearanceAbove < 38
-                        ? anchor.rect.maxY + 6
-                        : anchor.rect.minY - max(34, pillH + 6)
-
+                if let anchor = resolvedAnchor,
+                   let placement = AlmaSelectionPillLayout.resolvePlacement(
+                       anchorRect: anchor.rect,
+                       containerSize: proxy.size,
+                       pillSize: pillSize,
+                       visibleTopY: anchor.visibleTopY,
+                       visibleBottomY: anchor.visibleBottomY,
+                       bottomExclusionInset: bottomExclusionInset,
+                       clampToVisibleBounds: clampToVisibleBounds
+                   ) {
                     HStack(spacing: 4) {
                         if coordinator.onAskSelection != nil || coordinator.onCiteSelection != nil {
                             Button {
@@ -6275,6 +6496,7 @@ private struct AlmaMarkdownSelectionOverlay: View {
                     }
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
+                    .contentShape(Capsule())
                     .background(
                         ZStack {
                             Capsule()
@@ -6296,7 +6518,7 @@ private struct AlmaMarkdownSelectionOverlay: View {
                         Capsule()
                             .strokeBorder(Color.difHairline, lineWidth: 1)
                     )
-                    .offset(x: clampedX, y: max(2, yPos))
+                    .offset(x: placement.x, y: placement.y)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
@@ -6340,19 +6562,33 @@ private struct AlmaSelectionPillHostBridge: NSViewRepresentable {
 private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
     let coordinator: AlmaMarkdownSelectionCoordinator
     let selectionVersion: Int
-    let onResolveRect: (CGRect, CGFloat) -> Void
+    let onResolveRect: (CGRect, CGFloat, CGFloat) -> Void
+    let onClearAnchor: () -> Void
 
     final class FlippedPassthroughView: NSView {
         weak var coordinator: AlmaMarkdownSelectionCoordinator?
-        var onResolveRect: ((CGRect, CGFloat) -> Void)?
+        var onResolveRect: ((CGRect, CGFloat, CGFloat) -> Void)?
+        var onClearAnchor: (() -> Void)?
         private var pendingResolve = false
+        private weak var observedClipView: NSClipView?
+        nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
 
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        deinit {
+            if let clipBoundsObserver {
+                NotificationCenter.default.removeObserver(clipBoundsObserver)
+            }
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            scheduleResolveIfReady()
+            if window == nil {
+                removeClipBoundsObserver()
+            } else {
+                scheduleResolveIfReady()
+            }
         }
 
         override func viewDidMoveToSuperview() {
@@ -6376,6 +6612,36 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
             }
         }
 
+        private func syncClipBoundsObserver(for source: NSTextView) {
+            guard let clipView = source.enclosingScrollView?.contentView else {
+                removeClipBoundsObserver()
+                return
+            }
+            if observedClipView === clipView, clipBoundsObserver != nil {
+                return
+            }
+            removeClipBoundsObserver()
+            clipView.postsBoundsChangedNotifications = true
+            observedClipView = clipView
+            clipBoundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleResolveIfReady()
+                }
+            }
+        }
+
+        private func removeClipBoundsObserver() {
+            if let clipBoundsObserver {
+                NotificationCenter.default.removeObserver(clipBoundsObserver)
+                self.clipBoundsObserver = nil
+            }
+            observedClipView = nil
+        }
+
         private func resolveNow() {
             guard let window,
                   bounds.width > 0,
@@ -6383,17 +6649,22 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
                   !coordinator.selectedText.isEmpty,
                   let source = coordinator.activeTextView,
                   source.window === window else {
+                onClearAnchor?()
                 return
             }
+            syncClipBoundsObserver(for: source)
             let converted = convert(coordinator.selectionLocalRect, from: source)
             let visibleTopY: CGFloat
+            let visibleBottomY: CGFloat
             if let clipView = source.enclosingScrollView?.contentView {
                 let clipInOverlay = convert(clipView.bounds, from: clipView)
                 visibleTopY = max(0, clipInOverlay.minY)
+                visibleBottomY = min(bounds.height, clipInOverlay.maxY)
             } else {
                 visibleTopY = 0
+                visibleBottomY = bounds.height
             }
-            onResolveRect?(converted, visibleTopY)
+            onResolveRect?(converted, visibleTopY, visibleBottomY)
         }
     }
 
@@ -6401,6 +6672,7 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
         let view = FlippedPassthroughView()
         view.coordinator = coordinator
         view.onResolveRect = onResolveRect
+        view.onClearAnchor = onClearAnchor
         return view
     }
 
@@ -6408,6 +6680,7 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
         _ = selectionVersion
         nsView.coordinator = coordinator
         nsView.onResolveRect = onResolveRect
+        nsView.onClearAnchor = onClearAnchor
         nsView.scheduleResolveIfReady()
     }
 }
@@ -6526,6 +6799,16 @@ private struct AlmaMarkdownDocumentHostBridge: NSViewRepresentable {
                 coordinator?.documentHostView = self
             } else if coordinator?.documentHostView === self {
                 coordinator?.documentHostView = nil
+                if let coordinator, !coordinator.selectedText.isEmpty {
+                    DispatchQueue.main.async { [weak coordinator] in
+                        guard let coordinator,
+                              !coordinator.selectedText.isEmpty,
+                              coordinator.activeTextView?.window == nil else {
+                            return
+                        }
+                        coordinator.clearSelection()
+                    }
+                }
             }
         }
 

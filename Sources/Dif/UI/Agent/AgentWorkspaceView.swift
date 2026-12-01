@@ -266,6 +266,7 @@ final class AgentWorkspaceViewModel {
     var directNotifyConfigs: [DirectNotifyConfig] = DirectNotifyChannel.allCases.map {
         DirectNotifyConfig(channel: $0)
     }
+    var notificationRoutingConfig: NotificationRoutingConfig = NotificationRoutingConfig()
     var scheduledTasks: [ScheduledTaskRecord] = []
     var discoveredSkills: [SkillDefinition] = []
     var tccPermissions: MacTCCPermissionStatus = MacTCCPermissionStatus()
@@ -485,6 +486,7 @@ final class AgentWorkspaceViewModel {
     var onUpdateRelayConfig: ((RelayConfiguration) -> Void)?
     var onSaveDirectNotifyConfig: ((DirectNotifyConfig) -> Void)?
     var onTestDirectNotify: ((DirectNotifyConfig) -> Void)?
+    var onUpdateNotificationRoutingConfig: ((NotificationRoutingConfig) -> Void)?
 
     // Schedules, Skills & TCC hooks
     var onStartTask: ((ScheduledTaskRecord) -> Void)?
@@ -5768,6 +5770,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     @State private var visibleWindowCount: Int = AgentTimelineScrollView.initialWindowTurnCount
     @State private var hasContentReachedBottom = false
     @State private var pinnedTraceFooterHeight: CGFloat = 30
+    @State private var selectionPillHost = AlmaSelectionPillHost()
 
     private func resolvedHorizontalInsets(for width: CGFloat?) -> (leading: CGFloat, trailing: CGFloat) {
         if let horizontalPadding {
@@ -5916,6 +5919,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             timelineScrollMask(isPinningActiveTraceFooter: isPinningActiveTraceFooter)
                         }
                         .coordinateSpace(name: "agentTimelineScroll")
+                        .environment(\.almaSelectionPillHost, selectionPillHost)
                         .background(
                             GeometryReader { viewportGeo in
                                 Color.clear.preference(
@@ -6110,11 +6114,18 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             )
                             .zIndex(20)
                         }
+
+                        AlmaSelectionPillHostOverlay(
+                            host: selectionPillHost,
+                            bottomExclusionInset: max(0, bottomOverlayInset) + activeFooterReserve
+                        )
+                        .zIndex(25)
                     }
                     .onAppear {
                         applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
                     }
                     .onDisappear {
+                        selectionPillHost.activeCoordinator?.clearSelection()
                         if AgentTimelineScrollView.isScrollMemoryEligible(for: thread),
                            framesCache.restoringThreadID != thread.id {
                             let offsetY = dampedScroller.currentTopOffsetY() ?? framesCache.lastContentOffsetY
@@ -6132,6 +6143,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         dampedScroller.detach()
                     }
                     .onChange(of: thread.id) { oldThreadID, _ in
+                        selectionPillHost.activeCoordinator?.clearSelection()
                         if framesCache.lastObservedThreadID == oldThreadID,
                            framesCache.lastObservedScrollEligible,
                            framesCache.restoringThreadID != oldThreadID {
@@ -11565,6 +11577,7 @@ struct ConnectPairingSheet: View {
                     endpointsSection
                     pairedDevicesSection
                     relaySection
+                    notificationRoutingSection
                     directNotifySection
                 }
                 .padding(16)
@@ -11800,6 +11813,15 @@ struct ConnectPairingSheet: View {
             }
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.difPanel))
+        }
+    }
+
+    private var notificationRoutingSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            SectionLabel(text: L("Smart Notification Routing", "智能推送分流"))
+            NotificationRoutingSettingsCard(config: $viewModel.notificationRoutingConfig) { updated in
+                viewModel.onUpdateNotificationRoutingConfig?(updated)
+            }
         }
     }
 

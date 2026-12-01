@@ -82,15 +82,23 @@ final class AgentServicesCoordinator {
     var changedFilesReviewTasks: [UUID: Task<Void, Never>] = [:]
     var changedFilesCommitMessageTasks: [UUID: Task<Void, Never>] = [:]
     var changedFilesAICommitTasks: [UUID: Task<Void, Never>] = [:]
+    var systemIdleTimeProvider: any SystemIdleTimeProviding
+    var recentNotificationDecisions: [String: (decision: NotificationRoutingDecision, decidedAt: Date)] = [:]
+    var localNotificationSender: (@MainActor @Sendable (String, String, String) async -> Void)?
 
-    init(settings: Settings) {
+    init(
+        settings: Settings,
+        relayService: CloudRelayAndNotifyService? = nil,
+        systemIdleTimeProvider: any SystemIdleTimeProviding = MacSystemIdleTimeProvider()
+    ) {
         let relayConfig = settings.relayConfiguration
-        let relay = CloudRelayAndNotifyService(
+        let relay = relayService ?? CloudRelayAndNotifyService(
             authService: authService,
             relayConfig: relayConfig,
             environmentCredential: relayConfig.environmentCredential
         )
         self.relayService = relay
+        self.systemIdleTimeProvider = systemIdleTimeProvider
         self.orchestration = OrchestrationEngine(
             driverLookup: { kind in
                 await ProviderRegistry.shared.driver(for: kind)
@@ -128,6 +136,7 @@ extension AppStore {
 
         agentWorkspace.relayConfig = settings.relayConfiguration
         agentWorkspace.directNotifyConfigs = settings.directNotifyConfigs
+        agentWorkspace.notificationRoutingConfig = settings.notificationRoutingConfig
         let initialSelection = settings.defaultAgentModelSelection
         agentWorkspace.selectedModelSelection = initialSelection
         agentWorkspace.selectedRuntimeMode = settings.runtimeMode(for: initialSelection.provider)
@@ -1484,7 +1493,7 @@ extension AppStore {
             }
             let finishedSelection = agentWorkspace.threads.first(where: { $0.id == threadID })?.modelSelection ?? turn.modelSelection
             schedulePostTaskQuotaRefresh(coordinator: coordinator, preferredSelection: finishedSelection)
-            handleTurnFinishedBanner(threadID: threadID, turn: turn)
+            handleTurnFinishedBanner(threadID: threadID, turn: turn, coordinator: coordinator)
             let pendingWorktreeRename = coordinator.pendingWorktreeRenameThreadIDs.contains(threadID)
             if settings.autoGenerateThreadTitles,
                let thread = agentWorkspace.threads.first(where: { $0.id == threadID }),
@@ -1538,13 +1547,25 @@ extension AppStore {
                 agentWorkspace.threads[idx].turns[tIdx].status = .waitingApproval
                 agentWorkspace.threads[idx].latestTurnStatus = .waitingApproval
             }
-            Task {
-                let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Agent"
-                await MacDeviceService.shared.postLocalNotification(
-                    title: L("Approval Required: \(threadTitle)", "需要审批：\(threadTitle)"),
-                    body: title,
-                    identifier: "req-\(requestID)"
-                )
+            let requestNotifyKind: DirectNotifyEventKind = questions.isEmpty ? .approvalRequested : .userInputRequested
+            let requestDecision = resolveNotificationRoutingDecision(
+                eventKey: "request-\(turnID.uuidString)-\(requestNotifyKind.rawValue)",
+                eventKind: requestNotifyKind,
+                coordinator: coordinator
+            )
+            if requestDecision.deliverDesktop {
+                Task {
+                    let threadTitle = self.agentWorkspace.threads.first(where: { $0.id == threadID })?.title ?? "Agent"
+                    let notifTitle = questions.isEmpty
+                        ? L("Approval Required: \(threadTitle)", "需要审批：\(threadTitle)")
+                        : L("Input Needed: \(threadTitle)", "需要输入：\(threadTitle)")
+                    await self.deliverLocalNotification(
+                        title: notifTitle,
+                        body: title,
+                        identifier: "req-\(requestID)",
+                        coordinator: coordinator
+                    )
+                }
             }
         case .runtimeRequestResolved(let threadID, let requestID, let resolution):
             if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == threadID }) {
@@ -1841,12 +1862,70 @@ extension AppStore {
         }
     }
 
-    private func handleTurnFinishedBanner(threadID: UUID, turn: AgentTurnRecord) {
+    func resolveNotificationRoutingDecision(
+        eventKey: String,
+        eventKind: DirectNotifyEventKind,
+        coordinator: AgentServicesCoordinator,
+        now: Date = Date()
+    ) -> NotificationRoutingDecision {
+        // Keep the paired OrchestrationEvent banner and DirectNotifyHook atomic within a short 5s window.
+        coordinator.recentNotificationDecisions = coordinator.recentNotificationDecisions.filter {
+            now.timeIntervalSince($0.value.decidedAt) <= 30
+        }
+        if let cached = coordinator.recentNotificationDecisions[eventKey],
+           now.timeIntervalSince(cached.decidedAt) <= 5 {
+            return cached.decision
+        }
+        let idleSeconds = coordinator.systemIdleTimeProvider.systemIdleSeconds()
+        let hasMobile = NotificationRoutingEvaluator.hasActiveMobileChannel(
+            directNotifyConfigs: settings.directNotifyConfigs,
+            relayConfig: settings.relayConfiguration,
+            eventKind: eventKind
+        )
+        let decision = NotificationRoutingEvaluator.evaluate(
+            config: settings.notificationRoutingConfig,
+            idleSeconds: idleSeconds,
+            hasActiveMobileChannel: hasMobile
+        )
+        coordinator.recentNotificationDecisions[eventKey] = (decision, now)
+        return decision
+    }
+
+    func deliverLocalNotification(
+        title: String,
+        body: String,
+        identifier: String,
+        coordinator: AgentServicesCoordinator
+    ) async {
+        if let sender = coordinator.localNotificationSender {
+            await sender(title, body, identifier)
+        } else {
+            await MacDeviceService.shared.postLocalNotification(
+                title: title,
+                body: body,
+                identifier: identifier
+            )
+        }
+    }
+
+    func handleTurnFinishedBanner(
+        threadID: UUID,
+        turn: AgentTurnRecord,
+        coordinator: AgentServicesCoordinator,
+        isAppActiveOverride: Bool? = nil
+    ) {
         let thread = agentWorkspace.threads.first(where: { $0.id == threadID })
         let title = thread?.title ?? "Agent"
         switch turn.status {
         case .completed:
             let preview = turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            let decision = resolveNotificationRoutingDecision(
+                eventKey: "turn-\(turn.id.uuidString)-\(DirectNotifyEventKind.completed.rawValue)",
+                eventKind: .completed,
+                coordinator: coordinator
+            )
+            guard decision.deliverDesktop else { return }
+            let isAppActive = isAppActiveOverride ?? NSApp.isActive
             Task {
                 if let taskID = thread?.scheduledTaskID,
                    let task = await SchedulerService.shared.task(id: taskID),
@@ -1854,19 +1933,27 @@ extension AppStore {
                    SchedulerService.isHeartbeatOK(preview) {
                     return
                 }
-                guard !NSApp.isActive else { return }
-                await MacDeviceService.shared.postLocalNotification(
+                guard !isAppActive else { return }
+                await self.deliverLocalNotification(
                     title: L("Completed: \(title)", "已完成：\(title)"),
                     body: preview.isEmpty ? L("Agent finished turn.", "Agent 已完成本轮响应。") : String(preview.prefix(160)),
-                    identifier: "turn-\(turn.id.uuidString)"
+                    identifier: "turn-\(turn.id.uuidString)",
+                    coordinator: coordinator
                 )
             }
         case .failed(let message):
+            let decision = resolveNotificationRoutingDecision(
+                eventKey: "turn-\(turn.id.uuidString)-\(DirectNotifyEventKind.failed.rawValue)",
+                eventKind: .failed,
+                coordinator: coordinator
+            )
+            guard decision.deliverDesktop else { return }
             Task {
-                await MacDeviceService.shared.postLocalNotification(
+                await self.deliverLocalNotification(
                     title: L("Failed: \(title)", "执行失败：\(title)"),
                     body: String(message.prefix(160)),
-                    identifier: "turn-\(turn.id.uuidString)"
+                    identifier: "turn-\(turn.id.uuidString)",
+                    coordinator: coordinator
                 )
             }
         default:
@@ -1874,13 +1961,44 @@ extension AppStore {
         }
     }
 
-    private func handleDirectNotifyHook(_ payload: DirectNotifyPayload, coordinator: AgentServicesCoordinator) async {
+    func handleDirectNotifyHook(_ payload: DirectNotifyPayload, coordinator: AgentServicesCoordinator) async {
         let thread = await coordinator.orchestration.thread(id: payload.threadID)
         if payload.kind == .completed,
            let taskID = thread?.scheduledTaskID,
            let task = await SchedulerService.shared.task(id: taskID),
            task.isHeartbeat,
            SchedulerService.isHeartbeatOK(payload.message) {
+            return
+        }
+
+        let eventKey: String = switch payload.kind {
+        case .completed, .failed:
+            "turn-\(payload.turnID.uuidString)-\(payload.kind.rawValue)"
+        case .approvalRequested, .userInputRequested:
+            "request-\(payload.turnID.uuidString)-\(payload.kind.rawValue)"
+        }
+        let decision = resolveNotificationRoutingDecision(
+            eventKey: eventKey,
+            eventKind: payload.kind,
+            coordinator: coordinator
+        )
+
+        let projTitle = projectTitle(forThreadID: payload.threadID)
+        let modelTitle = thread?.modelSelection.modelID ?? thread?.modelSelection.provider.displayName ?? "Agent"
+
+        if !decision.deliverMobile {
+            // Suppress mobile push while user is active at the Mac, and quietly clear any prior `.running` Relay Live Activity on turn end.
+            if payload.kind == .completed || payload.kind == .failed {
+                await coordinator.relayService.scheduleAgentActivity(
+                    threadID: payload.threadID,
+                    projectTitle: projTitle,
+                    threadTitle: payload.threadTitle,
+                    phase: nil,
+                    headline: "",
+                    detail: nil,
+                    modelTitle: modelTitle
+                )
+            }
             return
         }
 
@@ -1905,8 +2023,6 @@ extension AppStore {
             phase = .waitingForInput
             headline = "Input needed"
         }
-        let projTitle = projectTitle(forThreadID: payload.threadID)
-        let modelTitle = thread?.modelSelection.modelID ?? thread?.modelSelection.provider.displayName ?? "Agent"
 
         await coordinator.relayService.scheduleAgentActivity(
             threadID: payload.threadID,
@@ -2907,6 +3023,13 @@ extension AppStore {
             Task {
                 await coordinator.relayService.updateDirectNotifyConfigs(current)
             }
+        }
+
+        agentWorkspace.onUpdateNotificationRoutingConfig = { [weak self] config in
+            guard let self else { return }
+            self.settings.notificationRoutingConfig = config
+            self.settings.save()
+            self.agentWorkspace.notificationRoutingConfig = self.settings.notificationRoutingConfig
         }
 
         agentWorkspace.onTestDirectNotify = { [weak self, weak coordinator] config in

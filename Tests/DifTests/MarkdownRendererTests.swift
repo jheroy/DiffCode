@@ -1392,6 +1392,81 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertGreaterThan(lightPlainLuma, lightHeadingLuma)
         XCTAssertLessThan(lightPlainLuma, 0.35)
     }
+
+    func testSelectionPillLayoutPlacesAboveWhenClearanceSufficient() {
+        let placement = AlmaSelectionPillLayout.resolvePlacement(
+            anchorRect: CGRect(x: 120, y: 200, width: 180, height: 20),
+            containerSize: CGSize(width: 600, height: 700),
+            pillSize: CGSize(width: 220, height: 28),
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 110,
+            clampToVisibleBounds: true
+        )
+        XCTAssertEqual(placement, AlmaSelectionPillLayout.Placement(x: 100, y: 166))
+    }
+
+    func testSelectionPillLayoutFlipsBelowWhenNearTopEdge() {
+        let placement = AlmaSelectionPillLayout.resolvePlacement(
+            anchorRect: CGRect(x: 120, y: 8, width: 180, height: 20),
+            containerSize: CGSize(width: 600, height: 700),
+            pillSize: CGSize(width: 220, height: 28),
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 110,
+            clampToVisibleBounds: true
+        )
+        XCTAssertEqual(placement, AlmaSelectionPillLayout.Placement(x: 100, y: 34))
+    }
+
+    func testSelectionPillLayoutHidesWhenScrolledAboveOrUnderComposer() {
+        let scrolledAbove = AlmaSelectionPillLayout.resolvePlacement(
+            anchorRect: CGRect(x: 80, y: -30, width: 160, height: 20),
+            containerSize: CGSize(width: 600, height: 700),
+            pillSize: CGSize(width: 220, height: 28),
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 120,
+            clampToVisibleBounds: true
+        )
+        XCTAssertNil(scrolledAbove)
+
+        let underComposer = AlmaSelectionPillLayout.resolvePlacement(
+            anchorRect: CGRect(x: 80, y: 590, width: 160, height: 20),
+            containerSize: CGSize(width: 600, height: 700),
+            pillSize: CGSize(width: 220, height: 28),
+            visibleTopY: 0,
+            visibleBottomY: 700,
+            bottomExclusionInset: 120,
+            clampToVisibleBounds: true
+        )
+        XCTAssertNil(underComposer)
+    }
+
+    @MainActor
+    func testSelectionPillHostTracksActiveCoordinatorAndClearsOnSwitch() {
+        let host = AlmaSelectionPillHost()
+        let coordA = AlmaMarkdownSelectionCoordinator()
+        let coordB = AlmaMarkdownSelectionCoordinator()
+        coordA.pillHostController = host
+        coordB.pillHostController = host
+
+        let tvA = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        tvA.string = "First message selection"
+        tvA.setSelectedRange(NSRange(location: 0, length: 5))
+        coordA.updateSelection(text: "First", localRect: CGRect(x: 0, y: 0, width: 40, height: 18), from: tvA)
+        XCTAssertTrue(host.activeCoordinator === coordA)
+
+        let tvB = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        tvB.string = "Second message selection"
+        tvB.setSelectedRange(NSRange(location: 0, length: 6))
+        coordB.updateSelection(text: "Second", localRect: CGRect(x: 0, y: 0, width: 50, height: 18), from: tvB)
+        XCTAssertTrue(host.activeCoordinator === coordB)
+        XCTAssertEqual(coordA.selectedText, "")
+
+        coordB.clearSelection()
+        XCTAssertNil(host.activeCoordinator)
+    }
 }
 
 private extension NSColor {

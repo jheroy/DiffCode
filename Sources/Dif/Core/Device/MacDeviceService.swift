@@ -1,9 +1,56 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
+import IOKit
 import IOKit.pwr_mgt
 import Network
 import UserNotifications
+
+/// Reads system-wide keyboard, mouse, and trackpad idle time without requiring Accessibility or Input Monitoring TCC permissions.
+struct MacSystemIdleTimeProvider: SystemIdleTimeProviding, Sendable {
+    func systemIdleSeconds() -> TimeInterval? {
+        if let anyInputEvent = CGEventType(rawValue: ~0 as UInt32) {
+            let cgIdle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInputEvent)
+            if cgIdle.isFinite, cgIdle >= 0 {
+                return cgIdle
+            }
+        }
+        return Self.ioKitHIDIdleSeconds()
+    }
+
+    private static func ioKitHIDIdleSeconds() -> TimeInterval? {
+        var iterator: io_iterator_t = 0
+        let status = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"), &iterator)
+        guard status == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+
+        let entry = IOIteratorNext(iterator)
+        guard entry != 0 else { return nil }
+        defer { IOObjectRelease(entry) }
+
+        guard let prop = IORegistryEntryCreateCFProperty(
+            entry,
+            "HIDIdleTime" as CFString,
+            kCFAllocatorDefault,
+            0
+        )?.takeRetainedValue() else {
+            return nil
+        }
+
+        let nanoseconds: UInt64?
+        if let num = prop as? NSNumber {
+            nanoseconds = num.uint64Value
+        } else if let data = prop as? Data, data.count >= MemoryLayout<UInt64>.size {
+            nanoseconds = data.withUnsafeBytes { $0.load(as: UInt64.self) }
+        } else {
+            nanoseconds = nil
+        }
+        guard let ns = nanoseconds else { return nil }
+        let seconds = Double(ns) / 1_000_000_000.0
+        return (seconds.isFinite && seconds >= 0) ? seconds : nil
+    }
+}
 
 /// Summary of an accessibility window hierarchy captured without stealing user focus.
 struct AXWindowSnapshot: Codable, Equatable, Hashable, Sendable {
@@ -209,6 +256,13 @@ final class MacDeviceService {
         }
     }
 
+    // MARK: - System Input Idle Time
+
+    /// Returns elapsed seconds since the last global keyboard, mouse, or trackpad event without requiring extra TCC grants.
+    nonisolated static func currentSystemIdleSeconds() -> TimeInterval? {
+        MacSystemIdleTimeProvider().systemIdleSeconds()
+    }
+
     // MARK: - Guarded Notifications & Dock Badge
 
     /// Requests notification authorization safely (no-op outside `.app` bundles or inside `XCTest`).
@@ -221,9 +275,38 @@ final class MacDeviceService {
         }
     }
 
+    private func notificationAuthorizationState() async -> MacTCCPermissionStatus.State {
+        guard Self.canUseUserNotificationCenter else { return .unavailable }
+        return await withCheckedContinuation { continuation in
+            UNUserNotificationCenter.current().getNotificationSettings { settings in
+                let mapped: MacTCCPermissionStatus.State
+                switch settings.authorizationStatus {
+                case .authorized, .provisional, .ephemeral:
+                    mapped = .granted
+                case .denied:
+                    mapped = .denied
+                case .notDetermined:
+                    mapped = .notDetermined
+                @unknown default:
+                    mapped = .notDetermined
+                }
+                continuation.resume(returning: mapped)
+            }
+        }
+    }
+
     /// Posts a local macOS notification safely (no-op outside `.app` bundles or inside `XCTest`).
+    /// Automatically requests authorization once if permission is still `.notDetermined`.
     func postLocalNotification(title: String, body: String, identifier: String = UUID().uuidString) async {
         guard Self.canUseUserNotificationCenter else { return }
+        switch await notificationAuthorizationState() {
+        case .granted:
+            break
+        case .notDetermined:
+            guard await requestNotificationAuthorization() else { return }
+        case .denied, .unavailable:
+            return
+        }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -289,27 +372,7 @@ final class MacDeviceService {
             localNetworkState = await probeLocalNetworkAccess()
         }
 
-        let notificationState: MacTCCPermissionStatus.State
-        if Self.canUseUserNotificationCenter {
-            notificationState = await withCheckedContinuation { continuation in
-                UNUserNotificationCenter.current().getNotificationSettings { settings in
-                    let mapped: MacTCCPermissionStatus.State
-                    switch settings.authorizationStatus {
-                    case .authorized, .provisional, .ephemeral:
-                        mapped = .granted
-                    case .denied:
-                        mapped = .denied
-                    case .notDetermined:
-                        mapped = .notDetermined
-                    @unknown default:
-                        mapped = .notDetermined
-                    }
-                    continuation.resume(returning: mapped)
-                }
-            }
-        } else {
-            notificationState = .unavailable
-        }
+        let notificationState = await notificationAuthorizationState()
 
         return MacTCCPermissionStatus(
             screenRecording: screenState,

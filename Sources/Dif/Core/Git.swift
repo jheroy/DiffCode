@@ -944,6 +944,19 @@ extension Git {
         }
         return files
     }
+
+    /// Returns true when any path (or file under a directory) in `paths` is currently tracked in the Git index.
+    static func containsTrackedPath(_ paths: [String], in dir: URL) async -> Bool {
+        let valid = paths.filter { !$0.isEmpty }
+        guard !valid.isEmpty else { return false }
+        for start in stride(from: 0, to: valid.count, by: 200) {
+            let chunk = Array(valid[start..<min(start + 200, valid.count)])
+            if let data = try? await run(["ls-files", "-z", "--"] + chunk, in: dir), !data.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - Grep

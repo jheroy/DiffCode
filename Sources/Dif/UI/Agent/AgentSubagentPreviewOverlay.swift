@@ -529,6 +529,7 @@ struct AgentSubagentPreviewOverlay: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.almaMarkdownMaxWidth, max(120, modalWidth - 36))
         }
+        .almaSelectionPillHost()
     }
 
     private func resultMarkdownBody(modalWidth: CGFloat) -> some View {
@@ -562,6 +563,7 @@ struct AgentSubagentPreviewOverlay: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.almaMarkdownMaxWidth, max(120, modalWidth - 36))
         }
+        .almaSelectionPillHost()
     }
 
     private func quoteIntoParentComposer(_ quote: String) {

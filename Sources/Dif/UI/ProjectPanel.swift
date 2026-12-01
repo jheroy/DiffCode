@@ -361,6 +361,11 @@ struct ChangesList: View {
             menu.addItem(ClosureMenuItem(L("Take Incoming Version", "采用传入的版本")) { store.takeSide(.theirs, path: file.path, in: project) })
             menu.addItem(.separator())
             store.addAIGroupingBlacklistMenuItem(for: file.path, in: project, to: menu)
+            store.addGitignoreMenuItem(
+                for: store.gitignoreTargets(for: row, in: project, allowMultiSelection: true),
+                in: project,
+                to: menu
+            )
             store.addOpenWithDefaultAppMenuItem(for: project.url.appendingPathComponent(file.path), to: menu)
             store.addRenameFileMenuItem(for: file.path, in: project, to: menu)
             menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
@@ -381,6 +386,11 @@ struct ChangesList: View {
             menu.addItem(.separator())
             addEditItems(row, to: menu)
             store.addAIGroupingBlacklistMenuItem(for: file.path, in: project, to: menu)
+            store.addGitignoreMenuItem(
+                for: store.gitignoreTargets(for: row, in: project, allowMultiSelection: true),
+                in: project,
+                to: menu
+            )
             store.addOpenWithDefaultAppMenuItem(for: project.url.appendingPathComponent(file.path), to: menu)
             store.addRenameFileMenuItem(for: file.path, in: project, to: menu)
             menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
@@ -389,6 +399,13 @@ struct ChangesList: View {
             menu.addItem(ClosureMenuItem(L("Copy Path", "复制路径")) { store.copyText(file.path) })
         } else {
             addEditItems(row, to: menu)
+            if store.addGitignoreMenuItem(
+                for: store.gitignoreTargets(for: row, in: project, allowMultiSelection: true),
+                in: project,
+                to: menu
+            ) {
+                menu.addItem(.separator())
+            }
             menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) })
             menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { project.collapsed.removeAll() })
         }
@@ -636,7 +653,16 @@ struct ComparisonList: View {
 
     private func menu(_ row: ChangeRow) -> NSMenu? {
         let menu = NSMenu()
+        let isWorkingTreeComparison = project.comparison?.head == nil
         guard let file = row.file else {
+            if isWorkingTreeComparison,
+               store.addGitignoreMenuItem(
+                   for: store.gitignoreTargets(for: row, in: project, allowMultiSelection: false),
+                   in: project,
+                   to: menu
+               ) {
+                menu.addItem(.separator())
+            }
             menu.addItem(ClosureMenuItem(row.isExpanded ? L("Collapse", "折叠") : L("Expand", "展开")) { toggle(row) })
             menu.addItem(ClosureMenuItem(L("Expand All", "全部展开")) { project.compareCollapsed.removeAll() })
             return menu
@@ -651,6 +677,13 @@ struct ComparisonList: View {
         }
         menu.addItem(.separator())
         store.addAIGroupingBlacklistMenuItem(for: file.path, in: project, to: menu)
+        if isWorkingTreeComparison {
+            store.addGitignoreMenuItem(
+                for: store.gitignoreTargets(for: row, in: project, allowMultiSelection: false),
+                in: project,
+                to: menu
+            )
+        }
         store.addOpenWithDefaultAppMenuItem(for: project.url.appendingPathComponent(file.path), to: menu)
         store.addRenameFileMenuItem(for: file.path, in: project, to: menu)
         menu.addItem(ClosureMenuItem(L("Reveal in Finder", "在 Finder 中显示")) {
