@@ -777,7 +777,7 @@ private struct ProjectRow: View {
                 }
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.ui(size: 13, weight: .medium))
+                    .font(.ui(size: 13, weight: .bold))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
                 BranchLabel(project: project)
@@ -1694,7 +1694,7 @@ private struct SidebarSettledThreadsPanel: View {
                 }
 
                 Text(group.title)
-                    .font(.ui(size: 11, weight: .semibold))
+                    .font(.ui(size: 11, weight: .bold))
                     .foregroundStyle(Color.difText2)
                     .lineLimit(1)
                     .truncationMode(.tail)

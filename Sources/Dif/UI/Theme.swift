@@ -459,7 +459,7 @@ struct CanvasTheme {
 }
 
 /// Selectable font weights for code rendering (GoLand-style Main weight and Bold weight).
-enum CodeFontWeight: String, CaseIterable, Identifiable, Sendable {
+enum CodeFontWeight: String, CaseIterable, Codable, Identifiable, Sendable {
     case thin
     case extraLight
     case light
@@ -543,15 +543,82 @@ enum CodeFontWeight: String, CaseIterable, Identifiable, Sendable {
         case .black: return 11
         }
     }
+
+    var swiftUIWeight: Font.Weight {
+        switch self {
+        case .thin: return .ultraLight
+        case .extraLight: return .thin
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semiBold: return .semibold
+        case .bold: return .bold
+        case .extraBold: return .heavy
+        case .black: return .black
+        }
+    }
+
+    /// Ordered rank from lightest (`0`) to heaviest (`8`).
+    var rank: Int {
+        switch self {
+        case .thin: return 0
+        case .extraLight: return 1
+        case .light: return 2
+        case .regular: return 3
+        case .medium: return 4
+        case .semiBold: return 5
+        case .bold: return 6
+        case .extraBold: return 7
+        case .black: return 8
+        }
+    }
+
+    var localizedLabel: String {
+        switch self {
+        case .thin: return L("Thin", "Thin (极细)")
+        case .extraLight: return L("ExtraLight", "ExtraLight (特细)")
+        case .light: return L("Light", "Light (细体)")
+        case .regular: return L("Regular", "Regular (常规)")
+        case .medium: return L("Medium", "Medium (中等)")
+        case .semiBold: return L("SemiBold", "SemiBold (半粗)")
+        case .bold: return L("Bold", "Bold (粗体)")
+        case .extraBold: return L("ExtraBold", "ExtraBold (特粗)")
+        case .black: return L("Black", "Black (黑体)")
+        }
+    }
+
+    static func from(_ weight: Font.Weight) -> CodeFontWeight {
+        switch weight {
+        case .ultraLight: return .thin
+        case .thin: return .extraLight
+        case .light: return .light
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semiBold
+        case .bold: return .bold
+        case .heavy: return .extraBold
+        case .black: return .black
+        default: return .regular
+        }
+    }
+
+    /// Shifts `requested` relative to a user-chosen `base` weight while preserving bold emphasis for headings and project names.
+    static func effectiveWeight(requested: Font.Weight, base: CodeFontWeight) -> CodeFontWeight {
+        let req = from(requested)
+        if req == .regular { return base }
+        let delta = req.rank - CodeFontWeight.regular.rank
+        let shifted = min(allCases.count - 1, max(0, base.rank + delta))
+        let resultRank = req.rank >= CodeFontWeight.bold.rank ? max(req.rank, shifted) : shifted
+        return allCases[resultRank]
+    }
 }
 
-/// The monospace faces code and terminals are drawn in: a family picked in Settings, else JetBrains Mono when it is
-/// installed, else the system's own monospace face. A picked family that is no longer installed counts as none.
-enum MonospaceFonts {
+/// Discovery, weight inspection, and CoreText/SwiftUI resolution for all installed font families (used for UI, Markdown, and code).
+enum SystemFonts {
     /// Four-character OpenType `'wght'` variation axis identifier.
     static let wghtAxisTag: Int = 0x77676874
 
-    struct FamilyMember {
+    struct FamilyMember: Sendable {
         let postScriptName: String
         let styleName: String
         let appKitWeight: Int
@@ -559,57 +626,26 @@ enum MonospaceFonts {
         let parsedWeight: CodeFontWeight?
     }
 
-    /// What "Default" stands for in Settings.
-    static var defaultName: String {
-        NSFont(name: "JetBrainsMono-Regular", size: 12) != nil ? "JetBrains Mono" : "SF Mono"
-    }
-
-    /// Resolves a Settings family choice to an installed named family, or `nil` when using the system monospaced font.
-    static func resolvedFamilyName(for family: String?) -> String? {
-        if let family, !family.isEmpty {
-            if family.hasPrefix(".") { return nil }
-            if regular(family, size: 12) != nil { return family }
-        }
-        if let jb = NSFont(name: "JetBrainsMono-Regular", size: 12), let name = jb.familyName, !name.hasPrefix(".") {
-            return name
-        }
-        if regular("JetBrains Mono", size: 12) != nil { return "JetBrains Mono" }
-        return nil
-    }
-
-    static func font(family: String?, size: CGFloat) -> NSFont {
-        if let family, let font = regular(family, size: size) { return font }
-        return NSFont(name: "JetBrainsMono-Regular", size: size)
-            ?? NSFont(name: "JetBrains Mono", size: size)
-            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
-    }
-
     /// The regular face of an installed family; nil when no family has that name.
     static func regular(_ family: String, size: CGFloat) -> NSFont? {
-        guard let font = NSFont(descriptor: NSFontDescriptor(fontAttributes: [.family: family]), size: size),
+        guard !family.isEmpty, !family.hasPrefix("."),
+              let font = NSFont(descriptor: NSFontDescriptor(fontAttributes: [.family: family]), size: size),
               font.familyName == family else { return nil }
         return font
     }
 
-    /// The installed families code can be drawn in, by name: those whose letters, digits and punctuation all have
-    /// one width (the canvas puts characters in columns). Tens of milliseconds, so not on the main thread.
+    /// Returns `family` when it resolves to an installed visible family, or `nil` for the system font.
+    static func resolvedFamilyName(for family: String?) -> String? {
+        guard let family, !family.isEmpty, !family.hasPrefix(".") else { return nil }
+        return regular(family, size: 12) != nil ? family : nil
+    }
+
+    /// All visible font families installed on the system, sorted by localised standard order.
     static func installed() -> [String] {
         let families = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
         return families
-            .filter { !$0.hasPrefix(".") && (regular($0, size: 12).map(isMonospaced) ?? false) }
+            .filter { !$0.hasPrefix(".") && regular($0, size: 12) != nil }
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    }
-
-    /// Measured rather than read from the font's flags: some faces flagged monospace have Latin letters of
-    /// different widths, and patched faces (Nerd Fonts) may lose the flag although their letters keep one width.
-    static func isMonospaced(_ font: NSFont) -> Bool {
-        let characters = Array("iMW0.l_m ".utf16)
-        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
-        guard CTFontGetGlyphsForCharacters(font, characters, &glyphs, characters.count) else { return false }
-        var advances = [CGSize](repeating: .zero, count: glyphs.count)
-        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
-        let width = advances[0].width
-        return width > 0 && advances.allSatisfy { abs($0.width - width) < 0.01 }
     }
 
     /// Parses a family's installed static members from `NSFontManager`.
@@ -679,20 +715,15 @@ enum MonospaceFonts {
         return nil
     }
 
-    /// Detects the ordered weights genuinely available for a font family.
-    /// Variable fonts with a `'wght'` axis expose all weights within `[min, max]`, the system monospaced font exposes
-    /// all 9 weights, and static families expose their distinct installed weights (falling back to all 9 if only 1).
-    static func availableWeights(for family: String?) -> [CodeFontWeight] {
-        guard let resolved = resolvedFamilyName(for: family) else {
-            return CodeFontWeight.allCases
-        }
+    /// Detects the ordered weights genuinely available for a font family (or all 9 for the system font).
+    static func availableWeights(forResolvedFamily resolved: String?) -> [CodeFontWeight] {
+        guard let resolved else { return CodeFontWeight.allCases }
         let members = familyMembers(of: resolved)
         guard !members.isEmpty else { return CodeFontWeight.allCases }
 
         let upright = members.filter { !$0.isItalic }
         let pool = upright.isEmpty ? members : upright
 
-        // Variable font check on a representative face (prefer Regular).
         let representative = pool.first { $0.parsedWeight == .regular } ?? pool[0]
         let repFont = CTFontCreateWithName(representative.postScriptName as CFString, 12, nil)
         if let range = variationWeightRange(of: repFont) {
@@ -702,7 +733,6 @@ enum MonospaceFonts {
             return matched.isEmpty ? CodeFontWeight.allCases : matched
         }
 
-        // Static multi-weight family: collect distinct matched weights in canonical order.
         var found: Set<CodeFontWeight> = []
         for member in pool {
             if let parsed = member.parsedWeight {
@@ -722,6 +752,11 @@ enum MonospaceFonts {
         return ordered.count > 1 ? ordered : CodeFontWeight.allCases
     }
 
+    /// Available weights for an arbitrary system font family (`nil` = system default font).
+    static func availableWeights(for family: String?) -> [CodeFontWeight] {
+        availableWeights(forResolvedFamily: resolvedFamilyName(for: family))
+    }
+
     /// Maps any persisted weight to the closest available weight in `available`.
     static func nearestWeight(_ target: CodeFontWeight, in available: [CodeFontWeight]) -> CodeFontWeight {
         guard !available.isEmpty else { return target }
@@ -732,6 +767,254 @@ enum MonospaceFonts {
             if da != db { return da < db }
             return a.cssWeight < b.cssWeight
         } ?? target
+    }
+
+    /// Resolves a CoreText face for any family (`nil` = system font), size, weight, italic polarity, and fallback design.
+    static func resolveCTFont(
+        family: String?,
+        size: CGFloat,
+        weight: CodeFontWeight = .regular,
+        italic: Bool = false,
+        design: Font.Design = .default
+    ) -> CTFont {
+        if let resolved = resolvedFamilyName(for: family) {
+            return resolveNamedFamily(resolved, size: size, weight: weight, italic: italic)
+        }
+        return resolveSystemFont(size: size, weight: weight, italic: italic, design: design)
+    }
+
+    static func resolveNSFont(
+        family: String?,
+        size: CGFloat,
+        weight: CodeFontWeight = .regular,
+        italic: Bool = false,
+        design: Font.Design = .default
+    ) -> NSFont {
+        resolveCTFont(family: family, size: size, weight: weight, italic: italic, design: design) as NSFont
+    }
+
+    static func swiftUIFont(
+        family: String?,
+        size: CGFloat,
+        weight: CodeFontWeight = .regular,
+        italic: Bool = false,
+        design: Font.Design = .default
+    ) -> Font {
+        if resolvedFamilyName(for: family) == nil && !italic {
+            return .system(size: size, weight: weight.swiftUIWeight, design: design)
+        }
+        return Font(resolveCTFont(family: family, size: size, weight: weight, italic: italic, design: design))
+    }
+
+    static func resolveSystemFont(
+        size: CGFloat,
+        weight: CodeFontWeight,
+        italic: Bool,
+        design: Font.Design = .default
+    ) -> CTFont {
+        let baseNS: NSFont
+        if design == .monospaced {
+            baseNS = NSFont.monospacedSystemFont(ofSize: size, weight: weight.nsWeight)
+        } else {
+            let sys = NSFont.systemFont(ofSize: size, weight: weight.nsWeight)
+            let systemDesign: NSFontDescriptor.SystemDesign? = switch design {
+            case .serif: .serif
+            case .rounded: .rounded
+            default: nil
+            }
+            if let systemDesign,
+               let designedDesc = sys.fontDescriptor.withDesign(systemDesign) {
+                let weightedDesc = designedDesc.addingAttributes([
+                    .traits: [NSFontDescriptor.TraitKey.weight: weight.nsWeight],
+                ])
+                baseNS = NSFont(descriptor: weightedDesc, size: size) ?? sys
+            } else {
+                baseNS = sys
+            }
+        }
+        let base: CTFont = baseNS
+        guard italic else { return base }
+        if let nativeItalic = CTFontCreateCopyWithSymbolicTraits(base, 0, nil, .traitItalic, .traitItalic) {
+            return nativeItalic
+        }
+        return synthesizeOblique(from: base)
+    }
+
+    static func resolveNamedFamily(
+        _ family: String,
+        size: CGFloat,
+        weight: CodeFontWeight,
+        italic: Bool
+    ) -> CTFont {
+        let members = familyMembers(of: family)
+        guard !members.isEmpty else {
+            let fallback: CTFont = regular(family, size: size) ?? NSFont.systemFont(ofSize: size, weight: weight.nsWeight)
+            return italic ? synthesizeOblique(from: fallback) : fallback
+        }
+
+        let polarityMatches = members.filter { $0.isItalic == italic }
+        let candidates = polarityMatches.isEmpty ? members : polarityMatches
+        let needsSyntheticItalic = italic && polarityMatches.isEmpty
+
+        let exactStatic = candidates.first { $0.parsedWeight == weight }
+
+        let representative = candidates.first { $0.parsedWeight == .regular } ?? candidates[0]
+        let repFont = CTFontCreateWithName(representative.postScriptName as CFString, size, nil)
+        if exactStatic == nil, let range = variationWeightRange(of: repFont) {
+            let clamped = min(range.upperBound, max(range.lowerBound, weight.cssWeight))
+            let variations: [NSNumber: NSNumber] = [
+                NSNumber(value: wghtAxisTag): NSNumber(value: Double(clamped)),
+            ]
+            let descriptor = CTFontDescriptorCreateWithAttributes([
+                kCTFontVariationAttribute: variations,
+            ] as CFDictionary)
+            let varied = CTFontCreateCopyWithAttributes(repFont, size, nil, descriptor)
+            return needsSyntheticItalic ? synthesizeOblique(from: varied) : varied
+        }
+
+        let chosen: FamilyMember
+        if let exactStatic {
+            chosen = exactStatic
+        } else {
+            chosen = candidates.min { a, b in
+                weightDistance(of: a, to: weight, size: size) < weightDistance(of: b, to: weight, size: size)
+            } ?? candidates[0]
+        }
+
+        let face = CTFontCreateWithName(chosen.postScriptName as CFString, size, nil)
+        return needsSyntheticItalic ? synthesizeOblique(from: face) : face
+    }
+
+    private static func weightDistance(
+        of member: FamilyMember,
+        to target: CodeFontWeight,
+        size: CGFloat
+    ) -> Double {
+        if let parsed = member.parsedWeight {
+            return abs(Double(parsed.cssWeight - target.cssWeight))
+        }
+        let face = CTFontCreateWithName(member.postScriptName as CFString, size, nil)
+        let traits = CTFontCopyTraits(face) as? [CFString: Any]
+        let ctWeight = (traits?[kCTFontWeightTrait] as? NSNumber)?.doubleValue
+        let ctDistance = ctWeight.map { abs($0 - Double(target.ctWeightTrait)) * 400.0 }
+        let akDistance = abs(Double(member.appKitWeight - target.appKitWeight)) * 50.0
+        // Slight penalty (+5) so canonical named weights beat optical aliases like "Retina" on ties.
+        return (ctDistance ?? akDistance) + Double(abs(member.appKitWeight - target.appKitWeight)) + 5.0
+    }
+
+    /// Synthesizes a clean ~12-degree oblique slant when a face has no native italic member.
+    static func synthesizeOblique(from base: CTFont) -> CTFont {
+        var matrix = CGAffineTransform(a: 1, b: 0, c: 0.21, d: 1, tx: 0, ty: 0)
+        return CTFontCreateCopyWithAttributes(base, 0, &matrix, nil)
+    }
+
+    /// Returns `true` when `family` can visually distinguish `boldWeight` from `baseWeight` via a distinct face or `'wght'` axis.
+    static func canRenderBoldDifference(
+        family: String?,
+        baseWeight: CodeFontWeight,
+        boldWeight: CodeFontWeight,
+        italic: Bool = false,
+        design: Font.Design = .default
+    ) -> Bool {
+        let resolved: String? = (design == .monospaced)
+            ? MonospaceFonts.resolvedFamilyName(for: family)
+            : resolvedFamilyName(for: family)
+        guard let resolved else { return true }
+        let effectiveBase = boldWeight.rank > baseWeight.rank ? baseWeight : .regular
+        let baseFont = resolveCTFont(family: resolved, size: 12, weight: effectiveBase, italic: italic, design: design)
+        let boldFont = resolveCTFont(family: resolved, size: 12, weight: boldWeight, italic: italic, design: design)
+        let basePS = CTFontCopyPostScriptName(baseFont) as String
+        let boldPS = CTFontCopyPostScriptName(boldFont) as String
+        if basePS != boldPS { return true }
+        if let range = variationWeightRange(of: baseFont) {
+            let clampedBase = min(range.upperBound, max(range.lowerBound, effectiveBase.cssWeight))
+            let clampedBold = min(range.upperBound, max(range.lowerBound, boldWeight.cssWeight))
+            return clampedBold - clampedBase >= 80
+        }
+        return false
+    }
+}
+
+/// The monospace faces code and terminals are drawn in: a family picked in Settings, else JetBrains Mono when it is
+/// installed, else the system's own monospace face. A picked family that is no longer installed counts as none.
+enum MonospaceFonts {
+    /// Four-character OpenType `'wght'` variation axis identifier.
+    static let wghtAxisTag: Int = SystemFonts.wghtAxisTag
+
+    typealias FamilyMember = SystemFonts.FamilyMember
+
+    /// What "Default" stands for in Settings.
+    static var defaultName: String {
+        NSFont(name: "JetBrainsMono-Regular", size: 12) != nil ? "JetBrains Mono" : "SF Mono"
+    }
+
+    /// Resolves a Settings family choice to an installed named family, or `nil` when using the system monospaced font.
+    static func resolvedFamilyName(for family: String?) -> String? {
+        if let resolved = SystemFonts.resolvedFamilyName(for: family) {
+            return resolved
+        }
+        if let jb = NSFont(name: "JetBrainsMono-Regular", size: 12), let name = jb.familyName, !name.hasPrefix(".") {
+            return name
+        }
+        if regular("JetBrains Mono", size: 12) != nil { return "JetBrains Mono" }
+        return nil
+    }
+
+    static func font(family: String?, size: CGFloat) -> NSFont {
+        if let family, let font = regular(family, size: size) { return font }
+        return NSFont(name: "JetBrainsMono-Regular", size: size)
+            ?? NSFont(name: "JetBrains Mono", size: size)
+            ?? NSFont.monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    /// The regular face of an installed family; nil when no family has that name.
+    static func regular(_ family: String, size: CGFloat) -> NSFont? {
+        SystemFonts.regular(family, size: size)
+    }
+
+    /// The installed families code can be drawn in, by name: those whose letters, digits and punctuation all have
+    /// one width (the canvas puts characters in columns). Tens of milliseconds, so not on the main thread.
+    static func installed() -> [String] {
+        let families = CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? []
+        return families
+            .filter { !$0.hasPrefix(".") && (regular($0, size: 12).map(isMonospaced) ?? false) }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    /// Measured rather than read from the font's flags: some faces flagged monospace have Latin letters of
+    /// different widths, and patched faces (Nerd Fonts) may lose the flag although their letters keep one width.
+    static func isMonospaced(_ font: NSFont) -> Bool {
+        let characters = Array("iMW0.l_m ".utf16)
+        var glyphs = [CGGlyph](repeating: 0, count: characters.count)
+        guard CTFontGetGlyphsForCharacters(font, characters, &glyphs, characters.count) else { return false }
+        var advances = [CGSize](repeating: .zero, count: glyphs.count)
+        CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, glyphs.count)
+        let width = advances[0].width
+        return width > 0 && advances.allSatisfy { abs($0.width - width) < 0.01 }
+    }
+
+    static func familyMembers(of family: String) -> [FamilyMember] {
+        SystemFonts.familyMembers(of: family)
+    }
+
+    static func parseWeight(fromStyle styleName: String) -> CodeFontWeight? {
+        SystemFonts.parseWeight(fromStyle: styleName)
+    }
+
+    static func variationWeightRange(of font: CTFont) -> ClosedRange<CGFloat>? {
+        SystemFonts.variationWeightRange(of: font)
+    }
+
+    /// Detects the ordered weights genuinely available for a font family.
+    /// Variable fonts with a `'wght'` axis expose all weights within `[min, max]`, the system monospaced font exposes
+    /// all 9 weights, and static families expose their distinct installed weights (falling back to all 9 if only 1).
+    static func availableWeights(for family: String?) -> [CodeFontWeight] {
+        SystemFonts.availableWeights(forResolvedFamily: resolvedFamilyName(for: family))
+    }
+
+    /// Maps any persisted weight to the closest available weight in `available`.
+    static func nearestWeight(_ target: CodeFontWeight, in available: [CodeFontWeight]) -> CodeFontWeight {
+        SystemFonts.nearestWeight(target, in: available)
     }
 }
 
@@ -798,92 +1081,11 @@ struct CodeFont: Equatable {
     ) -> CTFont {
         let resolved: CTFont
         if let familyName = MonospaceFonts.resolvedFamilyName(for: family) {
-            resolved = resolveNamedFamily(familyName, size: size, weight: weight, italic: italic)
+            resolved = SystemFonts.resolveNamedFamily(familyName, size: size, weight: weight, italic: italic)
         } else {
-            resolved = resolveSystemMonospace(size: size, weight: weight, italic: italic)
+            resolved = SystemFonts.resolveSystemFont(size: size, weight: weight, italic: italic, design: .monospaced)
         }
         return applyLigatures(to: resolved, enabled: ligatures)
-    }
-
-    private static func resolveSystemMonospace(size: CGFloat, weight: CodeFontWeight, italic: Bool) -> CTFont {
-        let base: CTFont = NSFont.monospacedSystemFont(ofSize: size, weight: weight.nsWeight)
-        guard italic else { return base }
-        if let nativeItalic = CTFontCreateCopyWithSymbolicTraits(base, 0, nil, .traitItalic, .traitItalic) {
-            return nativeItalic
-        }
-        return synthesizeOblique(from: base)
-    }
-
-    private static func resolveNamedFamily(
-        _ family: String,
-        size: CGFloat,
-        weight: CodeFontWeight,
-        italic: Bool
-    ) -> CTFont {
-        let members = MonospaceFonts.familyMembers(of: family)
-        guard !members.isEmpty else {
-            let fallback: CTFont = MonospaceFonts.font(family: family, size: size)
-            return italic ? synthesizeOblique(from: fallback) : fallback
-        }
-
-        let polarityMatches = members.filter { $0.isItalic == italic }
-        let candidates = polarityMatches.isEmpty ? members : polarityMatches
-        let needsSyntheticItalic = italic && polarityMatches.isEmpty
-
-        let exactStatic = candidates.first { $0.parsedWeight == weight }
-
-        // Variable font support: if a candidate exposes a `'wght'` axis and there is no exact static PostScript member,
-        // instantiate the continuous weight directly via `kCTFontVariationAttribute`.
-        let representative = candidates.first { $0.parsedWeight == .regular } ?? candidates[0]
-        let repFont = CTFontCreateWithName(representative.postScriptName as CFString, size, nil)
-        if exactStatic == nil, let range = MonospaceFonts.variationWeightRange(of: repFont) {
-            let clamped = min(range.upperBound, max(range.lowerBound, weight.cssWeight))
-            let variations: [NSNumber: NSNumber] = [
-                NSNumber(value: MonospaceFonts.wghtAxisTag): NSNumber(value: Double(clamped)),
-            ]
-            let descriptor = CTFontDescriptorCreateWithAttributes([
-                kCTFontVariationAttribute: variations,
-            ] as CFDictionary)
-            let varied = CTFontCreateCopyWithAttributes(repFont, size, nil, descriptor)
-            return needsSyntheticItalic ? synthesizeOblique(from: varied) : varied
-        }
-
-        // Static multi-weight family: exact style match first, else closest weight by parsed CSS weight,
-        // CoreText `kCTFontWeightTrait`, and AppKit weight.
-        let chosen: MonospaceFonts.FamilyMember
-        if let exactStatic {
-            chosen = exactStatic
-        } else {
-            chosen = candidates.min { a, b in
-                weightDistance(of: a, to: weight, size: size) < weightDistance(of: b, to: weight, size: size)
-            } ?? candidates[0]
-        }
-
-        let face = CTFontCreateWithName(chosen.postScriptName as CFString, size, nil)
-        return needsSyntheticItalic ? synthesizeOblique(from: face) : face
-    }
-
-    private static func weightDistance(
-        of member: MonospaceFonts.FamilyMember,
-        to target: CodeFontWeight,
-        size: CGFloat
-    ) -> Double {
-        if let parsed = member.parsedWeight {
-            return abs(Double(parsed.cssWeight - target.cssWeight))
-        }
-        let face = CTFontCreateWithName(member.postScriptName as CFString, size, nil)
-        let traits = CTFontCopyTraits(face) as? [CFString: Any]
-        let ctWeight = (traits?[kCTFontWeightTrait] as? NSNumber)?.doubleValue
-        let ctDistance = ctWeight.map { abs($0 - Double(target.ctWeightTrait)) * 400.0 }
-        let akDistance = abs(Double(member.appKitWeight - target.appKitWeight)) * 50.0
-        // Slight penalty (+5) so canonical named weights beat optical aliases like "Retina" on ties.
-        return (ctDistance ?? akDistance) + Double(abs(member.appKitWeight - target.appKitWeight)) + 5.0
-    }
-
-    /// Synthesizes a clean ~12-degree oblique slant when a face has no native italic member.
-    private static func synthesizeOblique(from base: CTFont) -> CTFont {
-        var matrix = CGAffineTransform(a: 1, b: 0, c: 0.21, d: 1, tx: 0, ty: 0)
-        return CTFontCreateCopyWithAttributes(base, 0, &matrix, nil)
     }
 
     /// Enables or explicitly disables CoreText + OpenType programming ligatures (`liga` and `calt`).
@@ -953,7 +1155,14 @@ extension Font {
     /// Interface text. `size` is the size at the default interface font size.
     @MainActor
     static func ui(size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> Font {
-        .system(size: size * UI.scale, weight: weight, design: design)
+        let settings = Settings.shared
+        let effectiveWeight = CodeFontWeight.effectiveWeight(requested: weight, base: settings.uiFontWeight)
+        return SystemFonts.swiftUIFont(
+            family: design == .default ? settings.uiFontFamily : nil,
+            size: size * UI.scale,
+            weight: effectiveWeight,
+            design: design
+        )
     }
 
     /// The UI's monospace face, matching the code canvas.
@@ -967,5 +1176,20 @@ extension Font {
             return .custom("JetBrains Mono", size: scaled).weight(weight)
         }
         return .system(size: scaled, weight: weight, design: .monospaced)
+    }
+}
+
+extension NSFont {
+    /// Interface text as `NSFont`, following the user's configured UI font family, size scale, and base weight.
+    @MainActor
+    static func ui(size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> NSFont {
+        let settings = Settings.shared
+        let effectiveWeight = CodeFontWeight.effectiveWeight(requested: weight, base: settings.uiFontWeight)
+        return SystemFonts.resolveNSFont(
+            family: design == .default ? settings.uiFontFamily : nil,
+            size: size * UI.scale,
+            weight: effectiveWeight,
+            design: design
+        )
     }
 }

@@ -2267,7 +2267,7 @@ struct AgentComposerWorkspaceControls: View {
             }
 
             Text(workspaceTitle)
-                .font(.ui(size: 11, weight: .medium))
+                .font(.ui(size: 11, weight: .bold))
                 .foregroundStyle(canSwitchWorkspace ? Color.difText : Color.difText3)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -9854,7 +9854,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
         func baseTypingAttributes() -> [NSAttributedString.Key: Any] {
             [
-                .font: NSFont.systemFont(ofSize: 12 * editorFontScale),
+                .font: NSFont.ui(size: 12),
                 .foregroundColor: Palette.textPrimary,
             ]
         }
@@ -10299,7 +10299,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 y: textContainerOrigin.y
             )
             (placeholder as NSString).draw(at: origin, withAttributes: [
-                .font: font ?? NSFont.systemFont(ofSize: 12 * editorFontScale),
+                .font: font ?? NSFont.ui(size: 12),
                 .foregroundColor: Palette.textTertiary,
             ])
         }
@@ -10406,7 +10406,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
 
     private func configure(_ view: TextView, coordinator: Coordinator) {
         view.editorFontScale = UI.scale
-        let font = NSFont.systemFont(ofSize: 12 * UI.scale)
+        let font = NSFont.ui(size: 12)
         if view.font != font { view.font = font }
         view.textColor = Palette.textPrimary
         view.insertionPointColor = Palette.accent
@@ -11670,7 +11670,7 @@ struct AgentNewThreadProjectPickerView: View {
                     placeholder: mode == .newThread
                         ? L("New thread in project or worktree…", "搜索项目或 Worktree 以新建会话…")
                         : L("Switch to project or worktree…", "搜索并切换到项目或 Worktree…"),
-                    font: .systemFont(ofSize: 16 * UI.scale),
+                    font: .ui(size: 16),
                     focusToken: focusToken,
                     onMove: { delta in
                         guard !items.isEmpty else { return }
@@ -11877,14 +11877,14 @@ struct AgentNewThreadProjectPickerView: View {
                 offset: 0,
                 base: Color.difText,
                 size: 13,
-                weight: item.isWorktree ? .regular : .medium
+                weight: item.isWorktree ? .semibold : .bold
             ))
             .lineLimit(1)
             .layoutPriority(1)
 
             if item.isWorktree, let parentName = entry.parentName {
                 Text(parentName)
-                    .font(.ui(size: 10.5))
+                    .font(.ui(size: 10.5, weight: .bold))
                     .foregroundStyle(Color.difText3)
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1.5)

@@ -926,4 +926,279 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(parallelPills.count, 2)
         XCTAssertFalse(parallelPills[0].intersects(parallelPills[1]))
     }
+
+    func testInlineRichParserSupportsUnderlineLightItalicAndMultiFont() {
+        let md = """
+        <u>下划线</u> **<u>粗体下划线</u>** <light>细体</light> <thin>极细</thin> \
+        <serif>衬线</serif> <mono>等宽</mono> <font face="Georgia">*斜体Georgia*</font> \
+        <span style="font-family: 'PingFang SC'; font-weight: 300; font-style: italic; text-decoration: underline">混合</span> \
+        <mark>高亮</mark> <kbd>⌘K</kbd> <sup>上标</sup> <sub>下标</sub>
+        """
+        let runs = MarkdownInlineRichParser.parse(md)
+
+        func run(containing substring: String) -> MarkdownInlineStyledRun? {
+            runs.first { $0.text.contains(substring) }
+        }
+
+        XCTAssertEqual(run(containing: "下划线")?.style.isUnderline, true)
+
+        let boldUnderline = run(containing: "粗体下划线")
+        XCTAssertEqual(boldUnderline?.style.isBold, true)
+        XCTAssertEqual(boldUnderline?.style.isUnderline, true)
+
+        XCTAssertEqual(run(containing: "细体")?.style.weightOverride, .light)
+        XCTAssertEqual(run(containing: "极细")?.style.weightOverride, .thin)
+        XCTAssertEqual(run(containing: "衬线")?.style.familyOverride, .serif)
+        XCTAssertEqual(run(containing: "等宽")?.style.familyOverride, .mono)
+
+        let georgiaItalic = run(containing: "斜体Georgia")
+        XCTAssertEqual(georgiaItalic?.style.familyOverride, .custom("Georgia"))
+        XCTAssertEqual(georgiaItalic?.style.isItalic, true)
+
+        let cssSpan = run(containing: "混合")
+        XCTAssertEqual(cssSpan?.style.familyOverride, .custom("PingFang SC"))
+        XCTAssertEqual(cssSpan?.style.weightOverride, .light)
+        XCTAssertEqual(cssSpan?.style.isItalic, true)
+        XCTAssertEqual(cssSpan?.style.isUnderline, true)
+
+        XCTAssertEqual(run(containing: "高亮")?.style.isHighlight, true)
+        XCTAssertEqual(run(containing: "⌘K")?.style.isKbd, true)
+        XCTAssertEqual(run(containing: "上标")?.style.baselineMode, .superscript)
+        XCTAssertEqual(run(containing: "下标")?.style.baselineMode, .subscript)
+    }
+
+    func testInlineRichParserProtectsCodeSpansEscapesAndGenerics() {
+        let md = "a < b && List<String> and `<u>literal</u>` and \\<u>escaped\\</u>"
+        let runs = MarkdownInlineRichParser.parse(md)
+        let joined = runs.map(\.text).joined()
+        XCTAssertTrue(joined.contains("a < b"))
+        XCTAssertTrue(joined.contains("List<String>"))
+        XCTAssertTrue(joined.contains("<u>literal</u>"))
+        XCTAssertTrue(joined.contains("<u>escaped</u>"))
+        XCTAssertFalse(runs.contains { $0.style.isUnderline })
+    }
+
+    @MainActor
+    func testSelectableMarkdownBuildsAttributedStringWithRichTraitsAndFonts() {
+        let typography = MarkdownTypographyStyle(
+            bodyFontFamily: "PingFang SC",
+            headingFontFamily: "Georgia",
+            codeFontFamily: "Menlo",
+            baseFontSize: 14,
+            bodyWeight: .regular,
+            boldWeight: .bold,
+            scaleWithUI: false,
+            uiScale: 1.0,
+            fauxBoldStrength: 8.5
+        )
+        let attr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "<u>下划线</u> <light>细体</light> *斜体* <font face=\"Georgia\">衬线</font>",
+            rawFallbackText: "fallback",
+            fontSize: 14,
+            weight: .regular,
+            color: .primary,
+            isHeading: false,
+            typography: typography
+        )
+
+        let nsText = attr.string as NSString
+        let underlineRange = nsText.range(of: "下划线")
+        XCTAssertNotEqual(underlineRange.location, NSNotFound)
+        let underlineVal = attr.attribute(.underlineStyle, at: underlineRange.location, effectiveRange: nil) as? Int
+        XCTAssertEqual(underlineVal, NSUnderlineStyle.single.rawValue)
+
+        let lightRange = nsText.range(of: "细体")
+        let regularFont = attr.attribute(.font, at: underlineRange.location, effectiveRange: nil) as? NSFont
+        let lightFont = attr.attribute(.font, at: lightRange.location, effectiveRange: nil) as? NSFont
+        XCTAssertNotNil(regularFont)
+        XCTAssertNotNil(lightFont)
+        if let regularFont, let lightFont {
+            let regWeight = (CTFontCopyTraits(regularFont as CTFont)[kCTFontWeightTrait] as? NSNumber)?.doubleValue ?? 0
+            let lgtWeight = (CTFontCopyTraits(lightFont as CTFont)[kCTFontWeightTrait] as? NSNumber)?.doubleValue ?? 0
+            XCTAssertLessThan(lgtWeight, regWeight)
+        }
+
+        let italicRange = nsText.range(of: "斜体")
+        let italicFont = attr.attribute(.font, at: italicRange.location, effectiveRange: nil) as? NSFont
+        XCTAssertNotNil(italicFont)
+        if let italicFont {
+            let ct = italicFont as CTFont
+            let hasNativeItalic = CTFontGetSymbolicTraits(ct).contains(.traitItalic)
+            let hasObliqueMatrix = CTFontGetMatrix(ct).c > 0.1
+            XCTAssertTrue(hasNativeItalic || hasObliqueMatrix)
+        }
+
+        let georgiaRange = nsText.range(of: "衬线")
+        let georgiaFont = attr.attribute(.font, at: georgiaRange.location, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(georgiaFont?.familyName, "Georgia")
+    }
+
+    @MainActor
+    func testMarkdownTypographySlotFallbackAndLineSpacing() {
+        var style = MarkdownTypographyStyle(
+            bodyFontFamily: "PingFang SC",
+            headingFontFamily: "Helvetica Neue",
+            codeFontFamily: "Menlo",
+            baseFontSize: 13,
+            bodyWeight: .regular,
+            boldWeight: .bold,
+            lineSpacing: 5.5,
+            codeLineSpacing: 3.5,
+            slotOverrides: [
+                .h1: "Georgia",
+                .blockquote: "Songti SC",
+                .listLevel1: "Charter",
+                .tableHeader: "Avenir Next",
+                .mermaid: "Georgia",
+            ],
+            scaleWithUI: false,
+            uiScale: 1.0,
+            fauxBoldStrength: 8.5
+        )
+
+        XCTAssertEqual(style.resolvedFamily(for: .heading(level: 1)), "Georgia")
+        XCTAssertEqual(style.resolvedFamily(for: .heading(level: 2)), "Helvetica Neue")
+        XCTAssertEqual(style.resolvedFamily(for: .blockquote), "Songti SC")
+        XCTAssertEqual(style.resolvedFamily(for: .list(depth: 1, isTask: false)), "Charter")
+        // Level 2 falls back to Level 1 when not overridden explicitly.
+        XCTAssertEqual(style.resolvedFamily(for: .list(depth: 2, isTask: false)), "Charter")
+        style.slotOverrides[.listLevel2] = "Kaiti SC"
+        XCTAssertEqual(style.resolvedFamily(for: .list(depth: 2, isTask: false)), "Kaiti SC")
+        XCTAssertEqual(style.resolvedFamily(for: .tableHeader), "Avenir Next")
+        XCTAssertEqual(style.resolvedFamily(for: .tableBody), "PingFang SC")
+        XCTAssertEqual(style.resolvedFamily(for: .code), "Menlo")
+        XCTAssertEqual(style.resolvedFamily(for: .mermaid), "Georgia")
+
+        let attr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "第一行\n第二行",
+            rawFallbackText: "第一行\n第二行",
+            fontSize: 13,
+            weight: .regular,
+            color: .primary,
+            role: .blockquote,
+            typography: style
+        )
+        let pStyle = attr.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        let quoteFont = attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(quoteFont?.familyName, "Songti SC")
+        XCTAssertEqual(pStyle?.lineSpacing, 0)
+        if let quoteFont {
+            let expectedMinLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: quoteFont) + 5.5
+            XCTAssertEqual(pStyle?.minimumLineHeight ?? 0, expectedMinLineHeight, accuracy: 0.01)
+        }
+        let baselineOffset = attr.attribute(.baselineOffset, at: 0, effectiveRange: nil) as? CGFloat
+        XCTAssertEqual(baselineOffset ?? 0, 2.75, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testMarkdownSlotSizeWeightEmphasisAndBoldUnderlineFallback() {
+        var style = MarkdownTypographyStyle(
+            bodyFontFamily: "PingFang SC",
+            headingFontFamily: "Helvetica Neue",
+            codeFontFamily: "Monaco",
+            baseFontSize: 13,
+            bodyWeight: .regular,
+            boldWeight: .bold,
+            lineSpacing: 8,
+            codeLineSpacing: 2,
+            slotOverrides: [:],
+            slotStyles: [
+                .blockquote: MarkdownSlotStyle(
+                    fontFamily: "Georgia",
+                    fontSize: 16,
+                    fontWeight: .medium,
+                    emphasis: .boldItalic
+                ),
+                .code: MarkdownSlotStyle(
+                    fontFamily: "Monaco",
+                    fontSize: 14,
+                    fontWeight: .regular,
+                    emphasis: .bold
+                ),
+            ],
+            scaleWithUI: false,
+            uiScale: 1.0,
+            fauxBoldStrength: 8.5
+        )
+
+        let quoteAttr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "Quoted text",
+            rawFallbackText: "Quoted text",
+            fontSize: 12.5,
+            weight: .regular,
+            color: .primary,
+            role: .blockquote,
+            typography: style
+        )
+        let quoteFont = quoteAttr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(quoteFont?.pointSize ?? 0, 16, accuracy: 0.1)
+        XCTAssertEqual(quoteFont?.familyName, "Georgia")
+        XCTAssertTrue(quoteFont?.fontDescriptor.symbolicTraits.contains(.italic) == true)
+        XCTAssertTrue(quoteFont?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+
+        // Code slot uses Monaco (single weight) + bold emphasis -> software faux bold (negative strokeWidth, no fallback underline).
+        let codeAttr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "`token`",
+            rawFallbackText: "`token`",
+            fontSize: 13,
+            weight: .regular,
+            color: .primary,
+            role: .body,
+            typography: style
+        )
+        let codeFont = codeAttr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(codeFont?.pointSize ?? 0, 14, accuracy: 0.1)
+        let strokeWidth = codeAttr.attribute(.strokeWidth, at: 0, effectiveRange: nil) as? Double
+        XCTAssertEqual(strokeWidth ?? 0, -8.5, accuracy: 0.01)
+        XCTAssertNil(codeAttr.attribute(.underlineStyle, at: 0, effectiveRange: nil))
+
+        // Symmetrical baseline offset should be lineSpacing / 2 = 4.0.
+        let baselineOffset = codeAttr.attribute(.baselineOffset, at: 0, effectiveRange: nil) as? CGFloat
+        XCTAssertEqual(baselineOffset ?? 0, 4.0, accuracy: 0.01)
+
+        style.slotStyles[.mermaid] = MarkdownSlotStyle(fontFamily: "Georgia", fontSize: 15, fontWeight: .semiBold, emphasis: .italic)
+        let mermaidStyle = style.mermaidTextStyle
+        XCTAssertEqual(mermaidStyle.fontFamily, "Georgia")
+        XCTAssertEqual(mermaidStyle.fontSize, 15)
+        XCTAssertTrue(mermaidStyle.isItalic)
+
+        // Body & default heading styles should cascade cleanly when per-level slots aren't overridden.
+        style.slotStyles[.body] = MarkdownSlotStyle(fontFamily: "Songti SC", fontSize: 15, fontWeight: .regular, emphasis: .italic)
+        style.slotStyles[.headingDefault] = MarkdownSlotStyle(fontFamily: "Kaiti SC", fontSize: 19, fontWeight: .bold, emphasis: .boldItalic)
+        style.headingFontFamily = "Kaiti SC"
+        let h2Attr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "Title",
+            rawFallbackText: "Title",
+            fontSize: 17,
+            weight: .bold,
+            color: .primary,
+            isHeading: true,
+            role: .heading(level: 2),
+            typography: style
+        )
+        let h2Font = h2Attr.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+        XCTAssertEqual(h2Font?.pointSize ?? 0, 19, accuracy: 0.1)
+        XCTAssertEqual(h2Font?.familyName, "Kaiti SC")
+        if let h2Font {
+            let ct = h2Font as CTFont
+            XCTAssertTrue(CTFontGetSymbolicTraits(ct).contains(.traitItalic) || CTFontGetMatrix(ct).c > 0.1)
+        } else {
+            XCTFail("Expected NSFont on H2 heading")
+        }
+    }
+
+    func testMermaidLayoutAcceptsCustomFontFamily() throws {
+        let source = """
+        flowchart LR
+            A[Start Node] --> B[End Node]
+        """
+        guard case let .flowchart(chart)? = MermaidDiagramParser.parse(source) else {
+            return XCTFail("Expected parsed flowchart")
+        }
+        let textStyle = MermaidTextStyle(fontFamily: "Georgia", fontSize: 14, fontWeight: .semiBold, isBold: true, isItalic: true)
+        let layout = MermaidGraphLayoutEngine.layoutFlowchart(chart, fontSize: 12, fontFamily: "Georgia", textStyle: textStyle)
+        XCTAssertEqual(layout.nodes.count, 2)
+        XCTAssertGreaterThan(layout.canvasSize.width, 0)
+        XCTAssertGreaterThan(layout.canvasSize.height, 0)
+    }
 }

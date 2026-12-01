@@ -1872,6 +1872,133 @@ final class AppStore {
         settings.save()
     }
 
+    /// A font family picked in Settings for interface text; `nil` restores the system UI font.
+    func chooseInterfaceFont(_ family: String?) {
+        let normalized = (family?.isEmpty == false) ? family : nil
+        guard normalized != settings.uiFontFamily else { return }
+        settings.uiFontFamily = normalized
+        settings.save()
+    }
+
+    func chooseInterfaceFontWeight(_ weight: CodeFontWeight) {
+        guard weight != settings.uiFontWeight else { return }
+        settings.uiFontWeight = weight
+        settings.save()
+    }
+
+    /// A font family picked in Settings for Agent responses and Markdown previews; `nil` follows the interface font.
+    func chooseMarkdownFont(_ family: String?) {
+        chooseMarkdownSlotFont(family, for: .body)
+    }
+
+    /// A font family picked in Settings for Markdown headings; `nil` follows the Markdown body font.
+    func chooseMarkdownHeadingFont(_ family: String?) {
+        chooseMarkdownSlotFont(family, for: .headingDefault)
+    }
+
+    func changeMarkdownFontSize(by delta: Double) {
+        let range = Settings.markdownFontRange
+        let size = min(range.upperBound, max(range.lowerBound, settings.markdownFontSize + delta))
+        guard size != settings.markdownFontSize else { return }
+        settings.markdownFontSize = size
+        settings.save()
+    }
+
+    func chooseMarkdownFontWeight(_ weight: CodeFontWeight) {
+        guard weight != settings.markdownFontWeight else { return }
+        settings.markdownFontWeight = weight
+        settings.save()
+    }
+
+    func chooseMarkdownBoldFontWeight(_ weight: CodeFontWeight) {
+        guard weight != settings.markdownBoldFontWeight else { return }
+        settings.markdownBoldFontWeight = weight
+        settings.save()
+    }
+
+    func changeMarkdownLineSpacing(by delta: Double) {
+        setMarkdownLineSpacing(settings.markdownLineSpacing + delta)
+    }
+
+    func setMarkdownLineSpacing(_ value: Double) {
+        let range = Settings.markdownLineSpacingRange
+        let clamped = min(range.upperBound, max(range.lowerBound, (value * 2).rounded() / 2))
+        guard clamped != settings.markdownLineSpacing else { return }
+        settings.markdownLineSpacing = clamped
+        settings.save()
+    }
+
+    func changeMarkdownCodeLineSpacing(by delta: Double) {
+        setMarkdownCodeLineSpacing(settings.markdownCodeLineSpacing + delta)
+    }
+
+    func setMarkdownCodeLineSpacing(_ value: Double) {
+        let range = Settings.markdownCodeLineSpacingRange
+        let clamped = min(range.upperBound, max(range.lowerBound, (value * 2).rounded() / 2))
+        guard clamped != settings.markdownCodeLineSpacing else { return }
+        settings.markdownCodeLineSpacing = clamped
+        settings.save()
+    }
+
+    func changeMarkdownFauxBoldStrength(by delta: Double) {
+        setMarkdownFauxBoldStrength(settings.markdownFauxBoldStrength + delta)
+    }
+
+    func setMarkdownFauxBoldStrength(_ value: Double) {
+        let range = Settings.markdownFauxBoldStrengthRange
+        let clamped = min(range.upperBound, max(range.lowerBound, (value * 2).rounded() / 2))
+        guard clamped != settings.markdownFauxBoldStrength else { return }
+        settings.markdownFauxBoldStrength = clamped
+        settings.save()
+    }
+
+    func chooseMarkdownSlotFont(_ family: String?, for slot: MarkdownFontSlot) {
+        let normalized = (family?.isEmpty == false) ? family : nil
+        guard normalized != settings.markdownFontFamily(for: slot) else { return }
+        settings.setMarkdownFontFamily(normalized, for: slot)
+    }
+
+    func chooseMarkdownSlotWeight(_ weight: CodeFontWeight?, for slot: MarkdownFontSlot) {
+        var style = settings.markdownSlotStyle(for: slot)
+        guard style.fontWeight != weight else { return }
+        style.fontWeight = weight
+        settings.setMarkdownSlotStyle(style, for: slot)
+    }
+
+    func setMarkdownSlotFontSize(_ size: Double?, for slot: MarkdownFontSlot) {
+        var style = settings.markdownSlotStyle(for: slot)
+        let normalized = size.map {
+            min(
+                Settings.markdownSlotFontSizeRange.upperBound,
+                max(Settings.markdownSlotFontSizeRange.lowerBound, ($0 * 2).rounded() / 2)
+            )
+        }
+        guard style.fontSize != normalized else { return }
+        style.fontSize = normalized
+        settings.setMarkdownSlotStyle(style, for: slot)
+    }
+
+    func changeMarkdownSlotFontSize(by delta: Double, for slot: MarkdownFontSlot) {
+        let current = settings.markdownSlotStyle(for: slot).fontSize
+            ?? slot.suggestedDefaultFontSize(baseFontSize: settings.markdownFontSize)
+        setMarkdownSlotFontSize(current + delta, for: slot)
+    }
+
+    func setMarkdownSlotEmphasis(_ emphasis: MarkdownSlotEmphasis, for slot: MarkdownFontSlot) {
+        var style = settings.markdownSlotStyle(for: slot)
+        guard style.emphasis != emphasis else { return }
+        style.emphasis = emphasis
+        settings.setMarkdownSlotStyle(style, for: slot)
+    }
+
+    func resetMarkdownSlotStyle(for slot: MarkdownFontSlot) {
+        settings.setMarkdownSlotStyle(MarkdownSlotStyle(), for: slot)
+    }
+
+    func resetAllMarkdownFonts() {
+        settings.resetAllMarkdownFontOverrides()
+    }
+
     func changeTerminalFontSize(by delta: Double) {
         let range = Settings.terminalFontRange
         let size = min(range.upperBound, max(range.lowerBound, settings.terminalFontSize + delta))

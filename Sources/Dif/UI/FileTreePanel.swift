@@ -238,7 +238,7 @@ private struct TreePathBar: View {
             Image(systemName: enclosing == nil ? "shippingbox" : "folder")
                 .font(.ui(size: 9.5, weight: .medium))
             Text(enclosing.map { $0.path.replacingOccurrences(of: "/", with: " › ") } ?? rootName)
-                .font(.ui(size: 10.5, weight: .medium))
+                .font(.ui(size: 10.5, weight: enclosing == nil ? .bold : .medium))
                 .lineLimit(1)
                 .truncationMode(.head)
             Spacer(minLength: 0)

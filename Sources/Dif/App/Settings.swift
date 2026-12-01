@@ -7,7 +7,12 @@ import Observation
 final class Settings {
     static let shared = Settings()
 
-    static let uiFontRange: ClosedRange<Double> = 11...17
+    static let uiFontRange: ClosedRange<Double> = 10...20
+    static let markdownFontRange: ClosedRange<Double> = 10...24
+    static let markdownLineSpacingRange: ClosedRange<Double> = 0...14
+    static let markdownCodeLineSpacingRange: ClosedRange<Double> = 0...12
+    nonisolated static let markdownSlotFontSizeRange: ClosedRange<Double> = 8...32
+    nonisolated static let markdownFauxBoldStrengthRange: ClosedRange<Double> = 2...12
     static let terminalFontRange: ClosedRange<Double> = 9...24
     static let stickyLinesRange: ClosedRange<Int> = 1...10
     /// The sidebar holds the project list and the file tree, so it may grow wider than a plain source list.
@@ -116,6 +121,22 @@ final class Settings {
     var fontSize: Double
     /// Size of interface text (lists, headers, popups). Everything in the chrome scales from this.
     var uiFontSize: Double
+    /// Font family and base weight for interface text (`nil` family uses the system UI font).
+    var uiFontFamily: String?
+    var uiFontWeight: CodeFontWeight
+    /// Typography settings shared by Agent answers and rendered Markdown previews.
+    var markdownFontFamily: String?
+    var markdownHeadingFontFamily: String?
+    var markdownFontSize: Double
+    var markdownFontWeight: CodeFontWeight
+    var markdownBoldFontWeight: CodeFontWeight
+    var markdownLineSpacing: Double
+    var markdownCodeLineSpacing: Double
+    var markdownFauxBoldStrength: Double
+    /// Per-block font family overrides keyed by `MarkdownFontSlot.rawValue`.
+    var markdownFontOverrides: [String: String]
+    /// Per-block typography overrides (family, size, weight, bold/italic/bold-italic) keyed by `MarkdownFontSlot.rawValue`.
+    var markdownSlotStyles: [String: MarkdownSlotStyle]
     var terminalFontSize: Double
     /// Font families picked for code and for terminals; nil is the default face (see `MonospaceFonts`).
     var codeFontFamily: String?
@@ -622,6 +643,46 @@ final class Settings {
         language = Language.stored(in: defaults)
         fontSize = defaults.object(forKey: "fontSize") as? Double ?? 12
         uiFontSize = min(Self.uiFontRange.upperBound, max(Self.uiFontRange.lowerBound, defaults.object(forKey: "uiFontSize") as? Double ?? 13))
+        uiFontFamily = defaults.string(forKey: "uiFontFamily").flatMap { $0.isEmpty ? nil : $0 }
+        uiFontWeight = defaults.string(forKey: "uiFontWeight").flatMap(CodeFontWeight.init(rawValue:)) ?? .regular
+        markdownFontFamily = defaults.string(forKey: "markdownFontFamily").flatMap { $0.isEmpty ? nil : $0 }
+        markdownHeadingFontFamily = defaults.string(forKey: "markdownHeadingFontFamily").flatMap { $0.isEmpty ? nil : $0 }
+        markdownFontSize = min(Self.markdownFontRange.upperBound, max(Self.markdownFontRange.lowerBound, defaults.object(forKey: "markdownFontSize") as? Double ?? 13))
+        markdownFontWeight = defaults.string(forKey: "markdownFontWeight").flatMap(CodeFontWeight.init(rawValue:)) ?? .regular
+        markdownBoldFontWeight = defaults.string(forKey: "markdownBoldFontWeight").flatMap(CodeFontWeight.init(rawValue:)) ?? .bold
+        markdownLineSpacing = min(Self.markdownLineSpacingRange.upperBound, max(Self.markdownLineSpacingRange.lowerBound, defaults.object(forKey: "markdownLineSpacing") as? Double ?? 3))
+        markdownCodeLineSpacing = min(Self.markdownCodeLineSpacingRange.upperBound, max(Self.markdownCodeLineSpacingRange.lowerBound, defaults.object(forKey: "markdownCodeLineSpacing") as? Double ?? 2))
+        markdownFauxBoldStrength = min(Self.markdownFauxBoldStrengthRange.upperBound, max(Self.markdownFauxBoldStrengthRange.lowerBound, defaults.object(forKey: "markdownFauxBoldStrength") as? Double ?? 5.5))
+        let rawFontOverrides = defaults.dictionary(forKey: "markdownFontOverrides") as? [String: String] ?? [:]
+        var normalizedOverrides = rawFontOverrides.filter { MarkdownFontSlot(rawValue: $0.key) != nil && !$0.value.isEmpty }
+        var decodedSlotStyles: [String: MarkdownSlotStyle] = [:]
+        if let rawSlotData = defaults.data(forKey: "markdownSlotStyles"),
+           let decoded = try? JSONDecoder().decode([String: MarkdownSlotStyle].self, from: rawSlotData) {
+            for (key, value) in decoded where MarkdownFontSlot(rawValue: key) != nil {
+                var style = value
+                if let fam = style.fontFamily, fam.isEmpty { style.fontFamily = nil }
+                if let size = style.fontSize {
+                    style.fontSize = min(Self.markdownSlotFontSizeRange.upperBound, max(Self.markdownSlotFontSizeRange.lowerBound, size))
+                }
+                if !style.isEmpty {
+                    decodedSlotStyles[key] = style
+                    if let fam = style.fontFamily {
+                        normalizedOverrides[key] = fam
+                    }
+                }
+            }
+        }
+        for (key, family) in normalizedOverrides {
+            var style = decodedSlotStyles[key] ?? MarkdownSlotStyle()
+            if style.fontFamily == nil {
+                style.fontFamily = family
+            }
+            if !style.isEmpty {
+                decodedSlotStyles[key] = style
+            }
+        }
+        markdownFontOverrides = normalizedOverrides
+        markdownSlotStyles = decodedSlotStyles
         terminalFontSize = min(Self.terminalFontRange.upperBound,
                                max(Self.terminalFontRange.lowerBound, defaults.object(forKey: "terminalFontSize") as? Double ?? 12))
         codeFontFamily = defaults.string(forKey: "codeFontFamily").flatMap { $0.isEmpty ? nil : $0 }
@@ -737,6 +798,22 @@ final class Settings {
         defaults.set(appearance.rawValue, forKey: "appearance")
         defaults.set(fontSize, forKey: "fontSize")
         defaults.set(uiFontSize, forKey: "uiFontSize")
+        defaults.set(uiFontFamily, forKey: "uiFontFamily")
+        defaults.set(uiFontWeight.rawValue, forKey: "uiFontWeight")
+        defaults.set(markdownFontFamily, forKey: "markdownFontFamily")
+        defaults.set(markdownHeadingFontFamily, forKey: "markdownHeadingFontFamily")
+        defaults.set(markdownFontSize, forKey: "markdownFontSize")
+        defaults.set(markdownFontWeight.rawValue, forKey: "markdownFontWeight")
+        defaults.set(markdownBoldFontWeight.rawValue, forKey: "markdownBoldFontWeight")
+        defaults.set(markdownLineSpacing, forKey: "markdownLineSpacing")
+        defaults.set(markdownCodeLineSpacing, forKey: "markdownCodeLineSpacing")
+        defaults.set(markdownFauxBoldStrength, forKey: "markdownFauxBoldStrength")
+        defaults.set(markdownFontOverrides, forKey: "markdownFontOverrides")
+        if let encodedSlotStyles = try? JSONEncoder().encode(markdownSlotStyles) {
+            defaults.set(encodedSlotStyles, forKey: "markdownSlotStyles")
+        } else {
+            defaults.removeObject(forKey: "markdownSlotStyles")
+        }
         defaults.set(terminalFontSize, forKey: "terminalFontSize")
         defaults.set(codeFontFamily, forKey: "codeFontFamily")  // nil removes the key
         defaults.set(codeFontMainWeight.rawValue, forKey: "codeFontMainWeight")
@@ -861,5 +938,243 @@ final class Settings {
         case .light: NSApp.appearance = NSAppearance(named: .aqua)
         case .dark: NSApp.appearance = NSAppearance(named: .darkAqua)
         }
+    }
+
+    /// Returns the explicit font family configured for a Markdown/Agent block slot, or `nil` when inheriting default.
+    func markdownFontFamily(for slot: MarkdownFontSlot) -> String? {
+        switch slot {
+        case .body:
+            return markdownFontFamily
+        case .headingDefault:
+            return markdownHeadingFontFamily
+        default:
+            if let family = markdownSlotStyles[slot.rawValue]?.fontFamily, !family.isEmpty {
+                return family
+            }
+            guard let value = markdownFontOverrides[slot.rawValue], !value.isEmpty else { return nil }
+            return value
+        }
+    }
+
+    /// Persists or clears the font family override for `slot`.
+    func setMarkdownFontFamily(_ family: String?, for slot: MarkdownFontSlot) {
+        var style = markdownSlotStyle(for: slot)
+        style.fontFamily = (family?.isEmpty == false) ? family : nil
+        setMarkdownSlotStyle(style, for: slot)
+    }
+
+    /// Returns the complete per-slot typography style (family, size, weight, bold/italic/bold-italic).
+    func markdownSlotStyle(for slot: MarkdownFontSlot) -> MarkdownSlotStyle {
+        var style = markdownSlotStyles[slot.rawValue] ?? MarkdownSlotStyle()
+        switch slot {
+        case .body:
+            style.fontFamily = markdownFontFamily
+        case .headingDefault:
+            style.fontFamily = markdownHeadingFontFamily
+        default:
+            if style.fontFamily == nil, let family = markdownFontOverrides[slot.rawValue], !family.isEmpty {
+                style.fontFamily = family
+            }
+        }
+        return style
+    }
+
+    /// Persists or clears all typography overrides for `slot`.
+    func setMarkdownSlotStyle(_ style: MarkdownSlotStyle, for slot: MarkdownFontSlot) {
+        var normalized = style
+        if normalized.fontFamily?.isEmpty == true {
+            normalized.fontFamily = nil
+        }
+        if let size = normalized.fontSize {
+            let rounded = (size * 2).rounded() / 2
+            normalized.fontSize = min(Self.markdownSlotFontSizeRange.upperBound, max(Self.markdownSlotFontSizeRange.lowerBound, rounded))
+        }
+        switch slot {
+        case .body:
+            markdownFontFamily = normalized.fontFamily
+            var detailOnly = normalized
+            detailOnly.fontFamily = nil
+            if detailOnly.isEmpty {
+                markdownSlotStyles.removeValue(forKey: slot.rawValue)
+            } else {
+                markdownSlotStyles[slot.rawValue] = detailOnly
+            }
+        case .headingDefault:
+            markdownHeadingFontFamily = normalized.fontFamily
+            var detailOnly = normalized
+            detailOnly.fontFamily = nil
+            if detailOnly.isEmpty {
+                markdownSlotStyles.removeValue(forKey: slot.rawValue)
+            } else {
+                markdownSlotStyles[slot.rawValue] = detailOnly
+            }
+        default:
+            if let family = normalized.fontFamily {
+                markdownFontOverrides[slot.rawValue] = family
+            } else {
+                markdownFontOverrides.removeValue(forKey: slot.rawValue)
+            }
+            if normalized.isEmpty {
+                markdownSlotStyles.removeValue(forKey: slot.rawValue)
+            } else {
+                markdownSlotStyles[slot.rawValue] = normalized
+            }
+        }
+        save()
+    }
+
+    /// Clears all per-block Markdown/Agent typography overrides while preserving base reading size and line spacing.
+    func resetAllMarkdownFontOverrides() {
+        markdownFontFamily = nil
+        markdownHeadingFontFamily = nil
+        markdownFontOverrides.removeAll()
+        markdownSlotStyles.removeAll()
+        save()
+    }
+}
+
+/// Emphasis style (normal, bold, italic, or bold italic) for per-slot Agent & Markdown typography.
+enum MarkdownSlotEmphasis: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case regular
+    case bold
+    case italic
+    case boldItalic
+
+    var id: String { rawValue }
+
+    var isBold: Bool {
+        self == .bold || self == .boldItalic
+    }
+
+    var isItalic: Bool {
+        self == .italic || self == .boldItalic
+    }
+
+    @MainActor var shortTitle: String {
+        switch self {
+        case .regular: return L("Normal", "常规")
+        case .bold: return L("Bold", "粗体")
+        case .italic: return L("Italic", "斜体")
+        case .boldItalic: return L("Bold Italic", "粗斜体")
+        }
+    }
+}
+
+/// Per-slot typography overrides on top of base reading settings.
+struct MarkdownSlotStyle: Codable, Equatable, Hashable, Sendable {
+    var fontFamily: String? = nil
+    var fontSize: Double? = nil
+    var fontWeight: CodeFontWeight? = nil
+    var emphasis: MarkdownSlotEmphasis = .regular
+
+    var isEmpty: Bool {
+        (fontFamily == nil || fontFamily?.isEmpty == true)
+            && fontSize == nil
+            && fontWeight == nil
+            && emphasis == .regular
+    }
+
+    var hasDetailCustomization: Bool {
+        fontSize != nil || fontWeight != nil || emphasis != .regular
+    }
+}
+
+/// Per-block font override slots for Agent answers and Markdown previews.
+enum MarkdownFontSlot: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case body
+    case headingDefault
+    case h1
+    case h2
+    case h3
+    case h4To6
+    case blockquote
+    case listLevel1
+    case listLevel2
+    case orderedMarker
+    case taskList
+    case tableHeader
+    case tableBody
+    case code
+    case link
+    case mermaid
+    case thinking
+    case toolOutput
+    case userBubble
+
+    var id: String { rawValue }
+
+    @MainActor var title: String {
+        switch self {
+        case .body: return L("Body font", "正文字体")
+        case .headingDefault: return L("Default heading font", "通用标题字体")
+        case .h1: return L("Heading 1 (#)", "一级标题 (#)")
+        case .h2: return L("Heading 2 (##)", "二级标题 (##)")
+        case .h3: return L("Heading 3 (###)", "三级标题 (###)")
+        case .h4To6: return L("Headings 4–6", "四至六级标题")
+        case .blockquote: return L("Blockquote (>)", "引用文本 (>)")
+        case .listLevel1: return L("Level 1 List", "一级列表")
+        case .listLevel2: return L("Level 2+ Nested List", "二级及嵌套列表")
+        case .orderedMarker: return L("Ordered List Numbers", "有序列表序号")
+        case .taskList: return L("Task List (- [ ])", "任务列表 (- [ ])")
+        case .tableHeader: return L("Table Header", "表格标题")
+        case .tableBody: return L("Table Cells", "表格内容")
+        case .code: return L("Code Blocks & Inline Code", "代码块与行内代码")
+        case .link: return L("Links & File Paths", "超链接与文件路径")
+        case .mermaid: return L("Mermaid Diagrams", "Mermaid 图表")
+        case .thinking: return L("Thinking Process", "思考过程")
+        case .toolOutput: return L("Tool Cards & Output", "工具卡片与输出")
+        case .userBubble: return L("User Prompt Bubble", "用户提问气泡")
+        }
+    }
+
+    @MainActor var defaultFallbackTitle: String {
+        switch self {
+        case .body:
+            return L("Follow Interface Font", "跟随界面字体")
+        case .headingDefault:
+            return L("Follow Body Font", "跟随正文字体")
+        case .h1, .h2, .h3, .h4To6:
+            return L("Follow Default Heading", "跟随通用标题字体")
+        case .listLevel2:
+            return L("Follow Level 1 List", "跟随一级列表")
+        case .taskList:
+            return L("Follow List Font", "跟随列表字体")
+        case .orderedMarker:
+            return L("System Monospace", "系统等宽数字")
+        case .code, .toolOutput:
+            return L("Follow Code Font", "跟随编辑器代码字体")
+        case .link:
+            return L("Follow Context Text", "跟随所在文本")
+        case .blockquote, .listLevel1, .tableHeader, .tableBody, .mermaid, .thinking, .userBubble:
+            return L("Follow Body Font", "跟随正文字体")
+        }
+    }
+
+    static let headingSlots: [MarkdownFontSlot] = [.h1, .h2, .h3, .h4To6]
+    static let blockAndListSlots: [MarkdownFontSlot] = [
+        .blockquote, .listLevel1, .listLevel2, .orderedMarker, .taskList,
+        .tableHeader, .tableBody, .code, .link, .mermaid,
+    ]
+    static let agentSlots: [MarkdownFontSlot] = [.thinking, .toolOutput, .userBubble]
+
+    /// Baseline point size for this slot when stepping from "Default".
+    func suggestedDefaultFontSize(baseFontSize: Double) -> Double {
+        let raw: Double = switch self {
+        case .body: baseFontSize
+        case .headingDefault: baseFontSize + 3
+        case .h1: baseFontSize + 6
+        case .h2: baseFontSize + 4
+        case .h3: baseFontSize + 2.5
+        case .h4To6: baseFontSize + 1
+        case .blockquote: baseFontSize * 0.96
+        case .tableHeader: baseFontSize * 0.92
+        case .tableBody: baseFontSize * 0.9
+        case .code: baseFontSize * 0.92
+        case .mermaid: 12
+        case .thinking: max(10.5, baseFontSize - 1.5)
+        case .toolOutput: 11.5
+        case .listLevel1, .listLevel2, .orderedMarker, .taskList, .link, .userBubble: baseFontSize
+        }
+        return min(Settings.markdownSlotFontSizeRange.upperBound, max(Settings.markdownSlotFontSizeRange.lowerBound, (raw * 2).rounded() / 2))
     }
 }

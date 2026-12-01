@@ -165,7 +165,8 @@ enum AgentSnapshotClipboard {
         colorScheme: ColorScheme? = nil,
         pasteboard: NSPasteboard = .general
     ) -> Bool {
-        let diagramSize = MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0)
+        let mermaidStyle = MarkdownTypographyStyle.current().mermaidTextStyle
+        let diagramSize = MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0, textStyle: mermaidStyle)
         let card = VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 5) {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -175,7 +176,7 @@ enum AgentSnapshotClipboard {
                     .font(.code(11, weight: .semibold))
                     .foregroundStyle(Color.difText2)
             }
-            MermaidDiagramView(diagram: diagram, zoomScale: 1.0)
+            MermaidDiagramView(diagram: diagram, zoomScale: 1.0, textStyle: mermaidStyle)
                 .frame(width: max(260, ceil(diagramSize.width)), height: max(80, ceil(diagramSize.height)))
         }
         return copyViewAsImage(

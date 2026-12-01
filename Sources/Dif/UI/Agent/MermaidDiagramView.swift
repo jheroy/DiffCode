@@ -195,20 +195,101 @@ enum MermaidParseStatus: Equatable, Sendable {
 
 // MARK: - Parse & Layout Cache
 
+struct MermaidTextStyle: Equatable, Hashable, Sendable {
+    var fontFamily: String? = nil
+    var fontSize: CGFloat? = nil
+    var fontWeight: CodeFontWeight? = nil
+    var isBold: Bool = false
+    var isItalic: Bool = false
+
+    static let `default` = MermaidTextStyle()
+
+    func merged(fontFamily fallbackFamily: String?) -> MermaidTextStyle {
+        var copy = self
+        if copy.fontFamily == nil {
+            copy.fontFamily = fallbackFamily
+        }
+        return copy
+    }
+
+    func scaledPointSize(_ baseSize: CGFloat) -> CGFloat {
+        guard let fontSize else { return baseSize }
+        return max(8, baseSize * (fontSize / 12.0))
+    }
+
+    func resolvedWeight(requested: Font.Weight) -> CodeFontWeight {
+        let baseWeight: CodeFontWeight = fontWeight ?? CodeFontWeight.from(requested)
+        guard isBold else { return baseWeight }
+        if baseWeight.rank >= CodeFontWeight.bold.rank {
+            let boosted = min(CodeFontWeight.allCases.count - 1, baseWeight.rank + 2)
+            return CodeFontWeight.allCases[boosted]
+        }
+        return .bold
+    }
+}
+
+private enum MermaidTypography {
+    static func nsFont(
+        size: CGFloat,
+        weight: Font.Weight = .regular,
+        design: Font.Design = .default,
+        family: String?,
+        textStyle: MermaidTextStyle = .default
+    ) -> NSFont {
+        let effective = textStyle.merged(fontFamily: family)
+        let resolvedFamily = (design == .default) ? effective.fontFamily : nil
+        return SystemFonts.resolveNSFont(
+            family: resolvedFamily,
+            size: effective.scaledPointSize(size),
+            weight: effective.resolvedWeight(requested: weight),
+            italic: effective.isItalic,
+            design: design
+        )
+    }
+
+    static func font(
+        size: CGFloat,
+        weight: Font.Weight = .regular,
+        design: Font.Design = .default,
+        family: String?,
+        textStyle: MermaidTextStyle = .default
+    ) -> Font {
+        let effective = textStyle.merged(fontFamily: family)
+        let resolvedFamily = (design == .default) ? effective.fontFamily : nil
+        return SystemFonts.swiftUIFont(
+            family: resolvedFamily,
+            size: effective.scaledPointSize(size),
+            weight: effective.resolvedWeight(requested: weight),
+            italic: effective.isItalic,
+            design: design
+        )
+    }
+}
+
 private final class MermaidRenderCache: @unchecked Sendable {
     static let shared = MermaidRenderCache()
     private let lock = NSLock()
+
+    private struct GraphKey: Hashable {
+        let diagram: MermaidDiagram
+        let textStyle: MermaidTextStyle
+    }
+
+    private struct SequenceKey: Hashable {
+        let diagram: MermaidSequenceDiagram
+        let textStyle: MermaidTextStyle
+    }
 
     private var parseEntries: [String: MermaidParseStatus] = [:]
     private var parseOrder: [String] = []
     private let maxParseEntries = 512
 
-    private var graphEntries: [MermaidDiagram: GraphLayoutResult] = [:]
-    private var graphOrder: [MermaidDiagram] = []
+    private var graphEntries: [GraphKey: GraphLayoutResult] = [:]
+    private var graphOrder: [GraphKey] = []
     private let maxGraphEntries = 512
 
-    private var sequenceEntries: [MermaidSequenceDiagram: MermaidSequenceLayoutData] = [:]
-    private var sequenceOrder: [MermaidSequenceDiagram] = []
+    private var sequenceEntries: [SequenceKey: MermaidSequenceLayoutData] = [:]
+    private var sequenceOrder: [SequenceKey] = []
     private let maxSequenceEntries = 256
 
     func inspect(_ source: String, compute: () -> MermaidParseStatus) -> MermaidParseStatus {
@@ -234,9 +315,10 @@ private final class MermaidRenderCache: @unchecked Sendable {
         return parsed
     }
 
-    func graphLayout(for diagram: MermaidDiagram, compute: () -> GraphLayoutResult) -> GraphLayoutResult {
+    func graphLayout(for diagram: MermaidDiagram, textStyle: MermaidTextStyle = .default, compute: () -> GraphLayoutResult) -> GraphLayoutResult {
+        let key = GraphKey(diagram: diagram, textStyle: textStyle)
         lock.lock()
-        if let hit = graphEntries[diagram] {
+        if let hit = graphEntries[key] {
             lock.unlock()
             return hit
         }
@@ -245,21 +327,22 @@ private final class MermaidRenderCache: @unchecked Sendable {
         let computed = compute()
 
         lock.lock()
-        if graphEntries[diagram] == nil {
+        if graphEntries[key] == nil {
             if graphOrder.count >= maxGraphEntries {
                 let oldest = graphOrder.removeFirst()
                 graphEntries.removeValue(forKey: oldest)
             }
-            graphOrder.append(diagram)
-            graphEntries[diagram] = computed
+            graphOrder.append(key)
+            graphEntries[key] = computed
         }
         lock.unlock()
         return computed
     }
 
-    func sequenceLayout(for diagram: MermaidSequenceDiagram, compute: () -> MermaidSequenceLayoutData) -> MermaidSequenceLayoutData {
+    func sequenceLayout(for diagram: MermaidSequenceDiagram, textStyle: MermaidTextStyle = .default, compute: () -> MermaidSequenceLayoutData) -> MermaidSequenceLayoutData {
+        let key = SequenceKey(diagram: diagram, textStyle: textStyle)
         lock.lock()
-        if let hit = sequenceEntries[diagram] {
+        if let hit = sequenceEntries[key] {
             lock.unlock()
             return hit
         }
@@ -268,13 +351,13 @@ private final class MermaidRenderCache: @unchecked Sendable {
         let computed = compute()
 
         lock.lock()
-        if sequenceEntries[diagram] == nil {
+        if sequenceEntries[key] == nil {
             if sequenceOrder.count >= maxSequenceEntries {
                 let oldest = sequenceOrder.removeFirst()
                 sequenceEntries.removeValue(forKey: oldest)
             }
-            sequenceOrder.append(diagram)
-            sequenceEntries[diagram] = computed
+            sequenceOrder.append(key)
+            sequenceEntries[key] = computed
         }
         lock.unlock()
         return computed
@@ -1781,7 +1864,8 @@ struct GraphLayoutResult: Sendable {
 }
 
 enum MermaidGraphLayoutEngine {
-    static func layoutFlowchart(_ flowchart: MermaidFlowchart, fontSize: CGFloat) -> GraphLayoutResult {
+    static func layoutFlowchart(_ flowchart: MermaidFlowchart, fontSize: CGFloat, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult {
+        let effectiveStyle = textStyle.merged(fontFamily: fontFamily)
         let nodes: [GraphBoxNode] = flowchart.nodes.map { node in
             if node.isStartTerminal || node.isEndTerminal {
                 return GraphBoxNode(
@@ -1794,7 +1878,7 @@ enum MermaidGraphLayoutEngine {
                     size: CGSize(width: 24, height: 24)
                 )
             }
-            let size = measureSimpleNode(label: node.label, shape: node.shape, fontSize: fontSize)
+            let size = measureSimpleNode(label: node.label, shape: node.shape, fontSize: fontSize, textStyle: effectiveStyle)
             return GraphBoxNode(
                 id: node.id,
                 title: node.label,
@@ -1811,13 +1895,14 @@ enum MermaidGraphLayoutEngine {
         let subgraphs = flowchart.subgraphs.map {
             GraphBoxSubgraph(id: $0.id, title: $0.title, parentID: $0.parentID, nodeIDs: $0.nodeIDs)
         }
-        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: subgraphs, direction: flowchart.direction, fontSize: fontSize)
+        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: subgraphs, direction: flowchart.direction, fontSize: fontSize, textStyle: effectiveStyle)
     }
 
-    static func layoutClassDiagram(_ diagram: MermaidClassDiagram, fontSize: CGFloat) -> GraphLayoutResult {
+    static func layoutClassDiagram(_ diagram: MermaidClassDiagram, fontSize: CGFloat, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult {
+        let effectiveStyle = textStyle.merged(fontFamily: fontFamily)
         let nodes: [GraphBoxNode] = diagram.classes.map { cls in
             let headerTitle = cls.stereotype.map { "\($0)\n\(cls.displayName)" } ?? cls.displayName
-            let size = measureCompartmentNode(title: headerTitle, lines: cls.members, fontSize: fontSize)
+            let size = measureCompartmentNode(title: headerTitle, lines: cls.members, fontSize: fontSize, textStyle: effectiveStyle)
             return GraphBoxNode(
                 id: cls.id,
                 title: headerTitle,
@@ -1833,10 +1918,11 @@ enum MermaidGraphLayoutEngine {
             let hasArrow = rel.kind != .link
             return GraphBoxEdge(from: rel.from, to: rel.to, label: rel.label, style: style, hasArrow: hasArrow)
         }
-        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: [], direction: .td, fontSize: fontSize)
+        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: [], direction: .td, fontSize: fontSize, textStyle: effectiveStyle)
     }
 
-    static func layoutERDiagram(_ diagram: MermaidERDiagram, fontSize: CGFloat) -> GraphLayoutResult {
+    static func layoutERDiagram(_ diagram: MermaidERDiagram, fontSize: CGFloat, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult {
+        let effectiveStyle = textStyle.merged(fontFamily: fontFamily)
         let nodes: [GraphBoxNode] = diagram.entities.map { entity in
             let attrLines = entity.attributes.map { attr in
                 if let key = attr.key {
@@ -1844,7 +1930,7 @@ enum MermaidGraphLayoutEngine {
                 }
                 return "\(attr.type) \(attr.name)"
             }
-            let size = measureCompartmentNode(title: entity.name, lines: attrLines, fontSize: fontSize)
+            let size = measureCompartmentNode(title: entity.name, lines: attrLines, fontSize: fontSize, textStyle: effectiveStyle)
             return GraphBoxNode(
                 id: entity.name,
                 title: entity.name,
@@ -1866,13 +1952,13 @@ enum MermaidGraphLayoutEngine {
                 hasArrow: true
             )
         }
-        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: [], direction: .lr, fontSize: fontSize)
+        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: [], direction: .lr, fontSize: fontSize, textStyle: effectiveStyle)
     }
 
     // MARK: - Measurement
 
-    private static func measureSimpleNode(label: String, shape: MermaidNodeShape, fontSize: CGFloat) -> CGSize {
-        let font = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+    private static func measureSimpleNode(label: String, shape: MermaidNodeShape, fontSize: CGFloat, textStyle: MermaidTextStyle) -> CGSize {
+        let font = MermaidTypography.nsFont(size: fontSize, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
         let lines = wrapText(label, font: font, maxWidth: 168)
         let lineHeight = ceil(font.ascender - font.descender + font.leading + 2)
         var maxLineWidth: CGFloat = 0
@@ -1898,9 +1984,15 @@ enum MermaidGraphLayoutEngine {
         }
     }
 
-    private static func measureCompartmentNode(title: String, lines: [String], fontSize: CGFloat) -> CGSize {
-        let titleFont = NSFont.systemFont(ofSize: fontSize, weight: .semibold)
-        let bodyFont = NSFont.monospacedSystemFont(ofSize: max(10, fontSize - 1.5), weight: .regular)
+    private static func measureCompartmentNode(title: String, lines: [String], fontSize: CGFloat, textStyle: MermaidTextStyle) -> CGSize {
+        let titleFont = MermaidTypography.nsFont(size: fontSize, weight: .semibold, family: textStyle.fontFamily, textStyle: textStyle)
+        let bodyFont = MermaidTypography.nsFont(
+            size: max(10, fontSize - 1.5),
+            weight: .regular,
+            design: textStyle.fontFamily == nil ? .monospaced : .default,
+            family: textStyle.fontFamily,
+            textStyle: textStyle
+        )
         var maxW: CGFloat = 0
         let titleLines = title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         for tl in titleLines {
@@ -1955,7 +2047,8 @@ enum MermaidGraphLayoutEngine {
         edges: [GraphBoxEdge],
         subgraphs inputSubgraphs: [GraphBoxSubgraph],
         direction: MermaidFlowDirection,
-        fontSize: CGFloat
+        fontSize: CGFloat,
+        textStyle: MermaidTextStyle = .default
     ) -> GraphLayoutResult {
         var nodes = inputNodes
         var nodeIndex: [String: Int] = [:]
@@ -2199,7 +2292,7 @@ enum MermaidGraphLayoutEngine {
         let sgPadTop: CGFloat = 28
         let sgPadBottom: CGFloat = 14
         let interSubgraphGap: CGFloat = 20
-        let sgTitleFont = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        let sgTitleFont = MermaidTypography.nsFont(size: 10.5, weight: .semibold, family: textStyle.fontFamily, textStyle: textStyle)
         let sgTitleMinWidths: [CGFloat] = subgraphs.map { sg in
             let w = (sg.title as NSString).size(withAttributes: [.font: sgTitleFont]).width
             return ceil(w) + 22
@@ -2478,7 +2571,8 @@ enum MermaidGraphLayoutEngine {
             edges: edges,
             subgraphs: subgraphs,
             posOfLayer: posOfLayer,
-            direction: direction
+            direction: direction,
+            textStyle: textStyle
         )
     }
 
@@ -2488,7 +2582,8 @@ enum MermaidGraphLayoutEngine {
         edges: [GraphBoxEdge],
         subgraphs inputSubgraphs: [GraphBoxSubgraph],
         posOfLayer: [Int: Int],
-        direction: MermaidFlowDirection
+        direction: MermaidFlowDirection,
+        textStyle: MermaidTextStyle = .default
     ) -> GraphLayoutResult {
         var nodes = inputNodes
         var subgraphs = inputSubgraphs
@@ -2750,7 +2845,7 @@ enum MermaidGraphLayoutEngine {
         }
 
         // 3. Collision-aware edge label pill placement (avoiding all nodes and previously placed pills).
-        let pillFont = NSFont.systemFont(ofSize: 10, weight: .medium)
+        let pillFont = MermaidTypography.nsFont(size: 10, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
         let pillLineHeight = ceil(pillFont.ascender - pillFont.descender + pillFont.leading + 2)
         var placedPillRects: [CGRect] = []
         let nodeObstacles = nodes.map { $0.frame.insetBy(dx: -4, dy: -4) }
@@ -2988,48 +3083,62 @@ enum MermaidGraphLayoutEngine {
 struct MermaidDiagramView: View {
     let diagram: MermaidDiagram
     var zoomScale: CGFloat = 1.0
+    var fontFamily: String? = nil
+    var textStyle: MermaidTextStyle = .default
+
+    private var effectiveTextStyle: MermaidTextStyle {
+        textStyle.merged(fontFamily: fontFamily)
+    }
 
     @ViewBuilder
     var body: some View {
-        if let graphLayout = Self.graphLayout(for: diagram) {
-            MermaidGraphCanvasView(layout: graphLayout, zoomScale: zoomScale)
+        let style = effectiveTextStyle
+        if let graphLayout = Self.graphLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style) {
+            MermaidGraphCanvasView(layout: graphLayout, zoomScale: zoomScale, fontFamily: style.fontFamily, textStyle: style)
         } else {
             switch diagram {
             case .sequence(let sequence):
-                MermaidSequenceCanvasView(diagram: sequence, zoomScale: zoomScale)
+                MermaidSequenceCanvasView(diagram: sequence, zoomScale: zoomScale, fontFamily: style.fontFamily, textStyle: style)
             case .pie(let pie):
-                MermaidPieCanvasView(chart: pie, zoomScale: zoomScale)
+                MermaidPieCanvasView(chart: pie, zoomScale: zoomScale, fontFamily: style.fontFamily, textStyle: style)
             case .flowchart, .state, .classDiagram, .erDiagram:
                 EmptyView()
             }
         }
     }
 
-    private nonisolated static func graphLayout(for diagram: MermaidDiagram) -> GraphLayoutResult? {
+    private nonisolated static func graphLayout(for diagram: MermaidDiagram, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult? {
+        let style = textStyle.merged(fontFamily: fontFamily)
         switch diagram {
         case .flowchart(let flowchart):
-            return MermaidRenderCache.shared.graphLayout(for: diagram) {
-                MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
+                MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style)
             }
         case .state(let stateDiagram):
-            return MermaidRenderCache.shared.graphLayout(for: diagram) {
-                MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
+                MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style)
             }
         case .classDiagram(let classDiagram):
-            return MermaidRenderCache.shared.graphLayout(for: diagram) {
-                MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
+                MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style)
             }
         case .erDiagram(let erDiagram):
-            return MermaidRenderCache.shared.graphLayout(for: diagram) {
-                MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
+                MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style)
             }
         case .sequence, .pie:
             return nil
         }
     }
 
-    nonisolated static func preferredContentSize(for diagram: MermaidDiagram, zoomScale: CGFloat = 1.0) -> CGSize {
-        if let graphLayout = graphLayout(for: diagram) {
+    nonisolated static func preferredContentSize(
+        for diagram: MermaidDiagram,
+        zoomScale: CGFloat = 1.0,
+        fontFamily: String? = nil,
+        textStyle: MermaidTextStyle = .default
+    ) -> CGSize {
+        let style = textStyle.merged(fontFamily: fontFamily)
+        if let graphLayout = graphLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style) {
             return CGSize(
                 width: ceil(graphLayout.canvasSize.width * zoomScale),
                 height: ceil(graphLayout.canvasSize.height * zoomScale)
@@ -3037,15 +3146,15 @@ struct MermaidDiagramView: View {
         }
         switch diagram {
         case .sequence(let sequence):
-            let computed = MermaidRenderCache.shared.sequenceLayout(for: sequence) {
-                MermaidSequenceCanvasView.computeLayout(for: sequence)
+            let computed = MermaidRenderCache.shared.sequenceLayout(for: sequence, textStyle: style) {
+                MermaidSequenceCanvasView.computeLayout(for: sequence, fontFamily: style.fontFamily, textStyle: style)
             }
             return CGSize(
                 width: ceil(computed.size.width * zoomScale),
                 height: ceil(computed.size.height * zoomScale)
             )
         case .pie(let pie):
-            return MermaidPieCanvasView.preferredSize(for: pie, zoomScale: zoomScale)
+            return MermaidPieCanvasView.preferredSize(for: pie, zoomScale: zoomScale, fontFamily: style.fontFamily, textStyle: style)
         case .flowchart, .state, .classDiagram, .erDiagram:
             return .zero
         }
@@ -3081,6 +3190,8 @@ struct MermaidDiagramView: View {
 private struct MermaidGraphCanvasView: View {
     let layout: GraphLayoutResult
     let zoomScale: CGFloat
+    var fontFamily: String? = nil
+    var textStyle: MermaidTextStyle = .default
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -3104,7 +3215,7 @@ private struct MermaidGraphCanvasView: View {
                     style: StrokeStyle(lineWidth: 1, dash: [5, 4])
                 )
                 let titleText = Text(sg.title)
-                    .font(.system(size: 10.5, weight: .semibold))
+                    .font(MermaidTypography.font(size: 10.5, weight: .semibold, family: fontFamily, textStyle: textStyle))
                     .foregroundStyle(Color.difText2)
                 context.draw(
                     titleText,
@@ -3141,7 +3252,8 @@ private struct MermaidGraphCanvasView: View {
             }
 
             // 3. Edge Label Pills (drawn above lines, collision-resolved during layout)
-            let pillLineHeight = ceil(NSFont.systemFont(ofSize: 10, weight: .medium).ascender - NSFont.systemFont(ofSize: 10, weight: .medium).descender + NSFont.systemFont(ofSize: 10, weight: .medium).leading + 2)
+            let pillNSFont = MermaidTypography.nsFont(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle)
+            let pillLineHeight = ceil(pillNSFont.ascender - pillNSFont.descender + pillNSFont.leading + 2)
             for routed in layout.routedEdges {
                 guard let label = routed.wrappedLabel ?? routed.label,
                       !label.isEmpty,
@@ -3153,7 +3265,7 @@ private struct MermaidGraphCanvasView: View {
                 let lines = label.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
                 if lines.count <= 1 {
                     let text = Text(label)
-                        .font(.system(size: 10, weight: .medium))
+                        .font(MermaidTypography.font(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle))
                         .foregroundStyle(Color.difText)
                     context.draw(context.resolve(text), at: point, anchor: .center)
                 } else {
@@ -3161,7 +3273,7 @@ private struct MermaidGraphCanvasView: View {
                     let firstCenterY = point.y - totalH * 0.5 + pillLineHeight * 0.5
                     for (lineIdx, line) in lines.enumerated() {
                         let lineText = Text(line)
-                            .font(.system(size: 10, weight: .medium))
+                            .font(MermaidTypography.font(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle))
                             .foregroundStyle(Color.difText)
                         context.draw(
                             context.resolve(lineText),
@@ -3252,11 +3364,11 @@ private struct MermaidGraphCanvasView: View {
         }
 
         if node.subtitleLines.isEmpty {
-            let font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            let font = MermaidTypography.nsFont(size: 12, weight: .medium, family: fontFamily, textStyle: textStyle)
             let maxW = node.shape == .diamond ? node.frame.width * 0.62 : node.frame.width - 14
             let wrapped = MermaidGraphLayoutEngine.wrapText(node.title, font: font, maxWidth: max(28, maxW)).joined(separator: "\n")
             let text = Text(wrapped)
-                .font(.system(size: 12, weight: .medium))
+                .font(MermaidTypography.font(size: 12, weight: .medium, family: fontFamily, textStyle: textStyle))
                 .foregroundStyle(Color.difText)
             let centerY = node.shape == .database ? node.frame.midY + 4 : node.frame.midY
             context.draw(text, at: CGPoint(x: node.frame.midX, y: centerY), anchor: .center)
@@ -3269,7 +3381,7 @@ private struct MermaidGraphCanvasView: View {
             context.fill(headerFill, with: .color(Color.difChip.opacity(0.65)))
 
             let titleText = Text(node.title)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(MermaidTypography.font(size: 11.5, weight: .semibold, family: fontFamily, textStyle: textStyle))
                 .foregroundStyle(Color.difText)
             context.draw(titleText, at: CGPoint(x: headerRect.midX, y: headerRect.midY), anchor: .center)
 
@@ -3280,7 +3392,13 @@ private struct MermaidGraphCanvasView: View {
 
             let bodyStr = node.subtitleLines.joined(separator: "\n")
             let bodyText = Text(bodyStr)
-                .font(.system(size: 10, weight: .regular, design: .monospaced))
+                .font(MermaidTypography.font(
+                    size: 10,
+                    weight: .regular,
+                    design: textStyle.merged(fontFamily: fontFamily).fontFamily == nil ? .monospaced : .default,
+                    family: fontFamily,
+                    textStyle: textStyle
+                ))
                 .foregroundStyle(Color.difText2)
             context.draw(
                 bodyText,
@@ -3343,6 +3461,8 @@ private struct MermaidSequenceLayoutData: Sendable {
 fileprivate struct MermaidSequenceCanvasView: View {
     let diagram: MermaidSequenceDiagram
     let zoomScale: CGFloat
+    var fontFamily: String? = nil
+    var textStyle: MermaidTextStyle = .default
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -3350,8 +3470,9 @@ fileprivate struct MermaidSequenceCanvasView: View {
     fileprivate typealias BlockFrame = MermaidSequenceBlockFrame
 
     var body: some View {
-        let computed = MermaidRenderCache.shared.sequenceLayout(for: diagram) {
-            Self.computeLayout(for: diagram)
+        let style = textStyle.merged(fontFamily: fontFamily)
+        let computed = MermaidRenderCache.shared.sequenceLayout(for: diagram, textStyle: style) {
+            Self.computeLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style)
         }
         let scaledSize = CGSize(
             width: ceil(computed.size.width * zoomScale),
@@ -3365,7 +3486,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
             // 1. Optional diagram title
             if let title = diagram.title, !title.isEmpty {
                 let t = Text(title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(MermaidTypography.font(size: 12.5, weight: .semibold, family: fontFamily, textStyle: style))
                     .foregroundStyle(Color.difText)
                 context.draw(t, at: CGPoint(x: computed.size.width * 0.5, y: 16), anchor: .center)
             }
@@ -3390,7 +3511,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
 
                 let badgeText = block.label.isEmpty ? block.kind.rawValue : "\(block.kind.rawValue) [\(block.label)]"
                 let labelView = Text(badgeText)
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(MermaidTypography.font(size: 10, weight: .semibold, family: fontFamily, textStyle: style))
                     .foregroundStyle(Color.difAccent)
                 let resolved = context.resolve(labelView)
                 let measured = resolved.measure(in: CGSize(width: block.rect.width - 16, height: 24))
@@ -3409,7 +3530,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
                     )
                     if let divLabel = div.label, !divLabel.isEmpty {
                         let txt = Text("[\(divLabel)]")
-                            .font(.system(size: 10, weight: .medium))
+                            .font(MermaidTypography.font(size: 10, weight: .medium, family: fontFamily, textStyle: style))
                             .foregroundStyle(Color.difText2)
                         context.draw(txt, at: CGPoint(x: block.rect.minX + 8, y: div.y + 10), anchor: .leading)
                     }
@@ -3529,7 +3650,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
         context.stroke(path, with: .color(p.isActor ? Color.difAccent : Color.difHairline), lineWidth: 1.15)
         let title = p.isActor ? "◉ \(p.alias)" : p.alias
         let t = Text(title)
-            .font(.system(size: 11.5, weight: .semibold))
+            .font(MermaidTypography.font(size: 11.5, weight: .semibold, family: fontFamily, textStyle: textStyle))
             .foregroundStyle(Color.difText)
         context.draw(t, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
     }
@@ -3546,18 +3667,12 @@ fileprivate struct MermaidSequenceCanvasView: View {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         if lines.count <= 1 {
             let t = Text(text)
-                .font(.system(size: fontSize, weight: weight))
+                .font(MermaidTypography.font(size: fontSize, weight: weight, family: fontFamily, textStyle: textStyle))
                 .foregroundStyle(color)
             context.draw(t, at: point, anchor: anchor)
             return
         }
-        let nsWeight: NSFont.Weight = switch weight {
-        case .medium: .medium
-        case .semibold: .semibold
-        case .bold: .bold
-        default: .regular
-        }
-        let nsFont = NSFont.systemFont(ofSize: fontSize, weight: nsWeight)
+        let nsFont = MermaidTypography.nsFont(size: fontSize, weight: weight, family: fontFamily, textStyle: textStyle)
         let lineHeight = ceil(nsFont.ascender - nsFont.descender + nsFont.leading + 2)
         let totalH = CGFloat(lines.count) * lineHeight
         for (idx, line) in lines.enumerated() {
@@ -3567,7 +3682,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
                 point.y - totalH * 0.5 + lineHeight * 0.5 + CGFloat(idx) * lineHeight
             }
             let t = Text(line)
-                .font(.system(size: fontSize, weight: weight))
+                .font(MermaidTypography.font(size: fontSize, weight: weight, family: fontFamily, textStyle: textStyle))
                 .foregroundStyle(color)
             context.draw(t, at: CGPoint(x: point.x, y: y), anchor: anchor)
         }
@@ -3599,14 +3714,15 @@ fileprivate struct MermaidSequenceCanvasView: View {
         return (ceil(maxW), max(1, lines.count), lineHeight)
     }
 
-    nonisolated static func computeLayout(for diagram: MermaidSequenceDiagram) -> LayoutData {
+    nonisolated static func computeLayout(for diagram: MermaidSequenceDiagram, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> LayoutData {
+        let style = textStyle.merged(fontFamily: fontFamily)
         let pIndex = Dictionary(uniqueKeysWithValues: diagram.participants.enumerated().map { ($1.id, $0) })
-        let titleFont = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
-        let diagramTitleFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
-        let msgFont = NSFont.systemFont(ofSize: 11, weight: .medium)
-        let selfMsgFont = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        let noteFont = NSFont.systemFont(ofSize: 10.5)
-        let badgeFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+        let titleFont = MermaidTypography.nsFont(size: 11.5, weight: .semibold, family: style.fontFamily, textStyle: style)
+        let diagramTitleFont = MermaidTypography.nsFont(size: 12.5, weight: .semibold, family: style.fontFamily, textStyle: style)
+        let msgFont = MermaidTypography.nsFont(size: 11, weight: .medium, family: style.fontFamily, textStyle: style)
+        let selfMsgFont = MermaidTypography.nsFont(size: 10.5, weight: .medium, family: style.fontFamily, textStyle: style)
+        let noteFont = MermaidTypography.nsFont(size: 10.5, weight: .regular, family: style.fontFamily, textStyle: style)
+        let badgeFont = MermaidTypography.nsFont(size: 10, weight: .semibold, family: style.fontFamily, textStyle: style)
 
         let colWidths: [CGFloat] = diagram.participants.map { p in
             let title = p.isActor ? "◉ \(p.alias)" : p.alias
@@ -3865,6 +3981,8 @@ fileprivate struct MermaidSequenceCanvasView: View {
 fileprivate struct MermaidPieCanvasView: View {
     let chart: MermaidPieChart
     let zoomScale: CGFloat
+    var fontFamily: String? = nil
+    var textStyle: MermaidTextStyle = .default
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -3884,7 +4002,8 @@ fileprivate struct MermaidPieCanvasView: View {
         static let valueFontSize: CGFloat = 10.5
     }
 
-    nonisolated static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0) -> CGSize {
+    nonisolated static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> CGSize {
+        let style = textStyle.merged(fontFamily: fontFamily)
         let diameter = Metrics.radius * 2 * zoomScale
         let canvasSide = diameter + Metrics.canvasPad
         let legendWidth = chart.slices.isEmpty
@@ -3895,12 +4014,12 @@ fileprivate struct MermaidPieCanvasView: View {
         var titleWidth: CGFloat = 0
         var titleHeight: CGFloat = 0
         if let title = chart.title, !title.isEmpty {
-            let titleFont = NSFont.systemFont(ofSize: Metrics.titleFontSize * zoomScale, weight: .semibold)
+            let titleFont = MermaidTypography.nsFont(size: Metrics.titleFontSize * zoomScale, weight: .semibold, family: style.fontFamily, textStyle: style)
             titleWidth = ceil((title as NSString).size(withAttributes: [.font: titleFont]).width)
             titleHeight = ceil(titleFont.ascender - titleFont.descender + titleFont.leading + 2) + Metrics.vSpacing * zoomScale
         }
 
-        let rowFont = NSFont.systemFont(ofSize: Metrics.labelFontSize * zoomScale, weight: .medium)
+        let rowFont = MermaidTypography.nsFont(size: Metrics.labelFontSize * zoomScale, weight: .medium, family: style.fontFamily, textStyle: style)
         let rowHeight = max(Metrics.swatchSize * zoomScale, ceil(rowFont.ascender - rowFont.descender + rowFont.leading + 2))
         let legendHeight: CGFloat = chart.slices.isEmpty
             ? 0
@@ -3934,7 +4053,7 @@ fileprivate struct MermaidPieCanvasView: View {
         VStack(alignment: .leading, spacing: Metrics.vSpacing * zoomScale) {
             if let title = chart.title, !title.isEmpty {
                 Text(title)
-                    .font(.ui(size: Metrics.titleFontSize * zoomScale, weight: .semibold))
+                    .font(MermaidTypography.font(size: Metrics.titleFontSize * zoomScale, weight: .semibold, family: fontFamily, textStyle: textStyle))
                     .foregroundStyle(Color.difText)
             }
 
@@ -3970,14 +4089,19 @@ fileprivate struct MermaidPieCanvasView: View {
                                 .fill(Self.slicePalette[index % Self.slicePalette.count])
                                 .frame(width: Metrics.swatchSize * zoomScale, height: Metrics.swatchSize * zoomScale)
                             Text(slice.label)
-                                .font(.ui(size: Metrics.labelFontSize * zoomScale, weight: .medium))
+                                .font(MermaidTypography.font(size: Metrics.labelFontSize * zoomScale, weight: .medium, family: fontFamily, textStyle: textStyle))
                                 .foregroundStyle(Color.difText)
                                 .lineLimit(1)
                             Spacer(minLength: 6)
                             Text(chart.showData
                                  ? String(format: "%.0f%% (%.4g)", pct, slice.value)
                                  : String(format: "%.0f%%", pct))
-                                .font(.code(Metrics.valueFontSize * zoomScale))
+                                .font(MermaidTypography.font(
+                                    size: Metrics.valueFontSize * zoomScale,
+                                    design: textStyle.merged(fontFamily: fontFamily).fontFamily == nil ? .monospaced : .default,
+                                    family: fontFamily,
+                                    textStyle: textStyle
+                                ))
                                 .foregroundStyle(Color.difText2)
                         }
                     }
@@ -3994,6 +4118,8 @@ fileprivate struct MermaidPieCanvasView: View {
 struct MermaidFullscreenPreviewSheet: View {
     let diagram: MermaidDiagram
     let sourceCode: String
+    var fontFamily: String? = nil
+    var textStyle: MermaidTextStyle = .default
     let onCopy: () -> Void
     let onOpenInBrowser: () -> Void
 
@@ -4005,20 +4131,24 @@ struct MermaidFullscreenPreviewSheet: View {
     init(
         diagram: MermaidDiagram,
         sourceCode: String,
+        fontFamily: String? = nil,
+        textStyle: MermaidTextStyle = .default,
         onCopy: @escaping () -> Void,
         onOpenInBrowser: @escaping () -> Void
     ) {
         self.diagram = diagram
         self.sourceCode = sourceCode
+        self.fontFamily = fontFamily
+        self.textStyle = textStyle
         self.onCopy = onCopy
         self.onOpenInBrowser = onOpenInBrowser
-        let (sheetSize, initialZoom) = Self.preferredLayout(for: diagram)
+        let (sheetSize, initialZoom) = Self.preferredLayout(for: diagram, fontFamily: fontFamily, textStyle: textStyle)
         _ = sheetSize
         _zoom = State(initialValue: initialZoom)
     }
 
-    private static func preferredLayout(for diagram: MermaidDiagram) -> (size: CGSize, initialZoom: CGFloat) {
-        let content = MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0)
+    private static func preferredLayout(for diagram: MermaidDiagram, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> (size: CGSize, initialZoom: CGFloat) {
+        let content = MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0, fontFamily: fontFamily, textStyle: textStyle)
         let visible = (NSApp.keyWindow?.screen ?? NSApp.mainWindow?.screen ?? NSScreen.main)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let maxW = max(900, floor(visible.width * 0.94))
@@ -4040,18 +4170,18 @@ struct MermaidFullscreenPreviewSheet: View {
         return (CGSize(width: idealW, height: idealH), initialZoom)
     }
 
-    private static func preferredSheetSize(for diagram: MermaidDiagram) -> CGSize {
-        preferredLayout(for: diagram).size
+    private static func preferredSheetSize(for diagram: MermaidDiagram, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> CGSize {
+        preferredLayout(for: diagram, fontFamily: fontFamily, textStyle: textStyle).size
     }
 
     private func fitZoomToViewport() {
-        let naturalWidth = max(1, MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0).width)
-        let usableWidth = max(320, (viewportSize.width > 60 ? viewportSize.width : Self.preferredSheetSize(for: diagram).width) - 44)
+        let naturalWidth = max(1, MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0, fontFamily: fontFamily, textStyle: textStyle).width)
+        let usableWidth = max(320, (viewportSize.width > 60 ? viewportSize.width : Self.preferredSheetSize(for: diagram, fontFamily: fontFamily, textStyle: textStyle).width) - 44)
         zoom = max(0.35, min(2.0, usableWidth / naturalWidth))
     }
 
     var body: some View {
-        let sheetSize = Self.preferredSheetSize(for: diagram)
+        let sheetSize = Self.preferredSheetSize(for: diagram, fontFamily: fontFamily, textStyle: textStyle)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
@@ -4208,7 +4338,7 @@ struct MermaidFullscreenPreviewSheet: View {
                 }
             } else {
                 ScrollView([.horizontal, .vertical]) {
-                    MermaidDiagramView(diagram: diagram, zoomScale: zoom)
+                    MermaidDiagramView(diagram: diagram, zoomScale: zoom, fontFamily: fontFamily, textStyle: textStyle)
                         .padding(20)
                         .frame(
                             minWidth: max(0, viewportSize.width),

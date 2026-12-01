@@ -499,7 +499,6 @@ struct AgentSubagentPreviewOverlay: View {
                     AlmaMarkdownView(
                         markdown: res,
                         repoRootPath: resolvedRepoRootPath,
-                        fontSize: 13,
                         isStreaming: liveStatus.isActive,
                         onOpenURL: viewModel.onOpenLink,
                         onAskSelection: { quote in
@@ -546,7 +545,6 @@ struct AgentSubagentPreviewOverlay: View {
                     AlmaMarkdownView(
                         markdown: markdown,
                         repoRootPath: resolvedRepoRootPath,
-                        fontSize: 13,
                         isStreaming: liveStatus.isActive,
                         onOpenURL: viewModel.onOpenLink,
                         onAskSelection: { quote in

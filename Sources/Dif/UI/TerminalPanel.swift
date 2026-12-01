@@ -45,9 +45,16 @@ struct TerminalPanel: View {
 
     private var empty: some View {
         VStack(spacing: 10) {
-            Text(L("No terminal open in \(project.name)", "\(project.name) 里还没有打开终端"))
-                .font(.ui(size: 12.5))
-                .foregroundStyle(Color.difText3)
+            Group {
+                if Localization.isChinese {
+                    Text(project.name).font(.ui(size: 12.5, weight: .bold))
+                        + Text(" 里还没有打开终端").font(.ui(size: 12.5))
+                } else {
+                    Text("No terminal open in ").font(.ui(size: 12.5))
+                        + Text(project.name).font(.ui(size: 12.5, weight: .bold))
+                }
+            }
+            .foregroundStyle(Color.difText3)
             Button {
                 store.terminals.open(in: project)
             } label: {

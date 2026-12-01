@@ -268,4 +268,206 @@ final class FontTests: XCTestCase {
         }
         return glyphs
     }
+
+    func testSystemFontsDiscoveryAndResolution() {
+        let all = SystemFonts.installed()
+        XCTAssertTrue(all.contains("Helvetica"))
+        XCTAssertTrue(all.contains("Georgia"))
+        XCTAssertTrue(all.contains("Menlo"))
+        XCTAssertFalse(all.contains { $0.hasPrefix(".") })
+        XCTAssertEqual(all, all.sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+
+        let lightFace = SystemFonts.resolveCTFont(family: "PingFang SC", size: 14, weight: .light, italic: false)
+        let boldFace = SystemFonts.resolveCTFont(family: "PingFang SC", size: 14, weight: .semiBold, italic: false)
+        XCTAssertGreaterThan(ctWeightTrait(of: boldFace), ctWeightTrait(of: lightFace))
+
+        // Fonts without a native italic face (e.g. PingFang SC) synthesize an oblique transform matrix.
+        let obliqueFace = SystemFonts.resolveCTFont(family: "PingFang SC", size: 14, weight: .regular, italic: true)
+        XCTAssertGreaterThan(CTFontGetMatrix(obliqueFace).c, 0.1)
+
+        // Missing custom family gracefully falls back to system font.
+        let fallback = SystemFonts.resolveCTFont(family: missing, size: 14, weight: .medium, italic: false)
+        XCTAssertEqual(CTFontGetSize(fallback), 14)
+    }
+
+    func testEffectiveUIWeightPreservesBoldHierarchy() {
+        XCTAssertEqual(CodeFontWeight.effectiveWeight(requested: .regular, base: .regular), .regular)
+        XCTAssertEqual(CodeFontWeight.effectiveWeight(requested: .bold, base: .regular), .bold)
+
+        // When base is light, regular text becomes light while bold project names stay at least bold.
+        XCTAssertEqual(CodeFontWeight.effectiveWeight(requested: .regular, base: .light), .light)
+        XCTAssertEqual(CodeFontWeight.effectiveWeight(requested: .medium, base: .light), .regular)
+        XCTAssertEqual(CodeFontWeight.effectiveWeight(requested: .bold, base: .light), .bold)
+
+        // When base is medium, bold accents step up further to stay visually distinct.
+        XCTAssertEqual(CodeFontWeight.effectiveWeight(requested: .regular, base: .medium), .medium)
+        XCTAssertEqual(CodeFontWeight.effectiveWeight(requested: .bold, base: .medium), .extraBold)
+    }
+
+    @MainActor
+    func testSettingsUIAndMarkdownTypographyPersistence() {
+        let suiteName = "FontTests.UIAndMarkdown.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let fresh = Settings(defaults: defaults)
+        XCTAssertNil(fresh.uiFontFamily)
+        XCTAssertEqual(fresh.uiFontWeight, .regular)
+        XCTAssertNil(fresh.markdownFontFamily)
+        XCTAssertNil(fresh.markdownHeadingFontFamily)
+        XCTAssertEqual(fresh.markdownFontSize, 13)
+        XCTAssertEqual(fresh.markdownFontWeight, .regular)
+        XCTAssertEqual(fresh.markdownBoldFontWeight, .bold)
+
+        fresh.uiFontFamily = "PingFang SC"
+        fresh.uiFontSize = 15
+        fresh.uiFontWeight = .light
+        fresh.markdownFontFamily = "Georgia"
+        fresh.markdownHeadingFontFamily = "Helvetica Neue"
+        fresh.markdownFontSize = 16
+        fresh.markdownFontWeight = .light
+        fresh.markdownBoldFontWeight = .extraBold
+        fresh.save()
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.uiFontFamily, "PingFang SC")
+        XCTAssertEqual(reloaded.uiFontSize, 15)
+        XCTAssertEqual(reloaded.uiFontWeight, .light)
+        XCTAssertEqual(reloaded.markdownFontFamily, "Georgia")
+        XCTAssertEqual(reloaded.markdownHeadingFontFamily, "Helvetica Neue")
+        XCTAssertEqual(reloaded.markdownFontSize, 16)
+        XCTAssertEqual(reloaded.markdownFontWeight, .light)
+        XCTAssertEqual(reloaded.markdownBoldFontWeight, .extraBold)
+
+        let style = MarkdownTypographyStyle.current(fontSizeOverride: nil, settings: reloaded)
+        XCTAssertEqual(style.bodyFontFamily, "Georgia")
+        XCTAssertEqual(style.headingFontFamily, "Helvetica Neue")
+        XCTAssertEqual(style.baseFontSize, 16)
+        XCTAssertEqual(style.bodyWeight, .light)
+        XCTAssertEqual(style.boldWeight, .extraBold)
+        XCTAssertFalse(style.scaleWithUI)
+    }
+
+    @MainActor
+    func testSearchableFontPickerFilteringAndMissingRetention() {
+        let fonts = ["Georgia", "JetBrains Mono", "Menlo", "PingFang SC", "SF Pro"]
+
+        let empty = SearchableFontPicker.filteredEntries(
+            query: "",
+            availableList: fonts,
+            selection: "Menlo",
+            defaultTitle: "System Default"
+        )
+        XCTAssertNil(empty.missingFamily)
+        XCTAssertEqual(empty.entries.first?.family, nil)
+        XCTAssertEqual(empty.entries.count, fonts.count + 1)
+
+        let multiTerm = SearchableFontPicker.filteredEntries(
+            query: "ping sc",
+            availableList: fonts,
+            selection: nil,
+            defaultTitle: "System Default"
+        )
+        XCTAssertEqual(multiTerm.entries.map(\.family), ["PingFang SC"])
+
+        let missingRes = SearchableFontPicker.filteredEntries(
+            query: "No Such",
+            availableList: fonts,
+            selection: missing,
+            defaultTitle: "System Default"
+        )
+        XCTAssertEqual(missingRes.missingFamily, missing)
+        XCTAssertEqual(missingRes.entries.count, 1)
+        XCTAssertEqual(missingRes.entries.first?.family, missing)
+        XCTAssertEqual(missingRes.entries.first?.isMissing, true)
+    }
+
+    @MainActor
+    func testMarkdownPerBlockSlotsAndLineSpacingPersistence() {
+        let suiteName = "FontTests.MarkdownSlots.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let fresh = Settings(defaults: defaults)
+        XCTAssertEqual(fresh.markdownLineSpacing, 3)
+        XCTAssertEqual(fresh.markdownCodeLineSpacing, 2)
+        XCTAssertEqual(fresh.markdownFauxBoldStrength, 5.5)
+        XCTAssertTrue(fresh.markdownFontOverrides.isEmpty)
+
+        fresh.markdownLineSpacing = 6.5
+        fresh.markdownCodeLineSpacing = 4.5
+        fresh.markdownFauxBoldStrength = 8.0
+        fresh.setMarkdownFontFamily("Georgia", for: .h1)
+        fresh.setMarkdownFontFamily("PingFang SC", for: .listLevel1)
+        fresh.setMarkdownFontFamily("Menlo", for: .tableHeader)
+        fresh.setMarkdownFontFamily("Charter", for: .mermaid)
+        fresh.setMarkdownSlotStyle(
+            MarkdownSlotStyle(fontFamily: "Georgia", fontSize: 22.5, fontWeight: .semiBold, emphasis: .boldItalic),
+            for: .blockquote
+        )
+        fresh.setMarkdownSlotStyle(
+            MarkdownSlotStyle(fontFamily: "Songti SC", fontSize: 15.0, fontWeight: .medium, emphasis: .italic),
+            for: .body
+        )
+        fresh.setMarkdownSlotStyle(
+            MarkdownSlotStyle(fontFamily: "Kaiti SC", fontSize: 20.0, fontWeight: .bold, emphasis: .boldItalic),
+            for: .headingDefault
+        )
+        fresh.save()
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.markdownLineSpacing, 6.5)
+        XCTAssertEqual(reloaded.markdownCodeLineSpacing, 4.5)
+        XCTAssertEqual(reloaded.markdownFauxBoldStrength, 8.0)
+        XCTAssertEqual(reloaded.markdownFontFamily, "Songti SC")
+        XCTAssertEqual(reloaded.markdownHeadingFontFamily, "Kaiti SC")
+        let bodyReloaded = reloaded.markdownSlotStyle(for: .body)
+        XCTAssertEqual(bodyReloaded.fontFamily, "Songti SC")
+        XCTAssertEqual(bodyReloaded.fontSize, 15.0)
+        XCTAssertEqual(bodyReloaded.emphasis, .italic)
+        let headingDefaultReloaded = reloaded.markdownSlotStyle(for: .headingDefault)
+        XCTAssertEqual(headingDefaultReloaded.fontFamily, "Kaiti SC")
+        XCTAssertEqual(headingDefaultReloaded.fontSize, 20.0)
+        XCTAssertEqual(headingDefaultReloaded.emphasis, .boldItalic)
+        XCTAssertEqual(reloaded.markdownFontFamily(for: .h1), "Georgia")
+        XCTAssertEqual(reloaded.markdownFontFamily(for: .listLevel1), "PingFang SC")
+        XCTAssertEqual(reloaded.markdownFontFamily(for: .tableHeader), "Menlo")
+        XCTAssertEqual(reloaded.markdownFontFamily(for: .mermaid), "Charter")
+        let quoteStyle = reloaded.markdownSlotStyle(for: .blockquote)
+        XCTAssertEqual(quoteStyle.fontFamily, "Georgia")
+        XCTAssertEqual(quoteStyle.fontSize, 22.5)
+        XCTAssertEqual(quoteStyle.fontWeight, .semiBold)
+        XCTAssertEqual(quoteStyle.emphasis, .boldItalic)
+
+        reloaded.resetAllMarkdownFontOverrides()
+        XCTAssertTrue(reloaded.markdownFontOverrides.isEmpty)
+        XCTAssertTrue(reloaded.markdownSlotStyles.isEmpty)
+        XCTAssertEqual(reloaded.markdownLineSpacing, 6.5)
+    }
+
+    func testSingleWeightFontBoldDetectionTriggersFauxBold() {
+        // Monaco only installs a Regular face on macOS, so bold differentiation should return false and enable software faux bold.
+        XCTAssertFalse(
+            SystemFonts.canRenderBoldDifference(
+                family: "Monaco",
+                baseWeight: .regular,
+                boldWeight: .bold,
+                design: .monospaced
+            )
+        )
+        // Georgia has a dedicated Bold member, so bold differentiation returns true.
+        XCTAssertTrue(
+            SystemFonts.canRenderBoldDifference(
+                family: "Georgia",
+                baseWeight: .regular,
+                boldWeight: .bold
+            )
+        )
+    }
 }

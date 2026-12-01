@@ -161,7 +161,6 @@ struct ViewerPanel: View {
                     MarkdownFilePreviewView(
                         markdown: viewer.renderedMarkdownSource(for: doc),
                         repoRootPath: viewer.request?.root.path,
-                        fontSize: max(12.5, CGFloat(store.settings.fontSize) + 0.5),
                         note: doc.note,
                         onOpenURL: { url in
                             handleMarkdownPreviewURL(url, request: viewer.request)
@@ -356,7 +355,7 @@ private struct ViewerHeader: View {
                     }
                 }
             } else {
-                Text(project.name).font(.ui(size: 13, weight: .medium)).foregroundStyle(Color.difText2)
+                Text(project.name).font(.ui(size: 13, weight: .bold)).foregroundStyle(Color.difText2)
             }
             Spacer(minLength: 8)
             if viewer.request != nil, viewer.loadMilliseconds > 0, shed < .counts {
@@ -770,7 +769,7 @@ private struct FindBar: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").font(.ui(size: 12)).foregroundStyle(Color.difText3)
             SearchField(text: $viewer.findQuery, placeholder: L("Find in file", "在文件中查找"),
-                        font: .systemFont(ofSize: 13 * UI.scale), focusToken: viewer.findFocusToken,
+                        font: .ui(size: 13), focusToken: viewer.findFocusToken,
                         onMove: { viewer.stepFind($0 > 0 ? 1 : -1) },
                         onSubmit: { viewer.stepFind(NSEvent.modifierFlags.contains(.shift) ? -1 : 1) },
                         onCancel: { viewer.hideFind() })
@@ -860,7 +859,7 @@ private struct ViewerEmptyState: View {
 private struct MarkdownFilePreviewView: View {
     let markdown: String
     let repoRootPath: String?
-    let fontSize: CGFloat
+    var fontSize: CGFloat? = nil
     let note: String?
     let onOpenURL: (URL) -> OpenURLAction.Result
 

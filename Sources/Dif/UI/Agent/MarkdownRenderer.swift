@@ -1152,13 +1152,970 @@ private final class MarkdownAttributedRenderCache {
     }
 }
 
+// MARK: - Markdown Typography & Rich Inline Styles
+
+/// Font family override usable inside Markdown content (via `<serif>`, `<mono>`, `<sans>`, `<font face="...">`, or `style="font-family: ..."`).
+enum MarkdownInlineFontFamily: Hashable, Sendable {
+    case serif
+    case sans
+    case mono
+    case custom(String)
+}
+
+enum MarkdownBaselineMode: Hashable, Sendable {
+    case normal
+    case superscript
+    case `subscript`
+}
+
+/// Complete resolved inline style attributes for a single Markdown text run.
+struct MarkdownInlineSpanStyle: Hashable, Sendable {
+    var isBold: Bool = false
+    var isItalic: Bool = false
+    var isUnderline: Bool = false
+    var isStrikethrough: Bool = false
+    var isCode: Bool = false
+    var isHighlight: Bool = false
+    var isKbd: Bool = false
+    var isSmall: Bool = false
+    var baselineMode: MarkdownBaselineMode = .normal
+    var weightOverride: CodeFontWeight? = nil
+    var familyOverride: MarkdownInlineFontFamily? = nil
+    var link: URL? = nil
+}
+
+struct MarkdownInlineStyledRun: Equatable, Sendable {
+    let text: String
+    let style: MarkdownInlineSpanStyle
+}
+
+/// Semantic block role determining which per-block font slot applies in `MarkdownTypographyStyle`.
+enum MarkdownTextRole: Equatable, Hashable, Sendable {
+    case body
+    case heading(level: Int)
+    case blockquote
+    case list(depth: Int, isTask: Bool)
+    case orderedMarker
+    case tableHeader
+    case tableBody
+    case code
+    case link
+    case mermaid
+}
+
+/// Immutable typography snapshot shared across Markdown blocks, tables, inline text, and AppKit measurement caches.
+struct MarkdownTypographyStyle: Equatable, Hashable, Sendable {
+    var bodyFontFamily: String?
+    var headingFontFamily: String?
+    var codeFontFamily: String?
+    var baseFontSize: CGFloat
+    var bodyWeight: CodeFontWeight
+    var boldWeight: CodeFontWeight
+    var lineSpacing: CGFloat
+    var codeLineSpacing: CGFloat
+    var slotOverrides: [MarkdownFontSlot: String]
+    var slotStyles: [MarkdownFontSlot: MarkdownSlotStyle] = [:]
+    var scaleWithUI: Bool
+    var uiScale: CGFloat
+    var fauxBoldStrength: CGFloat = 5.5
+
+    var uiScaleFactor: CGFloat {
+        scaleWithUI ? uiScale : 1.0
+    }
+
+    var blockSpacing: CGFloat {
+        max(6, 7 + lineSpacing * 0.65)
+    }
+
+    var listItemSpacing: CGFloat {
+        max(3.5, 4 + lineSpacing * 0.45)
+    }
+
+    var chipVerticalInset: CGFloat {
+        max(0, lineSpacing * 0.5 * 0.72)
+    }
+
+    var fauxBoldStrokeWidthPercent: CGFloat {
+        -max(0, fauxBoldStrength)
+    }
+
+    var fauxBoldShadowOffset: CGFloat {
+        max(0.35, fauxBoldStrength * 0.11)
+    }
+
+    func scaledPointSize(_ pointSize: CGFloat) -> CGFloat {
+        pointSize * uiScaleFactor
+    }
+
+    func withBaseFontSize(_ newSize: CGFloat) -> MarkdownTypographyStyle {
+        var copy = self
+        copy.baseFontSize = newSize
+        return copy
+    }
+
+    @MainActor
+    static func current(fontSizeOverride: CGFloat? = nil, settings: Settings = .shared) -> MarkdownTypographyStyle {
+        let bodyFamily = settings.markdownFontFamily ?? settings.uiFontFamily
+        let headingFamily = settings.markdownHeadingFontFamily ?? bodyFamily
+        var overrides: [MarkdownFontSlot: String] = [:]
+        var styles: [MarkdownFontSlot: MarkdownSlotStyle] = [:]
+        for slot in MarkdownFontSlot.allCases {
+            let slotStyle = settings.markdownSlotStyle(for: slot)
+            if !slotStyle.isEmpty {
+                styles[slot] = slotStyle
+            }
+            if let family = slotStyle.fontFamily, slot != .body && slot != .headingDefault {
+                overrides[slot] = family
+            }
+        }
+        let bodySlot = settings.markdownSlotStyle(for: .body)
+        return MarkdownTypographyStyle(
+            bodyFontFamily: bodyFamily,
+            headingFontFamily: headingFamily,
+            codeFontFamily: settings.codeFontFamily,
+            baseFontSize: fontSizeOverride ?? bodySlot.fontSize.map { CGFloat($0) } ?? CGFloat(settings.markdownFontSize),
+            bodyWeight: bodySlot.fontWeight ?? settings.markdownFontWeight,
+            boldWeight: settings.markdownBoldFontWeight,
+            lineSpacing: CGFloat(settings.markdownLineSpacing),
+            codeLineSpacing: CGFloat(settings.markdownCodeLineSpacing),
+            slotOverrides: overrides,
+            slotStyles: styles,
+            scaleWithUI: fontSizeOverride != nil,
+            uiScale: UI.scale,
+            fauxBoldStrength: CGFloat(settings.markdownFauxBoldStrength)
+        )
+    }
+
+    func boostedBoldWeight(from baseWeight: CodeFontWeight) -> CodeFontWeight {
+        if baseWeight.rank >= boldWeight.rank {
+            let boosted = min(CodeFontWeight.allCases.count - 1, max(CodeFontWeight.bold.rank, baseWeight.rank + 2))
+            return CodeFontWeight.allCases[boosted]
+        }
+        return boldWeight
+    }
+
+    private func rawSlotStyle(for slot: MarkdownFontSlot) -> MarkdownSlotStyle {
+        var style = slotStyles[slot] ?? MarkdownSlotStyle()
+        if style.fontFamily == nil, let family = slotOverrides[slot], !family.isEmpty {
+            style.fontFamily = family
+        }
+        return style
+    }
+
+    private func mergeSlot(_ primary: MarkdownSlotStyle, fallback: MarkdownSlotStyle) -> MarkdownSlotStyle {
+        MarkdownSlotStyle(
+            fontFamily: primary.fontFamily ?? fallback.fontFamily,
+            fontSize: primary.fontSize ?? fallback.fontSize,
+            fontWeight: primary.fontWeight ?? fallback.fontWeight,
+            emphasis: primary.emphasis != .regular ? primary.emphasis : fallback.emphasis
+        )
+    }
+
+    private var bodyFallbackStyle: MarkdownSlotStyle {
+        let rawBody = rawSlotStyle(for: .body)
+        return MarkdownSlotStyle(
+            fontFamily: bodyFontFamily,
+            fontSize: nil,
+            fontWeight: rawBody.fontWeight,
+            emphasis: rawBody.emphasis
+        )
+    }
+
+    func resolvedSlotStyle(for role: MarkdownTextRole) -> MarkdownSlotStyle {
+        let bodyBase = bodyFallbackStyle
+        switch role {
+        case .body:
+            var body = rawSlotStyle(for: .body)
+            if body.fontFamily == nil { body.fontFamily = bodyFontFamily }
+            return body
+        case .heading(let level):
+            let slot: MarkdownFontSlot = switch level {
+            case 1: .h1
+            case 2: .h2
+            case 3: .h3
+            default: .h4To6
+            }
+            let defaultHeading = mergeSlot(rawSlotStyle(for: .headingDefault), fallback: bodyBase)
+            return mergeSlot(rawSlotStyle(for: slot), fallback: defaultHeading)
+        case .blockquote:
+            return mergeSlot(rawSlotStyle(for: .blockquote), fallback: bodyBase)
+        case .list(let depth, let isTask):
+            let level1 = mergeSlot(rawSlotStyle(for: .listLevel1), fallback: bodyBase)
+            let depthStyle = depth <= 1 ? level1 : mergeSlot(rawSlotStyle(for: .listLevel2), fallback: level1)
+            return isTask ? mergeSlot(rawSlotStyle(for: .taskList), fallback: depthStyle) : depthStyle
+        case .orderedMarker:
+            return rawSlotStyle(for: .orderedMarker)
+        case .tableHeader:
+            return mergeSlot(rawSlotStyle(for: .tableHeader), fallback: bodyBase)
+        case .tableBody:
+            return mergeSlot(rawSlotStyle(for: .tableBody), fallback: bodyBase)
+        case .code:
+            return rawSlotStyle(for: .code)
+        case .link:
+            return rawSlotStyle(for: .link)
+        case .mermaid:
+            return mergeSlot(rawSlotStyle(for: .mermaid), fallback: bodyBase)
+        }
+    }
+
+    func resolvedFamily(for role: MarkdownTextRole) -> String? {
+        switch role {
+        case .body:
+            return bodyFontFamily
+        case .heading(let level):
+            let slot: MarkdownFontSlot = switch level {
+            case 1: .h1
+            case 2: .h2
+            case 3: .h3
+            default: .h4To6
+            }
+            return rawSlotStyle(for: slot).fontFamily
+                ?? rawSlotStyle(for: .headingDefault).fontFamily
+                ?? headingFontFamily
+                ?? bodyFontFamily
+        case .blockquote, .tableHeader, .tableBody, .mermaid:
+            return resolvedSlotStyle(for: role).fontFamily ?? bodyFontFamily
+        case .list:
+            return resolvedSlotStyle(for: role).fontFamily ?? bodyFontFamily
+        case .orderedMarker, .link:
+            return resolvedSlotStyle(for: role).fontFamily
+        case .code:
+            return resolvedSlotStyle(for: .code).fontFamily ?? codeFontFamily
+        }
+    }
+
+    var mermaidTextStyle: MermaidTextStyle {
+        let style = resolvedSlotStyle(for: .mermaid)
+        return MermaidTextStyle(
+            fontFamily: resolvedFamily(for: .mermaid),
+            fontSize: style.fontSize.map { CGFloat($0) },
+            fontWeight: style.fontWeight,
+            isBold: style.emphasis.isBold,
+            isItalic: style.emphasis.isItalic
+        )
+    }
+
+    func resolvedWeight(requested: Font.Weight, style: MarkdownInlineSpanStyle, isHeading: Bool) -> CodeFontWeight {
+        resolvedWeight(requested: requested, style: style, role: isHeading ? .heading(level: 1) : .body, isHeading: isHeading)
+    }
+
+    func resolvedWeight(
+        requested: Font.Weight,
+        style: MarkdownInlineSpanStyle,
+        role: MarkdownTextRole,
+        isHeading: Bool
+    ) -> CodeFontWeight {
+        let contextSlot = effectiveContextSlotStyle(for: role, spanStyle: style)
+        let baseRequested = CodeFontWeight.from(requested)
+        var weight: CodeFontWeight
+        if let override = style.weightOverride {
+            weight = override
+        } else if let slotWeight = contextSlot.fontWeight {
+            weight = slotWeight
+        } else if isHeading {
+            let shifted = CodeFontWeight.effectiveWeight(requested: requested, base: bodyWeight)
+            weight = shifted.rank >= baseRequested.rank ? shifted : baseRequested
+        } else if baseRequested == .regular {
+            weight = bodyWeight
+        } else {
+            weight = CodeFontWeight.effectiveWeight(requested: requested, base: bodyWeight)
+        }
+
+        if style.weightOverride == nil && contextSlot.emphasis.isBold {
+            weight = boostedBoldWeight(from: weight)
+        }
+        guard style.isBold else { return weight }
+        if style.weightOverride != nil || contextSlot.emphasis.isBold || weight.rank >= boldWeight.rank {
+            let boosted = min(CodeFontWeight.allCases.count - 1, max(CodeFontWeight.bold.rank, weight.rank + 2))
+            return CodeFontWeight.allCases[boosted]
+        }
+        return boldWeight
+    }
+
+    private func effectiveContextSlotStyle(for role: MarkdownTextRole, spanStyle: MarkdownInlineSpanStyle) -> MarkdownSlotStyle {
+        let roleSlot = resolvedSlotStyle(for: role)
+        if spanStyle.link != nil && !spanStyle.isCode && !spanStyle.isKbd {
+            return mergeSlot(resolvedSlotStyle(for: .link), fallback: roleSlot)
+        }
+        return roleSlot
+    }
+
+    func resolveRunPresentation(
+        pointSize: CGFloat,
+        requestedWeight: Font.Weight,
+        style: MarkdownInlineSpanStyle,
+        role: MarkdownTextRole = .body,
+        isHeading: Bool = false
+    ) -> (font: CTFont, needsFauxBold: Bool) {
+        let effectiveIsHeading: Bool
+        if case .heading = role {
+            effectiveIsHeading = true
+        } else {
+            effectiveIsHeading = isHeading
+        }
+        let contextRole: MarkdownTextRole = (role == .body && isHeading) ? .heading(level: 1) : role
+        let contextSlot = effectiveContextSlotStyle(for: contextRole, spanStyle: style)
+
+        let contextPointSize = contextSlot.fontSize.map { CGFloat($0) } ?? pointSize
+        var effectiveSize = scaledPointSize(contextPointSize)
+        if style.isSmall { effectiveSize *= 0.86 }
+        if style.baselineMode != .normal { effectiveSize *= 0.78 }
+
+        let resolvedCodeFamily = resolvedFamily(for: .code)
+
+        if style.isCode || style.isKbd {
+            let codeSlot = resolvedSlotStyle(for: .code)
+            let rawCodeSize: CGFloat = if style.isCode, let explicitCodeSize = codeSlot.fontSize, !effectiveIsHeading {
+                scaledPointSize(CGFloat(explicitCodeSize))
+            } else {
+                effectiveSize * (style.isCode ? 0.91 : 0.88)
+            }
+            let monoBaseWeight: CodeFontWeight = if let inlineW = style.weightOverride {
+                inlineW
+            } else if let codeW = codeSlot.fontWeight {
+                codeW
+            } else {
+                .regular
+            }
+            var monoWeight = (style.weightOverride == nil && codeSlot.emphasis.isBold)
+                ? boostedBoldWeight(from: monoBaseWeight)
+                : monoBaseWeight
+            if style.isBold {
+                monoWeight = (style.weightOverride != nil || codeSlot.emphasis.isBold || monoWeight.rank >= boldWeight.rank)
+                    ? CodeFontWeight.allCases[min(CodeFontWeight.allCases.count - 1, max(CodeFontWeight.bold.rank, monoWeight.rank + 2))]
+                    : boldWeight
+            }
+            let effectiveItalic = style.isItalic || codeSlot.emphasis.isItalic
+            let wantsBold = style.isBold || (style.weightOverride == nil && codeSlot.emphasis.isBold)
+            let needsFauxBold = wantsBold
+                && style.weightOverride == nil
+                && !SystemFonts.canRenderBoldDifference(
+                    family: resolvedCodeFamily,
+                    baseWeight: monoBaseWeight,
+                    boldWeight: monoWeight,
+                    italic: effectiveItalic,
+                    design: .monospaced
+                )
+            let font = CodeFont.resolveFont(
+                family: resolvedCodeFamily,
+                size: rawCodeSize,
+                weight: monoWeight,
+                italic: effectiveItalic,
+                ligatures: false
+            )
+            return (font, needsFauxBold)
+        }
+
+        let targetWeight = resolvedWeight(requested: requestedWeight, style: style, role: contextRole, isHeading: effectiveIsHeading)
+        let effectiveItalic = style.isItalic || contextSlot.emphasis.isItalic
+        let family: String?
+        let design: Font.Design
+        switch style.familyOverride {
+        case .serif:
+            family = nil
+            design = .serif
+        case .sans:
+            family = nil
+            design = .default
+        case .mono:
+            family = MonospaceFonts.resolvedFamilyName(for: resolvedCodeFamily)
+            design = .monospaced
+        case .custom(let customName):
+            if let resolved = SystemFonts.resolvedFamilyName(for: customName) {
+                family = resolved
+            } else {
+                family = resolvedFamily(for: contextRole)
+            }
+            design = .default
+        case nil:
+            if style.link != nil, let linkFamily = resolvedFamily(for: .link) {
+                family = linkFamily
+            } else {
+                family = resolvedFamily(for: contextRole)
+            }
+            design = .default
+        }
+
+        let wantsBold = style.isBold || (style.weightOverride == nil && contextSlot.emphasis.isBold)
+        let nonBoldWeight = contextSlot.fontWeight ?? (CodeFontWeight.from(requestedWeight) == .regular ? bodyWeight : CodeFontWeight.from(requestedWeight))
+        let needsFauxBold = wantsBold
+            && style.weightOverride == nil
+            && !SystemFonts.canRenderBoldDifference(
+                family: family,
+                baseWeight: nonBoldWeight,
+                boldWeight: targetWeight,
+                italic: effectiveItalic,
+                design: design
+            )
+
+        let font = SystemFonts.resolveCTFont(
+            family: family,
+            size: effectiveSize,
+            weight: targetWeight,
+            italic: effectiveItalic,
+            design: design
+        )
+        return (font, needsFauxBold)
+    }
+
+    func resolvedCTFont(
+        pointSize: CGFloat,
+        requestedWeight: Font.Weight,
+        style: MarkdownInlineSpanStyle,
+        role: MarkdownTextRole = .body,
+        isHeading: Bool = false
+    ) -> CTFont {
+        resolveRunPresentation(
+            pointSize: pointSize,
+            requestedWeight: requestedWeight,
+            style: style,
+            role: role,
+            isHeading: isHeading
+        ).font
+    }
+
+    func swiftUICodeFont(pointSize: CGFloat, weight: CodeFontWeight = .regular) -> Font {
+        let codeSlot = resolvedSlotStyle(for: .code)
+        let size = scaledPointSize(codeSlot.fontSize.map { CGFloat($0) } ?? pointSize)
+        let family = resolvedFamily(for: .code)
+        let baseW = codeSlot.fontWeight ?? weight
+        let effectiveW = codeSlot.emphasis.isBold ? boostedBoldWeight(from: baseW) : baseW
+        return Font(CodeFont.resolveFont(
+            family: family,
+            size: size,
+            weight: effectiveW,
+            italic: codeSlot.emphasis.isItalic,
+            ligatures: false
+        ))
+    }
+
+    var codeBlockNeedsFauxBold: Bool {
+        let codeSlot = resolvedSlotStyle(for: .code)
+        guard codeSlot.emphasis.isBold else { return false }
+        let baseW = codeSlot.fontWeight ?? .regular
+        let effectiveW = boostedBoldWeight(from: baseW)
+        return !SystemFonts.canRenderBoldDifference(
+            family: resolvedFamily(for: .code),
+            baseWeight: baseW,
+            boldWeight: effectiveW,
+            italic: codeSlot.emphasis.isItalic,
+            design: .monospaced
+        )
+    }
+
+    func swiftUIBulletFont(
+        pointSize: CGFloat,
+        weight: Font.Weight = .semibold,
+        role: MarkdownTextRole,
+        design: Font.Design = .default
+    ) -> Font {
+        let slotStyle = resolvedSlotStyle(for: role)
+        let size = scaledPointSize(slotStyle.fontSize.map { CGFloat($0) } ?? pointSize)
+        let baseW = slotStyle.fontWeight ?? CodeFontWeight.effectiveWeight(requested: weight, base: bodyWeight)
+        let effectiveWeight = slotStyle.emphasis.isBold ? boostedBoldWeight(from: baseW) : baseW
+        let customFamily = resolvedFamily(for: role)
+        if case .orderedMarker = role, customFamily == nil {
+            return SystemFonts.swiftUIFont(
+                family: nil,
+                size: size,
+                weight: effectiveWeight,
+                italic: slotStyle.emphasis.isItalic,
+                design: .monospaced
+            )
+        }
+        return SystemFonts.swiftUIFont(
+            family: customFamily,
+            size: size,
+            weight: effectiveWeight,
+            italic: slotStyle.emphasis.isItalic,
+            design: customFamily == nil ? design : .default
+        )
+    }
+
+    static let highlightBackgroundNS = NSColor.dyn(0xFEF08A, 0x713F12, lightAlpha: 0.72, darkAlpha: 0.55)
+}
+
+private struct AlmaMarkdownTypographyKey: EnvironmentKey {
+    static let defaultValue: MarkdownTypographyStyle? = nil
+}
+
+extension EnvironmentValues {
+    var almaMarkdownTypography: MarkdownTypographyStyle? {
+        get { self[AlmaMarkdownTypographyKey.self] }
+        set { self[AlmaMarkdownTypographyKey.self] = newValue }
+    }
+}
+
+/// Parses inline Markdown + paired rich-text HTML tags (`<u>`, `<ins>`, `<b>`, `<i>`, `<light>`, `<thin>`,
+/// `<serif>`, `<sans>`, `<mono>`, `<font face="...">`, `<span style="...">`, `<mark>`, `<kbd>`, `<sub>`, `<sup>`, etc.).
+enum MarkdownInlineRichParser {
+    private struct TagDelta: Hashable {
+        var bold: Bool?
+        var italic: Bool?
+        var underline: Bool?
+        var strikethrough: Bool?
+        var highlight: Bool?
+        var kbd: Bool?
+        var small: Bool?
+        var baselineMode: MarkdownBaselineMode?
+        var weightOverride: CodeFontWeight?
+        var familyOverride: MarkdownInlineFontFamily?
+
+        var isEmpty: Bool {
+            bold == nil && italic == nil && underline == nil && strikethrough == nil
+                && highlight == nil && kbd == nil && small == nil && baselineMode == nil
+                && weightOverride == nil && familyOverride == nil
+        }
+
+        func apply(to style: inout MarkdownInlineSpanStyle) {
+            if let bold { style.isBold = style.isBold || bold }
+            if let italic { style.isItalic = style.isItalic || italic }
+            if let underline { style.isUnderline = style.isUnderline || underline }
+            if let strikethrough { style.isStrikethrough = style.isStrikethrough || strikethrough }
+            if let highlight { style.isHighlight = style.isHighlight || highlight }
+            if let kbd { style.isKbd = style.isKbd || kbd }
+            if let small { style.isSmall = style.isSmall || small }
+            if let baselineMode { style.baselineMode = baselineMode }
+            if let weightOverride { style.weightOverride = weightOverride }
+            if let familyOverride { style.familyOverride = familyOverride }
+        }
+    }
+
+    private struct ScannedTag {
+        let range: Range<String.Index>
+        let name: String
+        let isClosing: Bool
+        let delta: TagDelta
+        var pairID: Int?
+    }
+
+    static func parse(_ linkedMarkdown: String) -> [MarkdownInlineStyledRun] {
+        guard !linkedMarkdown.isEmpty else { return [] }
+
+        let (prepared, deltasByID, sentinel) = preparePairedHTMLTags(in: linkedMarkdown)
+
+        if let attr = try? AttributedString(
+            markdown: prepared,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return expandRuns(from: attr, deltasByID: deltasByID, sentinel: sentinel)
+        }
+
+        // Fallback if Foundation Markdown parsing rejects an unusual sequence.
+        return [MarkdownInlineStyledRun(text: linkedMarkdown, style: MarkdownInlineSpanStyle())]
+    }
+
+    private static func pickSentinel(avoiding text: String) -> Character {
+        let candidates: [Character] = ["\u{E000}", "\u{E001}", "\u{E002}", "\u{E003}", "\u{F8FF}"]
+        for ch in candidates where !text.contains(ch) {
+            return ch
+        }
+        return "\u{E000}"
+    }
+
+    private static func preparePairedHTMLTags(in text: String) -> (prepared: String, deltas: [Int: TagDelta], sentinel: Character?) {
+        guard text.contains("<") else { return (text, [:], nil) }
+
+        var tags: [ScannedTag] = []
+        var openStack: [(name: String, index: Int)] = []
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+
+            // Skip backslash escapes (e.g. `\<u>`).
+            if ch == "\\" {
+                let next = text.index(after: cursor)
+                cursor = next < text.endIndex ? text.index(after: next) : next
+                continue
+            }
+
+            // Skip inline code spans (`...`).
+            if ch == "`" {
+                var tickEnd = cursor
+                while tickEnd < text.endIndex, text[tickEnd] == "`" {
+                    tickEnd = text.index(after: tickEnd)
+                }
+                let fence = String(text[cursor..<tickEnd])
+                if let closeRange = text.range(of: fence, range: tickEnd..<text.endIndex) {
+                    cursor = closeRange.upperBound
+                } else {
+                    cursor = tickEnd
+                }
+                continue
+            }
+
+            // Skip Markdown link destination `](...)`.
+            if ch == "]",
+               case let afterBracket = text.index(after: cursor),
+               afterBracket < text.endIndex,
+               text[afterBracket] == "(" {
+                var urlCursor = text.index(after: afterBracket)
+                var depth = 1
+                var escapedInURL = false
+                while urlCursor < text.endIndex, depth > 0 {
+                    let uCh = text[urlCursor]
+                    if escapedInURL {
+                        escapedInURL = false
+                    } else if uCh == "\\" {
+                        escapedInURL = true
+                    } else if uCh == "(" {
+                        depth += 1
+                    } else if uCh == ")" {
+                        depth -= 1
+                    }
+                    urlCursor = text.index(after: urlCursor)
+                }
+                cursor = urlCursor
+                continue
+            }
+
+            if ch == "<", let parsed = parseHTMLTag(in: text, from: cursor) {
+                let tagIdx = tags.count
+                tags.append(parsed)
+                if parsed.isClosing {
+                    if let matchPos = openStack.lastIndex(where: { $0.name == parsed.name }) {
+                        let openIdx = openStack[matchPos].index
+                        openStack.removeSubrange(matchPos..<openStack.count)
+                        let pairID = openIdx
+                        tags[openIdx].pairID = pairID
+                        tags[tagIdx].pairID = pairID
+                    }
+                } else if !parsed.delta.isEmpty {
+                    openStack.append((parsed.name, tagIdx))
+                }
+                cursor = parsed.range.upperBound
+                continue
+            }
+
+            cursor = text.index(after: cursor)
+        }
+
+        let pairedTags = tags.filter { $0.pairID != nil }
+        guard !pairedTags.isEmpty else { return (text, [:], nil) }
+
+        let sentinel = pickSentinel(avoiding: text)
+        var deltasByID: [Int: TagDelta] = [:]
+        var output = ""
+        output.reserveCapacity(text.count)
+        var last = text.startIndex
+
+        for tag in pairedTags {
+            output.append(contentsOf: text[last..<tag.range.lowerBound])
+            if let pairID = tag.pairID {
+                if tag.isClosing {
+                    output.append(sentinel)
+                    output.append("C")
+                    output.append(String(pairID))
+                    output.append(sentinel)
+                } else {
+                    deltasByID[pairID] = tag.delta
+                    output.append(sentinel)
+                    output.append("O")
+                    output.append(String(pairID))
+                    output.append(sentinel)
+                }
+            }
+            last = tag.range.upperBound
+        }
+        output.append(contentsOf: text[last..<text.endIndex])
+        return (output, deltasByID, sentinel)
+    }
+
+    private static func parseHTMLTag(in text: String, from start: String.Index) -> ScannedTag? {
+        guard start < text.endIndex, text[start] == "<" else { return nil }
+        var cursor = text.index(after: start)
+        guard cursor < text.endIndex else { return nil }
+
+        var isClosing = false
+        if text[cursor] == "/" {
+            isClosing = true
+            cursor = text.index(after: cursor)
+        }
+
+        let nameStart = cursor
+        while cursor < text.endIndex, text[cursor].isASCII && (text[cursor].isLetter || text[cursor].isNumber) {
+            cursor = text.index(after: cursor)
+        }
+        guard nameStart < cursor else { return nil }
+        let name = text[nameStart..<cursor].lowercased()
+        guard supportedTagNames.contains(name) else { return nil }
+
+        // Must be followed by whitespace, `/`, or `>`.
+        guard cursor < text.endIndex else { return nil }
+        let afterName = text[cursor]
+        guard afterName == ">" || afterName == "/" || afterName.isWhitespace else { return nil }
+
+        let attrStart = cursor
+        var quote: Character? = nil
+        var foundClose: String.Index? = nil
+        while cursor < text.endIndex {
+            let c = text[cursor]
+            if let q = quote {
+                if c == q { quote = nil }
+            } else {
+                if c == "\"" || c == "'" {
+                    quote = c
+                } else if c == ">" {
+                    foundClose = cursor
+                    break
+                } else if c == "<" || c == "\n" {
+                    return nil
+                }
+            }
+            cursor = text.index(after: cursor)
+        }
+        guard let closeBracket = foundClose else { return nil }
+        let tagEnd = text.index(after: closeBracket)
+        let rawAttrs = String(text[attrStart..<closeBracket]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Ignore self-closing tags like `<span />`.
+        if !isClosing && rawAttrs.hasSuffix("/") { return nil }
+
+        let delta = isClosing ? TagDelta() : tagDelta(for: name, rawAttrs: rawAttrs)
+        if !isClosing && delta.isEmpty {
+            return nil
+        }
+
+        return ScannedTag(range: start..<tagEnd, name: name, isClosing: isClosing, delta: delta, pairID: nil)
+    }
+
+    private static let supportedTagNames: Set<String> = [
+        "u", "ins",
+        "b", "strong",
+        "i", "em",
+        "s", "del", "strike",
+        "light", "thin", "extralight", "medium", "semibold",
+        "serif", "sans", "mono",
+        "mark", "kbd", "small", "sup", "sub",
+        "font", "span",
+    ]
+
+    private static func tagDelta(for name: String, rawAttrs: String) -> TagDelta {
+        switch name {
+        case "u", "ins": return TagDelta(underline: true)
+        case "b", "strong": return TagDelta(bold: true)
+        case "i", "em": return TagDelta(italic: true)
+        case "s", "del", "strike": return TagDelta(strikethrough: true)
+        case "light": return TagDelta(weightOverride: .light)
+        case "thin": return TagDelta(weightOverride: .thin)
+        case "extralight": return TagDelta(weightOverride: .extraLight)
+        case "medium": return TagDelta(weightOverride: .medium)
+        case "semibold": return TagDelta(weightOverride: .semiBold)
+        case "serif": return TagDelta(familyOverride: .serif)
+        case "sans": return TagDelta(familyOverride: .sans)
+        case "mono": return TagDelta(familyOverride: .mono)
+        case "mark": return TagDelta(highlight: true)
+        case "kbd": return TagDelta(kbd: true)
+        case "small": return TagDelta(small: true)
+        case "sup": return TagDelta(baselineMode: .superscript)
+        case "sub": return TagDelta(baselineMode: .subscript)
+        case "font":
+            guard let face = extractAttribute("face", from: rawAttrs),
+                  let family = parseFontFamily(face) else { return TagDelta() }
+            return TagDelta(familyOverride: family)
+        case "span":
+            guard let styleAttr = extractAttribute("style", from: rawAttrs) else { return TagDelta() }
+            return parseCSSStyle(styleAttr)
+        default:
+            return TagDelta()
+        }
+    }
+
+    private static func extractAttribute(_ attrName: String, from rawAttrs: String) -> String? {
+        guard !rawAttrs.isEmpty else { return nil }
+        let lower = rawAttrs.lowercased()
+        let target = attrName.lowercased()
+        var searchStart = lower.startIndex
+
+        while let eqRange = lower.range(of: target, range: searchStart..<lower.endIndex) {
+            let beforeOK = eqRange.lowerBound == lower.startIndex || lower[lower.index(before: eqRange.lowerBound)].isWhitespace
+            var after = eqRange.upperBound
+            while after < lower.endIndex, lower[after].isWhitespace {
+                after = lower.index(after: after)
+            }
+            guard beforeOK, after < lower.endIndex, lower[after] == "=" else {
+                searchStart = eqRange.upperBound
+                continue
+            }
+            var valStart = rawAttrs.index(after: after)
+            while valStart < rawAttrs.endIndex, rawAttrs[valStart].isWhitespace {
+                valStart = rawAttrs.index(after: valStart)
+            }
+            guard valStart < rawAttrs.endIndex else { return nil }
+            let firstChar = rawAttrs[valStart]
+            if firstChar == "\"" || firstChar == "'" {
+                let contentStart = rawAttrs.index(after: valStart)
+                if let endQuote = rawAttrs[contentStart...].firstIndex(of: firstChar) {
+                    return String(rawAttrs[contentStart..<endQuote])
+                }
+                return nil
+            } else {
+                var valEnd = valStart
+                while valEnd < rawAttrs.endIndex, !rawAttrs[valEnd].isWhitespace {
+                    valEnd = rawAttrs.index(after: valEnd)
+                }
+                return String(rawAttrs[valStart..<valEnd])
+            }
+        }
+        return nil
+    }
+
+    private static func parseCSSStyle(_ css: String) -> TagDelta {
+        var delta = TagDelta()
+        for declaration in css.split(separator: ";") {
+            let parts = declaration.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let prop = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let val = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerVal = val.lowercased()
+
+            switch prop {
+            case "font-family":
+                if let family = parseFontFamily(val) {
+                    delta.familyOverride = family
+                }
+            case "font-weight":
+                switch lowerVal {
+                case "100", "thin": delta.weightOverride = .thin
+                case "200", "extralight", "extra-light", "ultralight": delta.weightOverride = .extraLight
+                case "300", "light", "lighter": delta.weightOverride = .light
+                case "400", "normal", "regular": delta.weightOverride = .regular
+                case "500", "medium": delta.weightOverride = .medium
+                case "600", "semibold", "semi-bold", "demibold": delta.weightOverride = .semiBold
+                case "700", "bold", "bolder": delta.bold = true
+                case "800", "extrabold", "extra-bold", "heavy": delta.weightOverride = .extraBold
+                case "900", "black": delta.weightOverride = .black
+                default: break
+                }
+            case "font-style":
+                if lowerVal.contains("italic") || lowerVal.contains("oblique") {
+                    delta.italic = true
+                }
+            case "text-decoration", "text-decoration-line":
+                if lowerVal.contains("underline") {
+                    delta.underline = true
+                }
+                if lowerVal.contains("line-through") {
+                    delta.strikethrough = true
+                }
+            case "background", "background-color":
+                if !lowerVal.isEmpty && lowerVal != "none" && lowerVal != "transparent" {
+                    delta.highlight = true
+                }
+            default:
+                break
+            }
+        }
+        return delta
+    }
+
+    private static func parseFontFamily(_ raw: String) -> MarkdownInlineFontFamily? {
+        let candidates = raw.split(separator: ",").map { part in
+            part.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+        }.filter { !$0.isEmpty }
+
+        for candidate in candidates {
+            let lower = candidate.lowercased()
+            switch lower {
+            case "serif": return .serif
+            case "sans", "sans-serif", "system-ui", "-apple-system": return .sans
+            case "mono", "monospace", "ui-monospace": return .mono
+            default:
+                if SystemFonts.resolvedFamilyName(for: candidate) != nil {
+                    return .custom(candidate)
+                }
+            }
+        }
+        if let first = candidates.first {
+            return .custom(first)
+        }
+        return nil
+    }
+
+    private static func expandRuns(
+        from attr: AttributedString,
+        deltasByID: [Int: TagDelta],
+        sentinel: Character?
+    ) -> [MarkdownInlineStyledRun] {
+        var result: [MarkdownInlineStyledRun] = []
+        var activeStack: [(id: Int, delta: TagDelta)] = []
+
+        func appendSegment(_ text: String, intent: InlinePresentationIntent?, link: URL?) {
+            guard !text.isEmpty else { return }
+            var style = MarkdownInlineSpanStyle()
+            if let intent {
+                style.isCode = intent.contains(.code)
+                style.isBold = intent.contains(.stronglyEmphasized)
+                style.isItalic = intent.contains(.emphasized)
+                style.isStrikethrough = intent.contains(.strikethrough)
+            }
+            style.link = link
+            for entry in activeStack {
+                entry.delta.apply(to: &style)
+            }
+            if let last = result.last, last.style == style {
+                result[result.count - 1] = MarkdownInlineStyledRun(text: last.text + text, style: style)
+            } else {
+                result.append(MarkdownInlineStyledRun(text: text, style: style))
+            }
+        }
+
+        for run in attr.runs {
+            let fragment = String(attr[run.range].characters)
+            let intent = run[AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self]
+            let link = run[AttributeScopes.FoundationAttributes.LinkAttribute.self]
+
+            guard let sentinel,
+                  !(intent?.contains(.code) ?? false),
+                  fragment.contains(sentinel) else {
+                appendSegment(fragment, intent: intent, link: link)
+                continue
+            }
+
+            var cursor = fragment.startIndex
+            while cursor < fragment.endIndex {
+                guard let firstSent = fragment[cursor...].firstIndex(of: sentinel) else {
+                    appendSegment(String(fragment[cursor..<fragment.endIndex]), intent: intent, link: link)
+                    break
+                }
+                if cursor < firstSent {
+                    appendSegment(String(fragment[cursor..<firstSent]), intent: intent, link: link)
+                }
+                let kindIdx = fragment.index(after: firstSent)
+                guard kindIdx < fragment.endIndex else {
+                    appendSegment(String(fragment[firstSent..<fragment.endIndex]), intent: intent, link: link)
+                    break
+                }
+                let kind = fragment[kindIdx]
+                let digitsStart = fragment.index(after: kindIdx)
+                if (kind == "O" || kind == "C"),
+                   let closeSent = fragment[digitsStart...].firstIndex(of: sentinel),
+                   let pairID = Int(fragment[digitsStart..<closeSent]) {
+                    if kind == "O", let delta = deltasByID[pairID] {
+                        activeStack.append((pairID, delta))
+                    } else if kind == "C", let matchIdx = activeStack.lastIndex(where: { $0.id == pairID }) {
+                        activeStack.remove(at: matchIdx)
+                    }
+                    cursor = fragment.index(after: closeSent)
+                } else {
+                    appendSegment(String(fragment[firstSent...kindIdx]), intent: intent, link: link)
+                    cursor = digitsStart
+                }
+            }
+        }
+        return result
+    }
+}
+
 // MARK: - SwiftUI Markdown Renderer
 
 /// Native, zero-dependency Alma-style GFM renderer with DiffCode syntax highlighting and `diffcode://` link dispatch.
 struct AlmaMarkdownView: View, Equatable {
     let markdown: String
     var repoRootPath: String? = nil
-    var fontSize: CGFloat = 12.5
+    var fontSize: CGFloat? = nil
     var isStreaming: Bool = false
     var useLazyLayout: Bool = false
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
@@ -1182,6 +2139,8 @@ struct AlmaMarkdownView: View, Equatable {
 
     var body: some View {
         let _ = syncSelectionCallbacks()
+        let typography = MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+        let resolvedFontSize = typography.baseFontSize
         let (prefixBlocks, tailBlocks): ([MarkdownBlock], [MarkdownBlock]) = {
             if isStreaming {
                 let split = MarkdownDocumentParser.splitStreamingDocument(markdown)
@@ -1199,20 +2158,20 @@ struct AlmaMarkdownView: View, Equatable {
 
         Group {
             if useLazyLayout && !isStreaming && tailBlocks.isEmpty {
-                LazyVStack(alignment: .leading, spacing: 9) {
+                LazyVStack(alignment: .leading, spacing: typography.blockSpacing) {
                     ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
-                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
                             .equatable()
                     }
                 }
             } else {
-                VStack(alignment: .leading, spacing: 9) {
+                VStack(alignment: .leading, spacing: typography.blockSpacing) {
                     ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { _, block in
-                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
                             .equatable()
                     }
                     ForEach(Array(tailBlocks.enumerated()), id: \.offset) { index, block in
-                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: fontSize)
+                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
                             .equatable()
                             .id("tail-\(prefixBlocks.count + index)")
                             .modifier(AlmaStreamingTailRevealModifier(isStreaming: isStreaming))
@@ -1223,6 +2182,7 @@ struct AlmaMarkdownView: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(OptionalOpenURLModifier(onOpenURL: onOpenURL))
         .environment(\.almaMarkdownSelectionCoordinator, selectionEnabled ? selectionCoordinator : nil)
+        .environment(\.almaMarkdownTypography, typography)
         .overlay(alignment: .topLeading) {
             if selectionEnabled && !selectionCoordinator.selectedText.isEmpty {
                 AlmaMarkdownSelectionOverlay(coordinator: selectionCoordinator)
@@ -1256,6 +2216,9 @@ private struct MarkdownBlockView: View, Equatable {
     let block: MarkdownBlock
     let repoRootPath: String?
     let fontSize: CGFloat
+    let typography: MarkdownTypographyStyle
+    var inBlockquote: Bool = false
+    var listDepth: Int = 1
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
 
@@ -1263,6 +2226,9 @@ private struct MarkdownBlockView: View, Equatable {
         lhs.block == rhs.block
             && lhs.repoRootPath == rhs.repoRootPath
             && lhs.fontSize == rhs.fontSize
+            && lhs.typography == rhs.typography
+            && lhs.inBlockquote == rhs.inBlockquote
+            && lhs.listDepth == rhs.listDepth
     }
 
     var body: some View {
@@ -1276,7 +2242,9 @@ private struct MarkdownBlockView: View, Equatable {
                 repoRootPath: repoRootPath,
                 fontSize: fontSize,
                 weight: .regular,
-                color: .difText
+                color: .difText,
+                role: inBlockquote ? .blockquote : .body,
+                typography: typography
             )
 
         case .blockquote(let inner):
@@ -1284,9 +2252,16 @@ private struct MarkdownBlockView: View, Equatable {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(Color.difAccent.opacity(0.65))
                     .frame(width: 3)
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: max(5, typography.blockSpacing * 0.72)) {
                     ForEach(Array(inner.enumerated()), id: \.offset) { _, child in
-                        MarkdownBlockView(block: child, repoRootPath: repoRootPath, fontSize: fontSize * 0.96)
+                        MarkdownBlockView(
+                            block: child,
+                            repoRootPath: repoRootPath,
+                            fontSize: fontSize * 0.96,
+                            typography: typography,
+                            inBlockquote: true,
+                            listDepth: listDepth
+                        )
                     }
                 }
                 .foregroundStyle(Color.difText2)
@@ -1298,14 +2273,17 @@ private struct MarkdownBlockView: View, Equatable {
             .almaGlassPanel(.blockquote, cornerRadius: 9)
 
         case .list(let ordered, let startIndex, let items):
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: typography.listItemSpacing) {
                 ForEach(Array(items.enumerated()), id: \.offset) { offset, item in
                     MarkdownListItemView(
                         item: item,
                         ordered: ordered,
                         ordinal: startIndex + offset,
+                        listDepth: listDepth,
+                        inBlockquote: inBlockquote,
                         repoRootPath: repoRootPath,
-                        fontSize: fontSize
+                        fontSize: fontSize,
+                        typography: typography
                     )
                 }
             }
@@ -1350,7 +2328,10 @@ private struct MarkdownBlockView: View, Equatable {
                 repoRootPath: repoRootPath,
                 fontSize: fontSize + sizeDelta,
                 weight: weight,
-                color: level >= 5 ? .difText2 : .difText
+                color: level >= 5 ? .difText2 : .difText,
+                isHeading: true,
+                role: .heading(level: level),
+                typography: typography
             )
             if level == 1 || level == 2 {
                 Rectangle()
@@ -1366,13 +2347,30 @@ private struct MarkdownListItemView: View {
     let item: MarkdownListItem
     let ordered: Bool
     let ordinal: Int
+    let listDepth: Int
+    let inBlockquote: Bool
     let repoRootPath: String?
     let fontSize: CGFloat
+    let typography: MarkdownTypographyStyle
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
 
+    private var textRole: MarkdownTextRole {
+        if inBlockquote && typography.slotOverrides[.blockquote] != nil {
+            let depthSlot: MarkdownFontSlot = listDepth <= 1 ? .listLevel1 : .listLevel2
+            if item.isTask, typography.slotOverrides[.taskList] != nil {
+                return .list(depth: listDepth, isTask: true)
+            }
+            if typography.slotOverrides[depthSlot] != nil || (listDepth > 1 && typography.slotOverrides[.listLevel1] != nil) {
+                return .list(depth: listDepth, isTask: item.isTask)
+            }
+            return .blockquote
+        }
+        return .list(depth: listDepth, isTask: item.isTask)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: typography.listItemSpacing) {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
                 bulletView
                     .frame(minWidth: UI.s(15), alignment: .trailing)
@@ -1381,14 +2379,23 @@ private struct MarkdownListItemView: View {
                     repoRootPath: repoRootPath,
                     fontSize: fontSize,
                     weight: .regular,
-                    color: item.isTask && item.isChecked ? .difText2 : .difText
+                    color: item.isTask && item.isChecked ? .difText2 : .difText,
+                    role: textRole,
+                    typography: typography
                 )
                 .environment(\.almaMarkdownMaxWidth, envMaxWidth.map { max(100, $0 - UI.s(15) - 7) })
             }
             if !item.children.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: typography.listItemSpacing) {
                     ForEach(Array(item.children.enumerated()), id: \.offset) { _, child in
-                        MarkdownBlockView(block: child, repoRootPath: repoRootPath, fontSize: fontSize)
+                        MarkdownBlockView(
+                            block: child,
+                            repoRootPath: repoRootPath,
+                            fontSize: fontSize,
+                            typography: typography,
+                            inBlockquote: inBlockquote,
+                            listDepth: listDepth + 1
+                        )
                     }
                 }
                 .padding(.leading, UI.s(20))
@@ -1401,15 +2408,15 @@ private struct MarkdownListItemView: View {
     private var bulletView: some View {
         if item.isTask {
             Image(systemName: item.isChecked ? "checkmark.square.fill" : "square")
-                .font(.ui(size: fontSize * 0.9, weight: .semibold))
+                .font(typography.swiftUIBulletFont(pointSize: fontSize * 0.9, weight: .semibold, role: textRole))
                 .foregroundStyle(item.isChecked ? Color.difAdded : Color.difText3)
         } else if ordered {
             Text("\(ordinal).")
-                .font(.ui(size: fontSize * 0.9, weight: .semibold, design: .monospaced))
+                .font(typography.swiftUIBulletFont(pointSize: fontSize * 0.9, weight: .semibold, role: .orderedMarker, design: .monospaced))
                 .foregroundStyle(Color.difText3)
         } else {
             Text("•")
-                .font(.ui(size: fontSize, weight: .bold))
+                .font(typography.swiftUIBulletFont(pointSize: fontSize, weight: .bold, role: textRole))
                 .foregroundStyle(Color.difText3)
         }
     }
@@ -1425,8 +2432,13 @@ struct MarkdownTableView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.almaMarkdownTypography) private var envTypography
     @State private var copiedMode: String? = nil
     @State private var tableViewportWidth: CGFloat = 0
+
+    private var activeTypography: MarkdownTypographyStyle {
+        envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -1492,17 +2504,20 @@ struct MarkdownTableView: View {
             }
 
             if isSnapshotRender {
+                let scaleFactor = activeTypography.uiScaleFactor
                 let snapshotTableWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
                     ?? MarkdownTableColumnLayout.preferredSnapshotWidth(
                         headers: headers,
                         rows: rows,
-                        fontSize: fontSize
+                        fontSize: fontSize,
+                        uiScaleFactor: scaleFactor
                     )
                 let snapshotColumnWidths = MarkdownTableColumnLayout.resolveSnapshotColumnWidths(
                     headers: headers,
                     rows: rows,
                     availableWidth: snapshotTableWidth,
-                    fontSize: fontSize
+                    fontSize: fontSize,
+                    uiScaleFactor: scaleFactor
                 )
                 MarkdownTableGridContent(
                     headers: headers,
@@ -1514,6 +2529,7 @@ struct MarkdownTableView: View {
                 )
                 .frame(width: snapshotTableWidth, alignment: .leading)
             } else {
+                let scaleFactor = activeTypography.uiScaleFactor
                 let hasKnownMaxWidth = (envMaxWidth ?? 0) > 1
                 if !hasKnownMaxWidth {
                     Color.clear
@@ -1536,7 +2552,8 @@ struct MarkdownTableView: View {
                     headers: headers,
                     rows: rows,
                     availableWidth: effectiveTableWidth,
-                    fontSize: fontSize
+                    fontSize: fontSize,
+                    uiScaleFactor: scaleFactor
                 )
                 Group {
                     if let resolvedColumnWidths {
@@ -1613,7 +2630,8 @@ enum MarkdownTableColumnLayout {
         headers: [String],
         rows: [[String]],
         availableWidth: CGFloat,
-        fontSize: CGFloat
+        fontSize: CGFloat,
+        uiScaleFactor: CGFloat? = nil
     ) -> [CGFloat]? {
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         guard colCount > 0, availableWidth > 1 else { return nil }
@@ -1624,7 +2642,7 @@ enum MarkdownTableColumnLayout {
         }
 
         var desiredWidths = Array(repeating: minColumnFloor, count: colCount)
-        let scaledFont = fontSize * 0.92 * UI.scale
+        let scaledFont = fontSize * 0.92 * (uiScaleFactor ?? 1.0)
         for col in 0..<colCount {
             var maxWidth = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
             for row in rows where col < row.count {
@@ -1708,12 +2726,13 @@ enum MarkdownTableColumnLayout {
         headers: [String],
         rows: [[String]],
         fontSize: CGFloat,
+        uiScaleFactor: CGFloat? = nil,
         minWidth: CGFloat = 560,
         maxWidth: CGFloat = 860
     ) -> CGFloat {
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         guard colCount > 0 else { return minWidth }
-        let scaledFont = fontSize * 0.92 * UI.scale
+        let scaledFont = fontSize * 0.92 * (uiScaleFactor ?? 1.0)
         var totalDesired: CGFloat = 0
         for col in 0..<colCount {
             var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
@@ -1729,18 +2748,20 @@ enum MarkdownTableColumnLayout {
         headers: [String],
         rows: [[String]],
         availableWidth: CGFloat,
-        fontSize: CGFloat
+        fontSize: CGFloat,
+        uiScaleFactor: CGFloat? = nil
     ) -> [CGFloat] {
         if let resolved = resolveColumnWidths(
             headers: headers,
             rows: rows,
             availableWidth: availableWidth,
-            fontSize: fontSize
+            fontSize: fontSize,
+            uiScaleFactor: uiScaleFactor
         ) {
             return resolved
         }
         let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 0))
-        let scaledFont = fontSize * 0.92 * UI.scale
+        let scaledFont = fontSize * 0.92 * (uiScaleFactor ?? 1.0)
         let minFloor = max(36, floor(availableWidth / CGFloat(colCount) * 0.65))
         var weights: [CGFloat] = []
         weights.reserveCapacity(colCount)
@@ -1805,7 +2826,8 @@ struct MarkdownTableGridContent: View {
                         fontSize: fontSize * 0.92,
                         weight: .semibold,
                         color: .difText,
-                        textAlignment: swiftTextAlignment(for: col)
+                        textAlignment: swiftTextAlignment(for: col),
+                        role: .tableHeader
                     )
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 10)
@@ -1837,7 +2859,8 @@ struct MarkdownTableGridContent: View {
                             fontSize: fontSize * 0.9,
                             weight: .regular,
                             color: .difText,
-                            textAlignment: swiftTextAlignment(for: col)
+                            textAlignment: swiftTextAlignment(for: col),
+                            role: .tableBody
                         )
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 10)
@@ -1923,6 +2946,7 @@ private struct MarkdownCodeBlockView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.almaMarkdownTypography) private var envTypography
     @State private var copied = false
     @State private var copiedKind: String? = nil
     @State private var showMermaidSource = false
@@ -1950,6 +2974,8 @@ private struct MarkdownCodeBlockView: View {
         default: nil
         }
 
+        let activeTypography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+        let mermaidStyle = activeTypography.mermaidTextStyle
         let mermaidStatus: MermaidParseStatus? = isMermaid ? MermaidDiagramParser.inspect(code) : nil
         let rawMermaid: MermaidDiagram? = if case let .parsed(diagram) = mermaidStatus { diagram } else { nil }
         let effectiveMermaid: MermaidDiagram? = rawMermaid.map {
@@ -1960,7 +2986,7 @@ private struct MarkdownCodeBlockView: View {
         }
         let parsedMermaid = effectiveMermaid
         let desiredMermaidCardWidth: CGFloat? = if let effectiveMermaid, !showMermaidSource {
-            max(320, ceil(MermaidDiagramView.preferredContentSize(for: effectiveMermaid, zoomScale: 1.0).width) + 24)
+            max(320, ceil(MermaidDiagramView.preferredContentSize(for: effectiveMermaid, zoomScale: 1.0, textStyle: mermaidStyle).width) + 24)
         } else {
             nil
         }
@@ -2125,8 +3151,8 @@ private struct MarkdownCodeBlockView: View {
 
             if let parsedMermaid, !showMermaidSource {
                 if isSnapshotRender {
-                    let size = MermaidDiagramView.preferredContentSize(for: parsedMermaid, zoomScale: 1.0)
-                    MermaidDiagramView(diagram: parsedMermaid)
+                    let size = MermaidDiagramView.preferredContentSize(for: parsedMermaid, zoomScale: 1.0, textStyle: mermaidStyle)
+                    MermaidDiagramView(diagram: parsedMermaid, textStyle: mermaidStyle)
                         .frame(width: max(260, ceil(size.width)), height: max(80, ceil(size.height)))
                         .padding(10)
                         .background(roleAppearance.innerBodyTint)
@@ -2135,7 +3161,7 @@ private struct MarkdownCodeBlockView: View {
                     let innerViewport = max(0, outerWidth - 20)
                     let innerDesired = boundedMermaidCardWidth.map { max(0, $0 - 20) } ?? innerViewport
                     ScrollView(.horizontal, showsIndicators: true) {
-                        MermaidDiagramView(diagram: parsedMermaid)
+                        MermaidDiagramView(diagram: parsedMermaid, textStyle: mermaidStyle)
                             .frame(minWidth: min(innerViewport, innerDesired), alignment: .center)
                             .padding(10)
                     }
@@ -2156,16 +3182,23 @@ private struct MarkdownCodeBlockView: View {
                     .padding(.top, 7)
                 }
 
+                let codeFont = activeTypography.swiftUICodeFont(pointSize: fontSize * 0.92)
+                let fauxBoldShadow = activeTypography.codeBlockNeedsFauxBold ? Color.difText.opacity(0.65) : .clear
+                let fauxBoldOffset = activeTypography.codeBlockNeedsFauxBold ? activeTypography.fauxBoldShadowOffset : 0
                 if isSnapshotRender {
                     Text(highlightedAttributedCode)
-                        .font(.code(fontSize * 0.92))
+                        .font(codeFont)
+                        .shadow(color: fauxBoldShadow, radius: 0, x: fauxBoldOffset, y: 0)
+                        .lineSpacing(activeTypography.codeLineSpacing)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ScrollView(.horizontal, showsIndicators: true) {
                         Text(highlightedAttributedCode)
-                            .font(.code(fontSize * 0.92))
+                            .font(codeFont)
+                            .shadow(color: fauxBoldShadow, radius: 0, x: fauxBoldOffset, y: 0)
+                            .lineSpacing(activeTypography.codeLineSpacing)
                             .textSelection(.enabled)
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -2211,6 +3244,7 @@ private struct MarkdownCodeBlockView: View {
                 MermaidFullscreenPreviewSheet(
                     diagram: rawMermaid,
                     sourceCode: code,
+                    textStyle: mermaidStyle,
                     onCopy: { copyToPasteboard(code) },
                     onOpenInBrowser: { openInBrowser() }
                 )
@@ -2333,7 +3367,20 @@ private struct MarkdownDiffBlockView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.almaMarkdownTypography) private var envTypography
     @State private var copied = false
+
+    private var activeTypography: MarkdownTypographyStyle {
+        envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+    }
+
+    private var activeCodeFont: Font {
+        activeTypography.swiftUICodeFont(pointSize: fontSize * 0.91)
+    }
+
+    private var diffLineVerticalPadding: CGFloat {
+        max(0.5, activeTypography.codeLineSpacing * 0.5 + 0.5)
+    }
 
     var body: some View {
         let lines = MarkdownDocumentParser.classifyDiffLines(code)
@@ -2392,12 +3439,19 @@ private struct MarkdownDiffBlockView: View {
             if isSnapshotRender {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        let lineColor = foreground(for: line.kind)
                         Text(line.text.isEmpty ? " " : line.text)
-                            .font(.code(fontSize * 0.91))
-                            .foregroundStyle(foreground(for: line.kind))
+                            .font(activeCodeFont)
+                            .foregroundStyle(lineColor)
+                            .shadow(
+                                color: activeTypography.codeBlockNeedsFauxBold ? lineColor.opacity(0.85) : .clear,
+                                radius: 0,
+                                x: activeTypography.codeBlockNeedsFauxBold ? activeTypography.fauxBoldShadowOffset : 0,
+                                y: 0
+                            )
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 10)
-                            .padding(.vertical, 1.5)
+                            .padding(.vertical, diffLineVerticalPadding)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(background(for: line.kind))
                     }
@@ -2407,11 +3461,18 @@ private struct MarkdownDiffBlockView: View {
                 ScrollView(.horizontal, showsIndicators: true) {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                            let lineColor = foreground(for: line.kind)
                             Text(line.text.isEmpty ? " " : line.text)
-                                .font(.code(fontSize * 0.91))
-                                .foregroundStyle(foreground(for: line.kind))
+                                .font(activeCodeFont)
+                                .foregroundStyle(lineColor)
+                                .shadow(
+                                    color: activeTypography.codeBlockNeedsFauxBold ? lineColor.opacity(0.85) : .clear,
+                                    radius: 0,
+                                    x: activeTypography.codeBlockNeedsFauxBold ? activeTypography.fauxBoldShadowOffset : 0,
+                                    y: 0
+                                )
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 1.5)
+                                .padding(.vertical, diffLineVerticalPadding)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(background(for: line.kind))
                         }
@@ -2446,7 +3507,7 @@ private struct MarkdownDiffBlockView: View {
     }
 }
 
-/// Renders inline GFM spans with clickable `diffcode://` and standard links.
+/// Renders inline GFM spans with rich HTML text styles, multi-font mixing, and clickable `diffcode://` and standard links.
 struct AlmaInlineMarkdownText: View {
     let text: String
     var repoRootPath: String? = nil
@@ -2454,13 +3515,20 @@ struct AlmaInlineMarkdownText: View {
     var weight: Font.Weight = .regular
     var color: Color = .difText
     var textAlignment: TextAlignment = .leading
+    var isHeading: Bool = false
+    var role: MarkdownTextRole? = nil
+    var typography: MarkdownTypographyStyle? = nil
 
     @Environment(\.openURL) private var openURL
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
+    @Environment(\.almaMarkdownTypography) private var envTypography
 
     var body: some View {
+        let resolvedTypography = typography ?? envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+        let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
         let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: text)
         let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
         let horizontalAlignment: Alignment = switch textAlignment {
@@ -2468,7 +3536,7 @@ struct AlmaInlineMarkdownText: View {
         case .center: .center
         case .trailing: .trailing
         }
-        if let selectionCoordinator {
+        if !isSnapshotRender {
             let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
             let baseline = MarkdownAttributedMeasurer.firstBaseline(
                 linkedMarkdown: linked,
@@ -2477,7 +3545,11 @@ struct AlmaInlineMarkdownText: View {
                 weight: weight,
                 color: color,
                 colorScheme: colorScheme,
-                maxWidth: maxWidth
+                maxWidth: maxWidth,
+                textAlignment: textAlignment,
+                isHeading: isHeading,
+                role: resolvedRole,
+                typography: resolvedTypography
             )
             AlmaSelectableMarkdownText(
                 linkedMarkdown: linked,
@@ -2485,27 +3557,20 @@ struct AlmaInlineMarkdownText: View {
                 fontSize: fontSize,
                 weight: weight,
                 color: color,
+                textAlignment: textAlignment,
+                isHeading: isHeading,
+                role: resolvedRole,
+                typography: resolvedTypography,
                 selectionCoordinator: selectionCoordinator,
                 onOpenURL: { url in openURL(url) }
             )
             .alignmentGuide(.firstTextBaseline) { _ in baseline }
-        } else if var attr = try? AttributedString(
-            markdown: linked,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            let _ = styleInlineRuns(&attr)
+        } else {
+            let attr = buildSwiftUIAttributedString(from: linked, role: resolvedRole, typography: resolvedTypography)
             Text(attr)
-                .font(.ui(size: fontSize, weight: weight))
                 .foregroundStyle(color)
                 .tint(Color.difAccent)
-                .multilineTextAlignment(textAlignment)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: horizontalAlignment)
-                .fixedSize(horizontal: false, vertical: true)
-        } else {
-            Text(text)
-                .font(.ui(size: fontSize, weight: weight))
-                .foregroundStyle(color)
+                .lineSpacing(resolvedTypography.lineSpacing)
                 .multilineTextAlignment(textAlignment)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: horizontalAlignment)
@@ -2513,21 +3578,65 @@ struct AlmaInlineMarkdownText: View {
         }
     }
 
-    private func styleInlineRuns(_ attr: inout AttributedString) {
-        let codeFont = Font.code(fontSize * 0.91)
-        for run in attr.runs {
-            let intent = run[AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self]
-            let link = run[AttributeScopes.FoundationAttributes.LinkAttribute.self]
-            if let intent, intent.contains(.code) {
-                attr[run.range][AttributeScopes.SwiftUIAttributes.FontAttribute.self] = codeFont
-                if link == nil {
-                    attr[run.range][AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = Color(Palette.chip)
-                }
+    private func buildSwiftUIAttributedString(
+        from linked: String,
+        role: MarkdownTextRole,
+        typography: MarkdownTypographyStyle
+    ) -> AttributedString {
+        let runs = MarkdownInlineRichParser.parse(linked)
+        guard !runs.isEmpty else {
+            var fallback = AttributedString(text)
+            let presentation = typography.resolveRunPresentation(
+                pointSize: fontSize,
+                requestedWeight: weight,
+                style: MarkdownInlineSpanStyle(),
+                role: role,
+                isHeading: isHeading
+            )
+            fallback[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font(presentation.font)
+            if presentation.needsFauxBold {
+                fallback[AttributeScopes.AppKitAttributes.StrokeWidthAttribute.self] = Double(typography.fauxBoldStrokeWidthPercent)
             }
-            if link != nil {
-                attr[run.range][AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(Palette.accent)
-            }
+            return fallback
         }
+
+        var output = AttributedString()
+        for run in runs {
+            var segment = AttributedString(run.text)
+            let presentation = typography.resolveRunPresentation(
+                pointSize: fontSize,
+                requestedWeight: weight,
+                style: run.style,
+                role: role,
+                isHeading: isHeading
+            )
+            segment[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font(presentation.font)
+            if let link = run.style.link {
+                segment[AttributeScopes.FoundationAttributes.LinkAttribute.self] = link
+                segment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(Palette.accent)
+            }
+            if run.style.isUnderline {
+                segment[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = .single
+            }
+            if presentation.needsFauxBold {
+                segment[AttributeScopes.AppKitAttributes.StrokeWidthAttribute.self] = Double(typography.fauxBoldStrokeWidthPercent)
+            }
+            if run.style.isStrikethrough {
+                segment[AttributeScopes.SwiftUIAttributes.StrikethroughStyleAttribute.self] = .single
+            }
+            if run.style.baselineMode != .normal {
+                let effectiveSize = typography.scaledPointSize(fontSize)
+                let offset = run.style.baselineMode == .superscript ? effectiveSize * 0.34 : -effectiveSize * 0.18
+                segment[AttributeScopes.SwiftUIAttributes.BaselineOffsetAttribute.self] = offset
+            }
+            if run.style.isHighlight {
+                segment[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = Color(MarkdownTypographyStyle.highlightBackgroundNS)
+            } else if (run.style.isCode || run.style.isKbd) && run.style.link == nil {
+                segment[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = Color(Palette.chip)
+            }
+            output.append(segment)
+        }
+        return output
     }
 }
 
@@ -2782,13 +3891,195 @@ extension EnvironmentValues {
 
 /// Lightweight AppKit `NSTextView` wrapper supporting exact substring selection, context menu actions,
 /// floating selection pill, and clickable `diffcode://` / `https://` links without nested scroll views.
+/// Custom `NSLayoutManager` that trims inline `.backgroundColor` rects symmetrically top & bottom so chip backgrounds
+/// do not bleed into inter-line spacing while keeping selection highlights full-height, and draws CJK underlines cleanly
+/// below glyph descenders before glyphs render while leaving pure-English/Latin underlines in AppKit's original path.
+final class MarkdownBackgroundLayoutManager: NSLayoutManager {
+    var verticalChipInset: CGFloat = 0
+
+    private static func containsCJKOrFullwidth(in text: NSString, range: NSRange) -> Bool {
+        guard range.location != NSNotFound,
+              range.length > 0,
+              range.location + range.length <= text.length else { return false }
+        let slice = text.substring(with: range)
+        for scalar in slice.unicodeScalars {
+            let v = scalar.value
+            if (0x4E00...0x9FFF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+                || (0x20000...0x2EBEF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0x3000...0x31FF).contains(v)
+                || (0xFF00...0xFFEF).contains(v)
+                || (0xAC00...0xD7AF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    override func drawUnderline(
+        forGlyphRange glyphRange: NSRange,
+        underlineType underlineVal: NSUnderlineStyle,
+        baselineOffset: CGFloat,
+        lineFragmentRect lineRect: NSRect,
+        lineFragmentGlyphRange lineGlyphRange: NSRange,
+        containerOrigin: NSPoint
+    ) {
+        guard let storage = textStorage, glyphRange.location != NSNotFound, glyphRange.length > 0 else {
+            super.drawUnderline(
+                forGlyphRange: glyphRange,
+                underlineType: underlineVal,
+                baselineOffset: baselineOffset,
+                lineFragmentRect: lineRect,
+                lineFragmentGlyphRange: lineGlyphRange,
+                containerOrigin: containerOrigin
+            )
+            return
+        }
+        let fullString = storage.string as NSString
+        let charRange = characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
+        guard charRange.location != NSNotFound, charRange.length > 0 else { return }
+
+        // Keep pure-English / Latin underlines (including English links) 100% on AppKit's original renderer.
+        guard Self.containsCJKOrFullwidth(in: fullString, range: charRange) else {
+            super.drawUnderline(
+                forGlyphRange: glyphRange,
+                underlineType: underlineVal,
+                baselineOffset: baselineOffset,
+                lineFragmentRect: lineRect,
+                lineFragmentGlyphRange: lineGlyphRange,
+                containerOrigin: containerOrigin
+            )
+            return
+        }
+
+        // Mixed line-level calls can combine CJK and pure-English runs: only forward pure-English sub-runs to AppKit.
+        storage.enumerateAttributes(in: charRange, options: []) { _, subCharRange, _ in
+            guard !Self.containsCJKOrFullwidth(in: fullString, range: subCharRange) else { return }
+            let subGlyphRange = NSIntersectionRange(
+                self.glyphRange(forCharacterRange: subCharRange, actualCharacterRange: nil),
+                glyphRange
+            )
+            guard subGlyphRange.length > 0 else { return }
+            super.drawUnderline(
+                forGlyphRange: subGlyphRange,
+                underlineType: underlineVal,
+                baselineOffset: baselineOffset,
+                lineFragmentRect: lineRect,
+                lineFragmentGlyphRange: lineGlyphRange,
+                containerOrigin: containerOrigin
+            )
+        }
+    }
+
+    override func drawBackground(forGlyphRange glyphsToShow: NSRange, at origin: NSPoint) {
+        super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
+        guard let storage = textStorage, glyphsToShow.location != NSNotFound, glyphsToShow.length > 0 else { return }
+
+        let fullString = storage.string as NSString
+        enumerateLineFragments(forGlyphRange: glyphsToShow) { lineRect, _, container, lineGlyphRange, _ in
+            let clippedGlyphRange = NSIntersectionRange(lineGlyphRange, glyphsToShow)
+            guard clippedGlyphRange.length > 0 else { return }
+            let lineCharRange = self.characterRange(forGlyphRange: clippedGlyphRange, actualGlyphRange: nil)
+            guard lineCharRange.location != NSNotFound, lineCharRange.length > 0 else { return }
+
+            let lineBaselineOffset = self.location(forGlyphAt: lineGlyphRange.location).y
+            let baselineY = lineRect.minY + lineBaselineOffset
+
+            storage.enumerateAttributes(in: lineCharRange, options: []) { attrs, subCharRange, _ in
+                let rawUnderline = (attrs[.underlineStyle] as? NSNumber)?.intValue ?? 0
+                let isLink = attrs[.link] != nil
+                guard rawUnderline != 0 || isLink else { return }
+
+                // Trim trailing newline so the underline does not overshoot the visual text on line endings.
+                var effectiveCharRange = subCharRange
+                while effectiveCharRange.length > 0 {
+                    let lastScalar = fullString.character(at: effectiveCharRange.location + effectiveCharRange.length - 1)
+                    if lastScalar == 0x0A || lastScalar == 0x0D {
+                        effectiveCharRange.length -= 1
+                    } else {
+                        break
+                    }
+                }
+                guard effectiveCharRange.length > 0 else { return }
+                // Only custom-draw CJK/fullwidth underlines below descenders; English/Latin runs stay on super.drawUnderline.
+                guard Self.containsCJKOrFullwidth(in: fullString, range: effectiveCharRange) else { return }
+
+                let runFont = (attrs[.font] as? NSFont) ?? NSFont.systemFont(ofSize: 12.5)
+                let runFontSize = runFont.pointSize
+                let runDescender = abs(runFont.descender)
+
+                let uStyle = NSUnderlineStyle(rawValue: rawUnderline)
+                let thicknessScale: CGFloat = uStyle.contains(.thick) ? 1.45 : (isLink && rawUnderline == 0 ? 0.85 : 1.0)
+                let thickness = max(1.15, min(1.85, runFontSize * 0.09)) * thicknessScale
+                let desiredOffset = max(runDescender * 0.78, runFontSize * 0.26)
+                let underlineY = min(lineRect.maxY - thickness - 0.15, baselineY + desiredOffset)
+
+                let subGlyphs = NSIntersectionRange(
+                    self.glyphRange(forCharacterRange: effectiveCharRange, actualCharacterRange: nil),
+                    clippedGlyphRange
+                )
+                guard subGlyphs.length > 0 else { return }
+                let rect = self.boundingRect(forGlyphRange: subGlyphs, in: container)
+                guard rect.width > 0.5 else { return }
+
+                let drawColor = (attrs[.underlineColor] as? NSColor)
+                    ?? (attrs[.foregroundColor] as? NSColor)
+                    ?? NSColor.labelColor
+                drawColor.setFill()
+                let bar = NSRect(x: origin.x + rect.minX, y: origin.y + underlineY, width: rect.width, height: thickness)
+                NSBezierPath(rect: bar).fill()
+            }
+        }
+    }
+
+    override func fillBackgroundRectArray(
+        _ rectArray: UnsafePointer<NSRect>,
+        count rectCount: Int,
+        forCharacterRange charRange: NSRange,
+        color: NSColor
+    ) {
+        guard verticalChipInset > 0.25,
+              rectCount > 0,
+              charRange.location != NSNotFound,
+              let storage = textStorage,
+              charRange.location < storage.length,
+              let attrColor = storage.attribute(.backgroundColor, at: charRange.location, effectiveRange: nil) as? NSColor,
+              attrColor == color else {
+            super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
+            return
+        }
+
+        var adjusted: [NSRect] = []
+        adjusted.reserveCapacity(rectCount)
+        for idx in 0..<rectCount {
+            var rect = rectArray[idx]
+            let maxInset = max(0, (rect.height - 8) * 0.5)
+            let inset = min(verticalChipInset, maxInset)
+            if inset > 0.25 {
+                rect = rect.insetBy(dx: 0, dy: inset)
+            }
+            adjusted.append(rect)
+        }
+        adjusted.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                super.fillBackgroundRectArray(base, count: buf.count, forCharacterRange: charRange, color: color)
+            }
+        }
+    }
+}
+
 struct AlmaSelectableMarkdownText: NSViewRepresentable {
     let linkedMarkdown: String
     let rawFallbackText: String
     let fontSize: CGFloat
     let weight: Font.Weight
     let color: Color
-    let selectionCoordinator: AlmaMarkdownSelectionCoordinator
+    var textAlignment: TextAlignment = .leading
+    var isHeading: Bool = false
+    var role: MarkdownTextRole? = nil
+    var typography: MarkdownTypographyStyle? = nil
+    let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
     let onOpenURL: (URL) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -2801,7 +4092,22 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var isUpdatingFromSwiftUI = false
         var lastAppliedSignature: Coordinator.RenderSignature?
         var lastAppliedEnvMaxWidth: CGFloat?
+        let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         private var isPublishScheduled = false
+
+        init() {
+            let textStorage = NSTextStorage()
+            textStorage.addLayoutManager(markdownLayoutManager)
+            let textContainer = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+            textContainer.widthTracksTextView = true
+            textContainer.lineFragmentPadding = 0
+            markdownLayoutManager.addTextContainer(textContainer)
+            super.init(frame: .zero, textContainer: textContainer)
+        }
+
+        required init?(coder: NSCoder) {
+            nil
+        }
 
         override func setFrameSize(_ newSize: NSSize) {
             let widthChanged = abs(bounds.width - newSize.width) > 0.5
@@ -3007,24 +4313,38 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             let weightRaw: String
             let color: Color
             let colorScheme: ColorScheme
-            let uiScale: CGFloat
-            let codeFontFamily: String?
+            let alignmentRaw: Int
+            let isHeading: Bool
+            let role: MarkdownTextRole
+            let typography: MarkdownTypographyStyle
         }
 
         init(_ parent: AlmaSelectableMarkdownText) {
             self.parent = parent
         }
 
+        private static func alignmentKey(_ alignment: TextAlignment) -> Int {
+            switch alignment {
+            case .leading: return 0
+            case .center: return 1
+            case .trailing: return 2
+            }
+        }
+
         func makeSignature(for parent: AlmaSelectableMarkdownText, colorScheme: ColorScheme) -> RenderSignature {
-            RenderSignature(
+            let resolvedTypography = parent.typography ?? MarkdownTypographyStyle.current(fontSizeOverride: parent.fontSize)
+            let resolvedRole = parent.role ?? (parent.isHeading ? .heading(level: 1) : .body)
+            return RenderSignature(
                 linkedMarkdown: parent.linkedMarkdown,
                 rawFallbackText: parent.rawFallbackText,
                 fontSize: parent.fontSize,
                 weightRaw: "\(parent.weight)",
                 color: parent.color,
                 colorScheme: colorScheme,
-                uiScale: UI.scale,
-                codeFontFamily: Settings.shared.codeFontFamily
+                alignmentRaw: Self.alignmentKey(parent.textAlignment),
+                isHeading: parent.isHeading,
+                role: resolvedRole,
+                typography: resolvedTypography
             )
         }
 
@@ -3042,7 +4362,11 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 rawFallbackText: parent.rawFallbackText,
                 fontSize: parent.fontSize,
                 weight: parent.weight,
-                color: parent.color
+                color: parent.color,
+                textAlignment: parent.textAlignment,
+                isHeading: parent.isHeading,
+                role: signature.role,
+                typography: signature.typography
             )
             cachedSignature = signature
             cachedAttributed = built
@@ -3072,76 +4396,108 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             rawFallbackText: String,
             fontSize: CGFloat,
             weight: Font.Weight,
-            color: Color
+            color: Color,
+            textAlignment: TextAlignment = .leading,
+            isHeading: Bool = false,
+            role: MarkdownTextRole? = nil,
+            typography: MarkdownTypographyStyle? = nil
         ) -> NSAttributedString {
-            let scaledSize = fontSize * UI.scale
-            let baseNSWeight = nsFontWeight(weight)
-            let baseFont = NSFont.systemFont(ofSize: scaledSize, weight: baseNSWeight)
+            let resolvedTypography = typography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+            let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
+            let basePresentation = resolvedTypography.resolveRunPresentation(
+                pointSize: fontSize,
+                requestedWeight: weight,
+                style: MarkdownInlineSpanStyle(),
+                role: resolvedRole,
+                isHeading: isHeading
+            )
+            let baseFont = basePresentation.font as NSFont
+            let effectiveLineSpacing = max(0, resolvedTypography.lineSpacing)
+            let halfSpacing = effectiveLineSpacing * 0.5
+            let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: baseFont)
+
+            let paragraphStyle = NSMutableParagraphStyle()
+            paragraphStyle.lineSpacing = 0
+            paragraphStyle.minimumLineHeight = baseLineHeight + effectiveLineSpacing
+            paragraphStyle.alignment = switch textAlignment {
+            case .leading: .left
+            case .center: .center
+            case .trailing: .right
+            }
+
             let baseNSColor = NSColor(color)
 
-            guard let attr = try? AttributedString(
-                markdown: linkedMarkdown,
-                options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-            ) else {
-                return NSAttributedString(
-                    string: rawFallbackText,
-                    attributes: [.font: baseFont, .foregroundColor: baseNSColor]
-                )
+            let runs = MarkdownInlineRichParser.parse(linkedMarkdown)
+            guard !runs.isEmpty else {
+                var attrs: [NSAttributedString.Key: Any] = [
+                    .font: baseFont,
+                    .foregroundColor: baseNSColor,
+                    .paragraphStyle: paragraphStyle,
+                ]
+                if basePresentation.needsFauxBold {
+                    attrs[.strokeWidth] = NSNumber(value: Double(resolvedTypography.fauxBoldStrokeWidthPercent))
+                    attrs[.strokeColor] = baseNSColor
+                }
+                if halfSpacing > 0.001 {
+                    attrs[.baselineOffset] = halfSpacing
+                }
+                return NSAttributedString(string: rawFallbackText, attributes: attrs)
             }
 
             let output = NSMutableAttributedString()
-            for run in attr.runs {
-                let fragment = String(attr[run.range].characters)
-                let intent = run[AttributeScopes.FoundationAttributes.InlinePresentationIntentAttribute.self]
-                let link = run[AttributeScopes.FoundationAttributes.LinkAttribute.self]
-
-                var runFont = baseFont
-                if let intent {
-                    if intent.contains(.code) {
-                        runFont = MonospaceFonts.font(family: Settings.shared.codeFontFamily, size: fontSize * 0.91 * UI.scale)
-                    } else {
-                        if intent.contains(.stronglyEmphasized) {
-                            runFont = NSFontManager.shared.convert(runFont, toHaveTrait: .boldFontMask)
-                        }
-                        if intent.contains(.emphasized) {
-                            runFont = NSFontManager.shared.convert(runFont, toHaveTrait: .italicFontMask)
-                        }
-                    }
-                }
-
+            for run in runs {
+                let presentation = resolvedTypography.resolveRunPresentation(
+                    pointSize: fontSize,
+                    requestedWeight: weight,
+                    style: run.style,
+                    role: resolvedRole,
+                    isHeading: isHeading
+                )
+                let runFont = presentation.font as NSFont
+                let runColor = run.style.link != nil ? Palette.accent : baseNSColor
                 var attrs: [NSAttributedString.Key: Any] = [
                     .font: runFont,
-                    .foregroundColor: link != nil ? Palette.accent : baseNSColor,
+                    .foregroundColor: runColor,
+                    .paragraphStyle: paragraphStyle,
                 ]
 
-                if let intent, intent.contains(.code), link == nil {
-                    attrs[.backgroundColor] = Palette.chip
+                if run.style.isUnderline {
+                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    attrs[.underlineColor] = runColor
                 }
-                if let intent, intent.contains(.strikethrough) {
+                if presentation.needsFauxBold {
+                    attrs[.strokeWidth] = NSNumber(value: Double(resolvedTypography.fauxBoldStrokeWidthPercent))
+                    attrs[.strokeColor] = runColor
+                }
+                if run.style.isStrikethrough {
                     attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 }
-                if let link {
+                var totalBaseline = halfSpacing
+                if run.style.baselineMode != .normal {
+                    let effectiveSize = resolvedTypography.scaledPointSize(fontSize)
+                    let scriptOffset = run.style.baselineMode == .superscript ? effectiveSize * 0.34 : -effectiveSize * 0.18
+                    totalBaseline += scriptOffset
+                }
+                if abs(totalBaseline) > 0.001 {
+                    attrs[.baselineOffset] = totalBaseline
+                }
+                if run.style.isHighlight {
+                    attrs[.backgroundColor] = MarkdownTypographyStyle.highlightBackgroundNS
+                } else if (run.style.isCode || run.style.isKbd), run.style.link == nil {
+                    attrs[.backgroundColor] = Palette.chip
+                }
+                if let link = run.style.link {
                     attrs[.link] = link
                     attrs[.cursor] = NSCursor.pointingHand
                 }
 
-                output.append(NSAttributedString(string: fragment, attributes: attrs))
+                output.append(NSAttributedString(string: run.text, attributes: attrs))
             }
             return output
         }
 
         static func nsFontWeight(_ weight: Font.Weight) -> NSFont.Weight {
-            switch weight {
-            case .ultraLight: return .ultraLight
-            case .thin: return .thin
-            case .light: return .light
-            case .medium: return .medium
-            case .semibold: return .semibold
-            case .bold: return .bold
-            case .heavy: return .heavy
-            case .black: return .black
-            default: return .regular
-            }
+            CodeFontWeight.from(weight).nsWeight
         }
     }
 
@@ -3170,6 +4526,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             .cursor: NSCursor.pointingHand,
         ]
         let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
+        tv.markdownLayoutManager.verticalChipInset = sig.typography.chipVerticalInset
         let attr = context.coordinator.attributedString(for: self, signature: sig)
         tv.textStorage?.setAttributedString(attr)
         tv.lastAppliedSignature = sig
@@ -3182,6 +4539,11 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         nsView.onOpenURL = onOpenURL
         let sig = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
         let signatureChanged = nsView.lastAppliedSignature != sig
+        let insetChanged = abs(nsView.markdownLayoutManager.verticalChipInset - sig.typography.chipVerticalInset) > 0.1
+        if insetChanged {
+            nsView.markdownLayoutManager.verticalChipInset = sig.typography.chipVerticalInset
+            nsView.needsDisplay = true
+        }
         if signatureChanged {
             let attr = context.coordinator.attributedString(for: self, signature: sig)
             nsView.isUpdatingFromSwiftUI = true
@@ -3260,8 +4622,8 @@ enum MarkdownAttributedMeasurer {
     private static let maxCacheEntries = 8192
 
     private static let textStorage = NSTextStorage()
-    private static let layoutManager: NSLayoutManager = {
-        let lm = NSLayoutManager()
+    private static let layoutManager: MarkdownBackgroundLayoutManager = {
+        let lm = MarkdownBackgroundLayoutManager()
         textStorage.addLayoutManager(lm)
         return lm
     }()
@@ -3271,6 +4633,10 @@ enum MarkdownAttributedMeasurer {
         layoutManager.addTextContainer(tc)
         return tc
     }()
+
+    static func defaultLineHeight(for font: NSFont) -> CGFloat {
+        layoutManager.defaultLineHeight(for: font)
+    }
 
     private static func quantize(_ value: CGFloat?) -> Int {
         guard let value, value.isFinite else { return -1 }
@@ -3284,8 +4650,19 @@ enum MarkdownAttributedMeasurer {
         weight: Font.Weight,
         color: Color,
         colorScheme: ColorScheme,
-        maxWidth: CGFloat?
+        maxWidth: CGFloat?,
+        textAlignment: TextAlignment = .leading,
+        isHeading: Bool = false,
+        role: MarkdownTextRole? = nil,
+        typography: MarkdownTypographyStyle? = nil
     ) -> CGFloat {
+        let resolvedTypography = typography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+        let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
+        let alignmentRaw: Int = switch textAlignment {
+        case .leading: 0
+        case .center: 1
+        case .trailing: 2
+        }
         let sig = RenderSignature(
             linkedMarkdown: linkedMarkdown,
             rawFallbackText: rawFallbackText,
@@ -3293,8 +4670,10 @@ enum MarkdownAttributedMeasurer {
             weightRaw: "\(weight)",
             color: color,
             colorScheme: colorScheme,
-            uiScale: UI.scale,
-            codeFontFamily: Settings.shared.codeFontFamily
+            alignmentRaw: alignmentRaw,
+            isHeading: isHeading,
+            role: resolvedRole,
+            typography: resolvedTypography
         )
         let attr: NSAttributedString
         if let hit = MarkdownAttributedRenderCache.shared.get(sig) {
@@ -3305,7 +4684,11 @@ enum MarkdownAttributedMeasurer {
                 rawFallbackText: rawFallbackText,
                 fontSize: fontSize,
                 weight: weight,
-                color: color
+                color: color,
+                textAlignment: textAlignment,
+                isHeading: isHeading,
+                role: resolvedRole,
+                typography: resolvedTypography
             )
             MarkdownAttributedRenderCache.shared.set(built, for: sig)
             attr = built
@@ -3315,7 +4698,9 @@ enum MarkdownAttributedMeasurer {
             signature: sig,
             maxWidth: maxWidth,
             fallbackFontSize: fontSize,
-            fallbackWeight: weight
+            fallbackWeight: weight,
+            fallbackRole: resolvedRole,
+            fallbackTypography: resolvedTypography
         )
         return m.firstBaseline
     }
@@ -3342,7 +4727,9 @@ enum MarkdownAttributedMeasurer {
         maxWidth: CGFloat?,
         maxMeasuredWidth: CGFloat? = nil,
         fallbackFontSize: CGFloat = 12.5,
-        fallbackWeight: Font.Weight = .regular
+        fallbackWeight: Font.Weight = .regular,
+        fallbackRole: MarkdownTextRole = .body,
+        fallbackTypography: MarkdownTypographyStyle? = nil
     ) -> Measurement {
         let cacheKey = signature.map {
             CacheKey(
@@ -3383,16 +4770,26 @@ enum MarkdownAttributedMeasurer {
             if computed.isFinite && computed > 0 {
                 baseline = computed
             } else {
-                baseline = NSFont.systemFont(
-                    ofSize: fallbackFontSize * UI.scale,
-                    weight: AlmaSelectableMarkdownText.Coordinator.nsFontWeight(fallbackWeight)
-                ).ascender
+                let fallbackFont = (fallbackTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fallbackFontSize))
+                    .resolvedCTFont(
+                        pointSize: fallbackFontSize,
+                        requestedWeight: fallbackWeight,
+                        style: MarkdownInlineSpanStyle(),
+                        role: fallbackRole,
+                        isHeading: false
+                    ) as NSFont
+                baseline = fallbackFont.ascender
             }
         } else {
-            baseline = NSFont.systemFont(
-                ofSize: fallbackFontSize * UI.scale,
-                weight: AlmaSelectableMarkdownText.Coordinator.nsFontWeight(fallbackWeight)
-            ).ascender
+            let fallbackFont = (fallbackTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fallbackFontSize))
+                .resolvedCTFont(
+                    pointSize: fallbackFontSize,
+                    requestedWeight: fallbackWeight,
+                    style: MarkdownInlineSpanStyle(),
+                    role: fallbackRole,
+                    isHeading: false
+                ) as NSFont
+            baseline = fallbackFont.ascender
         }
 
         let measurement = Measurement(size: size, firstBaseline: baseline)

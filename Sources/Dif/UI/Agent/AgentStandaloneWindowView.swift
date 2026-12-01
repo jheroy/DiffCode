@@ -552,7 +552,7 @@ struct AgentStandaloneWindowView: View {
                     }
 
                     Text(group.title)
-                        .font(.ui(size: 11.5, weight: isLocallyScoped ? .semibold : .medium))
+                        .font(.ui(size: 11.5, weight: .bold))
                         .foregroundStyle(Color.difText)
                         .lineLimit(1)
                         .truncationMode(.middle)

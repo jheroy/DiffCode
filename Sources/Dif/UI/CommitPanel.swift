@@ -348,7 +348,7 @@ struct CommitMessageEditor: NSViewRepresentable {
             guard string.isEmpty, !hasMarkedText() else { return }
             let origin = NSPoint(x: textContainerOrigin.x + (textContainer?.lineFragmentPadding ?? 5), y: textContainerOrigin.y)
             (placeholder as NSString).draw(at: origin, withAttributes: [
-                .font: font ?? NSFont.systemFont(ofSize: 12.5),
+                .font: font ?? NSFont.ui(size: 12.5),
                 .foregroundColor: Palette.textTertiary,
             ])
         }
@@ -451,7 +451,7 @@ struct CommitMessageEditor: NSViewRepresentable {
     }
 
     private func configure(_ view: TextView) {
-        let font = NSFont.systemFont(ofSize: 12.5 * UI.scale)
+        let font = NSFont.ui(size: 12.5)
         if view.font != font { view.font = font }
         view.textColor = Palette.textPrimary
         view.insertionPointColor = Palette.accent

@@ -2219,6 +2219,82 @@ private struct AlmaUserBubbleBlock: View {
     }
 }
 
+@MainActor
+private enum AgentBubbleTypography {
+    static func readingFont(for slot: MarkdownFontSlot, size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        let typography = MarkdownTypographyStyle.current()
+        let style = Settings.shared.markdownSlotStyle(for: slot)
+        let bodyStyle = Settings.shared.markdownSlotStyle(for: .body)
+        let family = style.fontFamily
+            ?? Settings.shared.markdownFontFamily
+            ?? Settings.shared.uiFontFamily
+        let resolvedSize = (style.fontSize ?? bodyStyle.fontSize).map { CGFloat($0) * typography.uiScaleFactor } ?? size
+        let baseWeight = style.fontWeight ?? bodyStyle.fontWeight ?? CodeFontWeight.effectiveWeight(requested: weight, base: typography.bodyWeight)
+        let isBold = (style.emphasis != .regular ? style.emphasis : bodyStyle.emphasis).isBold
+        let isItalic = (style.emphasis != .regular ? style.emphasis : bodyStyle.emphasis).isItalic
+        let effectiveWeight = isBold
+            ? typography.boostedBoldWeight(from: baseWeight)
+            : baseWeight
+        return SystemFonts.swiftUIFont(
+            family: family,
+            size: resolvedSize,
+            weight: effectiveWeight,
+            italic: isItalic
+        )
+    }
+
+    static func toolOutputFont(size: CGFloat, weight: CodeFontWeight = .regular) -> Font {
+        let typography = MarkdownTypographyStyle.current()
+        let style = Settings.shared.markdownSlotStyle(for: .toolOutput)
+        let family = style.fontFamily ?? Settings.shared.codeFontFamily
+        let resolvedSize = style.fontSize.map { CGFloat($0) * typography.uiScaleFactor } ?? size
+        let baseWeight = style.fontWeight ?? weight
+        let effectiveWeight = style.emphasis.isBold
+            ? typography.boostedBoldWeight(from: baseWeight)
+            : baseWeight
+        return Font(CodeFont.resolveFont(
+            family: family,
+            size: resolvedSize,
+            weight: effectiveWeight,
+            italic: style.emphasis.isItalic,
+            ligatures: false
+        ))
+    }
+
+    static var readingLineSpacing: CGFloat {
+        CGFloat(Settings.shared.markdownLineSpacing)
+    }
+
+    static var codeLineSpacing: CGFloat {
+        CGFloat(Settings.shared.markdownCodeLineSpacing)
+    }
+
+    static var fauxBoldShadowOffset: CGFloat {
+        max(0.35, CGFloat(Settings.shared.markdownFauxBoldStrength) * 0.11)
+    }
+
+    static func needsFauxBold(for slot: MarkdownFontSlot, baseRequested: Font.Weight = .regular) -> Bool {
+        let typography = MarkdownTypographyStyle.current()
+        let style = Settings.shared.markdownSlotStyle(for: slot)
+        let bodyStyle = Settings.shared.markdownSlotStyle(for: .body)
+        let isMono = (slot == .toolOutput)
+        let effectiveEmphasis = (!isMono && style.emphasis == .regular) ? bodyStyle.emphasis : style.emphasis
+        guard effectiveEmphasis.isBold else { return false }
+        let family = isMono
+            ? (style.fontFamily ?? Settings.shared.codeFontFamily)
+            : (style.fontFamily ?? Settings.shared.markdownFontFamily ?? Settings.shared.uiFontFamily)
+        let baseWeight = style.fontWeight ?? (isMono ? .regular : (bodyStyle.fontWeight ?? CodeFontWeight.effectiveWeight(requested: baseRequested, base: typography.bodyWeight)))
+        let effectiveWeight = typography.boostedBoldWeight(from: baseWeight)
+        return !SystemFonts.canRenderBoldDifference(
+            family: family,
+            baseWeight: baseWeight,
+            boldWeight: effectiveWeight,
+            italic: effectiveEmphasis.isItalic,
+            design: isMono ? .monospaced : .default
+        )
+    }
+}
+
 /// Shared inner text + file-attachment layout reused by both `AlmaUserBubbleBlock` and the send-flight overlay bubble.
 private struct AlmaUserBubbleCoreBody: View {
     let trimmedText: String
@@ -2248,9 +2324,17 @@ private struct AlmaUserBubbleCoreBody: View {
         }
 
         if hasText {
+            let userFauxBold = AgentBubbleTypography.needsFauxBold(for: .userBubble)
             userMessageTextView(trimmedText)
-                .font(.ui(size: 12.5))
+                .font(AgentBubbleTypography.readingFont(for: .userBubble, size: CGFloat(Settings.shared.markdownFontSize)))
+                .lineSpacing(AgentBubbleTypography.readingLineSpacing)
                 .foregroundStyle(Color.difText)
+                .shadow(
+                    color: userFauxBold ? Color.difText.opacity(0.85) : .clear,
+                    radius: 0,
+                    x: userFauxBold ? AgentBubbleTypography.fauxBoldShadowOffset : 0,
+                    y: 0
+                )
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -2285,7 +2369,11 @@ private struct AlmaUserBubbleCoreBody: View {
                 var token = AttributedString(" \(ref.title) ")
                 token.foregroundColor = badgeFG
                 token.backgroundColor = badgeBG
-                token.font = .ui(size: 12.5, weight: .semibold)
+                token.font = AgentBubbleTypography.readingFont(
+                    for: .userBubble,
+                    size: CGFloat(Settings.shared.markdownFontSize),
+                    weight: .semibold
+                )
                 result.append(token)
             }
         }
@@ -2880,9 +2968,20 @@ struct AlmaThinkingBlockView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 0) {
+                            let thinkingFauxBold = AgentBubbleTypography.needsFauxBold(for: .thinking)
                             Text(visibleText)
-                                .font(.ui(size: 11.5))
+                                .font(AgentBubbleTypography.readingFont(
+                                    for: .thinking,
+                                    size: max(10.5, CGFloat(Settings.shared.markdownFontSize) - 1.5)
+                                ))
+                                .lineSpacing(AgentBubbleTypography.readingLineSpacing * 0.85)
                                 .foregroundStyle(Color.difText2)
+                                .shadow(
+                                    color: thinkingFauxBold ? Color.difText2.opacity(0.85) : .clear,
+                                    radius: 0,
+                                    x: thinkingFauxBold ? AgentBubbleTypography.fauxBoldShadowOffset : 0,
+                                    y: 0
+                                )
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -3126,7 +3225,7 @@ private struct AlmaActiveToolRow: View, Equatable {
                         .foregroundStyle(isFailedOutput ? Color.difRemoved : (entry.isRunning ? Color.orange : Color.difAccent))
 
                     Text(shortenedTitle)
-                        .font(.code(11.5, weight: .medium))
+                        .font(AgentBubbleTypography.toolOutputFont(size: 11.5 * UI.scale, weight: .medium))
                         .foregroundStyle(Color.difText)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -3358,7 +3457,7 @@ struct AlmaActiveOperationCard: View, Equatable {
                         .foregroundStyle(isFailedOutput ? Color.difRemoved : (entry.isRunning ? Color.orange : Color.difAccent))
 
                     Text(shortenedTitle)
-                        .font(.code(11.5, weight: .medium))
+                        .font(AgentBubbleTypography.toolOutputFont(size: 11.5 * UI.scale, weight: .medium))
                         .foregroundStyle(Color.difText)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -3646,7 +3745,8 @@ struct AlmaToolPayloadSectionsView: View {
                     .font(.ui(size: 9.5, weight: .semibold))
                     .foregroundStyle(Color.difText3)
                 Text(input)
-                    .font(.code(10.5))
+                    .font(AgentBubbleTypography.toolOutputFont(size: 10.5 * UI.scale))
+                    .lineSpacing(AgentBubbleTypography.codeLineSpacing)
                     .foregroundStyle(Color.difText2)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -3695,7 +3795,8 @@ struct AlmaToolPayloadSectionsView: View {
 
     private func outputBox(_ output: String) -> some View {
         Text(output)
-            .font(.code(10.5))
+            .font(AgentBubbleTypography.toolOutputFont(size: 10.5 * UI.scale))
+            .lineSpacing(AgentBubbleTypography.codeLineSpacing)
             .foregroundStyle(Color.difText)
             .textSelection(.enabled)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -3768,7 +3869,7 @@ private struct AlmaToolEntryRow: View, Equatable {
                         .foregroundStyle(isFailedOutput ? Color.difRemoved : Color.difText2)
 
                     Text(shortenedTitle)
-                        .font(.code(11, weight: .medium))
+                        .font(AgentBubbleTypography.toolOutputFont(size: 11 * UI.scale, weight: .medium))
                         .foregroundStyle(Color.difText)
                         .lineLimit(1)
                         .truncationMode(.middle)

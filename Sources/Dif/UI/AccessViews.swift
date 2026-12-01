@@ -10,6 +10,7 @@ struct AccessNeededView: View {
     var body: some View {
         NoticeView(symbol: "lock.fill",
                    title: L("\(appName) needs access to \(project.name)", "\(appName) 需要访问 \(project.name)"),
+                   titleWeight: .bold,
                    detail: L("The App Store version can open only the folders you choose. Choose this repository's folder, or a folder above it to cover several repositories at once.",
                              "App Store 版只能打开你选择过的文件夹。请选择这个仓库所在的文件夹，或者选它的上级文件夹，一次覆盖多个仓库。"),
                    note: project.url.path) {
@@ -56,6 +57,7 @@ struct GitMissingView: View {
 private struct NoticeView<Buttons: View>: View {
     let symbol: String
     let title: String
+    var titleWeight: Font.Weight = .semibold
     let detail: String
     var note: String?
     @ViewBuilder let buttons: () -> Buttons
@@ -67,7 +69,7 @@ private struct NoticeView<Buttons: View>: View {
                 .foregroundStyle(Color.difText3)
             VStack(spacing: 8) {
                 Text(title)
-                    .font(.ui(size: 17, weight: .semibold))
+                    .font(.ui(size: 17, weight: titleWeight))
                     .foregroundStyle(Color.difText)
                     .multilineTextAlignment(.center)
                 Text(detail)
