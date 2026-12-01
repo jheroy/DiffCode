@@ -468,7 +468,9 @@ final class TerminalSession: Identifiable {
         }
     }
 
-    /// Ends the shell and everything it started.
+    private nonisolated static let reapQueue = DispatchQueue(label: "dif.terminal.reap", qos: .utility)
+
+    /// Ends the shell and its process group without ever blocking a GCD worker thread in `waitpid`.
     func terminate() {
         guard !hasEnded else { return }
         hasEnded = true
@@ -477,13 +479,95 @@ final class TerminalSession: Identifiable {
         guard let pty else { return }
         self.pty = nil
         let pid = pty.pid
-        // Hang up first, as closing a terminal window does; an interactive shell ignores a plain SIGTERM.
+        // Hang up the whole process group first, as closing a terminal window does; an interactive shell ignores plain SIGTERM.
+        kill(-pid, SIGHUP)
         kill(pid, SIGHUP)
         // Giving up the terminal makes the kernel hang up on whatever is still in the foreground.
         pty.close()
-        DispatchQueue.global(qos: .utility).async {
+        Self.reapProcessTreeAsync(pid: pid)
+    }
+
+    private nonisolated static func reapProcessTreeAsync(pid: pid_t) {
+        reapQueue.async {
             var status: Int32 = 0
-            waitpid(pid, &status, 0) // reap it, so no zombie lingers until Dif quits
+            let immediate = waitpid(pid, &status, WNOHANG)
+            if immediate == pid || (immediate == -1 && errno == ECHILD) {
+                return
+            }
+
+            final class ReapState: @unchecked Sendable {
+                var finished = false
+                var source: DispatchSourceProcess?
+                var termWork: DispatchWorkItem?
+                var killWork: DispatchWorkItem?
+                var finalReapWork: DispatchWorkItem?
+            }
+
+            let state = ReapState()
+            func finishReaping() {
+                guard !state.finished else { return }
+                state.finished = true
+                state.termWork?.cancel()
+                state.killWork?.cancel()
+                state.finalReapWork?.cancel()
+                state.termWork = nil
+                state.killWork = nil
+                state.finalReapWork = nil
+                state.source?.cancel()
+                state.source = nil
+            }
+
+            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: reapQueue)
+            state.source = source
+            source.setEventHandler {
+                var s: Int32 = 0
+                _ = waitpid(pid, &s, WNOHANG)
+                finishReaping()
+            }
+            source.activate()
+
+            // Re-check after activating the source in case the process exited right before activation.
+            let check = waitpid(pid, &status, WNOHANG)
+            if check == pid || (check == -1 && errno == ECHILD) {
+                finishReaping()
+                return
+            }
+
+            let termWork = DispatchWorkItem {
+                guard !state.finished else { return }
+                var s: Int32 = 0
+                let res = waitpid(pid, &s, WNOHANG)
+                if res == pid || (res == -1 && errno == ECHILD) {
+                    finishReaping()
+                    return
+                }
+                kill(-pid, SIGTERM)
+                kill(pid, SIGTERM)
+            }
+            let killWork = DispatchWorkItem {
+                guard !state.finished else { return }
+                var s: Int32 = 0
+                let res = waitpid(pid, &s, WNOHANG)
+                if res == pid || (res == -1 && errno == ECHILD) {
+                    finishReaping()
+                    return
+                }
+                kill(-pid, SIGKILL)
+                kill(pid, SIGKILL)
+            }
+            let finalReapWork = DispatchWorkItem {
+                guard !state.finished else { return }
+                var s: Int32 = 0
+                _ = waitpid(pid, &s, WNOHANG)
+                finishReaping()
+            }
+            state.termWork = termWork
+            state.killWork = killWork
+            state.finalReapWork = finalReapWork
+
+            reapQueue.asyncAfter(deadline: .now() + 1.5, execute: termWork)
+            reapQueue.asyncAfter(deadline: .now() + 3.0, execute: killWork)
+            reapQueue.asyncAfter(deadline: .now() + 3.5, execute: finalReapWork)
         }
     }
 }
@@ -695,9 +779,15 @@ final class TerminalManager {
         isVisible = true
         // A terminal that has not started yet has nothing to read the text; wait for its shell.
         let delay: TimeInterval = session.isStarted ? 0 : 0.6
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak session] in
+            guard let self,
+                  let session,
+                  !session.hasEnded,
+                  self.sessions.contains(where: { $0.id == session.id }) else {
+                return
+            }
             session.view.send(txt: text)
-            self?.focus(session)
+            self.focus(session)
         }
     }
 
@@ -724,6 +814,7 @@ final class TerminalManager {
             isVisible = false
             if wasFocused { store.viewer.focusCanvas() }
         }
+        store.pruneUnusedTransientTerminalHosts()
     }
 
     func removeAll(for project: Project) {
@@ -732,6 +823,7 @@ final class TerminalManager {
             sessions.removeAll { $0.id == session.id }
         }
         lastActive[project.id] = nil
+        store?.pruneUnusedTransientTerminalHosts()
     }
 
     /// Terminals with a program running in them, for the quit confirmation.

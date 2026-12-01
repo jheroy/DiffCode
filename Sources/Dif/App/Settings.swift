@@ -1,5 +1,88 @@
 import AppKit
+import CryptoKit
+import LocalAuthentication
 import Observation
+import Security
+
+/// Abstraction over macOS Keychain for sensitive Settings credentials, allowing safe fallback
+/// in restricted/test environments without prompting UI dialogs.
+protocol SettingsSecretBackend: Sendable {
+    func readSecret(account: String) -> String?
+    func writeSecret(_ secret: String, account: String) -> Bool
+    func deleteSecret(account: String) -> Bool
+}
+
+struct KeychainSecretBackend: SettingsSecretBackend {
+    let service: String
+
+    init(service: String = "com.diffcode.settings.secrets") {
+        self.service = service
+    }
+
+    private static func nonInteractiveAuthContext() -> LAContext {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return context
+    }
+
+    func readSecret(account: String) -> String? {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecReturnData: true,
+            kSecMatchLimit: kSecMatchLimitOne,
+            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func writeSecret(_ secret: String, account: String) -> Bool {
+        let data = Data(secret.utf8)
+        let matchQuery: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
+        ]
+        let updateAttrs: [CFString: Any] = [
+            kSecValueData: data,
+            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus != errSecItemNotFound {
+            return false
+        }
+        var addQuery = matchQuery
+        addQuery[kSecValueData] = data
+        addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        return addStatus == errSecSuccess
+    }
+
+    func deleteSecret(account: String) -> Bool {
+        let query: [CFString: Any] = [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: account,
+            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
+struct DisabledSecretBackend: SettingsSecretBackend {
+    func readSecret(account: String) -> String? { nil }
+    func writeSecret(_ secret: String, account: String) -> Bool { false }
+    func deleteSecret(account: String) -> Bool { false }
+}
 
 /// User preferences, persisted in UserDefaults.
 @MainActor
@@ -259,8 +342,10 @@ final class Settings {
     var aiReviewModels: [String: String]
     /// Unified Agent-style model selection JSON for AI Code Review.
     var aiReviewModelSelectionJSON: String
-    /// Per-project custom icon PNG bytes encoded as base64, keyed by canonical repository path.
+    /// Legacy fallback map for custom icons whose external disk write failed (normal icons live in `projectCustomIconFiles`).
     var projectCustomIcons: [String: String]
+    /// Lightweight index mapping canonical repository path -> external PNG filename under `project-icons/`.
+    var projectCustomIconFiles: [String: String]
     /// Space/comma-separated glob patterns restricting which files enter AI grouping (empty means all files).
     var aiGroupingIncludePatterns: String
     /// When enabled, test files (`*_test.go`, `*Tests.swift`, `tests/...`, etc.) are excluded from AI grouping.
@@ -321,8 +406,7 @@ final class Settings {
             return decoded
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue),
-               let json = String(data: data, encoding: .utf8) {
+            if let json = Self.encodeStableJSON(newValue) {
                 relayConfigJSON = json
             }
         }
@@ -341,8 +425,7 @@ final class Settings {
             }
         }
         set {
-            if let data = try? JSONEncoder().encode(newValue),
-               let json = String(data: data, encoding: .utf8) {
+            if let json = Self.encodeStableJSON(newValue) {
                 directNotifyConfigsJSON = json
             }
         }
@@ -465,41 +548,110 @@ final class Settings {
         save()
     }
 
-    /// Canonical storage key for a repository/project custom icon.
-    static func canonicalProjectIconKey(forRepoPath path: String) -> String {
-        URL(fileURLWithPath: path, isDirectory: true)
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-            .path
+    /// Default directory where externalized project custom icon PNG files are persisted.
+    nonisolated static var defaultProjectIconsDirectory: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("DiffCode", isDirectory: true)
+            .appendingPathComponent("project-icons", isDirectory: true)
     }
 
-    /// Returns custom PNG icon bytes configured for `path`, or `nil` when using the default monogram avatar.
+    /// Canonical storage key for a repository/project custom icon.
+    static func canonicalProjectIconKey(forRepoPath path: String) -> String {
+        let resolved = CanonicalPathCache.resolve(path)
+        return resolved.isEmpty ? path : resolved
+    }
+
+    private nonisolated static func projectIconFilename(forCanonicalKey key: String) -> String {
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return "\(hex).png"
+    }
+
+    /// Returns custom PNG icon bytes configured for `path`, loading on demand from disk with in-memory caching.
     func projectCustomIconData(forRepoPath path: String) -> Data? {
         let key = Self.canonicalProjectIconKey(forRepoPath: path)
-        let b64 = projectCustomIcons[key] ?? projectCustomIcons[path]
-        guard let b64, !b64.isEmpty else { return nil }
-        return Data(base64Encoded: b64)
+        // Touch observable dictionaries so SwiftUI rows automatically refresh when icons change.
+        let filename = projectCustomIconFiles[key] ?? projectCustomIconFiles[path]
+        let legacyBase64 = projectCustomIcons[key] ?? projectCustomIcons[path]
+
+        if let cached = projectIconDataCache[key] {
+            return cached
+        }
+        if let filename, !filename.isEmpty {
+            let fileURL = projectIconsDirectory.appendingPathComponent(filename, isDirectory: false)
+            if let diskData = try? Data(contentsOf: fileURL), !diskData.isEmpty {
+                cacheProjectIconData(diskData, forKey: key)
+                return diskData
+            }
+        }
+        if let legacyBase64, !legacyBase64.isEmpty, let decoded = Data(base64Encoded: legacyBase64), !decoded.isEmpty {
+            cacheProjectIconData(decoded, forKey: key)
+            return decoded
+        }
+        return nil
     }
 
     /// Persists or clears custom PNG icon bytes for the repository at `path`.
     func setProjectCustomIconData(_ data: Data?, forRepoPath path: String) {
         let key = Self.canonicalProjectIconKey(forRepoPath: path)
         if let data, !data.isEmpty {
-            projectCustomIcons[key] = data.base64EncodedString()
-            if key != path {
+            let filename = Self.projectIconFilename(forCanonicalKey: key)
+            if writeProjectIconToDisk(data, filename: filename) {
+                projectCustomIconFiles[key] = filename
+                if key != path {
+                    projectCustomIconFiles.removeValue(forKey: path)
+                }
+                projectCustomIcons.removeValue(forKey: key)
                 projectCustomIcons.removeValue(forKey: path)
+            } else {
+                // Safe fallback if disk storage is unavailable.
+                projectCustomIcons[key] = data.base64EncodedString()
+                if key != path {
+                    projectCustomIcons.removeValue(forKey: path)
+                }
             }
+            cacheProjectIconData(data, forKey: key)
         } else {
+            let existingFile = projectCustomIconFiles[key] ?? projectCustomIconFiles[path]
+            projectCustomIconFiles.removeValue(forKey: key)
+            projectCustomIconFiles.removeValue(forKey: path)
             projectCustomIcons.removeValue(forKey: key)
             projectCustomIcons.removeValue(forKey: path)
+            projectIconDataCache.removeValue(forKey: key)
+            projectIconDataCacheOrder.removeAll { $0 == key }
+            if let existingFile, !existingFile.isEmpty,
+               !projectCustomIconFiles.values.contains(existingFile) {
+                let fileURL = projectIconsDirectory.appendingPathComponent(existingFile, isDirectory: false)
+                try? FileManager.default.removeItem(at: fileURL)
+            }
         }
         save()
     }
 
-    /// Legacy compatibility accessor pointing to the commit provider.
-    var aiAgentProvider: AgentProvider {
-        get { aiCommitProvider }
-        set { aiCommitProvider = newValue }
+    private func cacheProjectIconData(_ data: Data, forKey key: String) {
+        projectIconDataCache[key] = data
+        projectIconDataCacheOrder.removeAll { $0 == key }
+        projectIconDataCacheOrder.append(key)
+        if projectIconDataCacheOrder.count > 64 {
+            let evicted = projectIconDataCacheOrder.removeFirst()
+            projectIconDataCache.removeValue(forKey: evicted)
+        }
+    }
+
+    private func writeProjectIconToDisk(_ data: Data, filename: String) -> Bool {
+        let fm = FileManager.default
+        do {
+            if !fm.fileExists(atPath: projectIconsDirectory.path) {
+                try fm.createDirectory(at: projectIconsDirectory, withIntermediateDirectories: true)
+            }
+            let fileURL = projectIconsDirectory.appendingPathComponent(filename, isDirectory: false)
+            try data.write(to: fileURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// The commit message format to send to AI, falling back to `defaultCommitMessageFormat` when empty.
@@ -659,10 +811,52 @@ final class Settings {
         }
     }
 
-    @ObservationIgnored private let defaults: UserDefaults
+    private enum PersistedValue: Equatable {
+        case string(String)
+        case double(Double)
+        case int(Int)
+        case bool(Bool)
+        case data(Data)
+        case stringArray([String])
+        case stringDict([String: String])
+        case stringArrayDict([String: [String]])
+        case removed
+    }
 
-    init(defaults: UserDefaults = .standard) {
+    private static let relayCredentialAccount = "relay.environmentCredential"
+    private static func notifyAuthTokenAccount(for channel: DirectNotifyChannel) -> String {
+        "notify.\(channel.rawValue).authToken"
+    }
+    private static func notifyTopicOrKeyAccount(for channel: DirectNotifyChannel) -> String {
+        "notify.\(channel.rawValue).topicOrKey"
+    }
+
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let projectIconsDirectory: URL
+    @ObservationIgnored private let secretBackend: any SettingsSecretBackend
+    @ObservationIgnored private var projectIconDataCache: [String: Data] = [:]
+    @ObservationIgnored private var projectIconDataCacheOrder: [String] = []
+    @ObservationIgnored private var lastPersistedValues: [String: PersistedValue] = [:]
+    @ObservationIgnored private var lastEncodedMarkdownSlotStyles: [String: MarkdownSlotStyle] = [:]
+    @ObservationIgnored private var lastPersistedRelayRawJSON: String = ""
+    @ObservationIgnored private var lastPersistedNotifyRawJSON: String = ""
+    /// Keys written during the most recent `save()` call (for diagnostics and unit testing).
+    @ObservationIgnored private(set) var lastSaveWrittenKeys: [String] = []
+
+    init(
+        defaults: UserDefaults = .standard,
+        iconDirectory: URL? = nil,
+        secretBackend: (any SettingsSecretBackend)? = nil
+    ) {
         self.defaults = defaults
+        self.projectIconsDirectory = iconDirectory ?? Self.defaultProjectIconsDirectory
+        if let secretBackend {
+            self.secretBackend = secretBackend
+        } else if defaults === UserDefaults.standard {
+            self.secretBackend = KeychainSecretBackend()
+        } else {
+            self.secretBackend = DisabledSecretBackend()
+        }
         // First launch is dark, as Android Studio's default theme is; a choice made in Settings is kept.
         appearance = Appearance(rawValue: defaults.string(forKey: "appearance") ?? "") ?? .dark
         language = Language.stored(in: defaults)
@@ -772,6 +966,7 @@ final class Settings {
         aiReviewModels = defaults.dictionary(forKey: "aiReviewModels") as? [String: String] ?? legacyModels
         aiReviewModelSelectionJSON = defaults.string(forKey: "aiReviewModelSelectionJSON") ?? ""
         projectCustomIcons = defaults.dictionary(forKey: "projectCustomIcons") as? [String: String] ?? [:]
+        projectCustomIconFiles = defaults.dictionary(forKey: "projectCustomIconFiles") as? [String: String] ?? [:]
         aiGroupingIncludePatterns = defaults.string(forKey: "aiGroupingIncludePatterns") ?? ""
         aiGroupingExcludeTestFiles = defaults.bool(forKey: "aiGroupingExcludeTestFiles")
         let rawBlacklists = defaults.dictionary(forKey: "aiGroupingBlacklists") as? [String: [String]] ?? [:]
@@ -833,111 +1028,441 @@ final class Settings {
         threadTitleInstructions = defaults.string(forKey: "threadTitleInstructions") ?? ""
         threadTitleModelSelectionJSON = defaults.string(forKey: "threadTitleModelSelectionJSON") ?? ""
         openedAgentWorktreePaths = defaults.stringArray(forKey: "openedAgentWorktreePaths") ?? []
+
+        migrateLegacyProjectCustomIconsIfNeeded()
+        hydrateAndMigrateSecretsIfNeeded()
+        capturePersistedSnapshot()
     }
 
-    func save() {
-        defaults.set(appearance.rawValue, forKey: "appearance")
-        defaults.set(fontSize, forKey: "fontSize")
-        defaults.set(uiFontSize, forKey: "uiFontSize")
-        defaults.set(uiFontFamily, forKey: "uiFontFamily")
-        defaults.set(uiFontWeight.rawValue, forKey: "uiFontWeight")
-        defaults.set(markdownFontFamily, forKey: "markdownFontFamily")
-        defaults.set(markdownHeadingFontFamily, forKey: "markdownHeadingFontFamily")
-        defaults.set(markdownFontSize, forKey: "markdownFontSize")
-        defaults.set(markdownFontWeight.rawValue, forKey: "markdownFontWeight")
-        defaults.set(markdownBoldFontWeight.rawValue, forKey: "markdownBoldFontWeight")
-        defaults.set(markdownLineSpacing, forKey: "markdownLineSpacing")
-        defaults.set(markdownCodeLineSpacing, forKey: "markdownCodeLineSpacing")
-        defaults.set(markdownFauxBoldStrength, forKey: "markdownFauxBoldStrength")
-        defaults.set(markdownBodyBrightness, forKey: "markdownBodyBrightness")
-        defaults.set(markdownHeadingBrightness, forKey: "markdownHeadingBrightness")
-        defaults.set(markdownBoldBrightness, forKey: "markdownBoldBrightness")
-        defaults.set(markdownEmphasisBrightness, forKey: "markdownEmphasisBrightness")
-        defaults.set(markdownFontOverrides, forKey: "markdownFontOverrides")
-        if let encodedSlotStyles = try? JSONEncoder().encode(markdownSlotStyles) {
-            defaults.set(encodedSlotStyles, forKey: "markdownSlotStyles")
-        } else {
-            defaults.removeObject(forKey: "markdownSlotStyles")
+    private func migrateLegacyProjectCustomIconsIfNeeded() {
+        guard !projectCustomIcons.isEmpty else { return }
+        var remainingLegacy: [String: String] = [:]
+        var migratedAny = false
+        for (rawPath, base64) in projectCustomIcons {
+            guard !base64.isEmpty, let bytes = Data(base64Encoded: base64), !bytes.isEmpty else {
+                migratedAny = true
+                continue
+            }
+            let key = Self.canonicalProjectIconKey(forRepoPath: rawPath)
+            let filename = Self.projectIconFilename(forCanonicalKey: key)
+            if writeProjectIconToDisk(bytes, filename: filename) {
+                projectCustomIconFiles[key] = filename
+                migratedAny = true
+            } else {
+                remainingLegacy[rawPath] = base64
+            }
         }
-        defaults.set(terminalFontSize, forKey: "terminalFontSize")
-        defaults.set(codeFontFamily, forKey: "codeFontFamily")  // nil removes the key
-        defaults.set(codeFontMainWeight.rawValue, forKey: "codeFontMainWeight")
-        defaults.set(codeFontBoldWeight.rawValue, forKey: "codeFontBoldWeight")
-        defaults.set(codeFontLigatures, forKey: "codeFontLigatures")
-        defaults.set(terminalFontFamily, forKey: "terminalFontFamily")
-        defaults.set(unified, forKey: "unified")
-        defaults.set(ignoreWhitespace, forKey: "ignoreWhitespace")
-        defaults.set(ignoreComments, forKey: "ignoreComments")
-        defaults.set(normalizeJSON, forKey: "normalizeJSON")
-        defaults.set(detectMoves, forKey: "detectMoves")
-        defaults.set(detectRenames, forKey: "detectRenames")
-        defaults.set(collapseUnchanged, forKey: "collapseUnchanged")
-        defaults.set(flatList, forKey: "flatList")
-        defaults.set(sidebarWidth, forKey: "sidebarWidth")
-        defaults.set(listWidth, forKey: "listWidth")
-        defaults.set(terminalHeight, forKey: "terminalHeight")
-        defaults.set(commitBoxHeight, forKey: "commitBoxHeight")
-        defaults.set(followFile, forKey: "followFile")
-        defaults.set(vimMode, forKey: "vimMode")
-        defaults.set(vimRelativeLineNumbers, forKey: "vimRelativeLineNumbers")
-        defaults.set(NSColor.normalizedHexColor(vimCursorColorHex), forKey: "vimCursorColor")
-        defaults.set(stickyLines, forKey: "stickyLines")
-        defaults.set(stickyLinesMaxCount, forKey: "stickyLinesMaxCount")
-        defaults.set(formatGoOnSave, forKey: "formatGoOnSave")
-        defaults.set(showLineDiffBar, forKey: "showLineDiffBar")
-        defaults.set(renderMarkdownPreview, forKey: "renderMarkdownPreview")
-        defaults.set(keepGlassWhenInactive, forKey: "keepGlassWhenInactive")
-        defaults.set(autoOpenThreeWayMerge, forKey: "autoOpenThreeWayMerge")
-        defaults.set(lspJumpOpenMode.rawValue, forKey: "lspJumpOpenMode")
-        defaults.set(lspIdleTimeout.rawValue, forKey: "lspIdleTimeoutSeconds")
-        defaults.set(aiCommitProvider.rawValue, forKey: "aiCommitProvider")
-        defaults.set(aiCommitModels, forKey: "aiCommitModels")
-        defaults.set(aiCommitModelSelectionJSON, forKey: "aiCommitModelSelectionJSON")
-        defaults.set(aiGroupingProvider.rawValue, forKey: "aiGroupingProvider")
-        defaults.set(aiGroupingModels, forKey: "aiGroupingModels")
-        defaults.set(aiGroupingModelSelectionJSON, forKey: "aiGroupingModelSelectionJSON")
-        defaults.set(aiReviewProvider.rawValue, forKey: "aiReviewProvider")
-        defaults.set(aiReviewModels, forKey: "aiReviewModels")
-        defaults.set(aiReviewModelSelectionJSON, forKey: "aiReviewModelSelectionJSON")
-        defaults.set(projectCustomIcons, forKey: "projectCustomIcons")
-        defaults.set(aiGroupingIncludePatterns, forKey: "aiGroupingIncludePatterns")
-        defaults.set(aiGroupingExcludeTestFiles, forKey: "aiGroupingExcludeTestFiles")
-        defaults.set(aiGroupingBlacklists, forKey: "aiGroupingBlacklists")
-        // Keep legacy key aligned with commit provider for downgrade compatibility.
-        defaults.set(aiCommitProvider.rawValue, forKey: "aiAgentProvider")
+        guard migratedAny else { return }
+        projectCustomIcons = remainingLegacy
+        defaults.set(projectCustomIconFiles, forKey: "projectCustomIconFiles")
+        if remainingLegacy.isEmpty {
+            defaults.removeObject(forKey: "projectCustomIcons")
+        } else {
+            defaults.set(remainingLegacy, forKey: "projectCustomIcons")
+        }
+    }
+
+    private func hydrateAndMigrateSecretsIfNeeded() {
+        // 1. Relay credential
+        let storedRelayJSON = relayConfigJSON
+        if !storedRelayJSON.isEmpty,
+           let data = storedRelayJSON.data(using: .utf8),
+           var decoded = try? JSONDecoder().decode(RelayConfiguration.self, from: data) {
+            if let inlineCred = decoded.environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !inlineCred.isEmpty {
+                if secretBackend.writeSecret(inlineCred, account: Self.relayCredentialAccount) {
+                    var sanitized = decoded
+                    sanitized.environmentCredential = nil
+                    if let sanitizedJSON = Self.encodeStableJSON(sanitized) {
+                        defaults.set(sanitizedJSON, forKey: "relayConfigJSON")
+                    }
+                }
+            } else if let storedSecret = secretBackend.readSecret(account: Self.relayCredentialAccount),
+                      !storedSecret.isEmpty {
+                decoded.environmentCredential = storedSecret
+                if let hydratedJSON = Self.encodeStableJSON(decoded) {
+                    relayConfigJSON = hydratedJSON
+                }
+            }
+        } else if let storedSecret = secretBackend.readSecret(account: Self.relayCredentialAccount),
+                  !storedSecret.isEmpty {
+            var config = RelayConfiguration()
+            config.environmentCredential = storedSecret
+            if let hydratedJSON = Self.encodeStableJSON(config) {
+                relayConfigJSON = hydratedJSON
+            }
+        }
+
+        // 2. Direct notify credentials (`authToken` and `topicOrKey`)
+        let storedNotifyJSON = directNotifyConfigsJSON
+        if !storedNotifyJSON.isEmpty,
+           let data = storedNotifyJSON.data(using: .utf8),
+           var decoded = try? JSONDecoder().decode([DirectNotifyConfig].self, from: data) {
+            var sanitized = decoded
+            var migratedAny = false
+            var hydratedAny = false
+
+            for idx in decoded.indices {
+                let channel = decoded[idx].channel
+                if let inlineAuth = decoded[idx].authToken?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !inlineAuth.isEmpty {
+                    if secretBackend.writeSecret(inlineAuth, account: Self.notifyAuthTokenAccount(for: channel)) {
+                        sanitized[idx].authToken = nil
+                        migratedAny = true
+                    }
+                } else if let secret = secretBackend.readSecret(account: Self.notifyAuthTokenAccount(for: channel)),
+                          !secret.isEmpty {
+                    decoded[idx].authToken = secret
+                    hydratedAny = true
+                }
+
+                if let inlineTopic = decoded[idx].topicOrKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !inlineTopic.isEmpty {
+                    if secretBackend.writeSecret(inlineTopic, account: Self.notifyTopicOrKeyAccount(for: channel)) {
+                        sanitized[idx].topicOrKey = nil
+                        migratedAny = true
+                    }
+                } else if let secret = secretBackend.readSecret(account: Self.notifyTopicOrKeyAccount(for: channel)),
+                          !secret.isEmpty {
+                    decoded[idx].topicOrKey = secret
+                    hydratedAny = true
+                }
+            }
+
+            if migratedAny, let sanitizedJSON = Self.encodeStableJSON(sanitized) {
+                defaults.set(sanitizedJSON, forKey: "directNotifyConfigsJSON")
+            }
+            if hydratedAny, let hydratedJSON = Self.encodeStableJSON(decoded) {
+                directNotifyConfigsJSON = hydratedJSON
+            }
+        }
+    }
+
+    private static func encodeStableJSON<T: Encodable>(_ value: T) -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func persistedRelayJSONWithSecretSync() -> String {
+        guard !relayConfigJSON.isEmpty,
+              let data = relayConfigJSON.data(using: .utf8),
+              var decoded = try? JSONDecoder().decode(RelayConfiguration.self, from: data) else {
+            _ = secretBackend.deleteSecret(account: Self.relayCredentialAccount)
+            return relayConfigJSON
+        }
+        let cred = decoded.environmentCredential?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let cred, !cred.isEmpty {
+            if secretBackend.writeSecret(cred, account: Self.relayCredentialAccount) {
+                decoded.environmentCredential = nil
+                return Self.encodeStableJSON(decoded) ?? relayConfigJSON
+            }
+            // Keychain unavailable: fall back safely to UserDefaults so credentials are never lost.
+            return relayConfigJSON
+        } else {
+            _ = secretBackend.deleteSecret(account: Self.relayCredentialAccount)
+            return relayConfigJSON
+        }
+    }
+
+    private func persistedNotifyJSONWithSecretSync() -> String {
+        guard !directNotifyConfigsJSON.isEmpty,
+              let data = directNotifyConfigsJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([DirectNotifyConfig].self, from: data) else {
+            for ch in DirectNotifyChannel.allCases {
+                _ = secretBackend.deleteSecret(account: Self.notifyAuthTokenAccount(for: ch))
+                _ = secretBackend.deleteSecret(account: Self.notifyTopicOrKeyAccount(for: ch))
+            }
+            return directNotifyConfigsJSON
+        }
+
+        var sanitized = decoded
+        var anySanitized = false
+        for idx in decoded.indices {
+            let channel = decoded[idx].channel
+            let auth = decoded[idx].authToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let auth, !auth.isEmpty {
+                if secretBackend.writeSecret(auth, account: Self.notifyAuthTokenAccount(for: channel)) {
+                    sanitized[idx].authToken = nil
+                    anySanitized = true
+                }
+            } else {
+                _ = secretBackend.deleteSecret(account: Self.notifyAuthTokenAccount(for: channel))
+            }
+
+            let topic = decoded[idx].topicOrKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let topic, !topic.isEmpty {
+                if secretBackend.writeSecret(topic, account: Self.notifyTopicOrKeyAccount(for: channel)) {
+                    sanitized[idx].topicOrKey = nil
+                    anySanitized = true
+                }
+            } else {
+                _ = secretBackend.deleteSecret(account: Self.notifyTopicOrKeyAccount(for: channel))
+            }
+        }
+        guard anySanitized, let encoded = Self.encodeStableJSON(sanitized) else {
+            return directNotifyConfigsJSON
+        }
+        return encoded
+    }
+
+    private func currentCommitMessageFormatPersistedValue() -> PersistedValue {
         if commitMessageFormat.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            defaults.removeObject(forKey: "commitMessageFormat")
-        } else {
-            defaults.set(commitMessageFormat, forKey: "commitMessageFormat")
+            return .removed
         }
-        defaults.set(projectsHeight, forKey: "projectsHeight")  // nil removes the key
-        defaults.set(listVisible, forKey: "listVisible")
-        defaults.set(agentPaneVisible, forKey: "agentPaneVisible")
-        defaults.set(min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, agentPaneWidth)), forKey: "agentPaneWidth")
-        defaults.set(agentLayoutMode.rawValue, forKey: "agentLayoutMode")
-        defaults.set(agentChatWidthMode.rawValue, forKey: "agentChatWidthMode")
-        defaults.set(agentActiveTurnSendPreference.rawValue, forKey: "agentActiveTurnSendPreference")
-        defaults.set(agentToolDisclosureMode.rawValue, forKey: "agentToolDisclosureMode")
-        defaults.set(commandToolOutputDefaultExpanded, forKey: "commandToolOutputDefaultExpanded")
-        defaults.set(connectAutoStart, forKey: "connectAutoStart")
-        defaults.set(min(65535, max(0, connectPort)), forKey: "connectPort")
-        defaults.set(relayConfigJSON, forKey: "relayConfigJSON")
-        defaults.set(directNotifyConfigsJSON, forKey: "directNotifyConfigsJSON")
-        defaults.set(notifyRouteBySystemIdle, forKey: "notifyRouteBySystemIdle")
-        defaults.set(
-            Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(notifyIdleThresholdSeconds)).rounded()),
+        return .string(commitMessageFormat)
+    }
+
+    private func optionalStringPersistedValue(_ value: String?) -> PersistedValue {
+        if let value { return .string(value) }
+        return .removed
+    }
+
+    private func optionalDoublePersistedValue(_ value: Double?) -> PersistedValue {
+        if let value { return .double(value) }
+        return .removed
+    }
+
+    private func capturePersistedSnapshot() {
+        var snapshot: [String: PersistedValue] = [:]
+        snapshot.reserveCapacity(96)
+        snapshot["appearance"] = .string(appearance.rawValue)
+        snapshot["fontSize"] = .double(fontSize)
+        snapshot["uiFontSize"] = .double(uiFontSize)
+        snapshot["uiFontFamily"] = optionalStringPersistedValue(uiFontFamily)
+        snapshot["uiFontWeight"] = .string(uiFontWeight.rawValue)
+        snapshot["markdownFontFamily"] = optionalStringPersistedValue(markdownFontFamily)
+        snapshot["markdownHeadingFontFamily"] = optionalStringPersistedValue(markdownHeadingFontFamily)
+        snapshot["markdownFontSize"] = .double(markdownFontSize)
+        snapshot["markdownFontWeight"] = .string(markdownFontWeight.rawValue)
+        snapshot["markdownBoldFontWeight"] = .string(markdownBoldFontWeight.rawValue)
+        snapshot["markdownLineSpacing"] = .double(markdownLineSpacing)
+        snapshot["markdownCodeLineSpacing"] = .double(markdownCodeLineSpacing)
+        snapshot["markdownFauxBoldStrength"] = .double(markdownFauxBoldStrength)
+        snapshot["markdownBodyBrightness"] = .double(markdownBodyBrightness)
+        snapshot["markdownHeadingBrightness"] = .double(markdownHeadingBrightness)
+        snapshot["markdownBoldBrightness"] = .double(markdownBoldBrightness)
+        snapshot["markdownEmphasisBrightness"] = .double(markdownEmphasisBrightness)
+        snapshot["markdownFontOverrides"] = .stringDict(markdownFontOverrides)
+        if let existingSlotData = defaults.data(forKey: "markdownSlotStyles") {
+            snapshot["markdownSlotStyles"] = .data(existingSlotData)
+        } else {
+            snapshot["markdownSlotStyles"] = .removed
+        }
+        lastEncodedMarkdownSlotStyles = markdownSlotStyles
+        snapshot["terminalFontSize"] = .double(terminalFontSize)
+        snapshot["codeFontFamily"] = optionalStringPersistedValue(codeFontFamily)
+        snapshot["codeFontMainWeight"] = .string(codeFontMainWeight.rawValue)
+        snapshot["codeFontBoldWeight"] = .string(codeFontBoldWeight.rawValue)
+        snapshot["codeFontLigatures"] = .bool(codeFontLigatures)
+        snapshot["terminalFontFamily"] = optionalStringPersistedValue(terminalFontFamily)
+        snapshot["unified"] = .bool(unified)
+        snapshot["ignoreWhitespace"] = .bool(ignoreWhitespace)
+        snapshot["ignoreComments"] = .bool(ignoreComments)
+        snapshot["normalizeJSON"] = .bool(normalizeJSON)
+        snapshot["detectMoves"] = .bool(detectMoves)
+        snapshot["detectRenames"] = .bool(detectRenames)
+        snapshot["collapseUnchanged"] = .bool(collapseUnchanged)
+        snapshot["flatList"] = .bool(flatList)
+        snapshot["sidebarWidth"] = .double(sidebarWidth)
+        snapshot["listWidth"] = .double(listWidth)
+        snapshot["terminalHeight"] = .double(terminalHeight)
+        snapshot["commitBoxHeight"] = .double(commitBoxHeight)
+        snapshot["followFile"] = .bool(followFile)
+        snapshot["vimMode"] = .bool(vimMode)
+        snapshot["vimRelativeLineNumbers"] = .bool(vimRelativeLineNumbers)
+        snapshot["vimCursorColor"] = optionalStringPersistedValue(NSColor.normalizedHexColor(vimCursorColorHex))
+        snapshot["stickyLines"] = .bool(stickyLines)
+        snapshot["stickyLinesMaxCount"] = .int(stickyLinesMaxCount)
+        snapshot["formatGoOnSave"] = .bool(formatGoOnSave)
+        snapshot["showLineDiffBar"] = .bool(showLineDiffBar)
+        snapshot["renderMarkdownPreview"] = .bool(renderMarkdownPreview)
+        snapshot["keepGlassWhenInactive"] = .bool(keepGlassWhenInactive)
+        snapshot["autoOpenThreeWayMerge"] = .bool(autoOpenThreeWayMerge)
+        snapshot["lspJumpOpenMode"] = .string(lspJumpOpenMode.rawValue)
+        snapshot["lspIdleTimeoutSeconds"] = .int(lspIdleTimeout.rawValue)
+        snapshot["aiCommitProvider"] = .string(aiCommitProvider.rawValue)
+        snapshot["aiCommitModels"] = .stringDict(aiCommitModels)
+        snapshot["aiCommitModelSelectionJSON"] = .string(aiCommitModelSelectionJSON)
+        snapshot["aiGroupingProvider"] = .string(aiGroupingProvider.rawValue)
+        snapshot["aiGroupingModels"] = .stringDict(aiGroupingModels)
+        snapshot["aiGroupingModelSelectionJSON"] = .string(aiGroupingModelSelectionJSON)
+        snapshot["aiReviewProvider"] = .string(aiReviewProvider.rawValue)
+        snapshot["aiReviewModels"] = .stringDict(aiReviewModels)
+        snapshot["aiReviewModelSelectionJSON"] = .string(aiReviewModelSelectionJSON)
+        snapshot["projectCustomIconFiles"] = projectCustomIconFiles.isEmpty ? .removed : .stringDict(projectCustomIconFiles)
+        snapshot["projectCustomIcons"] = projectCustomIcons.isEmpty ? .removed : .stringDict(projectCustomIcons)
+        snapshot["aiGroupingIncludePatterns"] = .string(aiGroupingIncludePatterns)
+        snapshot["aiGroupingExcludeTestFiles"] = .bool(aiGroupingExcludeTestFiles)
+        snapshot["aiGroupingBlacklists"] = .stringArrayDict(aiGroupingBlacklists)
+        snapshot["aiAgentProvider"] = .string(aiCommitProvider.rawValue)
+        snapshot["commitMessageFormat"] = currentCommitMessageFormatPersistedValue()
+        snapshot["projectsHeight"] = optionalDoublePersistedValue(projectsHeight)
+        snapshot["listVisible"] = .bool(listVisible)
+        snapshot["agentPaneVisible"] = .bool(agentPaneVisible)
+        snapshot["agentPaneWidth"] = .double(min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, agentPaneWidth)))
+        snapshot["agentLayoutMode"] = .string(agentLayoutMode.rawValue)
+        snapshot["agentChatWidthMode"] = .string(agentChatWidthMode.rawValue)
+        snapshot["agentActiveTurnSendPreference"] = .string(agentActiveTurnSendPreference.rawValue)
+        snapshot["agentToolDisclosureMode"] = .string(agentToolDisclosureMode.rawValue)
+        snapshot["commandToolOutputDefaultExpanded"] = .bool(commandToolOutputDefaultExpanded)
+        snapshot["connectAutoStart"] = .bool(connectAutoStart)
+        snapshot["connectPort"] = .int(min(65535, max(0, connectPort)))
+        snapshot["relayConfigJSON"] = .string(defaults.string(forKey: "relayConfigJSON") ?? "")
+        snapshot["directNotifyConfigsJSON"] = .string(defaults.string(forKey: "directNotifyConfigsJSON") ?? "")
+        lastPersistedRelayRawJSON = relayConfigJSON
+        lastPersistedNotifyRawJSON = directNotifyConfigsJSON
+        snapshot["notifyRouteBySystemIdle"] = .bool(notifyRouteBySystemIdle)
+        snapshot["notifyIdleThresholdSeconds"] = .int(
+            Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(notifyIdleThresholdSeconds)).rounded())
+        )
+        snapshot["disabledSkillIDs"] = .stringArray(disabledSkillIDs)
+        snapshot["defaultAgentProviderRaw"] = .string(defaultAgentProviderRaw)
+        snapshot["defaultAgentModelID"] = optionalStringPersistedValue(defaultAgentModelID)
+        snapshot["defaultAgentThoughtLevel"] = optionalStringPersistedValue(defaultAgentThoughtLevel)
+        snapshot["defaultAgentPersonaID"] = optionalStringPersistedValue(defaultAgentPersonaID)
+        snapshot["agentRuntimeModesByProvider"] = .stringDict(agentRuntimeModesByProvider)
+        snapshot["autoGenerateThreadTitles"] = .bool(autoGenerateThreadTitles)
+        snapshot["threadTitleInstructions"] = .string(threadTitleInstructions)
+        snapshot["threadTitleModelSelectionJSON"] = .string(threadTitleModelSelectionJSON)
+        snapshot["openedAgentWorktreePaths"] = .stringArray(openedAgentWorktreePaths)
+        lastPersistedValues = snapshot
+    }
+
+    private func persistIfChanged(_ value: PersistedValue, forKey key: String) {
+        guard lastPersistedValues[key] != value else { return }
+        switch value {
+        case .string(let v): defaults.set(v, forKey: key)
+        case .double(let v): defaults.set(v, forKey: key)
+        case .int(let v): defaults.set(v, forKey: key)
+        case .bool(let v): defaults.set(v, forKey: key)
+        case .data(let v): defaults.set(v, forKey: key)
+        case .stringArray(let v): defaults.set(v, forKey: key)
+        case .stringDict(let v): defaults.set(v, forKey: key)
+        case .stringArrayDict(let v): defaults.set(v, forKey: key)
+        case .removed: defaults.removeObject(forKey: key)
+        }
+        lastPersistedValues[key] = value
+        lastSaveWrittenKeys.append(key)
+    }
+
+    /// Incrementally persists only keys whose value actually changed since load or the previous `save()`.
+    func save() {
+        lastSaveWrittenKeys.removeAll(keepingCapacity: true)
+
+        persistIfChanged(.string(appearance.rawValue), forKey: "appearance")
+        persistIfChanged(.double(fontSize), forKey: "fontSize")
+        persistIfChanged(.double(uiFontSize), forKey: "uiFontSize")
+        persistIfChanged(optionalStringPersistedValue(uiFontFamily), forKey: "uiFontFamily")
+        persistIfChanged(.string(uiFontWeight.rawValue), forKey: "uiFontWeight")
+        persistIfChanged(optionalStringPersistedValue(markdownFontFamily), forKey: "markdownFontFamily")
+        persistIfChanged(optionalStringPersistedValue(markdownHeadingFontFamily), forKey: "markdownHeadingFontFamily")
+        persistIfChanged(.double(markdownFontSize), forKey: "markdownFontSize")
+        persistIfChanged(.string(markdownFontWeight.rawValue), forKey: "markdownFontWeight")
+        persistIfChanged(.string(markdownBoldFontWeight.rawValue), forKey: "markdownBoldFontWeight")
+        persistIfChanged(.double(markdownLineSpacing), forKey: "markdownLineSpacing")
+        persistIfChanged(.double(markdownCodeLineSpacing), forKey: "markdownCodeLineSpacing")
+        persistIfChanged(.double(markdownFauxBoldStrength), forKey: "markdownFauxBoldStrength")
+        persistIfChanged(.double(markdownBodyBrightness), forKey: "markdownBodyBrightness")
+        persistIfChanged(.double(markdownHeadingBrightness), forKey: "markdownHeadingBrightness")
+        persistIfChanged(.double(markdownBoldBrightness), forKey: "markdownBoldBrightness")
+        persistIfChanged(.double(markdownEmphasisBrightness), forKey: "markdownEmphasisBrightness")
+        persistIfChanged(.stringDict(markdownFontOverrides), forKey: "markdownFontOverrides")
+        if markdownSlotStyles != lastEncodedMarkdownSlotStyles {
+            lastEncodedMarkdownSlotStyles = markdownSlotStyles
+            if markdownSlotStyles.isEmpty {
+                persistIfChanged(.removed, forKey: "markdownSlotStyles")
+            } else if let encodedSlotStyles = try? JSONEncoder().encode(markdownSlotStyles) {
+                persistIfChanged(.data(encodedSlotStyles), forKey: "markdownSlotStyles")
+            } else {
+                persistIfChanged(.removed, forKey: "markdownSlotStyles")
+            }
+        }
+        persistIfChanged(.double(terminalFontSize), forKey: "terminalFontSize")
+        persistIfChanged(optionalStringPersistedValue(codeFontFamily), forKey: "codeFontFamily")
+        persistIfChanged(.string(codeFontMainWeight.rawValue), forKey: "codeFontMainWeight")
+        persistIfChanged(.string(codeFontBoldWeight.rawValue), forKey: "codeFontBoldWeight")
+        persistIfChanged(.bool(codeFontLigatures), forKey: "codeFontLigatures")
+        persistIfChanged(optionalStringPersistedValue(terminalFontFamily), forKey: "terminalFontFamily")
+        persistIfChanged(.bool(unified), forKey: "unified")
+        persistIfChanged(.bool(ignoreWhitespace), forKey: "ignoreWhitespace")
+        persistIfChanged(.bool(ignoreComments), forKey: "ignoreComments")
+        persistIfChanged(.bool(normalizeJSON), forKey: "normalizeJSON")
+        persistIfChanged(.bool(detectMoves), forKey: "detectMoves")
+        persistIfChanged(.bool(detectRenames), forKey: "detectRenames")
+        persistIfChanged(.bool(collapseUnchanged), forKey: "collapseUnchanged")
+        persistIfChanged(.bool(flatList), forKey: "flatList")
+        persistIfChanged(.double(sidebarWidth), forKey: "sidebarWidth")
+        persistIfChanged(.double(listWidth), forKey: "listWidth")
+        persistIfChanged(.double(terminalHeight), forKey: "terminalHeight")
+        persistIfChanged(.double(commitBoxHeight), forKey: "commitBoxHeight")
+        persistIfChanged(.bool(followFile), forKey: "followFile")
+        persistIfChanged(.bool(vimMode), forKey: "vimMode")
+        persistIfChanged(.bool(vimRelativeLineNumbers), forKey: "vimRelativeLineNumbers")
+        persistIfChanged(optionalStringPersistedValue(NSColor.normalizedHexColor(vimCursorColorHex)), forKey: "vimCursorColor")
+        persistIfChanged(.bool(stickyLines), forKey: "stickyLines")
+        persistIfChanged(.int(stickyLinesMaxCount), forKey: "stickyLinesMaxCount")
+        persistIfChanged(.bool(formatGoOnSave), forKey: "formatGoOnSave")
+        persistIfChanged(.bool(showLineDiffBar), forKey: "showLineDiffBar")
+        persistIfChanged(.bool(renderMarkdownPreview), forKey: "renderMarkdownPreview")
+        persistIfChanged(.bool(keepGlassWhenInactive), forKey: "keepGlassWhenInactive")
+        persistIfChanged(.bool(autoOpenThreeWayMerge), forKey: "autoOpenThreeWayMerge")
+        persistIfChanged(.string(lspJumpOpenMode.rawValue), forKey: "lspJumpOpenMode")
+        persistIfChanged(.int(lspIdleTimeout.rawValue), forKey: "lspIdleTimeoutSeconds")
+        persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiCommitProvider")
+        persistIfChanged(.stringDict(aiCommitModels), forKey: "aiCommitModels")
+        persistIfChanged(.string(aiCommitModelSelectionJSON), forKey: "aiCommitModelSelectionJSON")
+        persistIfChanged(.string(aiGroupingProvider.rawValue), forKey: "aiGroupingProvider")
+        persistIfChanged(.stringDict(aiGroupingModels), forKey: "aiGroupingModels")
+        persistIfChanged(.string(aiGroupingModelSelectionJSON), forKey: "aiGroupingModelSelectionJSON")
+        persistIfChanged(.string(aiReviewProvider.rawValue), forKey: "aiReviewProvider")
+        persistIfChanged(.stringDict(aiReviewModels), forKey: "aiReviewModels")
+        persistIfChanged(.string(aiReviewModelSelectionJSON), forKey: "aiReviewModelSelectionJSON")
+        persistIfChanged(projectCustomIconFiles.isEmpty ? .removed : .stringDict(projectCustomIconFiles), forKey: "projectCustomIconFiles")
+        persistIfChanged(projectCustomIcons.isEmpty ? .removed : .stringDict(projectCustomIcons), forKey: "projectCustomIcons")
+        persistIfChanged(.string(aiGroupingIncludePatterns), forKey: "aiGroupingIncludePatterns")
+        persistIfChanged(.bool(aiGroupingExcludeTestFiles), forKey: "aiGroupingExcludeTestFiles")
+        persistIfChanged(.stringArrayDict(aiGroupingBlacklists), forKey: "aiGroupingBlacklists")
+        // Keep legacy key aligned with commit provider for downgrade compatibility.
+        persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiAgentProvider")
+        persistIfChanged(currentCommitMessageFormatPersistedValue(), forKey: "commitMessageFormat")
+        persistIfChanged(optionalDoublePersistedValue(projectsHeight), forKey: "projectsHeight")
+        persistIfChanged(.bool(listVisible), forKey: "listVisible")
+        persistIfChanged(.bool(agentPaneVisible), forKey: "agentPaneVisible")
+        persistIfChanged(.double(min(Self.agentPaneRange.upperBound, max(Self.agentPaneRange.lowerBound, agentPaneWidth))), forKey: "agentPaneWidth")
+        persistIfChanged(.string(agentLayoutMode.rawValue), forKey: "agentLayoutMode")
+        persistIfChanged(.string(agentChatWidthMode.rawValue), forKey: "agentChatWidthMode")
+        persistIfChanged(.string(agentActiveTurnSendPreference.rawValue), forKey: "agentActiveTurnSendPreference")
+        persistIfChanged(.string(agentToolDisclosureMode.rawValue), forKey: "agentToolDisclosureMode")
+        persistIfChanged(.bool(commandToolOutputDefaultExpanded), forKey: "commandToolOutputDefaultExpanded")
+        persistIfChanged(.bool(connectAutoStart), forKey: "connectAutoStart")
+        persistIfChanged(.int(min(65535, max(0, connectPort))), forKey: "connectPort")
+        if relayConfigJSON != lastPersistedRelayRawJSON {
+            lastPersistedRelayRawJSON = relayConfigJSON
+            let persistedRelay = persistedRelayJSONWithSecretSync()
+            persistIfChanged(.string(persistedRelay), forKey: "relayConfigJSON")
+        }
+        if directNotifyConfigsJSON != lastPersistedNotifyRawJSON {
+            lastPersistedNotifyRawJSON = directNotifyConfigsJSON
+            let persistedNotify = persistedNotifyJSONWithSecretSync()
+            persistIfChanged(.string(persistedNotify), forKey: "directNotifyConfigsJSON")
+        }
+        persistIfChanged(.bool(notifyRouteBySystemIdle), forKey: "notifyRouteBySystemIdle")
+        persistIfChanged(
+            .int(Int(NotificationRoutingConfig.clampedThreshold(TimeInterval(notifyIdleThresholdSeconds)).rounded())),
             forKey: "notifyIdleThresholdSeconds"
         )
-        defaults.set(disabledSkillIDs, forKey: "disabledSkillIDs")
-        defaults.set(defaultAgentProviderRaw, forKey: "defaultAgentProviderRaw")
-        defaults.set(defaultAgentModelID, forKey: "defaultAgentModelID")
-        defaults.set(defaultAgentThoughtLevel, forKey: "defaultAgentThoughtLevel")
-        defaults.set(defaultAgentPersonaID, forKey: "defaultAgentPersonaID")
-        defaults.set(agentRuntimeModesByProvider, forKey: "agentRuntimeModesByProvider")
-        defaults.set(autoGenerateThreadTitles, forKey: "autoGenerateThreadTitles")
-        defaults.set(threadTitleInstructions, forKey: "threadTitleInstructions")
-        defaults.set(threadTitleModelSelectionJSON, forKey: "threadTitleModelSelectionJSON")
-        defaults.set(openedAgentWorktreePaths, forKey: "openedAgentWorktreePaths")
+        persistIfChanged(.stringArray(disabledSkillIDs), forKey: "disabledSkillIDs")
+        persistIfChanged(.string(defaultAgentProviderRaw), forKey: "defaultAgentProviderRaw")
+        persistIfChanged(optionalStringPersistedValue(defaultAgentModelID), forKey: "defaultAgentModelID")
+        persistIfChanged(optionalStringPersistedValue(defaultAgentThoughtLevel), forKey: "defaultAgentThoughtLevel")
+        persistIfChanged(optionalStringPersistedValue(defaultAgentPersonaID), forKey: "defaultAgentPersonaID")
+        persistIfChanged(.stringDict(agentRuntimeModesByProvider), forKey: "agentRuntimeModesByProvider")
+        persistIfChanged(.bool(autoGenerateThreadTitles), forKey: "autoGenerateThreadTitles")
+        persistIfChanged(.string(threadTitleInstructions), forKey: "threadTitleInstructions")
+        persistIfChanged(.string(threadTitleModelSelectionJSON), forKey: "threadTitleModelSelectionJSON")
+        persistIfChanged(.stringArray(openedAgentWorktreePaths), forKey: "openedAgentWorktreePaths")
         // Not the language: it is written when chosen, so that quitting never puts back a stale one over a
         // choice made since in System Settings.
     }
@@ -1106,27 +1631,29 @@ final class Settings {
     }
 
     /// Persists only a single scalar typography setting key so continuous slider drags do not
-    /// re-encode `markdownSlotStyles` JSON or rewrite all ~80 UserDefaults keys (including icon blobs).
+    /// re-encode `markdownSlotStyles` JSON or rewrite unrelated UserDefaults keys.
     func saveSingleKey(_ value: Double, forKey key: String) {
-        defaults.set(value, forKey: key)
+        lastSaveWrittenKeys.removeAll(keepingCapacity: true)
+        persistIfChanged(.double(value), forKey: key)
     }
 
     func setMarkdownBrightness(_ value: Double, for role: MarkdownTextToneRole) {
         let clamped = Self.clampedMarkdownBrightness(value)
         guard clamped != markdownBrightness(for: role) else { return }
+        lastSaveWrittenKeys.removeAll(keepingCapacity: true)
         switch role {
         case .body:
             markdownBodyBrightness = clamped
-            defaults.set(clamped, forKey: "markdownBodyBrightness")
+            persistIfChanged(.double(clamped), forKey: "markdownBodyBrightness")
         case .heading:
             markdownHeadingBrightness = clamped
-            defaults.set(clamped, forKey: "markdownHeadingBrightness")
+            persistIfChanged(.double(clamped), forKey: "markdownHeadingBrightness")
         case .bold:
             markdownBoldBrightness = clamped
-            defaults.set(clamped, forKey: "markdownBoldBrightness")
+            persistIfChanged(.double(clamped), forKey: "markdownBoldBrightness")
         case .emphasis:
             markdownEmphasisBrightness = clamped
-            defaults.set(clamped, forKey: "markdownEmphasisBrightness")
+            persistIfChanged(.double(clamped), forKey: "markdownEmphasisBrightness")
         }
     }
 

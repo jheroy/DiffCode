@@ -354,6 +354,11 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var loadedStamp: String?
     @ObservationIgnored var onFileWritten: ((URL) -> Void)?
     @ObservationIgnored var onCodeFontChanged: (() -> Void)?
+    @ObservationIgnored var onDocumentContextChanged: (() -> Void)?
+    @ObservationIgnored var documentLoadGeneration: UInt64 = 0
+    @ObservationIgnored var autoSaveGeneration: UInt64 = 0
+    @ObservationIgnored var autoSaveInFlight = false
+    @ObservationIgnored var backgroundWrittenDiskFingerprint: (editorID: ObjectIdentifier, fingerprint: Data)?
     @ObservationIgnored var observers: [NSObjectProtocol] = []
 
     // Annotate (see ViewerAnnotate.swift).
@@ -374,8 +379,11 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var lspDocument: ActiveLSPDocument?
     @ObservationIgnored var lspGeneration: UInt64 = 0
     @ObservationIgnored var lspLifecycleTask: Task<Void, Never>?
+    @ObservationIgnored var pendingLSPCloseURLs: [URL] = []
+    @ObservationIgnored var pendingLSPSyncOp: PendingLSPSyncOp?
     @ObservationIgnored var lspTask: Task<Void, Never>?
     @ObservationIgnored var lspDebounceTimer: Timer?
+    @ObservationIgnored private var markdownPrewarmTask: Task<Void, Never>?
     /// ⌘+Click on a symbol in an LSP-enabled pane (`line` is 0-based, `character` is 0-based UTF-16).
     @ObservationIgnored var onGoToDefinition: ((Int, Int) -> Void)?
     /// ⌥⌘+Click on a symbol in an LSP-enabled pane (`line` is 0-based, `character` is 0-based UTF-16).
@@ -1029,7 +1037,11 @@ final class ViewerModel: CodeCanvasDelegate {
     func clear() {
         captureActiveMarkdownPreviewScroll()
         saveEdits()
+        documentLoadGeneration &+= 1
+        onDocumentContextChanged?()
         loadTask?.cancel()
+        markdownPrewarmTask?.cancel()
+        markdownPrewarmTask = nil
         blameTask?.cancel()
         closeLSPDocument()
         clearSymbolOccurrenceState()
@@ -1081,10 +1093,14 @@ final class ViewerModel: CodeCanvasDelegate {
         }
         // Leaving the text, or reading it again: what was typed goes to the file first.
         saveEdits()
+        documentLoadGeneration &+= 1
+        onDocumentContextChanged?()
         self.request = request
         pendingLine = line
         pendingColumn = column
         loadTask?.cancel()
+        markdownPrewarmTask?.cancel()
+        markdownPrewarmTask = nil
         isLoading = true
         let stamp = baseStamp
         let groupFilter = highlightedGroupHunks
@@ -1099,6 +1115,11 @@ final class ViewerModel: CodeCanvasDelegate {
                 skipSyntaxHighlight: skipSyntaxHighlight
             )
             guard let self, !Task.isCancelled, self.request == request, self.loadedGroupHunks == groupFilter else { return }
+            self.signature = Self.signature(for: request, base: stamp)
+            self.loadedStamp = stamp
+            self.apply(doc, preserveScroll: preserveScroll)
+
+            // Prewarm Markdown blocks off the critical apply path using current live typography & viewport width.
             if request.isDirectFile,
                self.isMarkdownRendered,
                case .text = doc.content,
@@ -1107,22 +1128,26 @@ final class ViewerModel: CodeCanvasDelegate {
                 let source = self.renderedMarkdownSource(for: doc)
                 if !MarkdownBlockCache.shared.isCached(source) {
                     let repoRoot = request.root.path
-                    let mermaidStyle = MarkdownTypographyStyle.current(fontSizeOverride: 13.5).mermaidTextStyle
-                    await Task.detached(priority: .userInitiated) {
+                    let mermaidStyle = MarkdownTypographyStyle.current(settings: self.settings ?? .shared).mermaidTextStyle
+                    let availableWidth: CGFloat? = {
+                        let width = self.container?.bounds.width ?? 0
+                        guard width > 0 else { return nil }
+                        let horizontalPadding: CGFloat = width < 560 ? 18 : 28
+                        return min(920, max(240, width - horizontalPadding * 2))
+                    }()
+                    self.markdownPrewarmTask?.cancel()
+                    self.markdownPrewarmTask = Task.detached(priority: .utility) {
+                        guard !Task.isCancelled else { return }
                         MarkdownBlockCache.shared.prewarmInitial(
                             markdown: source,
                             maxBlocks: 28,
                             repoRootPath: repoRoot,
-                            mermaidAvailableWidth: 860,
+                            mermaidAvailableWidth: availableWidth,
                             mermaidTextStyle: mermaidStyle
                         )
-                    }.value
-                    guard !Task.isCancelled, self.request == request, self.loadedGroupHunks == groupFilter else { return }
+                    }
                 }
             }
-            self.signature = Self.signature(for: request, base: stamp)
-            self.loadedStamp = stamp
-            self.apply(doc, preserveScroll: preserveScroll)
         }
     }
 

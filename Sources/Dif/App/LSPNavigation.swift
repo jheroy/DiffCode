@@ -328,8 +328,9 @@ final class ReferencesPickerModel {
     @ObservationIgnored private var fileCache: [URL: CachedPreviewFile] = [:]
     @ObservationIgnored private var previewDocuments: [URL: DiffDocument] = [:]
     @ObservationIgnored private var previewKey: URL?
-    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var loadTask: Task<Void, Never>?
     @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private(set) var rebuildFilteredCount: Int = 0
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -384,6 +385,7 @@ final class ReferencesPickerModel {
         self.selectedIndex = 0
         self.previewContext = nil
         self.focusToken += 1
+        self.rebuildFilteredCount = 0
 
         // Seed the in-memory cache with the currently open live document (captures unsaved edits & semantic tokens).
         if let viewer = store?.viewer,
@@ -518,19 +520,79 @@ final class ReferencesPickerModel {
         isLoadingPreviews = true
         let urlsToLoad = uncachedOrder
         let sym = symbolName
+        let firstPriorityURL = selectedItem?.fileURL
+        let batchSize = 12
+        let maxConcurrency = 4
         loadTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            for url in urlsToLoad {
-                guard !Task.isCancelled, self.generation == currentGen else { return }
-                let loaded = await Task.detached(priority: .userInitiated) {
-                    Self.readFileForPreview(at: url)
-                }.value
+            var remaining = urlsToLoad
+
+            // Load the initially selected item's file first so its code preview appears immediately.
+            if let firstURL = firstPriorityURL, let idx = remaining.firstIndex(of: firstURL) {
+                remaining.remove(at: idx)
+                let loaded = await withTaskGroup(of: CachedPreviewFile?.self) { group -> CachedPreviewFile? in
+                    group.addTask(priority: .userInitiated) {
+                        guard !Task.isCancelled else { return nil }
+                        return Self.readFileForPreview(at: firstURL)
+                    }
+                    return await group.next() ?? nil
+                }
                 guard !Task.isCancelled, self.generation == currentGen else { return }
                 if let loaded {
-                    self.fileCache[url] = loaded
-                    self.applyLoadedFile(loaded, for: url, symbolName: sym)
+                    self.fileCache[firstURL] = loaded
+                    self.applyLoadedFiles([(firstURL, loaded)], symbolName: sym)
                 }
             }
+
+            // Stream remaining files with structured cancellation and coalesce UI rebuilds into batches.
+            var start = 0
+            while start < remaining.count {
+                guard !Task.isCancelled, self.generation == currentGen else { return }
+                let end = min(start + batchSize, remaining.count)
+                let slice = Array(remaining[start..<end])
+                start = end
+
+                let batchLoaded: [(URL, CachedPreviewFile)] = await withTaskGroup(
+                    of: (URL, CachedPreviewFile)?.self
+                ) { group in
+                    var nextIndex = 0
+                    let initial = min(maxConcurrency, slice.count)
+                    while nextIndex < initial {
+                        let url = slice[nextIndex]
+                        nextIndex += 1
+                        group.addTask(priority: .userInitiated) {
+                            guard !Task.isCancelled, let file = Self.readFileForPreview(at: url) else { return nil }
+                            return (url, file)
+                        }
+                    }
+
+                    var results: [(URL, CachedPreviewFile)] = []
+                    results.reserveCapacity(slice.count)
+                    for await entry in group {
+                        if let entry {
+                            results.append(entry)
+                        }
+                        if !Task.isCancelled, nextIndex < slice.count {
+                            let url = slice[nextIndex]
+                            nextIndex += 1
+                            group.addTask(priority: .userInitiated) {
+                                guard !Task.isCancelled, let file = Self.readFileForPreview(at: url) else { return nil }
+                                return (url, file)
+                            }
+                        }
+                    }
+                    return results
+                }
+
+                guard !Task.isCancelled, self.generation == currentGen else { return }
+                if !batchLoaded.isEmpty {
+                    for (url, file) in batchLoaded {
+                        self.fileCache[url] = file
+                    }
+                    self.applyLoadedFiles(batchLoaded, symbolName: sym)
+                }
+            }
+
             guard !Task.isCancelled, self.generation == currentGen else { return }
             self.isLoadingPreviews = false
         }
@@ -640,6 +702,7 @@ final class ReferencesPickerModel {
     }
 
     private func rebuildFiltered() {
+        rebuildFilteredCount += 1
         let previousID = selectedItem?.id
         let baseMatching = Self.filterItems(items, query: filterQuery, fileFilter: fileFilter, accessFilter: .all)
         var readCount = 0
@@ -671,9 +734,12 @@ final class ReferencesPickerModel {
         updatePreviewForSelection()
     }
 
-    private func applyLoadedFile(_ file: CachedPreviewFile, for url: URL, symbolName: String) {
+    private func applyLoadedFiles(_ loadedFiles: [(URL, CachedPreviewFile)], symbolName: String) {
+        guard !loadedFiles.isEmpty else { return }
+        let filesByURL = Dictionary(uniqueKeysWithValues: loadedFiles)
         var didMutate = false
-        for i in items.indices where items[i].fileURL == url {
+        for i in items.indices {
+            guard let file = filesByURL[items[i].fileURL] else { continue }
             let lineIdx = items[i].lineNumber - 1
             guard lineIdx >= 0, lineIdx < file.lines.count else { continue }
             let trimmed = Self.trimLinePreview(
@@ -697,7 +763,7 @@ final class ReferencesPickerModel {
         }
         if didMutate {
             rebuildFiltered()
-        } else if selectedItem?.fileURL == url {
+        } else if let selectedURL = selectedItem?.fileURL, filesByURL[selectedURL] != nil {
             updatePreviewForSelection()
         }
     }
@@ -1057,8 +1123,15 @@ extension AppStore {
         if externalRequest != nil { externalRequest = nil }
     }
 
+    /// Cancels any in-flight LSP definition/implementation/typeDefinition/references lookup when the viewer changes files.
+    func cancelPendingLSPNavigation() {
+        definitionTask?.cancel()
+        definitionTask = nil
+    }
+
     private struct ResolvedLSPQueryTarget {
         let request: DiffRequest
+        let documentLoadGeneration: UInt64
         let fileURL: URL
         let repoRoot: URL?
         let language: LanguageSpec
@@ -1071,7 +1144,8 @@ extension AppStore {
     }
 
     private func isLSPQueryStillValid(for resolved: ResolvedLSPQueryTarget) -> Bool {
-        guard viewer.request == resolved.request else { return false }
+        guard viewer.documentLoadGeneration == resolved.documentLoadGeneration,
+              viewer.request == resolved.request else { return false }
         if resolved.isLiveDocument {
             return viewer.lspDocument?.fileURL == resolved.fileURL
         }
@@ -1091,16 +1165,21 @@ extension AppStore {
             return nil
         }
 
+        let loadGen = viewer.documentLoadGeneration
         let symbol = symbolAt(line: line, utf16Column: character)
 
         if request.isLiveFile {
             guard let active = await viewer.ensureLSPDocumentSynced() else { return nil }
-            guard !Task.isCancelled, viewer.request == request, viewer.lspDocument?.fileURL == active.fileURL else {
+            guard !Task.isCancelled,
+                  viewer.documentLoadGeneration == loadGen,
+                  viewer.request == request,
+                  viewer.lspDocument?.fileURL == active.fileURL else {
                 return nil
             }
             let liveText = viewer.document?.right.lines.joined(separator: "\n")
             return ResolvedLSPQueryTarget(
                 request: request,
+                documentLoadGeneration: loadGen,
                 fileURL: active.fileURL,
                 repoRoot: active.repoRoot,
                 language: active.language,
@@ -1127,14 +1206,22 @@ extension AppStore {
         let offsetInSymbol = max(0, min(character - symbol.range.lowerBound, max(0, symbol.range.count - 1)))
 
         let diskLines: [String]? = await Task.detached(priority: .userInitiated) {
+            if let fileSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path))?[.size] as? NSNumber,
+               fileSize.intValue > DiffLoader.maxTextBytes {
+                return nil
+            }
             guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe),
+                  data.count <= DiffLoader.maxTextBytes,
                   !TextCodec.looksBinary(data) else {
                 return nil
             }
             return TextCodec.splitLines(TextCodec.decode(data))
         }.value
 
-        guard !Task.isCancelled, viewer.request == request, viewer.document === doc else { return nil }
+        guard !Task.isCancelled,
+              viewer.documentLoadGeneration == loadGen,
+              viewer.request == request,
+              viewer.document === doc else { return nil }
         guard let diskLines,
               let mapped = LSPNavigationHelper.mapSymbolToWorkingTree(
                   symbolName: symbol.name,
@@ -1150,6 +1237,7 @@ extension AppStore {
 
         return ResolvedLSPQueryTarget(
             request: request,
+            documentLoadGeneration: loadGen,
             fileURL: fileURL,
             repoRoot: canonicalRepoRoot,
             language: doc.language,
@@ -1288,68 +1376,14 @@ extension AppStore {
         }
     }
 
-    /// Explicit "Go to Definition" (e.g. from context menu): always resolves `textDocument/definition`.
-    func goToDefinition(atLine line: Int, utf16Column character: Int) {
-        guard AppEnvironment.hasLSP, viewer.isCurrentDocumentLSPEnabled else { return }
-        let lsp = viewer.lspManager
-
-        definitionTask?.cancel()
-        definitionTask = Task { @MainActor [weak self] in
-            guard let self, let resolved = await self.resolveLSPQueryTarget(line: line, character: character) else { return }
-            let origin = self.makeJumpLocation(
-                from: resolved.request,
-                line1Based: line + 1,
-                column: character
-            )
-            let rawDefs = await lsp.definition(
-                fileURL: resolved.fileURL,
-                line: resolved.line,
-                character: resolved.character,
-                text: resolved.text,
-                language: resolved.language,
-                repoRoot: resolved.repoRoot
-            )
-            guard !Task.isCancelled, self.isLSPQueryStillValid(for: resolved) else { return }
-
-            let defs = LSPManager.deduplicateLocations(rawDefs).filter { $0.fileURL != nil }
-            guard !defs.isEmpty else {
-                self.showToast(L("No definition found", "未找到定义"))
-                return
-            }
-
-            if defs.count == 1 {
-                self.navigateToLSPLocation(
-                    defs[0],
-                    origin: origin,
-                    originFileURL: resolved.fileURL,
-                    originRepoRoot: resolved.repoRoot
-                )
-            } else {
-                let name = resolved.symbolName
-                let title = name.isEmpty
-                    ? L("Definitions", "声明列表")
-                    : L("Definitions of \(name)", "声明：\(name)")
-                self.presentReferencesPicker(
-                    symbolName: name,
-                    title: title,
-                    locations: defs,
-                    declarations: defs,
-                    origin: origin,
-                    originFileURL: resolved.fileURL,
-                    originRepoRoot: resolved.repoRoot
-                )
-            }
-        }
-    }
-
-    /// Compatibility overload forwarding to `goToDefinition(atLine:utf16Column:)`.
-    func goToDefinition(line: Int, character: Int) {
-        goToDefinition(atLine: line, utf16Column: character)
-    }
-
-    /// Explicit "Go to Implementation" (`gi` / `gu` / `⌥⌘+Click` / context menu):
-    /// resolves `textDocument/implementation` (interface <-> concrete implementations).
-    func goToImplementation(atLine line: Int, utf16Column character: Int) {
+    private func navigateToLSPSymbolTargets(
+        atLine line: Int,
+        utf16Column character: Int,
+        emptyToast: String,
+        pickerTitle: @escaping @MainActor (String) -> String,
+        passTargetsAsDeclarations: Bool,
+        query: @escaping @MainActor (LSPManager, ResolvedLSPQueryTarget) async -> [LSPLocation]
+    ) {
         guard AppEnvironment.hasLSP, viewer.isCurrentDocumentLSPEnabled else { return }
         let lsp = viewer.lspManager
 
@@ -1359,86 +1393,19 @@ extension AppStore {
                   let resolved = await self.resolveLSPQueryTarget(
                       line: line,
                       character: character,
-                      emptyToast: L("No implementations found", "未找到实现")
+                      emptyToast: emptyToast
                   ) else { return }
             let origin = self.makeJumpLocation(
                 from: resolved.request,
                 line1Based: line + 1,
                 column: character
             )
-            let rawImpls = await lsp.implementation(
-                fileURL: resolved.fileURL,
-                line: resolved.line,
-                character: resolved.character,
-                text: resolved.text,
-                language: resolved.language,
-                repoRoot: resolved.repoRoot
-            )
-            guard !Task.isCancelled, self.isLSPQueryStillValid(for: resolved) else { return }
-
-            let impls = LSPManager.deduplicateLocations(rawImpls).filter { $0.fileURL != nil }
-            guard !impls.isEmpty else {
-                self.showToast(L("No implementations found", "未找到实现"))
-                return
-            }
-
-            if impls.count == 1 {
-                self.navigateToLSPLocation(
-                    impls[0],
-                    origin: origin,
-                    originFileURL: resolved.fileURL,
-                    originRepoRoot: resolved.repoRoot
-                )
-            } else {
-                let name = resolved.symbolName
-                let title = name.isEmpty
-                    ? L("Implementations", "实现列表")
-                    : L("Implementations of \(name)", "实现：\(name)")
-                self.presentReferencesPicker(
-                    symbolName: name,
-                    title: title,
-                    locations: impls,
-                    declarations: [],
-                    origin: origin,
-                    originFileURL: resolved.fileURL,
-                    originRepoRoot: resolved.repoRoot
-                )
-            }
-        }
-    }
-
-    /// Explicit "Go to Type Definition" (`gy` / context menu / Command):
-    /// resolves `textDocument/typeDefinition` (variable, parameter, or field -> its type/struct definition).
-    func goToTypeDefinition(atLine line: Int, utf16Column character: Int) {
-        guard AppEnvironment.hasLSP, viewer.isCurrentDocumentLSPEnabled else { return }
-        let lsp = viewer.lspManager
-
-        definitionTask?.cancel()
-        definitionTask = Task { @MainActor [weak self] in
-            guard let self,
-                  let resolved = await self.resolveLSPQueryTarget(
-                      line: line,
-                      character: character,
-                      emptyToast: L("No type definition found", "未找到类型定义")
-                  ) else { return }
-            let origin = self.makeJumpLocation(
-                from: resolved.request,
-                line1Based: line + 1,
-                column: character
-            )
-            let rawTargets = await lsp.typeDefinition(
-                fileURL: resolved.fileURL,
-                line: resolved.line,
-                character: resolved.character,
-                text: resolved.text,
-                language: resolved.language,
-                repoRoot: resolved.repoRoot
-            )
+            let rawTargets = await query(lsp, resolved)
             guard !Task.isCancelled, self.isLSPQueryStillValid(for: resolved) else { return }
 
             let targets = LSPManager.deduplicateLocations(rawTargets).filter { $0.fileURL != nil }
             guard !targets.isEmpty else {
-                self.showToast(L("No type definition found", "未找到类型定义"))
+                self.showToast(emptyToast)
                 return
             }
 
@@ -1451,19 +1418,89 @@ extension AppStore {
                 )
             } else {
                 let name = resolved.symbolName
-                let title = name.isEmpty
-                    ? L("Type Definitions", "类型定义列表")
-                    : L("Type Definition of \(name)", "类型定义：\(name)")
                 self.presentReferencesPicker(
                     symbolName: name,
-                    title: title,
+                    title: pickerTitle(name),
                     locations: targets,
-                    declarations: [],
+                    declarations: passTargetsAsDeclarations ? targets : [],
                     origin: origin,
                     originFileURL: resolved.fileURL,
                     originRepoRoot: resolved.repoRoot
                 )
             }
+        }
+    }
+
+    /// Explicit "Go to Definition" (e.g. from context menu): always resolves `textDocument/definition`.
+    func goToDefinition(atLine line: Int, utf16Column character: Int) {
+        navigateToLSPSymbolTargets(
+            atLine: line,
+            utf16Column: character,
+            emptyToast: L("No definition found", "未找到定义"),
+            pickerTitle: { name in
+                name.isEmpty ? L("Definitions", "声明列表") : L("Definitions of \(name)", "声明：\(name)")
+            },
+            passTargetsAsDeclarations: true
+        ) { lsp, resolved in
+            await lsp.definition(
+                fileURL: resolved.fileURL,
+                line: resolved.line,
+                character: resolved.character,
+                text: resolved.text,
+                language: resolved.language,
+                repoRoot: resolved.repoRoot
+            )
+        }
+    }
+
+    /// Compatibility overload forwarding to `goToDefinition(atLine:utf16Column:)`.
+    func goToDefinition(line: Int, character: Int) {
+        goToDefinition(atLine: line, utf16Column: character)
+    }
+
+    /// Explicit "Go to Implementation" (`gi` / `gu` / `⌥⌘+Click` / context menu):
+    /// resolves `textDocument/implementation` (interface <-> concrete implementations).
+    func goToImplementation(atLine line: Int, utf16Column character: Int) {
+        navigateToLSPSymbolTargets(
+            atLine: line,
+            utf16Column: character,
+            emptyToast: L("No implementations found", "未找到实现"),
+            pickerTitle: { name in
+                name.isEmpty ? L("Implementations", "实现列表") : L("Implementations of \(name)", "实现：\(name)")
+            },
+            passTargetsAsDeclarations: false
+        ) { lsp, resolved in
+            await lsp.implementation(
+                fileURL: resolved.fileURL,
+                line: resolved.line,
+                character: resolved.character,
+                text: resolved.text,
+                language: resolved.language,
+                repoRoot: resolved.repoRoot
+            )
+        }
+    }
+
+    /// Explicit "Go to Type Definition" (`gy` / context menu / Command):
+    /// resolves `textDocument/typeDefinition` (variable, parameter, or field -> its type/struct definition).
+    func goToTypeDefinition(atLine line: Int, utf16Column character: Int) {
+        navigateToLSPSymbolTargets(
+            atLine: line,
+            utf16Column: character,
+            emptyToast: L("No type definition found", "未找到类型定义"),
+            pickerTitle: { name in
+                name.isEmpty ? L("Type Definitions", "类型定义列表") : L("Type Definition of \(name)", "类型定义：\(name)")
+            },
+            passTargetsAsDeclarations: false
+        ) { lsp, resolved in
+            await lsp.typeDefinition(
+                fileURL: resolved.fileURL,
+                line: resolved.line,
+                character: resolved.character,
+                text: resolved.text,
+                language: resolved.language,
+                repoRoot: resolved.repoRoot
+            )
         }
     }
 
@@ -1728,11 +1765,13 @@ extension AppStore {
                viewer.highlightedGroupHunks == location.groupHunks,
                viewer.document != nil,
                !viewer.isLoading {
+                showViewerFromReplaceAgentIfNeeded()
                 viewer.reveal(line: location.line, column: location.column, resetVimToNormal: true)
                 viewer.focusCanvas()
                 return
             }
             if savedRequest.isExternalFile {
+                showViewerFromReplaceAgentIfNeeded()
                 externalRequest = savedRequest
                 viewer.setBaseStamp(nil)
                 syncGroupHunkFilter(nil, for: savedRequest)
@@ -1743,14 +1782,9 @@ extension AppStore {
             let canonicalRoot = LSPURI.canonicalFileURL(savedRequest.root)
             if let project = location.projectID.flatMap({ id in projects.first { $0.id == id } })
                 ?? projects.first(where: { LSPURI.canonicalFileURL($0.url) == canonicalRoot }) {
-                if selectedProjectID != project.id {
-                    currentProject?.cancelAIGroupGeneration()
-                    selectedProjectID = project.id
-                    persistProjects()
-                }
+                switchSelectedProjectForNavigation(to: project, showViewer: true)
                 exitExternalFileMode()
                 pendingGroupHunkFocus = nil
-                uncollapseAncestors(of: project)
                 if let tabRaw = location.projectTabRaw, let tab = ProjectTab(rawValue: tabRaw), project.tab != tab {
                     project.tab = tab
                 }
@@ -1776,6 +1810,7 @@ extension AppStore {
            viewer.document != nil,
            !viewer.isLoading {
             // Same currently open file: restore exact caret + scroll in-place without reloading from disk or losing edits.
+            showViewerFromReplaceAgentIfNeeded()
             viewer.reveal(line: location.line, column: location.column, resetVimToNormal: true)
             viewer.focusCanvas()
             return

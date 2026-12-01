@@ -77,10 +77,19 @@ final class AppStore {
     @ObservationIgnored var worktreeStates: [UUID: WorktreeWorkspaceState] = [:]
     @ObservationIgnored var preForeignAgentSnapshot: PreForeignAgentSnapshot?
     @ObservationIgnored var transientTerminalHostsByPath: [String: Project] = [:]
+    @ObservationIgnored var transientTerminalHostOrder: [String] = []
+    @ObservationIgnored private var worktreeSyncGenerationByProjectID: [UUID: UInt64] = [:]
     @ObservationIgnored var agentServices: AgentServicesCoordinator?
     @ObservationIgnored var suppressAgentSwitchReconcile = false
     @ObservationIgnored var lastWorkspaceFilesRootKey: String?
     @ObservationIgnored var lastWorkspaceFilesRefreshAt: Date = .distantPast
+    @ObservationIgnored private var externalOpenRequestGeneration = 0
+    @ObservationIgnored private var metadataProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var dormantMetadataProbeTask: Task<Void, Never>?
+    private var currentFileDiskCheckRevision = 0
+    @ObservationIgnored private var currentFileDiskCache: (path: String, stamp: Int, exists: Bool)?
+    @ObservationIgnored private var currentFileDiskCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var currentFileDiskCheckKey: String?
 
     var activeAgentConversation: AgentConversation? {
         guard let activeAgentConversationID else { return nil }
@@ -266,6 +275,7 @@ final class AppStore {
         viewer.onOpenAnnotation = { [weak self] entry in self?.openAnnotation(entry) }
         viewer.onGoToDefinition = { [weak self] line, col in self?.smartLSPNavigate(line: line, character: col) }
         viewer.onGoToImplementation = { [weak self] line, col in self?.goToImplementation(atLine: line, utf16Column: col) }
+        viewer.onDocumentContextChanged = { [weak self] in self?.cancelPendingLSPNavigation() }
         viewer.onVimAction = { [weak self] action, line, col in self?.handleVimAction(action, line: line, column: col) }
         viewer.onRecordJump = { [weak self] line, col in self?.recordJumpOrigin(line0Based: line, column: col) }
         viewer.onWillSwitchFile = { [weak self] previousRequest, line, col in
@@ -400,13 +410,37 @@ final class AppStore {
     }
 
     /// Refreshes deferred while the window was hidden run now, plus any visible project whose git metadata
-    /// updated while occluded or coalesced.
+    /// updated while occluded or coalesced (probed off the main thread to avoid foreground hitching).
     func windowBecameVisible() {
+        var probes: [Project.GitMetadataRefreshProbe] = []
+        probes.reserveCapacity(projects.count)
         for project in projects {
             if project.needsRefreshWhenVisible {
                 project.refresh()
-            } else if !project.isDormant, !project.needsAccess, project.hasNewerGitMetadataThanLastRefresh() {
-                project.refresh()
+            } else if let probe = project.gitMetadataRefreshProbe() {
+                probes.append(probe)
+            }
+        }
+        metadataProbeTask?.cancel()
+        guard !probes.isEmpty else {
+            metadataProbeTask = nil
+            return
+        }
+        let probeSnapshot = probes
+        metadataProbeTask = Task { @MainActor [weak self] in
+            let staleIDs = await Task.detached(priority: .utility) { () -> [UUID] in
+                var ids: [UUID] = []
+                for probe in probeSnapshot {
+                    if Task.isCancelled { return [] }
+                    if Project.hasNewerGitMetadata(at: probe.rootURL, gitDirectory: probe.gitDirectory, since: probe.lastRefresh) {
+                        ids.append(probe.projectID)
+                    }
+                }
+                return ids
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            for id in staleIDs {
+                self.project(id)?.refresh()
             }
         }
     }
@@ -520,9 +554,9 @@ final class AppStore {
         }
     }
 
-    func openExternalTargets(_ targets: [ExternalOpenTarget]) {
+    func openExternalTargets(_ targets: [ExternalOpenTarget], fromURLScheme: Bool = false) {
         Task { @MainActor in
-            await self.openExternalTargetsAsync(targets)
+            await self.openExternalTargetsAsync(targets, fromURLScheme: fromURLScheme)
         }
     }
 
@@ -536,17 +570,22 @@ final class AppStore {
     func openExternalTargetsAsync(
         _ targets: [ExternalOpenTarget],
         fromAgentChat: Bool = false,
+        fromURLScheme: Bool = false,
         repoRootHint: String? = nil
     ) async {
+        externalOpenRequestGeneration &+= 1
+        let requestGeneration = externalOpenRequestGeneration
+
         let access = FolderAccess.shared
         let fileManager = FileManager.default
-        if !fromAgentChat {
+        if !fromAgentChat && !fromURLScheme {
             for target in targets where fileManager.fileExists(atPath: target.fileURL.path) {
                 access.remember(target.fileURL)
             }
         }
 
         var landedDirectoryProject: Project?
+        var pendingSchemeDirectory: ExternalOpenTarget?
         var landedFile: (project: Project, relativePath: String, line: Int?, column: Int?, mode: OpenTargetMode)?
         var landedExternalFile: (fileURL: URL, repoRoot: URL?, workspaceRoot: URL?, line: Int?, column: Int?)?
         var touchedProjects = false
@@ -599,6 +638,7 @@ final class AppStore {
         }
 
         for target in targets {
+            guard requestGeneration == externalOpenRequestGeneration else { return }
             let effectiveHintRoot = target.rootURL ?? repoRootHint.map { URL(fileURLWithPath: $0, isDirectory: true) }
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: target.fileURL.path, isDirectory: &isDirectory) else {
@@ -620,16 +660,30 @@ final class AppStore {
                     }
                     continue
                 }
+                if fromURLScheme {
+                    if let existing = findProject(matching: target.fileURL) {
+                        landedDirectoryProject = landedDirectoryProject ?? existing
+                    } else {
+                        // Never silently register an unknown directory or run `git` against it from an external URL scheme.
+                        pendingSchemeDirectory = pendingSchemeDirectory ?? target
+                    }
+                    continue
+                }
                 let roots = await Git.repositories(for: target.fileURL)
+                guard requestGeneration == externalOpenRequestGeneration else { return }
                 if roots.isEmpty {
                     rejected += 1
-                    if refusal == nil { refusal = await Git.refusal(at: target.fileURL) }
+                    if refusal == nil {
+                        refusal = await Git.refusal(at: target.fileURL)
+                        guard requestGeneration == externalOpenRequestGeneration else { return }
+                    }
                     access.release(target.fileURL.path, keepingFor: self.projects.map(\.url.path))
                 }
                 for root in roots {
                     let path = root.standardizedFileURL.path
                     if !access.covers(path) {
                         guard await self.requestAccess(to: root) else { continue }
+                        guard requestGeneration == externalOpenRequestGeneration else { return }
                     }
                     if let existing = findProject(matching: root) {
                         if existing.worktreeOf == nil {
@@ -641,6 +695,7 @@ final class AppStore {
                         continue
                     }
                     let project = await installProjectOrWorktree(at: root)
+                    guard requestGeneration == externalOpenRequestGeneration else { return }
                     project.refresh()
                     touchedProjects = true
                     landedDirectoryProject = landedDirectoryProject ?? project
@@ -653,25 +708,33 @@ final class AppStore {
                     landedFile = (project, relPath, target.line, target.column, target.mode)
                 } else {
                     let repoRoot = await Git.repositoryRoot(for: target.fileURL.deletingLastPathComponent())
+                    guard requestGeneration == externalOpenRequestGeneration else { return }
                     landedExternalFile = (target.fileURL, repoRoot, effectiveHintRoot, target.line, target.column)
+                }
+                continue
+            }
+
+            if fromURLScheme {
+                if let (project, relPath) = findOpenProjectContaining(url: target.fileURL, hintedRoot: effectiveHintRoot) {
+                    landedFile = (project, relPath, target.line, target.column, target.mode)
+                } else {
+                    // For unregistered repositories opened via `diffcode://`, open read-only without installing the repo or invoking git.
+                    let workspaceRoot = effectiveHintRoot.flatMap { findProject(matching: $0)?.url }
+                    landedExternalFile = (target.fileURL, nil, workspaceRoot, target.line, target.column)
                 }
                 continue
             }
 
             let parentDirectory = target.fileURL.deletingLastPathComponent()
             if let root = await Git.repositoryRoot(for: parentDirectory) {
+                guard requestGeneration == externalOpenRequestGeneration else { return }
                 if let hintedRoot = target.rootURL,
                    LSPTargetResolver.relativePath(of: target.fileURL, inside: hintedRoot) == nil {
                     // External dependency opened from another workspace (e.g. go.work sibling): keep that workspace active
                     // unless the target's own repository is already explicitly open.
                     let workspaceProject = findProject(matching: hintedRoot)
                     if let workspaceProject {
-                        if selectedProjectID != workspaceProject.id {
-                            currentProject?.cancelAIGroupGeneration()
-                            pendingGroupHunkFocus = nil
-                            selectedProjectID = workspaceProject.id
-                            persistProjects()
-                        }
+                        switchSelectedProjectForNavigation(to: workspaceProject, showViewer: true)
                         landedExternalFile = (target.fileURL, root, workspaceProject.url, target.line, target.column)
                         continue
                     }
@@ -679,8 +742,10 @@ final class AppStore {
                 let rootPath = root.standardizedFileURL.path
                 if !access.covers(rootPath) {
                     guard await self.requestAccess(to: root) else { continue }
+                    guard requestGeneration == externalOpenRequestGeneration else { return }
                 }
                 let project = await installProjectOrWorktree(at: root)
+                guard requestGeneration == externalOpenRequestGeneration else { return }
                 touchedProjects = true
 
                 if let relPath = LSPTargetResolver.relativePath(of: target.fileURL, inside: project.url) {
@@ -689,9 +754,12 @@ final class AppStore {
                     landedExternalFile = (target.fileURL, root, nil, target.line, target.column)
                 }
             } else {
+                guard requestGeneration == externalOpenRequestGeneration else { return }
                 landedExternalFile = (target.fileURL, nil, target.rootURL, target.line, target.column)
             }
         }
+
+        guard requestGeneration == externalOpenRequestGeneration else { return }
 
         if touchedProjects {
             for project in self.projects where project.worktreeOf == nil {
@@ -715,13 +783,12 @@ final class AppStore {
                 file.project.startWatching()
             }
             await file.project.refreshAndWait()
+            guard requestGeneration == externalOpenRequestGeneration else { return }
             let fileExistsOnDisk = fileManager.fileExists(atPath: file.project.url.appendingPathComponent(file.relativePath).path)
 
             switch file.mode {
             case .file:
                 if fileExistsOnDisk {
-                    // `openFile` switches `selectedProjectID` before calling `showViewerFromReplaceAgentIfNeeded()`,
-                    // preventing project-switch reconciliation from re-opening `.replaceViewer` over the target file.
                     openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
                     viewer.focusCanvas()
                 } else {
@@ -731,12 +798,7 @@ final class AppStore {
             case .diff:
                 if let comparison = file.project.comparison,
                    let compared = file.project.comparedChange(file.relativePath) {
-                    if selectedProjectID != file.project.id {
-                        currentProject?.cancelAIGroupGeneration()
-                        selectedProjectID = file.project.id
-                        persistProjects()
-                    }
-                    showViewerFromReplaceAgentIfNeeded()
+                    switchSelectedProjectForNavigation(to: file.project, showViewer: true)
                     exitExternalFileMode()
                     pendingGroupHunkFocus = nil
                     file.project.browsedPath = nil
@@ -751,7 +813,6 @@ final class AppStore {
                 } else if let change = file.project.change(forPath: file.relativePath) {
                     showChangeDiff(change, in: file.project, line: file.line, column: file.column)
                 } else if fileExistsOnDisk {
-                    showViewerFromReplaceAgentIfNeeded()
                     openFile(in: file.project, path: file.relativePath, line: file.line, column: file.column)
                     viewer.focusCanvas()
                     showToast(L("No uncommitted diff; opened plain file", "暂无未提交差异，已打开原文件"))
@@ -772,12 +833,7 @@ final class AppStore {
                        in: session,
                        ignoreWhitespace: settings.ignoreWhitespace
                    ) {
-                    if selectedProjectID != file.project.id {
-                        currentProject?.cancelAIGroupGeneration()
-                        selectedProjectID = file.project.id
-                        persistProjects()
-                    }
-                    showViewerFromReplaceAgentIfNeeded()
+                    switchSelectedProjectForNavigation(to: file.project, showViewer: true)
                     exitExternalFileMode()
                     pendingGroupHunkFocus = nil
                     file.project.browsedPath = nil
@@ -809,12 +865,7 @@ final class AppStore {
                 } else if file.project.tab == .changes,
                           let comparison = file.project.comparison,
                           let compared = file.project.comparedChange(file.relativePath) {
-                    if selectedProjectID != file.project.id {
-                        currentProject?.cancelAIGroupGeneration()
-                        selectedProjectID = file.project.id
-                        persistProjects()
-                    }
-                    showViewerFromReplaceAgentIfNeeded()
+                    switchSelectedProjectForNavigation(to: file.project, showViewer: true)
                     exitExternalFileMode()
                     pendingGroupHunkFocus = nil
                     file.project.browsedPath = nil
@@ -848,6 +899,22 @@ final class AppStore {
             )
         } else if let project = landedDirectoryProject {
             select(project)
+        } else if let untrustedDir = pendingSchemeDirectory {
+            let folderPath = untrustedDir.fileURL.standardizedFileURL.path
+            ask(DialogRequest(
+                style: .caution,
+                symbol: "folder.badge.questionmark",
+                title: L("Open folder from external link?", "是否从外部链接打开该文件夹？"),
+                message: L(
+                    "An external link requested adding this unregistered directory as a project and inspecting its Git repository.",
+                    "外部链接请求将这个未注册目录添加为项目并检查其 Git 仓库。"
+                ),
+                items: [DialogRequest.Item(title: untrustedDir.fileURL.lastPathComponent, detail: folderPath, symbol: "folder")],
+                confirmTitle: L("Open Folder", "打开文件夹"),
+                onConfirm: { [weak self] in
+                    self?.openExternalTargets([untrustedDir], fromURLScheme: false)
+                }
+            ))
         } else if rejected > 0 {
             if let refusal {
                 self.showRefusal(refusal)
@@ -912,36 +979,71 @@ final class AppStore {
     }
 
     func remove(_ project: Project) {
-        if mergeSession?.project.id == project.id {
-            closeMergeSession(rememberDismissal: false)
+        // Collect the project and all derived worktrees under it in one pass so removing a parent repository
+        // performs a single persistence write and preserves accurate fallback selection.
+        var toRemove: [Project] = []
+        var targetIDs: Set<UUID> = []
+        var queue: [Project] = [project]
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            guard targetIDs.insert(current.id).inserted else { continue }
+            toRemove.append(current)
+            for worktree in projects where worktree.worktreeOf == current.id {
+                if worktree.isDerived {
+                    queue.append(worktree)
+                } else {
+                    worktree.worktreeOf = nil
+                }
+            }
         }
-        // The work trees listed under it go with it; those the user added stay, on their own.
-        for worktree in projects where worktree.worktreeOf == project.id {
-            worktree.worktreeOf = nil
-            if worktree.isDerived { remove(worktree) }
+
+        let removingSelection = selectedProjectID.map(targetIDs.contains) ?? false
+        let fallbackOwnerID: UUID? = {
+            guard let ownerID = project.worktreeOf, !targetIDs.contains(ownerID) else { return nil }
+            return ownerID
+        }()
+
+        for item in toRemove {
+            if mergeSession?.project.id == item.id {
+                closeMergeSession(rememberDismissal: false)
+            }
+            terminals.removeAll(for: item)
+            item.cancelCommitMessageGeneration()
+            item.cancelAIGroupGeneration()
+            item.cancelAIReview()
+            item.cancelAllAgentFollowUps()
+            if popup == .agentConversation && activeAgentConversation?.projectID == item.id {
+                dismissPopup(restoreFocus: false)
+            }
+            deletePersistedAIGroups(for: item)
+            deletePersistedLogState(for: item)
+            worktreeStates.removeValue(forKey: item.id)
+            worktreeSyncGenerationByProjectID.removeValue(forKey: item.id)
+            integratedAgentVisibleByWorktree.removeValue(forKey: Self.canonicalWorktreeKey(for: item.url.path))
+            if preForeignAgentSnapshot?.baseProjectID == item.id {
+                preForeignAgentSnapshot = nil
+            }
+            item.stopWatching()
         }
-        terminals.removeAll(for: project)
-        project.cancelCommitMessageGeneration()
-        project.cancelAIGroupGeneration()
-        project.cancelAIReview()
-        project.cancelAllAgentFollowUps()
-        if popup == .agentConversation && activeAgentConversation?.projectID == project.id {
-            dismissPopup(restoreFocus: false)
+
+        projects.removeAll { targetIDs.contains($0.id) }
+        let remainingPaths = projects.map(\.url.path)
+        for item in toRemove {
+            FolderAccess.shared.release(item.url.path, keepingFor: remainingPaths)
         }
-        deletePersistedAIGroups(for: project)
-        deletePersistedLogState(for: project)
-        worktreeStates.removeValue(forKey: project.id)
-        if preForeignAgentSnapshot?.baseProjectID == project.id {
-            preForeignAgentSnapshot = nil
-        }
-        project.stopWatching()
-        projects.removeAll { $0.id == project.id }
-        FolderAccess.shared.release(project.url.path, keepingFor: projects.map(\.url.path))
-        if selectedProjectID == project.id {
+
+        if removingSelection {
             exitExternalFileMode()
-            // A work tree that went: back to its repository.
-            let owner = project.worktreeOf.flatMap { id in projects.first { $0.id == id } }
-            selectedProjectID = (owner ?? projects.first)?.id
+            // A removed worktree falls back to its surviving owner repository; removing a parent repo falls back to the first surviving project.
+            let owner = fallbackOwnerID.flatMap { id in projects.first { $0.id == id } }
+            let nextProject = owner ?? projects.first
+            suppressAgentSwitchReconcile = true
+            selectedProjectID = nextProject?.id
+            suppressAgentSwitchReconcile = false
+            if let nextProject {
+                restoreWorktreeState(for: nextProject, reconcileAgentPane: true)
+                updateDormancy()
+            }
             syncViewer()
         }
         persistProjects()
@@ -1058,8 +1160,12 @@ final class AppStore {
             return
         }
         main.worktreesStamp = .some(stamp)
-        Task { @MainActor in
+        let syncGen = (worktreeSyncGenerationByProjectID[main.id] ?? 0) &+ 1
+        worktreeSyncGenerationByProjectID[main.id] = syncGen
+        Task { @MainActor [weak self, weak main] in
+            guard let self, let main else { return }
             let list = await Git.worktrees(in: main.url)
+            guard self.worktreeSyncGenerationByProjectID[main.id] == syncGen else { return }
             func real(_ path: String) -> String { CanonicalPathCache.resolve(path) }
             // Only the main work tree lists the others: opened alone, a linked one stays alone.
             guard self.projects.contains(where: { $0.id == main.id }), let first = list.first,
@@ -1162,6 +1268,36 @@ final class AppStore {
         }
     }
 
+    /// Switches `selectedProjectID` for file/diff/LSP/history/external navigation while always capturing the
+    /// outgoing project's worktree state first and cleanly revealing the viewer when `.replaceViewer` is active.
+    func switchSelectedProjectForNavigation(to project: Project, showViewer: Bool = true) {
+        if let index = projects.firstIndex(where: { $0.id == project.id }) {
+            let folded = ProjectTree.ancestors(of: index, parents: projectParents).map { projects[$0].url.path }
+            if !collapsedProjects.isDisjoint(with: folded) { collapsedProjects.subtract(folded) }
+        }
+        if selectedProjectID != project.id {
+            if let oldProject = currentProject {
+                captureWorktreeState(for: oldProject)
+            }
+            preForeignAgentSnapshot = nil
+            currentProject?.cancelAIGroupGeneration()
+            pendingGroupHunkFocus = nil
+            let shouldSuppressReconcile = showViewer && settings.agentLayoutMode == .replaceViewer
+            if shouldSuppressReconcile {
+                suppressAgentSwitchReconcile = true
+            }
+            selectedProjectID = project.id
+            if shouldSuppressReconcile {
+                suppressAgentSwitchReconcile = false
+            }
+            persistProjects()
+        }
+        if showViewer {
+            showViewerFromReplaceAgentIfNeeded()
+        }
+        updateDormancy()
+    }
+
     func selectProject(offset: Int) {
         guard !projects.isEmpty else { return }
         let index = projects.firstIndex { $0.id == selectedProjectID } ?? 0
@@ -1181,11 +1317,30 @@ final class AppStore {
     private func projectDidRefresh(_ project: Project) {
         syncWorktrees(of: project)
         if project.worktreeOf == nil {
-            for worktree in projects where worktree.worktreeOf == project.id
-                && worktree.isDormant
-                && !worktree.needsAccess
-                && worktree.hasNewerGitMetadataThanLastRefresh() {
-                worktree.refresh(allowDormant: true)
+            let dormantProbes: [Project.GitMetadataRefreshProbe] = projects.compactMap { worktree in
+                guard worktree.worktreeOf == project.id, worktree.isDormant else { return nil }
+                return worktree.gitMetadataRefreshProbe(allowDormant: true)
+            }
+            if !dormantProbes.isEmpty {
+                dormantMetadataProbeTask?.cancel()
+                dormantMetadataProbeTask = Task { @MainActor [weak self] in
+                    let staleIDs = await Task.detached(priority: .utility) { () -> [UUID] in
+                        var ids: [UUID] = []
+                        for probe in dormantProbes {
+                            if Task.isCancelled { return [] }
+                            if Project.hasNewerGitMetadata(at: probe.rootURL, gitDirectory: probe.gitDirectory, since: probe.lastRefresh) {
+                                ids.append(probe.projectID)
+                            }
+                        }
+                        return ids
+                    }.value
+                    guard let self, !Task.isCancelled else { return }
+                    for id in staleIDs {
+                        if let wt = self.project(id), wt.isDormant, !wt.needsAccess {
+                            wt.refresh(allowDormant: true)
+                        }
+                    }
+                }
             }
         }
         if mergeSession?.project.id == project.id {
@@ -1723,14 +1878,7 @@ final class AppStore {
 
     /// Opens a file by path (from the tree, search, or LSP jump) directly as plain file content.
     func openFile(in project: Project, path: String, line: Int?, column: Int? = nil) {
-        if selectedProjectID != project.id {
-            currentProject?.cancelAIGroupGeneration()
-            pendingGroupHunkFocus = nil
-            selectedProjectID = project.id
-            persistProjects()
-        }
-        lastFocusedContentSurface = .viewer
-        showViewerFromReplaceAgentIfNeeded()
+        switchSelectedProjectForNavigation(to: project, showViewer: true)
         browse(path, in: project, line: line, column: column)
         follow(path, in: project)
     }
@@ -1743,12 +1891,7 @@ final class AppStore {
             openFile(in: project, path: path, line: line, column: column)
             return
         }
-        if selectedProjectID != project.id {
-            currentProject?.cancelAIGroupGeneration()
-            pendingGroupHunkFocus = nil
-            selectedProjectID = project.id
-            persistProjects()
-        }
+        switchSelectedProjectForNavigation(to: project, showViewer: true)
         if project.tab == .changes, let comparison = project.comparison {
             if let compared = project.comparedChange(path) {
                 for id in ChangeTree.ancestors(of: path, in: project.compareCollapsed) {
@@ -1817,15 +1960,55 @@ final class AppStore {
 
     /// True when the viewer is currently showing a non-plain diff/commit view of a working-tree file that exists on disk.
     var canOpenCurrentFile: Bool {
+        let _ = currentFileDiskCheckRevision
         guard let project = currentProject,
               let request = viewer.request,
               request.root == project.url,
               request.source != .file,
               !request.isExternalFile,
               !viewer.isSpreadsheet else { return false }
-        let _ = project.changes
-        var isDir: ObjCBool = false
-        return FileManager.default.fileExists(atPath: request.fileURL.path, isDirectory: &isDir) && !isDir.boolValue
+        let change = project.change(forPath: request.path)
+        if change?.kind == .deleted {
+            return false
+        }
+        if request.kind == .deleted && !request.isCommitDiff {
+            return false
+        }
+        var hasher = Hasher()
+        hasher.combine(project.status.headOID)
+        hasher.combine(project.changes.count)
+        hasher.combine(change?.kind)
+        hasher.combine(request.source)
+        let stamp = hasher.finalize()
+        let optimistic = change != nil || request.kind != .deleted
+        return cachedCurrentFileExistsOnDisk(path: request.fileURL.path, stamp: stamp, optimistic: optimistic)
+    }
+
+    private func cachedCurrentFileExistsOnDisk(path: String, stamp: Int, optimistic: Bool) -> Bool {
+        if let cache = currentFileDiskCache, cache.path == path, cache.stamp == stamp {
+            return cache.exists
+        }
+        let checkKey = "\(path)#\(stamp)"
+        if currentFileDiskCheckKey != checkKey {
+            currentFileDiskCheckKey = checkKey
+            currentFileDiskCheckTask?.cancel()
+            currentFileDiskCheckTask = Task { @MainActor [weak self] in
+                let exists = await Task.detached(priority: .utility) { () -> Bool in
+                    var isDir: ObjCBool = false
+                    return FileManager.default.fileExists(atPath: path, isDirectory: &isDir) && !isDir.boolValue
+                }.value
+                guard let self, !Task.isCancelled, self.currentFileDiskCheckKey == checkKey else { return }
+                let previous = self.currentFileDiskCache
+                self.currentFileDiskCache = (path: path, stamp: stamp, exists: exists)
+                if previous?.path != path || previous?.stamp != stamp || previous?.exists != exists {
+                    self.currentFileDiskCheckRevision &+= 1
+                }
+            }
+        }
+        if let cache = currentFileDiskCache, cache.path == path {
+            return cache.exists
+        }
+        return optimistic
     }
 
     /// Opens the file currently shown in Diff / Commit view directly as editable plain file content, keeping the caret line.
@@ -1906,14 +2089,7 @@ final class AppStore {
 
     /// Opens the working-tree diff for `change` (from the file tree's context menu or an external `dif` target).
     func showChangeDiff(_ change: FileChange, in project: Project, line: Int? = nil, column: Int? = nil) {
-        if selectedProjectID != project.id {
-            currentProject?.cancelAIGroupGeneration()
-            pendingGroupHunkFocus = nil
-            selectedProjectID = project.id
-            persistProjects()
-        }
-        lastFocusedContentSurface = .viewer
-        showViewerFromReplaceAgentIfNeeded()
+        switchSelectedProjectForNavigation(to: project, showViewer: true)
         exitExternalFileMode()
         pendingGroupHunkFocus = nil
         project.browsedPath = nil
@@ -2676,11 +2852,18 @@ final class AppStore {
 
     /// True when the viewer is showing a directly opened file that exists on disk.
     var canOpenCurrentFileWithDefaultApp: Bool {
+        let _ = currentFileDiskCheckRevision
         guard let request = viewer.request, request.isDirectFile else { return false }
+        var hasher = Hasher()
         if let project = currentProject, request.root == project.url {
-            let _ = project.changes
+            hasher.combine(project.status.headOID)
+            hasher.combine(project.changes.count)
         }
-        return canOpenFileWithDefaultApp(at: request.fileURL)
+        hasher.combine(viewer.document != nil)
+        hasher.combine(viewer.isLoading)
+        let stamp = hasher.finalize()
+        let optimistic = viewer.document != nil
+        return cachedCurrentFileExistsOnDisk(path: request.fileURL.path, stamp: stamp, optimistic: optimistic)
     }
 
     @discardableResult

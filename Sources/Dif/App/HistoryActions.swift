@@ -11,9 +11,7 @@ extension AppStore {
     /// - Parameter hash: a commit to pick instead of the newest (one clicked in the Annotate column or Selection History).
     func showHistory(_ filter: HistoryFilter, in project: Project, select hash: String? = nil) {
         exitExternalFileMode()
-        if selectedProjectID != project.id {
-            selectedProjectID = project.id
-        }
+        switchSelectedProjectForNavigation(to: project, showViewer: true)
         project.syncActiveLogTabFromLive()
 
         if let existing = project.logTabs.first(where: { $0.history == filter }) {

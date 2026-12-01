@@ -55,10 +55,22 @@ struct StreamingDeltaCoalescer: Sendable {
 /// Coordinates Direct-edition agent orchestration, Connect server/relay, scheduler, skills, and device hooks.
 @MainActor
 final class AgentServicesCoordinator {
+    enum ChangedFilesAITaskKind: Hashable, Sendable {
+        case review
+        case commitMessage
+        case aiCommit
+    }
+
+    struct ChangedFilesAITaskKey: Hashable, Sendable {
+        let threadID: UUID
+        let kind: ChangedFilesAITaskKind
+    }
+
     let authService = ConnectAuthService()
     let relayService: CloudRelayAndNotifyService
     let orchestration: OrchestrationEngine
     let terminalManager = ConnectTerminalManager()
+    var rpcRouter: EffectRPCRouter?
     var httpServer: ConnectHTTPServer?
     var detachedWindowController: AgentDetachedWindowController?
     var eventStreamTask: Task<Void, Never>?
@@ -79,9 +91,8 @@ final class AgentServicesCoordinator {
     var lastAgentTurnActivityAt: Date = Date()
     var workspaceSlashSyncTask: Task<Void, Never>?
     var activeSlashWorkspaceKey: String?
-    var changedFilesReviewTasks: [UUID: Task<Void, Never>] = [:]
-    var changedFilesCommitMessageTasks: [UUID: Task<Void, Never>] = [:]
-    var changedFilesAICommitTasks: [UUID: Task<Void, Never>] = [:]
+    var changedFilesAITasks: [ChangedFilesAITaskKey: (token: UInt64, task: Task<Void, Never>)] = [:]
+    var nextChangedFilesAITaskToken: UInt64 = 0
     var systemIdleTimeProvider: any SystemIdleTimeProviding
     var recentNotificationDecisions: [String: (decision: NotificationRoutingDecision, decidedAt: Date)] = [:]
     var localNotificationSender: (@MainActor @Sendable (String, String, String) async -> Void)?
@@ -178,53 +189,108 @@ extension AppStore {
 
     /// Gracefully stops background agent subscriptions, HTTP/WebSocket server, scheduler, tunnels, and keep-awake assertions.
     func shutdownAgentServices() {
-        guard !AppEnvironment.isAppStore, let coordinator = agentServices else { return }
-        coordinator.eventStreamTask?.cancel()
-        coordinator.eventStreamTask = nil
-        coordinator.deltaFlushTask?.cancel()
-        coordinator.deltaFlushTask = nil
-        _ = coordinator.deltaCoalescer.drain()
-        coordinator.quotaIdleRefreshTask?.cancel()
-        coordinator.quotaIdleRefreshTask = nil
-        coordinator.workspaceSlashSyncTask?.cancel()
-        coordinator.workspaceSlashSyncTask = nil
-        if let token = coordinator.keepAwakeToken {
-            MacDeviceService.shared.endKeepAwake(token: token)
-            coordinator.keepAwakeToken = nil
-        }
-        MacDeviceService.shared.endAllKeepAwake()
-        MacDeviceService.shared.setDockBadge(nil)
+        shutdownServicesForTermination(includeLSP: false)
+    }
 
-        if !agentWorkspace.isAwaitingInitialDraftHydration {
-            if let currentID = agentWorkspace.selectedThread?.id {
-                agentWorkspace.syncActiveRealThreadUnsentState(for: currentID)
-            } else if agentWorkspace.activeDraftID != nil {
-                agentWorkspace.syncActiveDraftContent()
+    /// Tears down Agent services (and optionally LSP servers) concurrently with a short main-thread budget
+    /// so app termination stays responsive while still flushing orchestration state and stopping child processes.
+    func shutdownServicesForTermination(includeLSP: Bool) {
+        let agentTeardown: (@Sendable () async -> Void)?
+        if !AppEnvironment.isAppStore, let coordinator = agentServices {
+            coordinator.eventStreamTask?.cancel()
+            coordinator.eventStreamTask = nil
+            coordinator.deltaFlushTask?.cancel()
+            coordinator.deltaFlushTask = nil
+            _ = coordinator.deltaCoalescer.drain()
+            coordinator.quotaIdleRefreshTask?.cancel()
+            coordinator.quotaIdleRefreshTask = nil
+            coordinator.workspaceSlashSyncTask?.cancel()
+            coordinator.workspaceSlashSyncTask = nil
+            for (_, entry) in coordinator.changedFilesAITasks {
+                entry.task.cancel()
             }
-            AgentDraftStorage.shared.saveImmediately(agentWorkspace.persistedDraftStateSnapshot())
+            coordinator.changedFilesAITasks.removeAll()
+            for (_, task) in coordinator.titleGenerationTaskByThread {
+                task.cancel()
+            }
+            coordinator.titleGenerationTaskByThread.removeAll()
+            if let token = coordinator.keepAwakeToken {
+                MacDeviceService.shared.endKeepAwake(token: token)
+                coordinator.keepAwakeToken = nil
+            }
+            MacDeviceService.shared.endAllKeepAwake()
+            MacDeviceService.shared.setDockBadge(nil)
+
+            if !agentWorkspace.isAwaitingInitialDraftHydration {
+                if let currentID = agentWorkspace.selectedThread?.id {
+                    agentWorkspace.syncActiveRealThreadUnsentState(for: currentID)
+                } else if agentWorkspace.activeDraftID != nil {
+                    agentWorkspace.syncActiveDraftContent()
+                }
+                AgentDraftStorage.shared.saveImmediately(agentWorkspace.persistedDraftStateSnapshot())
+            }
+
+            coordinator.detachedWindowController?.closeProgrammatically()
+            coordinator.detachedWindowController = nil
+            coordinator.terminalManager.terminateAll()
+            transientTerminalHostsByPath.removeAll()
+            transientTerminalHostOrder.removeAll()
+            let server = coordinator.httpServer
+            let router = coordinator.rpcRouter
+            coordinator.httpServer = nil
+            coordinator.rpcRouter = nil
+            coordinator.activeConnectPort = 0
+            let relay = coordinator.relayService
+            let orchestration = coordinator.orchestration
+            let draftsSnapshot = Dictionary(uniqueKeysWithValues: agentWorkspace.threads.compactMap { thread in
+                thread.questionDraftsByRequestID.isEmpty ? nil : (thread.id, thread.questionDraftsByRequestID)
+            })
+            coordinator.hasStarted = false
+            agentTeardown = {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        await orchestration.syncAndFlushBeforeTermination(draftsByThreadID: draftsSnapshot)
+                    }
+                    group.addTask {
+                        await SchedulerService.shared.stop()
+                    }
+                    group.addTask {
+                        await router?.shutdownTerminals()
+                    }
+                    group.addTask {
+                        await server?.stop()
+                    }
+                    group.addTask {
+                        await relay.stopCloudflaredTunnel()
+                    }
+                    await group.waitForAll()
+                }
+            }
+        } else {
+            transientTerminalHostsByPath.removeAll()
+            transientTerminalHostOrder.removeAll()
+            agentTeardown = nil
         }
 
-        coordinator.detachedWindowController?.closeProgrammatically()
-        coordinator.detachedWindowController = nil
-        coordinator.terminalManager.terminateAll()
-        let server = coordinator.httpServer
-        coordinator.httpServer = nil
-        coordinator.activeConnectPort = 0
-        let relay = coordinator.relayService
-        let orchestration = coordinator.orchestration
-        let draftsSnapshot = Dictionary(uniqueKeysWithValues: agentWorkspace.threads.compactMap { thread in
-            thread.questionDraftsByRequestID.isEmpty ? nil : (thread.id, thread.questionDraftsByRequestID)
-        })
+        guard agentTeardown != nil || includeLSP else { return }
         let done = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
-            await orchestration.syncAndFlushBeforeTermination(draftsByThreadID: draftsSnapshot)
-            await SchedulerService.shared.stop()
-            await server?.stop()
-            await relay.stopCloudflaredTunnel()
+            await withTaskGroup(of: Void.self) { group in
+                if let agentTeardown {
+                    group.addTask {
+                        await agentTeardown()
+                    }
+                }
+                if includeLSP {
+                    group.addTask {
+                        await LSPManager.shared.shutdownAll()
+                    }
+                }
+                await group.waitForAll()
+            }
             done.signal()
         }
-        _ = done.wait(timeout: .now() + 0.8)
-        coordinator.hasStarted = false
+        _ = done.wait(timeout: .now() + 0.35)
     }
 
     /// Active running agent threads shown if the user tries to quit mid-turn.
@@ -394,11 +460,54 @@ extension AppStore {
     private func transientTerminalHost(for directory: URL) -> Project {
         let key = Self.canonicalWorktreeKey(for: directory.path)
         if let existing = transientTerminalHostsByPath[key] {
+            transientTerminalHostOrder.removeAll { $0 == key }
+            transientTerminalHostOrder.append(key)
             return existing
         }
+        pruneUnusedTransientTerminalHosts(maxCached: 15)
         let created = Project(url: directory)
         transientTerminalHostsByPath[key] = created
+        transientTerminalHostOrder.append(key)
         return created
+    }
+
+    /// Drops transient terminal hosts that no longer own any active terminal sessions (and bounds cache growth).
+    func pruneUnusedTransientTerminalHosts(maxCached: Int = 16) {
+        guard !transientTerminalHostsByPath.isEmpty else { return }
+        let activeProjectIDs = Set(terminals.sessions.map(\.projectID))
+        var keptOrder: [String] = []
+        keptOrder.reserveCapacity(transientTerminalHostOrder.count)
+        for key in transientTerminalHostOrder {
+            guard let host = transientTerminalHostsByPath[key] else { continue }
+            if activeProjectIDs.contains(host.id) {
+                keptOrder.append(key)
+            } else {
+                host.stopWatching()
+                transientTerminalHostsByPath.removeValue(forKey: key)
+            }
+        }
+        // Clean up any stray keys not tracked in `transientTerminalHostOrder`.
+        for (key, host) in transientTerminalHostsByPath where !activeProjectIDs.contains(host.id) {
+            host.stopWatching()
+            transientTerminalHostsByPath.removeValue(forKey: key)
+        }
+        // If callers keep too many inactive/custom entries, evict oldest unused ones beyond `maxCached`.
+        if keptOrder.count > maxCached {
+            let overflow = keptOrder.count - maxCached
+            var evicted = 0
+            keptOrder.removeAll { key in
+                guard evicted < overflow,
+                      let host = transientTerminalHostsByPath[key],
+                      !activeProjectIDs.contains(host.id) else {
+                    return false
+                }
+                host.stopWatching()
+                transientTerminalHostsByPath.removeValue(forKey: key)
+                evicted += 1
+                return true
+            }
+        }
+        transientTerminalHostOrder = keptOrder
     }
 
     /// Resolves the project and working directory for `Cmd+T` / main-window integrated terminals:
@@ -1104,8 +1213,9 @@ extension AppStore {
             return nil
         }
 
+        let mainKey = Self.canonicalWorktreeKey(for: mainURL.path)
         let mainProject = ownerProject ?? projects.first {
-            LSPURI.canonicalFileURL($0.url).path == LSPURI.canonicalFileURL(mainURL).path
+            Self.canonicalWorktreeKey(for: $0.url.path) == mainKey
         }
 
         let sourceURL: URL? = {
@@ -1191,13 +1301,6 @@ extension AppStore {
             showFailure(L("Could not create worktree", "无法创建 Worktree"), error)
             return nil
         }
-    }
-
-    private static func worktreeTimestampString() -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "MMdd-HHmmss"
-        return formatter.string(from: Date())
     }
 
     func openAgentConnectSheet() {
@@ -1729,17 +1832,39 @@ extension AppStore {
                 }
             }
             let resolved = title.isEmpty ? (kind ?? "Tool") : title
-            turn.items.append(AgentTurnItem(kind: .toolCall(
-                id: id,
-                title: resolved,
-                kind: kind,
-                input: input,
-                output: nil,
-                status: .inputStreaming,
-                segmentKey: segmentKey,
-                durationMs: nil
-            )))
+            if let existingIdx = turn.items.lastIndex(where: {
+                if case .toolCall(let existing, _, _, _, _, _, _, _) = $0.kind { return existing == id }
+                return false
+            }), case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[existingIdx].kind {
+                turn.items[existingIdx].kind = .toolCall(
+                    id: id,
+                    title: resolved.isEmpty ? prevTitle : resolved,
+                    kind: kind ?? prevKind,
+                    input: input ?? prevInput,
+                    output: prevOutput,
+                    status: .inputStreaming,
+                    segmentKey: segmentKey ?? prevSegment,
+                    durationMs: prevDuration
+                )
+            } else {
+                turn.items.append(AgentTurnItem(kind: .toolCall(
+                    id: id,
+                    title: resolved,
+                    kind: kind,
+                    input: input,
+                    output: nil,
+                    status: .inputStreaming,
+                    segmentKey: segmentKey,
+                    durationMs: nil
+                )))
+            }
         case .toolCallUpdated(let id, let title, let status, let input, let output):
+            for i in turn.items.indices.reversed() {
+                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
+                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
+                    break
+                }
+            }
             if let i = turn.items.lastIndex(where: {
                 if case .toolCall(let existing, _, _, _, _, _, _, _) = $0.kind { return existing == id }
                 return false
@@ -1765,6 +1890,17 @@ extension AppStore {
                     segmentKey: seg,
                     durationMs: durationMs
                 )
+            } else {
+                turn.items.append(AgentTurnItem(kind: .toolCall(
+                    id: id,
+                    title: (title?.isEmpty == false) ? title! : "Tool",
+                    kind: nil,
+                    input: input,
+                    output: output,
+                    status: status,
+                    segmentKey: nil,
+                    durationMs: nil
+                )))
             }
         case .usageUpdated(let usage):
             let toolCallsCount = turn.items.reduce(0) { count, item in
@@ -2701,22 +2837,13 @@ extension AppStore {
 
         agentWorkspace.onRollbackCheckpoint = { [weak self, weak coordinator] threadID, turnID, filesOnly in
             guard let self, let coordinator else { return }
-            let capturedDraft = filesOnly ? nil : self.capturedTurnComposerDraft(threadID: threadID, turnID: turnID)
-            Task { [weak self] in
-                do {
-                    _ = try await coordinator.orchestration.execute(
-                        .rollbackCheckpoint(threadID: threadID, turnID: turnID, filesOnly: filesOnly)
-                    )
-                    guard let self else { return }
-                    await self.refreshProjectAfterCheckpointRestore(threadID: threadID, coordinator: coordinator)
-                    if !filesOnly {
-                        self.restoreComposerDraftAfterRollback(capturedDraft, threadID: threadID)
-                    }
-                    self.showToast(L("Checkpoint restored", "已回滚检查点"))
-                } catch {
-                    self?.showToast(error.localizedDescription)
-                }
-            }
+            self.performCheckpointRollback(
+                threadID: threadID,
+                turnID: turnID,
+                filesOnly: filesOnly,
+                coordinator: coordinator,
+                successToast: L("Checkpoint restored", "已回滚检查点")
+            )
         }
 
         agentWorkspace.onRewindThread = { [weak self, weak coordinator] threadID, turnID in
@@ -2737,26 +2864,15 @@ extension AppStore {
 
         agentWorkspace.onRollbackTurnFiles = { [weak self, weak coordinator] threadID, turnID, filesOnly in
             guard let self, let coordinator else { return }
-            let capturedDraft = filesOnly ? nil : self.capturedTurnComposerDraft(threadID: threadID, turnID: turnID)
-            Task { [weak self] in
-                do {
-                    _ = try await coordinator.orchestration.execute(
-                        .rollbackCheckpoint(threadID: threadID, turnID: turnID, filesOnly: filesOnly)
-                    )
-                    guard let self else { return }
-                    await self.refreshProjectAfterCheckpointRestore(threadID: threadID, coordinator: coordinator)
-                    if !filesOnly {
-                        self.restoreComposerDraftAfterRollback(capturedDraft, threadID: threadID)
-                    }
-                    self.showToast(
-                        filesOnly
-                            ? L("Restored files to pre-turn checkpoint", "已恢复文件到此轮开始前状态")
-                            : L("Restored files and rewound conversation", "已恢复文件并回滚对话")
-                    )
-                } catch {
-                    self?.showToast(error.localizedDescription)
-                }
-            }
+            self.performCheckpointRollback(
+                threadID: threadID,
+                turnID: turnID,
+                filesOnly: filesOnly,
+                coordinator: coordinator,
+                successToast: filesOnly
+                    ? L("Restored files to pre-turn checkpoint", "已恢复文件到此轮开始前状态")
+                    : L("Restored files and rewound conversation", "已恢复文件并回滚对话")
+            )
         }
 
         agentWorkspace.onOpenTurnChangedFileDiff = { [weak self] file in
@@ -3189,6 +3305,9 @@ extension AppStore {
         let resolvedRuntimeMode = runtimeModeOverride ?? settings.runtimeMode(for: selection.provider)
         let resolvedInteractionMode = interactionModeOverride ?? agentWorkspace.selectedInteractionMode
         agentWorkspace.selectedRuntimeMode = resolvedRuntimeMode
+        let initialProjectID = selectedProjectID
+        let initialSelectedThreadID = agentWorkspace.selectedThreadID
+        let initialActiveDraftID = agentWorkspace.activeDraftID
         guard var record = try? await coordinator.orchestration.execute(.createThread(
             id: id,
             title: title,
@@ -3211,9 +3330,19 @@ extension AppStore {
             }
         }
         upsertThreadInViewModel(record)
-        if !record.origin.isChildThread {
-            agentWorkspace.activeDraftID = nil
-            agentWorkspace.pendingDraft = nil
+        let stillOnTargetPlaceholder = (agentWorkspace.selectedThreadID == record.id && agentWorkspace.activeDraftID == nil)
+        let stillOnInitiatingContext = (
+            selectedProjectID == initialProjectID
+                && agentWorkspace.selectedThreadID == initialSelectedThreadID
+                && agentWorkspace.activeDraftID == initialActiveDraftID
+        )
+        if !record.origin.isChildThread && (stillOnTargetPlaceholder || stillOnInitiatingContext) {
+            if agentWorkspace.activeDraftID == initialActiveDraftID {
+                agentWorkspace.activeDraftID = nil
+            }
+            if agentWorkspace.pendingDraft?.id == initialActiveDraftID || agentWorkspace.pendingDraft?.id == record.id {
+                agentWorkspace.pendingDraft = nil
+            }
             agentWorkspace.selectedThreadID = record.id
             agentWorkspace.flushDraftPersistence()
         }
@@ -3518,6 +3647,34 @@ extension AppStore {
                 agentWorkspace.threads.removeAll { $0.id == threadID && $0.turns.isEmpty }
                 if agentWorkspace.activeSideChatThreadID == threadID {
                     agentWorkspace.closeSideChat()
+                }
+            } else {
+                // Remove any stranded empty optimistic placeholder thread and restore the user's draft so input is never lost.
+                let wasViewingFailedPlaceholder = (agentWorkspace.selectedThreadID == threadID && agentWorkspace.activeDraftID == nil)
+                agentWorkspace.threads.removeAll { $0.id == threadID && $0.turns.isEmpty }
+                let recoveredText = AgentPromptContextEnvelope.extract(from: text).userMessage
+                if var restoredDraft = draftContext {
+                    restoredDraft.draftText = recoveredText
+                    restoredDraft.pendingAttachments = attachments
+                    restoredDraft.updatedAt = Date()
+                    agentWorkspace.draftThreads.removeAll { $0.id == restoredDraft.id }
+                    agentWorkspace.draftThreads.insert(restoredDraft, at: 0)
+                    if wasViewingFailedPlaceholder {
+                        agentWorkspace.selectedThreadID = nil
+                        agentWorkspace.pendingDraft = nil
+                        agentWorkspace.activeDraftID = restoredDraft.id
+                        agentWorkspace.draftText = recoveredText
+                        agentWorkspace.pendingAttachments = attachments
+                        agentWorkspace.composerFocusToken += 1
+                    }
+                    agentWorkspace.flushDraftPersistence()
+                } else if wasViewingFailedPlaceholder {
+                    agentWorkspace.selectedThreadID = nil
+                    if !recoveredText.isEmpty || !attachments.isEmpty {
+                        agentWorkspace.draftText = recoveredText
+                        agentWorkspace.pendingAttachments = attachments
+                        agentWorkspace.composerFocusToken += 1
+                    }
                 }
             }
             return
@@ -4717,7 +4874,11 @@ extension AppStore {
     private func reloadSkillsIntoViewModel() async {
         let disabled = Set(settings.disabledSkillIDs)
         let repo = agentWorkspace.activeRepoOrWorktreeRoot
+        let targetRepoKey = repo.map(Self.canonicalWorktreeKey(for:)) ?? ""
         var list = await SkillRegistry.shared.listSkills(repoRootPath: repo)
+        let currentRepoKeyAfterSkills = agentWorkspace.activeRepoOrWorktreeRoot.map(Self.canonicalWorktreeKey(for:)) ?? ""
+        guard currentRepoKeyAfterSkills == targetRepoKey else { return }
+
         for idx in list.indices {
             list[idx].isEnabled = !disabled.contains(list[idx].id)
         }
@@ -4726,6 +4887,9 @@ extension AppStore {
         }
 
         let personas = await SkillRegistry.shared.listPersonas(repoRootPath: repo)
+        let currentRepoKeyAfterPersonas = agentWorkspace.activeRepoOrWorktreeRoot.map(Self.canonicalWorktreeKey(for:)) ?? ""
+        guard currentRepoKeyAfterPersonas == targetRepoKey else { return }
+
         if agentWorkspace.availablePersonas != personas {
             agentWorkspace.availablePersonas = personas
         }
@@ -4775,19 +4939,10 @@ extension AppStore {
 
     /// Indexes all repository workspace files (`tracked` + `untracked non-ignored`, no 2,000-entry truncation) with a non-git directory fallback.
     nonisolated static func resolveWorkspaceFiles(in rootURL: URL, maxFiles: Int = 100_000) async -> [String] {
-        if let outputData = try? await Git.run(["ls-files", "--cached", "--others", "--exclude-standard", "-z"], in: rootURL) {
-            var seen = Set<String>()
-            var resolved: [String] = []
-            for slice in outputData.split(separator: 0, omittingEmptySubsequences: true) {
-                guard let path = String(data: slice, encoding: .utf8), !path.isEmpty else { continue }
-                if seen.insert(path).inserted {
-                    resolved.append(path)
-                    if resolved.count >= maxFiles { break }
-                }
-            }
-            if !resolved.isEmpty {
-                return resolved.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            }
+        let gitFiles = await Git.listFiles(in: rootURL)
+        if !gitFiles.isEmpty {
+            let bounded = gitFiles.count > maxFiles ? Array(gitFiles.prefix(maxFiles)) : gitFiles
+            return bounded.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         }
 
         // Non-git fallback (or brand-new empty git index before initial commit with no tracked files yet).
@@ -5190,6 +5345,7 @@ extension AppStore {
             if coordinator.httpServer == nil {
                 let bridge = makeConnectBridge(coordinator: coordinator)
                 let router = EffectRPCRouter(authService: coordinator.authService, bridge: bridge)
+                coordinator.rpcRouter = router
                 coordinator.httpServer = ConnectHTTPServer(authService: coordinator.authService, rpcRouter: router)
             }
             guard let server = coordinator.httpServer else { return }
@@ -5208,6 +5364,7 @@ extension AppStore {
     }
 
     private func stopConnectServer(coordinator: AgentServicesCoordinator) async {
+        await coordinator.rpcRouter?.shutdownTerminals()
         await coordinator.httpServer?.stop()
         await coordinator.relayService.stopCloudflaredTunnel()
         coordinator.activeConnectPort = 0
@@ -5345,8 +5502,33 @@ extension AppStore {
     }
 
     func matchingOpenProject(forPath path: String) -> Project? {
-        let canonical = LSPURI.canonicalFileURL(URL(fileURLWithPath: path, isDirectory: true)).path
-        return projects.first { LSPURI.canonicalFileURL($0.url).path == canonical }
+        let canonical = Self.canonicalWorktreeKey(for: path)
+        return projects.first { Self.canonicalWorktreeKey(for: $0.url.path) == canonical }
+    }
+
+    private func performCheckpointRollback(
+        threadID: UUID,
+        turnID: UUID,
+        filesOnly: Bool,
+        coordinator: AgentServicesCoordinator,
+        successToast: String
+    ) {
+        let capturedDraft = filesOnly ? nil : capturedTurnComposerDraft(threadID: threadID, turnID: turnID)
+        Task { [weak self] in
+            do {
+                _ = try await coordinator.orchestration.execute(
+                    .rollbackCheckpoint(threadID: threadID, turnID: turnID, filesOnly: filesOnly)
+                )
+                guard let self else { return }
+                await self.refreshProjectAfterCheckpointRestore(threadID: threadID, coordinator: coordinator)
+                if !filesOnly {
+                    self.restoreComposerDraftAfterRollback(capturedDraft, threadID: threadID)
+                }
+                self.showToast(successToast)
+            } catch {
+                self?.showToast(error.localizedDescription)
+            }
+        }
     }
 
     private func capturedTurnComposerDraft(
@@ -5360,17 +5542,25 @@ extension AppStore {
         return (turn.userMessage, turn.attachments)
     }
 
-    private func restoreComposerDraftAfterRollback(
+    func restoreComposerDraftAfterRollback(
         _ captured: (text: String, attachments: [ChatAttachment])?,
         threadID: UUID
     ) {
         guard let captured else { return }
         let cleanText = captured.text
         guard !cleanText.isEmpty || !captured.attachments.isEmpty else { return }
-        agentWorkspace.draftText = cleanText
-        agentWorkspace.pendingAttachments = captured.attachments
-        agentWorkspace.syncActiveRealThreadUnsentState(for: threadID)
-        agentWorkspace.composerFocusToken += 1
+        if agentWorkspace.activeDraftID == nil && agentWorkspace.selectedThreadID == threadID {
+            agentWorkspace.draftText = cleanText
+            agentWorkspace.pendingAttachments = captured.attachments
+            agentWorkspace.syncActiveRealThreadUnsentState(for: threadID)
+            agentWorkspace.composerFocusToken += 1
+        } else {
+            // User switched away while rollback ran: preserve the restored text on the rolled-back thread
+            // without overwriting the active composer of another thread or draft.
+            agentWorkspace.unsentComposerByThreadID[threadID] = (cleanText, captured.attachments)
+            agentWorkspace.threadIDsWithUnsentInput.insert(threadID)
+            agentWorkspace.flushDraftPersistence()
+        }
     }
 
     private func refreshProjectAfterCheckpointRestore(threadID: UUID, coordinator: AgentServicesCoordinator) async {
@@ -5508,204 +5698,213 @@ extension AppStore {
         }
     }
 
-    func startThreadChangedFilesReview(threadID: UUID, files: [TurnChangedFile]) {
+    private func runChangedFilesAITask(
+        threadID: UUID,
+        kind: AgentServicesCoordinator.ChangedFilesAITaskKind,
+        files: [TurnChangedFile],
+        appStoreErrorDescription: String,
+        setRunning: @escaping @MainActor (inout AgentChangedFilesAITaskState, Date) -> Void,
+        clearRunningIfNeeded: @escaping @MainActor (inout AgentChangedFilesAITaskState) -> Void,
+        setFailed: @escaping @MainActor (inout AgentChangedFilesAITaskState, String) -> Void,
+        work: @escaping @MainActor ((repoURL: URL, changes: [FileChange], isInitial: Bool)) async throws -> Void
+    ) {
         guard !AppEnvironment.isAppStore else {
-            showChangedFilesAIFeedback(AIReviewError.unavailableInAppStore.localizedDescription)
+            showChangedFilesAIFeedback(appStoreErrorDescription)
             return
         }
         guard let coordinator = agentServices else { return }
         guard viewer.saveEdits() else { return }
 
-        coordinator.changedFilesReviewTasks[threadID]?.cancel()
+        let key = AgentServicesCoordinator.ChangedFilesAITaskKey(threadID: threadID, kind: kind)
+        coordinator.changedFilesAITasks[key]?.task.cancel()
+        coordinator.nextChangedFilesAITaskToken &+= 1
+        let taskToken = coordinator.nextChangedFilesAITaskToken
         let startedAt = Date()
         agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-            state.review = .running(startedAt: startedAt)
+            setRunning(&state, startedAt)
         }
 
+        let task = Task { @MainActor [weak self, weak coordinator] in
+            guard let self, let coordinator else { return }
+            defer {
+                if coordinator.changedFilesAITasks[key]?.token == taskToken {
+                    coordinator.changedFilesAITasks.removeValue(forKey: key)
+                }
+            }
+            do {
+                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
+                try Task.checkCancellation()
+                guard coordinator.changedFilesAITasks[key]?.token == taskToken else { return }
+                try await work(scoped)
+            } catch is CancellationError {
+                guard coordinator.changedFilesAITasks[key]?.token == taskToken else { return }
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    clearRunningIfNeeded(&state)
+                }
+            } catch {
+                guard coordinator.changedFilesAITasks[key]?.token == taskToken else { return }
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    setFailed(&state, error.localizedDescription)
+                }
+                self.showChangedFilesAIFeedback(error.localizedDescription)
+            }
+        }
+        coordinator.changedFilesAITasks[key] = (token: taskToken, task: task)
+    }
+
+    private func cancelChangedFilesAITask(
+        threadID: UUID,
+        kind: AgentServicesCoordinator.ChangedFilesAITaskKind,
+        clearRunningIfNeeded: @escaping @MainActor (inout AgentChangedFilesAITaskState) -> Void
+    ) {
+        let key = AgentServicesCoordinator.ChangedFilesAITaskKey(threadID: threadID, kind: kind)
+        agentServices?.changedFilesAITasks.removeValue(forKey: key)?.task.cancel()
+        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+            clearRunningIfNeeded(&state)
+        }
+    }
+
+    func startThreadChangedFilesReview(threadID: UUID, files: [TurnChangedFile]) {
         let selection = settings.aiTaskModelSelection(for: .review)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
         let providerLabel = selection.provider.displayName
-        let isChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? true
+        let isChinese = Localization.isChinese
 
-        coordinator.changedFilesReviewTasks[threadID] = Task { @MainActor [weak self, weak coordinator] in
-            guard let self, let coordinator else { return }
-            defer {
-                coordinator.changedFilesReviewTasks.removeValue(forKey: threadID)
-            }
-            do {
-                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
-                try Task.checkCancellation()
-                let result = try await AICodeReviewer.generate(
-                    repoRoot: scoped.repoURL,
-                    scope: .workingTree(
-                        files: scoped.changes,
-                        excludedLines: [:],
-                        isInitial: scoped.isInitial,
-                        isPartialSelection: true
-                    ),
-                    repoContext: nil,
-                    provider: provider,
-                    model: model,
-                    modelSelection: selection,
-                    providerDisplayName: providerLabel,
-                    isChinese: isChinese,
-                    persistSession: false
+        runChangedFilesAITask(
+            threadID: threadID,
+            kind: .review,
+            files: files,
+            appStoreErrorDescription: AIReviewError.unavailableInAppStore.localizedDescription,
+            setRunning: { state, startedAt in state.review = .running(startedAt: startedAt) },
+            clearRunningIfNeeded: { state in
+                if case .running = state.review { state.review = .idle }
+            },
+            setFailed: { state, message in state.review = .failed(message: message) }
+        ) { [weak self] scoped in
+            guard let self else { return }
+            let result = try await AICodeReviewer.generate(
+                repoRoot: scoped.repoURL,
+                scope: .workingTree(
+                    files: scoped.changes,
+                    excludedLines: [:],
+                    isInitial: scoped.isInitial,
+                    isPartialSelection: true
+                ),
+                repoContext: nil,
+                provider: provider,
+                model: model,
+                modelSelection: selection,
+                providerDisplayName: providerLabel,
+                isChinese: isChinese,
+                persistSession: false
+            )
+            try Task.checkCancellation()
+            let modelLabel = result.model ?? model ?? providerLabel
+            self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                state.review = .completed(
+                    markdown: result.markdown,
+                    fileURL: result.fileURL,
+                    filePaths: scoped.changes.map(\.path),
+                    modelLabel: modelLabel,
+                    finishedAt: Date()
                 )
-                try Task.checkCancellation()
-                let modelLabel = result.model ?? model ?? providerLabel
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    state.review = .completed(
-                        markdown: result.markdown,
-                        fileURL: result.fileURL,
-                        filePaths: scoped.changes.map(\.path),
-                        modelLabel: modelLabel,
-                        finishedAt: Date()
-                    )
-                }
-                self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to inspect", "AI 审查已完成，点击状态即可查看结果"))
-            } catch is CancellationError {
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    if case .running = state.review { state.review = .idle }
-                }
-            } catch {
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    state.review = .failed(message: error.localizedDescription)
-                }
-                self.showChangedFilesAIFeedback(error.localizedDescription)
             }
+            self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to inspect", "AI 审查已完成，点击状态即可查看结果"))
         }
     }
 
     func startThreadChangedFilesCommitMessage(threadID: UUID, files: [TurnChangedFile]) {
-        guard !AppEnvironment.isAppStore else {
-            showChangedFilesAIFeedback(AICommitError.unavailableInAppStore.localizedDescription)
-            return
-        }
-        guard let coordinator = agentServices else { return }
-        guard viewer.saveEdits() else { return }
-
-        coordinator.changedFilesCommitMessageTasks[threadID]?.cancel()
-        let startedAt = Date()
-        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-            state.commitMessage = .running(startedAt: startedAt)
-        }
-
         let format = settings.effectiveCommitMessageFormat
         let selection = settings.aiTaskModelSelection(for: .commit)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .commit)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .commit)
 
-        coordinator.changedFilesCommitMessageTasks[threadID] = Task { @MainActor [weak self, weak coordinator] in
-            guard let self, let coordinator else { return }
-            defer {
-                coordinator.changedFilesCommitMessageTasks.removeValue(forKey: threadID)
-            }
-            do {
-                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
-                try Task.checkCancellation()
-                let message = try await AICommitGenerator.generate(
-                    repoRoot: scoped.repoURL,
-                    files: scoped.changes,
-                    excludedLines: [:],
-                    isInitial: scoped.isInitial,
-                    format: format,
-                    provider: provider,
-                    model: model,
-                    modelSelection: selection
+        runChangedFilesAITask(
+            threadID: threadID,
+            kind: .commitMessage,
+            files: files,
+            appStoreErrorDescription: AICommitError.unavailableInAppStore.localizedDescription,
+            setRunning: { state, startedAt in state.commitMessage = .running(startedAt: startedAt) },
+            clearRunningIfNeeded: { state in
+                if case .running = state.commitMessage { state.commitMessage = .idle }
+            },
+            setFailed: { state, message in state.commitMessage = .failed(message: message) }
+        ) { [weak self] scoped in
+            guard let self else { return }
+            let message = try await AICommitGenerator.generate(
+                repoRoot: scoped.repoURL,
+                files: scoped.changes,
+                excludedLines: [:],
+                isInitial: scoped.isInitial,
+                format: format,
+                provider: provider,
+                model: model,
+                modelSelection: selection
+            )
+            try Task.checkCancellation()
+            self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                state.commitMessage = .completed(
+                    message: message,
+                    filePaths: scoped.changes.map(\.path),
+                    finishedAt: Date()
                 )
-                try Task.checkCancellation()
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    state.commitMessage = .completed(
-                        message: message,
-                        filePaths: scoped.changes.map(\.path),
-                        finishedAt: Date()
-                    )
-                }
-                self.showChangedFilesAIFeedback(L("Commit message ready · Click badge to edit & commit", "提交信息已生成，点击状态即可查看编辑并提交"))
-            } catch is CancellationError {
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    if case .running = state.commitMessage { state.commitMessage = .idle }
-                }
-            } catch {
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    state.commitMessage = .failed(message: error.localizedDescription)
-                }
-                self.showChangedFilesAIFeedback(error.localizedDescription)
             }
+            self.showChangedFilesAIFeedback(L("Commit message ready · Click badge to edit & commit", "提交信息已生成，点击状态即可查看编辑并提交"))
         }
     }
 
     func startThreadChangedFilesAICommit(threadID: UUID, files: [TurnChangedFile]) {
-        guard !AppEnvironment.isAppStore else {
-            showChangedFilesAIFeedback(AICommitError.unavailableInAppStore.localizedDescription)
-            return
-        }
-        guard let coordinator = agentServices else { return }
-        guard viewer.saveEdits() else { return }
-
-        coordinator.changedFilesAICommitTasks[threadID]?.cancel()
-        let startedAt = Date()
-        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-            state.aiCommit = .running(startedAt: startedAt)
-        }
-
         let format = settings.effectiveCommitMessageFormat
         let selection = settings.aiTaskModelSelection(for: .commit)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .commit)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .commit)
 
-        coordinator.changedFilesAICommitTasks[threadID] = Task { @MainActor [weak self, weak coordinator] in
-            guard let self, let coordinator else { return }
-            defer {
-                coordinator.changedFilesAICommitTasks.removeValue(forKey: threadID)
+        runChangedFilesAITask(
+            threadID: threadID,
+            kind: .aiCommit,
+            files: files,
+            appStoreErrorDescription: AICommitError.unavailableInAppStore.localizedDescription,
+            setRunning: { state, startedAt in state.aiCommit = .running(startedAt: startedAt) },
+            clearRunningIfNeeded: { state in
+                if case .running = state.aiCommit { state.aiCommit = .idle }
+            },
+            setFailed: { state, message in state.aiCommit = .failed(message: message) }
+        ) { [weak self] scoped in
+            guard let self else { return }
+            let generated = try await AICommitGenerator.generate(
+                repoRoot: scoped.repoURL,
+                files: scoped.changes,
+                excludedLines: [:],
+                isInitial: scoped.isInitial,
+                format: format,
+                provider: provider,
+                model: model,
+                modelSelection: selection
+            )
+            try Task.checkCancellation()
+            let commitResult = try await WorkingTree.commit(
+                message: generated,
+                changes: scoped.changes,
+                amend: false,
+                in: scoped.repoURL
+            )
+            self.refreshOpenProjectAfterScopedCommit(
+                repoURL: scoped.repoURL,
+                committedPaths: Set(scoped.changes.map(\.path)),
+                newHeadOID: commitResult.hash
+            )
+            self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                state.aiCommit = .idle
+                if case .completed = state.commitMessage {
+                    state.commitMessage = .idle
+                }
             }
-            do {
-                let scoped = try await self.resolveScopedWorkingTreeChanges(for: threadID, files: files)
-                try Task.checkCancellation()
-                let generated = try await AICommitGenerator.generate(
-                    repoRoot: scoped.repoURL,
-                    files: scoped.changes,
-                    excludedLines: [:],
-                    isInitial: scoped.isInitial,
-                    format: format,
-                    provider: provider,
-                    model: model,
-                    modelSelection: selection
-                )
-                try Task.checkCancellation()
-                let commitResult = try await WorkingTree.commit(
-                    message: generated,
-                    changes: scoped.changes,
-                    amend: false,
-                    in: scoped.repoURL
-                )
-                self.refreshOpenProjectAfterScopedCommit(
-                    repoURL: scoped.repoURL,
-                    committedPaths: Set(scoped.changes.map(\.path)),
-                    newHeadOID: commitResult.hash
-                )
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    state.aiCommit = .idle
-                    if case .completed = state.commitMessage {
-                        state.commitMessage = .idle
-                    }
-                }
-                let firstLine = generated.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? generated
-                self.showChangedFilesAIFeedback(
-                    L("AI committed \(commitResult.fileCount) file(s) · \(commitResult.shortHash): \(firstLine)",
-                      "AI 提交完成（\(commitResult.fileCount) 个文件 · \(commitResult.shortHash)）：\(firstLine)")
-                )
-            } catch is CancellationError {
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    if case .running = state.aiCommit { state.aiCommit = .idle }
-                }
-            } catch {
-                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
-                    state.aiCommit = .failed(message: error.localizedDescription)
-                }
-                self.showChangedFilesAIFeedback(error.localizedDescription)
-            }
+            let firstLine = generated.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? generated
+            self.showChangedFilesAIFeedback(
+                L("AI committed \(commitResult.fileCount) file(s) · \(commitResult.shortHash): \(firstLine)",
+                  "AI 提交完成（\(commitResult.fileCount) 个文件 · \(commitResult.shortHash)）：\(firstLine)")
+            )
         }
     }
 
@@ -5759,22 +5958,19 @@ extension AppStore {
     }
 
     func cancelThreadChangedFilesAIReview(threadID: UUID) {
-        agentServices?.changedFilesReviewTasks.removeValue(forKey: threadID)?.cancel()
-        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+        cancelChangedFilesAITask(threadID: threadID, kind: .review) { state in
             if case .running = state.review { state.review = .idle }
         }
     }
 
     func cancelThreadChangedFilesCommitMessage(threadID: UUID) {
-        agentServices?.changedFilesCommitMessageTasks.removeValue(forKey: threadID)?.cancel()
-        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+        cancelChangedFilesAITask(threadID: threadID, kind: .commitMessage) { state in
             if case .running = state.commitMessage { state.commitMessage = .idle }
         }
     }
 
     func cancelThreadChangedFilesAICommit(threadID: UUID) {
-        agentServices?.changedFilesAICommitTasks.removeValue(forKey: threadID)?.cancel()
-        agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+        cancelChangedFilesAITask(threadID: threadID, kind: .aiCommit) { state in
             if case .running = state.aiCommit { state.aiCommit = .idle }
         }
     }

@@ -81,7 +81,7 @@ final class GitIgnoreTests: XCTestCase {
             GitIgnore.Target(path: "negated/file.txt", isDirectory: false),
         ], in: root)
 
-        XCTAssertEqual(result.alreadyIgnoredRules, ["path/to/file", "dist/", "build/"])
+        XCTAssertEqual(result.alreadyIgnoredRules, ["path/to/file", "/dist/", "/build/"])
         XCTAssertEqual(result.addedRules, ["commented/out.txt", "negated/file.txt"])
 
         let content = try String(contentsOf: gitignore, encoding: .utf8)
@@ -96,9 +96,9 @@ final class GitIgnoreTests: XCTestCase {
             GitIgnore.Target(path: "output", isDirectory: false),
         ], in: root)
 
-        XCTAssertEqual(result.addedRules, ["output"])
+        XCTAssertEqual(result.addedRules, ["/output"])
         let content = try String(contentsOf: gitignore, encoding: .utf8)
-        XCTAssertEqual(content, "output/\noutput\n")
+        XCTAssertEqual(content, "output/\n/output\n")
     }
 
     func testDoesNotRewriteFileWhenAllRulesAlreadyExist() throws {
@@ -112,7 +112,7 @@ final class GitIgnoreTests: XCTestCase {
 
         XCTAssertFalse(result.didModifyFile)
         XCTAssertEqual(result.addedRules, [])
-        XCTAssertEqual(result.alreadyIgnoredRules, ["a.tmp"])
+        XCTAssertEqual(result.alreadyIgnoredRules, ["/a.tmp"])
         XCTAssertEqual(try String(contentsOf: gitignore, encoding: .utf8), original)
     }
 
@@ -172,6 +172,71 @@ final class GitIgnoreTests: XCTestCase {
 
         let listedFiles = await Git.listFiles(in: worktree)
         XCTAssertFalse(listedFiles.contains("logs/debug.log"))
+    }
+
+    func testPreservesGitignoreSymlinkWhenAppending() throws {
+        let sharedDir = root.appendingPathComponent("shared", isDirectory: true)
+        try fm.createDirectory(at: sharedDir, withIntermediateDirectories: true)
+        let targetFile = sharedDir.appendingPathComponent("common.gitignore")
+        try Data("*.log\n".utf8).write(to: targetFile)
+
+        let linkURL = GitIgnore.gitignoreURL(in: root)
+        try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: "shared/common.gitignore")
+
+        let result = try GitIgnore.add([GitIgnore.Target(path: "tmp/cache.bin", isDirectory: false)], in: root)
+        XCTAssertTrue(result.didModifyFile)
+
+        // Symlink itself must remain intact and point to the updated target.
+        let attrs = try fm.attributesOfItem(atPath: linkURL.path)
+        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeSymbolicLink)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: linkURL.path), "shared/common.gitignore")
+        XCTAssertEqual(try String(contentsOf: targetFile, encoding: .utf8), "*.log\ntmp/cache.bin\n")
+    }
+
+    func testEscapesSpecialCharactersTrailingSpacesAndAnchorsRootSingleSegment() throws {
+        let result = try GitIgnore.add([
+            GitIgnore.Target(path: "a*b?c[1]\\x.txt", isDirectory: false),
+            GitIgnore.Target(path: "trailing ", isDirectory: false),
+            GitIgnore.Target(path: "cache", isDirectory: true),
+            GitIgnore.Target(path: "#hashdir/file.txt", isDirectory: false),
+        ], in: root)
+
+        XCTAssertEqual(result.addedRules, [
+            "/a\\*b\\?c\\[1\\]\\\\x.txt",
+            "/trailing\\ ",
+            "/cache/",
+            "\\#hashdir/file.txt",
+        ])
+
+        // Re-adding the same special-character targets should deduplicate cleanly.
+        let second = try GitIgnore.add([
+            GitIgnore.Target(path: "a*b?c[1]\\x.txt", isDirectory: false),
+            GitIgnore.Target(path: "trailing ", isDirectory: false),
+        ], in: root)
+        XCTAssertFalse(second.didModifyFile)
+        XCTAssertEqual(second.alreadyIgnoredRules, ["/a\\*b\\?c\\[1\\]\\\\x.txt", "/trailing\\ "])
+    }
+
+    func testHandlesBOMCRLFAndNegationRules() throws {
+        let gitignore = GitIgnore.gitignoreURL(in: root)
+        // UTF-8 BOM + CRLF + a rule later negated by `!`
+        var bytes = Data([0xEF, 0xBB, 0xBF])
+        bytes.append(Data("/keep.tmp\r\n/readd.tmp\r\n!/readd.tmp".utf8))
+        try bytes.write(to: gitignore)
+
+        let result = try GitIgnore.add([
+            GitIgnore.Target(path: "keep.tmp", isDirectory: false),
+            GitIgnore.Target(path: "readd.tmp", isDirectory: false),
+        ], in: root)
+
+        XCTAssertEqual(result.alreadyIgnoredRules, ["/keep.tmp"])
+        XCTAssertEqual(result.addedRules, ["/readd.tmp"])
+        XCTAssertTrue(GitIgnore.containsRule("/keep.tmp", in: "\u{FEFF}/keep.tmp\r\n"))
+
+        let updatedData = try Data(contentsOf: gitignore)
+        var expectedBytes = Data([0xEF, 0xBB, 0xBF])
+        expectedBytes.append(Data("/keep.tmp\r\n/readd.tmp\r\n!/readd.tmp\r\n/readd.tmp\r\n".utf8))
+        XCTAssertEqual(updatedData, expectedBytes)
     }
 
     private func runGit(_ args: [String], in directory: URL) async throws {

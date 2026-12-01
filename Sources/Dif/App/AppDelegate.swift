@@ -27,10 +27,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         launched = true
 
         // `dif <path>` from a terminal or `diffcode://` URL: open repositories or jump directly to a file/line.
-        var targets = pendingURLs.compactMap(ExternalOpenParser.parseURL)
+        let queuedURLs = pendingURLs
         pendingURLs.removeAll()
-        targets += ExternalOpenParser.parseArguments(Array(CommandLine.arguments.dropFirst()))
-        if !targets.isEmpty { store.openExternalTargets(targets) }
+        let schemeTargets = queuedURLs
+            .filter { $0.scheme?.lowercased() == "diffcode" }
+            .compactMap(ExternalOpenParser.parseURL)
+        var directTargets = queuedURLs
+            .filter { $0.scheme?.lowercased() != "diffcode" }
+            .compactMap(ExternalOpenParser.parseURL)
+        directTargets += ExternalOpenParser.parseArguments(Array(CommandLine.arguments.dropFirst()))
+        if !directTargets.isEmpty { store.openExternalTargets(directTargets, fromURLScheme: false) }
+        if !schemeTargets.isEmpty { store.openExternalTargets(schemeTargets, fromURLScheme: true) }
         #if DEBUG || DIF_HOOKS
         DebugHooks.run(store: store, window: window)
         #endif
@@ -38,8 +45,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         if launched {
-            let targets = urls.compactMap(ExternalOpenParser.parseURL)
-            if !targets.isEmpty { store.openExternalTargets(targets) }
+            let schemeTargets = urls
+                .filter { $0.scheme?.lowercased() == "diffcode" }
+                .compactMap(ExternalOpenParser.parseURL)
+            let directTargets = urls
+                .filter { $0.scheme?.lowercased() != "diffcode" }
+                .compactMap(ExternalOpenParser.parseURL)
+            if !directTargets.isEmpty { store.openExternalTargets(directTargets, fromURLScheme: false) }
+            if !schemeTargets.isEmpty { store.openExternalTargets(schemeTargets, fromURLScheme: true) }
         } else {
             pendingURLs += urls
         }
@@ -197,17 +210,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         store.settings.save()
         store.flushAllPersistedAIGroups()
         store.flushAllPersistedLogStates()
-        store.shutdownAgentServices()
         store.terminals.terminateAll()
-        if AppEnvironment.hasLSP {
-            // Best-effort clean shutdown of language servers without hanging app quit.
-            let done = DispatchSemaphore(value: 0)
-            Task.detached(priority: .userInitiated) {
-                await LSPManager.shared.shutdownAll()
-                done.signal()
-            }
-            _ = done.wait(timeout: .now() + 0.5)
-        }
+        // Run Agent service flush/teardown and LSP server shutdown concurrently within a single short budget.
+        store.shutdownServicesForTermination(includeLSP: AppEnvironment.hasLSP)
         DiffLoader.cleanup()
         // Here, not when Restart is clicked: by now nothing can call the quit off.
         if relaunchAfterQuit { relaunchWhenGone() }

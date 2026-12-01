@@ -15,16 +15,33 @@ struct ActiveLSPDocument: Equatable {
     }
 }
 
+/// Coalesced latest pending LSP document synchronization operation (prevents unbounded Task chains).
+struct PendingLSPSyncOp {
+    enum Kind {
+        case open
+        case change
+        case save(hadPendingChange: Bool)
+    }
+
+    let kind: Kind
+    let fileURL: URL
+    let text: String
+    let version: Int
+    let language: LanguageSpec
+    let repoRoot: URL?
+    weak var doc: DiffDocument?
+}
+
 /// Async LSP document synchronization and semantic highlighting overlay for `ViewerModel`.
 ///
 /// Only active on live workspace files (single-file / external read-only browsing and working-tree
 /// right pane) and gated on `AppEnvironment.hasLSP`. Historical commit diffs and the HEAD left pane
 /// never attach to LSP.
 ///
-/// Document lifecycle notifications (`didClose`, `didOpen`, `didChange`, `didSave`) are chained
-/// sequentially through `lspLifecycleTask` and are NEVER cancelled by trailing edits/saves/flushes
-/// on the same document, so `didOpen` can never be skipped and leave a file permanently orphaned.
-/// Only the trailing `semanticTokens` refresh (`lspTask`) is cancelled when superseded.
+/// Document lifecycle notifications (`didClose`, `didOpen`, `didChange`, `didSave`) run inside a
+/// single bounded serial drain loop (`lspLifecycleTask`) with latest-wins coalescing for sync ops,
+/// preventing unbounded chained Tasks during rapid file switching or typing bursts while ensuring
+/// every active document receives `didOpen` before trailing `didChange`/`didSave`.
 extension ViewerModel {
     /// Debounce delay after keystrokes before sending `didChange` and refreshing semantic tokens.
     static let lspChangeDelay: TimeInterval = 0.18
@@ -53,6 +70,127 @@ extension ViewerModel {
     private static func isRegularFileOnDisk(_ url: URL) -> Bool {
         var isDir: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && !isDir.boolValue
+    }
+
+    private func enqueueLSPClose(_ url: URL) {
+        if pendingLSPSyncOp?.fileURL == url {
+            pendingLSPSyncOp = nil
+        }
+        if !pendingLSPCloseURLs.contains(url) {
+            pendingLSPCloseURLs.append(url)
+        }
+        ensureLSPLifecycleDrainRunning()
+    }
+
+    private func enqueueLSPSync(_ op: PendingLSPSyncOp) {
+        pendingLSPCloseURLs.removeAll { $0 == op.fileURL }
+        pendingLSPSyncOp = op
+        ensureLSPLifecycleDrainRunning()
+    }
+
+    @discardableResult
+    private func ensureLSPLifecycleDrainRunning() -> Task<Void, Never> {
+        if let existing = lspLifecycleTask {
+            return existing
+        }
+        let manager = lspManager
+        let task = Task { @MainActor [weak self] in
+            defer { self?.lspLifecycleTask = nil }
+            while let self {
+                if !self.pendingLSPCloseURLs.isEmpty {
+                    let closeURL = self.pendingLSPCloseURLs.removeFirst()
+                    await manager.didClose(fileURL: closeURL)
+                    continue
+                }
+                guard let op = self.pendingLSPSyncOp else { break }
+                self.pendingLSPSyncOp = nil
+
+                guard let doc = op.doc,
+                      self.lspDocument?.fileURL == op.fileURL,
+                      self.document === doc else {
+                    continue
+                }
+
+                switch op.kind {
+                case .open:
+                    await manager.didOpen(
+                        fileURL: op.fileURL,
+                        text: op.text,
+                        version: op.version,
+                        language: op.language,
+                        repoRoot: op.repoRoot
+                    )
+                case .change:
+                    let uri = LSPURI.uri(from: op.fileURL)
+                    let session = await manager.openSession(forURI: uri)
+                    guard self.lspDocument?.fileURL == op.fileURL, self.document === doc else { continue }
+                    if session == nil {
+                        await manager.didOpen(
+                            fileURL: op.fileURL,
+                            text: op.text,
+                            version: op.version,
+                            language: op.language,
+                            repoRoot: op.repoRoot
+                        )
+                    } else {
+                        await manager.didChange(
+                            fileURL: op.fileURL,
+                            version: op.version,
+                            text: op.text,
+                            language: op.language,
+                            repoRoot: op.repoRoot
+                        )
+                    }
+                case .save(let hadPendingChange):
+                    let uri = LSPURI.uri(from: op.fileURL)
+                    let session = await manager.openSession(forURI: uri)
+                    guard self.lspDocument?.fileURL == op.fileURL, self.document === doc else { continue }
+                    if session == nil {
+                        await manager.didOpen(
+                            fileURL: op.fileURL,
+                            text: op.text,
+                            version: op.version,
+                            language: op.language,
+                            repoRoot: op.repoRoot
+                        )
+                    } else if hadPendingChange {
+                        await manager.didChange(
+                            fileURL: op.fileURL,
+                            version: op.version,
+                            text: op.text,
+                            language: op.language,
+                            repoRoot: op.repoRoot
+                        )
+                    }
+                    guard self.lspDocument?.fileURL == op.fileURL, self.document === doc else { continue }
+                    await manager.didSave(
+                        fileURL: op.fileURL,
+                        text: op.text,
+                        language: op.language,
+                        repoRoot: op.repoRoot
+                    )
+                }
+            }
+        }
+        lspLifecycleTask = task
+        return task
+    }
+
+    private func scheduleSemanticTokensRefresh(for fileURL: URL, doc: DiffDocument, generation: UInt64) {
+        let manager = lspManager
+        lspTask?.cancel()
+        lspTask = Task { @MainActor [weak self, weak doc] in
+            if let lifecycle = self?.lspLifecycleTask {
+                await lifecycle.value
+            }
+            guard let self, let doc, !Task.isCancelled, self.lspGeneration == generation, self.document === doc else { return }
+            guard let tokens = await manager.semanticTokens(fileURL: fileURL) else { return }
+            guard !Task.isCancelled, self.lspGeneration == generation, self.document === doc else { return }
+            let changed = doc.right.applySemanticTokens(tokens)
+            if !changed.isEmpty {
+                self.container?.canvas.invalidateSyntax(side: .right, lines: changed)
+            }
+        }
     }
 
     /// Synchronizes LSP document state whenever a new document is applied in the viewer.
@@ -84,38 +222,20 @@ extension ViewerModel {
         let active = ActiveLSPDocument(fileURL: fileURL, language: doc.language, repoRoot: repoRoot, version: nextVersion)
         lspDocument = active
         let text = doc.right.lines.joined(separator: "\n")
-        let language = doc.language
-        let manager = lspManager
-        let previousLifecycle = lspLifecycleTask
 
-        let lifecycleTask = Task { @MainActor [weak self, weak doc] in
-            await previousLifecycle?.value
-            if let oldURL = previousURL {
-                await manager.didClose(fileURL: oldURL)
-            }
-            // Only skip didOpen if a DIFFERENT file or newer DiffDocument superseded this open.
-            // Never skip didOpen just because a save/change/flush bumped lspGeneration on the same document.
-            guard let self, let doc, self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-            await manager.didOpen(
-                fileURL: fileURL,
-                text: text,
-                version: nextVersion,
-                language: language,
-                repoRoot: repoRoot
-            )
+        if let oldURL = previousURL {
+            enqueueLSPClose(oldURL)
         }
-        lspLifecycleTask = lifecycleTask
-
-        lspTask = Task { @MainActor [weak self, weak doc] in
-            await lifecycleTask.value
-            guard let self, let doc, !Task.isCancelled, self.lspGeneration == gen, self.document === doc else { return }
-            guard let tokens = await manager.semanticTokens(fileURL: fileURL) else { return }
-            guard !Task.isCancelled, self.lspGeneration == gen, self.document === doc else { return }
-            let changed = doc.right.applySemanticTokens(tokens)
-            if !changed.isEmpty {
-                self.container?.canvas.invalidateSyntax(side: .right, lines: changed)
-            }
-        }
+        enqueueLSPSync(PendingLSPSyncOp(
+            kind: .open,
+            fileURL: fileURL,
+            text: text,
+            version: nextVersion,
+            language: doc.language,
+            repoRoot: repoRoot,
+            doc: doc
+        ))
+        scheduleSemanticTokensRefresh(for: fileURL, doc: doc, generation: gen)
     }
 
     /// Re-verifies LSP canvas flag & active document sync on same-file early returns in `ViewerModel.open`.
@@ -128,23 +248,17 @@ extension ViewerModel {
         }
     }
 
-    /// Closes any active LSP document and cancels pending semantic token fetches in FIFO order.
+    /// Closes any active LSP document and cancels pending semantic token fetches.
     func closeLSPDocument() {
         lspDebounceTimer?.invalidate()
         lspDebounceTimer = nil
         lspTask?.cancel()
         lspTask = nil
         lspGeneration &+= 1
+        pendingLSPSyncOp = nil
         if let active = lspDocument {
             lspDocument = nil
-            let oldURL = active.fileURL
-            let manager = lspManager
-            let previousLifecycle = lspLifecycleTask
-            let closeTask = Task { @MainActor in
-                await previousLifecycle?.value
-                await manager.didClose(fileURL: oldURL)
-            }
-            lspLifecycleTask = closeTask
+            enqueueLSPClose(active.fileURL)
         }
     }
 
@@ -182,41 +296,19 @@ extension ViewerModel {
         }
         active.version += 1
         lspDocument = active
-        let text = doc.right.lines.joined(separator: "\n")
-        let fileURL = active.fileURL
-        let version = active.version
-        let language = active.language
-        let repoRoot = active.repoRoot
-        let manager = lspManager
         lspTask?.cancel()
         lspTask = nil
-        let previousLifecycle = lspLifecycleTask
-        let flushTask = Task { @MainActor [weak self, weak doc] in
-            await previousLifecycle?.value
-            guard let self, let doc, self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-            let uri = LSPURI.uri(from: fileURL)
-            if await manager.openSession(forURI: uri) == nil {
-                guard self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-                await manager.didOpen(
-                    fileURL: fileURL,
-                    text: text,
-                    version: version,
-                    language: language,
-                    repoRoot: repoRoot
-                )
-            } else {
-                guard self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-                await manager.didChange(
-                    fileURL: fileURL,
-                    version: version,
-                    text: text,
-                    language: language,
-                    repoRoot: repoRoot
-                )
-            }
-        }
-        lspLifecycleTask = flushTask
-        await flushTask.value
+        let text = doc.right.lines.joined(separator: "\n")
+        enqueueLSPSync(PendingLSPSyncOp(
+            kind: .change,
+            fileURL: active.fileURL,
+            text: text,
+            version: active.version,
+            language: active.language,
+            repoRoot: active.repoRoot,
+            doc: doc
+        ))
+        await lspLifecycleTask?.value
     }
 
     /// Ensures the active document is open and synchronized in `LSPManager` before querying `definition` / `references`.
@@ -236,24 +328,16 @@ extension ViewerModel {
             current.version += 1
             lspDocument = current
             let text = doc.right.lines.joined(separator: "\n")
-            let version = current.version
-            let language = current.language
-            let repoRoot = current.repoRoot
-            let manager = lspManager
-            let previousLifecycle = lspLifecycleTask
-            let reopenTask = Task { @MainActor [weak self, weak doc] in
-                await previousLifecycle?.value
-                guard let self, let doc, self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-                await manager.didOpen(
-                    fileURL: fileURL,
-                    text: text,
-                    version: version,
-                    language: language,
-                    repoRoot: repoRoot
-                )
-            }
-            lspLifecycleTask = reopenTask
-            await reopenTask.value
+            enqueueLSPSync(PendingLSPSyncOp(
+                kind: .open,
+                fileURL: fileURL,
+                text: text,
+                version: current.version,
+                language: current.language,
+                repoRoot: current.repoRoot,
+                doc: doc
+            ))
+            await lspLifecycleTask?.value
         }
         guard lspDocument?.fileURL == fileURL, document === doc else { return nil }
         return lspDocument
@@ -275,51 +359,17 @@ extension ViewerModel {
         lspGeneration &+= 1
         let gen = lspGeneration
         let text = doc.right.lines.joined(separator: "\n")
-        let fileURL = updated.fileURL
-        let version = updated.version
-        let language = updated.language
-        let repoRoot = updated.repoRoot
-        let manager = lspManager
-        let previousLifecycle = lspLifecycleTask
 
-        let lifecycleTask = Task { @MainActor [weak self, weak doc] in
-            await previousLifecycle?.value
-            guard let self, let doc, self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-            let uri = LSPURI.uri(from: fileURL)
-            let session = await manager.openSession(forURI: uri)
-            guard self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-            if session == nil {
-                await manager.didOpen(
-                    fileURL: fileURL,
-                    text: text,
-                    version: version,
-                    language: language,
-                    repoRoot: repoRoot
-                )
-            } else if hadPendingChange {
-                await manager.didChange(
-                    fileURL: fileURL,
-                    version: version,
-                    text: text,
-                    language: language,
-                    repoRoot: repoRoot
-                )
-            }
-            guard self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-            await manager.didSave(fileURL: fileURL, text: text, language: language, repoRoot: repoRoot)
-        }
-        lspLifecycleTask = lifecycleTask
-
-        lspTask = Task { @MainActor [weak self, weak doc] in
-            await lifecycleTask.value
-            guard let self, let doc, !Task.isCancelled, self.lspGeneration == gen, self.document === doc else { return }
-            guard let tokens = await manager.semanticTokens(fileURL: fileURL) else { return }
-            guard !Task.isCancelled, self.lspGeneration == gen, self.document === doc else { return }
-            let changed = doc.right.applySemanticTokens(tokens)
-            if !changed.isEmpty {
-                self.container?.canvas.invalidateSyntax(side: .right, lines: changed)
-            }
-        }
+        enqueueLSPSync(PendingLSPSyncOp(
+            kind: .save(hadPendingChange: hadPendingChange),
+            fileURL: updated.fileURL,
+            text: text,
+            version: updated.version,
+            language: updated.language,
+            repoRoot: updated.repoRoot,
+            doc: doc
+        ))
+        scheduleSemanticTokensRefresh(for: updated.fileURL, doc: doc, generation: gen)
     }
 
     private func pushLSPChangeAndRefreshTokens() {
@@ -330,48 +380,16 @@ extension ViewerModel {
         lspGeneration &+= 1
         let gen = lspGeneration
         let text = doc.right.lines.joined(separator: "\n")
-        let fileURL = active.fileURL
-        let version = active.version
-        let language = active.language
-        let repoRoot = active.repoRoot
-        let manager = lspManager
-        let previousLifecycle = lspLifecycleTask
 
-        let lifecycleTask = Task { @MainActor [weak self, weak doc] in
-            await previousLifecycle?.value
-            guard let self, let doc, self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-            let uri = LSPURI.uri(from: fileURL)
-            let session = await manager.openSession(forURI: uri)
-            guard self.lspDocument?.fileURL == fileURL, self.document === doc else { return }
-            if session == nil {
-                await manager.didOpen(
-                    fileURL: fileURL,
-                    text: text,
-                    version: version,
-                    language: language,
-                    repoRoot: repoRoot
-                )
-            } else {
-                await manager.didChange(
-                    fileURL: fileURL,
-                    version: version,
-                    text: text,
-                    language: language,
-                    repoRoot: repoRoot
-                )
-            }
-        }
-        lspLifecycleTask = lifecycleTask
-
-        lspTask = Task { @MainActor [weak self, weak doc] in
-            await lifecycleTask.value
-            guard let self, let doc, !Task.isCancelled, self.lspGeneration == gen, self.document === doc else { return }
-            guard let tokens = await manager.semanticTokens(fileURL: fileURL) else { return }
-            guard !Task.isCancelled, self.lspGeneration == gen, self.document === doc else { return }
-            let changed = doc.right.applySemanticTokens(tokens)
-            if !changed.isEmpty {
-                self.container?.canvas.invalidateSyntax(side: .right, lines: changed)
-            }
-        }
+        enqueueLSPSync(PendingLSPSyncOp(
+            kind: .change,
+            fileURL: active.fileURL,
+            text: text,
+            version: active.version,
+            language: active.language,
+            repoRoot: active.repoRoot,
+            doc: doc
+        ))
+        scheduleSemanticTokensRefresh(for: active.fileURL, doc: doc, generation: gen)
     }
 }

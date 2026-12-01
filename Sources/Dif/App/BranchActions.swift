@@ -769,11 +769,70 @@ extension AppStore {
 // MARK: - Conflicts
 
 extension AppStore {
+    /// Maximum number of bytes scanned streaming-style for conflict markers so multi-hundred-MB files never OOM or freeze UI.
+    private nonisolated static let maxConflictMarkerScanBytes = 32 * 1024 * 1024
+
+    /// Streams `url` in 64 KB chunks off the main thread to detect `<<<<<<<` / `>>>>>>>` conflict markers without loading the whole file.
+    private nonisolated static func fileHasConflictMarkersStreaming(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+
+        let chunkSize = 64 * 1024
+        var totalRead = 0
+        var atLineStart = true
+        var pendingPrefix: [UInt8] = []
+        pendingPrefix.reserveCapacity(8)
+        let leftMarker: [UInt8] = Array("<<<<<<<".utf8)
+        let rightMarker: [UInt8] = Array(">>>>>>>".utf8)
+
+        while totalRead < maxConflictMarkerScanBytes {
+            let remaining = min(chunkSize, maxConflictMarkerScanBytes - totalRead)
+            let chunk: Data
+            do {
+                guard let read = try handle.read(upToCount: remaining), !read.isEmpty else { break }
+                chunk = read
+            } catch {
+                break
+            }
+            if totalRead == 0 && TextCodec.looksBinary(chunk) {
+                return false
+            }
+            totalRead += chunk.count
+
+            for byte in chunk {
+                if byte == 0x0A { // '\n'
+                    atLineStart = true
+                    pendingPrefix.removeAll(keepingCapacity: true)
+                    continue
+                }
+                if byte == 0x0D { // '\r'
+                    continue
+                }
+                if atLineStart {
+                    pendingPrefix.append(byte)
+                    if pendingPrefix.count == 7 {
+                        if pendingPrefix == leftMarker || pendingPrefix == rightMarker {
+                            return true
+                        }
+                        atLineStart = false
+                        pendingPrefix.removeAll(keepingCapacity: true)
+                    } else if pendingPrefix[0] != leftMarker[0] && pendingPrefix[0] != rightMarker[0] {
+                        atLineStart = false
+                        pendingPrefix.removeAll(keepingCapacity: true)
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     /// Tells git the file is resolved. Asks first if it still has conflict markers in it.
     func markResolved(_ path: String, in project: Project) {
         guard viewer.saveEdits() else { return }
         let url = project.url.appendingPathComponent(path)
-        let resolve: () -> Void = { [weak self] in
+        let projectID = project.id
+        let resolve: () -> Void = { [weak self, weak project] in
+            guard let project else { return }
             Task { @MainActor [weak self] in
                 do {
                     try await Git.markResolved([path], in: project.url)
@@ -784,16 +843,22 @@ extension AppStore {
                 }
             }
         }
-        if let data = try? Data(contentsOf: url), Git.hasConflictMarkers(data) {
-            var request = DialogRequest(style: .caution, symbol: "exclamationmark.triangle",
-                                        title: L("\((path as NSString).lastPathComponent) still has conflict markers", "\((path as NSString).lastPathComponent) 里还有冲突标记"),
-                                        message: L("Lines starting with <<<<<<< or >>>>>>> are still in the file. Mark it as resolved anyway?",
-                                                   "文件里还有以 <<<<<<< 或 >>>>>>> 开头的行。仍然标记为已解决？"),
-                                        confirmTitle: L("Mark as Resolved", "标记为已解决"))
-            request.onConfirm = { resolve() }
-            ask(request)
-        } else {
-            resolve()
+        Task { @MainActor [weak self, weak project] in
+            let hasMarkers = await Task.detached(priority: .userInitiated) {
+                Self.fileHasConflictMarkersStreaming(at: url)
+            }.value
+            guard let self, project != nil, self.projects.contains(where: { $0.id == projectID }) else { return }
+            if hasMarkers {
+                var request = DialogRequest(style: .caution, symbol: "exclamationmark.triangle",
+                                            title: L("\((path as NSString).lastPathComponent) still has conflict markers", "\((path as NSString).lastPathComponent) 里还有冲突标记"),
+                                            message: L("Lines starting with <<<<<<< or >>>>>>> are still in the file. Mark it as resolved anyway?",
+                                                       "文件里还有以 <<<<<<< 或 >>>>>>> 开头的行。仍然标记为已解决？"),
+                                            confirmTitle: L("Mark as Resolved", "标记为已解决"))
+                request.onConfirm = { resolve() }
+                self.ask(request)
+            } else {
+                resolve()
+            }
         }
     }
 

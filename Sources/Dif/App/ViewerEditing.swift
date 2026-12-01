@@ -1,8 +1,44 @@
 import AppKit
 
+/// Tracks the most recent disk fingerprint written by background auto-save on `saveIOQueue`
+/// so synchronous `saveEdits()` can drain the serial queue and stay strictly in sync.
+private final class AutoSaveSyncBridge: @unchecked Sendable {
+    static let shared = AutoSaveSyncBridge()
+    private let lock = NSLock()
+    private var fingerprintsByEditor: [ObjectIdentifier: Data] = [:]
+
+    func record(editorID: ObjectIdentifier, fingerprint: Data) {
+        lock.lock()
+        fingerprintsByEditor[editorID] = fingerprint
+        lock.unlock()
+    }
+
+    func consume(editorID: ObjectIdentifier) -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return fingerprintsByEditor.removeValue(forKey: editorID)
+    }
+
+    func clear(editorID: ObjectIdentifier) {
+        lock.lock()
+        fingerprintsByEditor.removeValue(forKey: editorID)
+        lock.unlock()
+    }
+}
+
 /// Editing the file on screen: starting and ending the editing session, writing the text back, keeping the
 /// diff current while it changes, and never losing typing to a file that changed underneath.
 extension ViewerModel {
+    /// Serial background queue for auto-save disk reads, writes, and `fsync` so 1s auto-saves never stall the main thread.
+    private static let saveIOQueue = DispatchQueue(label: "dif.viewer.save-io", qos: .userInitiated)
+
+    private enum DiskWriteOutcome: Sendable {
+        case missingFile
+        case diskChanged(Data)
+        case failed(String)
+        case written(Data)
+    }
+
     /// Idle time after the last keystroke before the text is written.
     static var saveDelay: TimeInterval = 1.0
     /// Idle time before the diff is worked out again (by git, on the exact bytes that would be written).
@@ -70,6 +106,11 @@ extension ViewerModel {
         formatTask?.cancel()
         formatTask = nil
         if let editor {
+            drainPendingAutoSave(for: editor)
+            AutoSaveSyncBridge.shared.clear(editorID: ObjectIdentifier(editor))
+            if backgroundWrittenDiskFingerprint?.editorID == ObjectIdentifier(editor) {
+                backgroundWrittenDiskFingerprint = nil
+            }
             container?.canvas.commitComposition()
             let key = Self.historyKey(editor.root, editor.path)
             if let history = editor.history {
@@ -123,6 +164,28 @@ extension ViewerModel {
 
     // MARK: Writing
 
+    private func effectiveDiskFingerprint(for editor: EditorSession) -> Data {
+        let editorID = ObjectIdentifier(editor)
+        if let pending = AutoSaveSyncBridge.shared.consume(editorID: editorID) {
+            backgroundWrittenDiskFingerprint = (editorID, pending)
+        }
+        if let bg = backgroundWrittenDiskFingerprint, bg.editorID == editorID {
+            return bg.fingerprint
+        }
+        return editor.diskFingerprint
+    }
+
+    private func drainPendingAutoSave(for editor: EditorSession) {
+        guard autoSaveInFlight else { return }
+        autoSaveGeneration &+= 1
+        Self.saveIOQueue.sync {}
+        autoSaveInFlight = false
+        let editorID = ObjectIdentifier(editor)
+        if let writtenFP = AutoSaveSyncBridge.shared.consume(editorID: editorID) {
+            backgroundWrittenDiskFingerprint = (editorID, writtenFP)
+        }
+    }
+
     /// Writes the text after a pause in the typing (not while an input method is still composing).
     func scheduleSave() {
         saveTimer?.invalidate()
@@ -130,11 +193,126 @@ extension ViewerModel {
             MainActor.assumeIsolated {
                 guard let self, let editor = self.editor else { return }
                 if editor.marked != nil { self.scheduleSave(); return }
-                self.saveEdits(formatGo: true, isAutoSave: true)
+                self.autoSaveEdits(formatGo: true, isAutoSave: true)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         saveTimer = timer
+    }
+
+    /// Performs disk read, fingerprint verification, in-place write, and `fsync` on a serial background queue
+    /// so periodic auto-saves and focus-loss saves never drop frames on `@MainActor`.
+    func autoSaveEdits(formatGo: Bool = true, isAutoSave: Bool = true) {
+        saveTimer?.invalidate()
+        saveTimer = nil
+        formatTask?.cancel()
+        formatTask = nil
+        guard let editor, let request else { return }
+        container?.canvas.commitComposition()
+        guard editor.isDirty else { return }
+        guard !autoSaveInFlight else {
+            // Re-schedule after the in-flight write completes so trailing keystrokes are never dropped.
+            scheduleSave()
+            return
+        }
+        guard let data = editor.encoded() else {
+            onToast?(L("Not saved: the text cannot be written in the file's encoding", "没有保存：内容无法用文件原来的编码写入"))
+            return
+        }
+        let expectedFingerprint = effectiveDiskFingerprint(for: editor)
+        let fingerprint = TextCodec.fingerprint(data)
+        if fingerprint == expectedFingerprint {
+            editor.didWrite(data)
+            if backgroundWrittenDiskFingerprint?.editorID == ObjectIdentifier(editor) {
+                backgroundWrittenDiskFingerprint = nil
+            }
+            updateDirty()
+            if formatGo && !isAutoSave {
+                scheduleGoFormatAfterSave(savedData: data)
+            }
+            return
+        }
+
+        autoSaveGeneration &+= 1
+        let generation = autoSaveGeneration
+        autoSaveInFlight = true
+        let editorID = ObjectIdentifier(editor)
+        let targetURL = editor.url
+        let targetRequest = request
+        let savedVersion = editor.version
+
+        Self.saveIOQueue.async { [weak self] in
+            let outcome = Self.performDiskWriteOnBackground(
+                data: data,
+                to: targetURL,
+                expectedFingerprint: expectedFingerprint
+            )
+            if case .written(let writtenFP) = outcome {
+                AutoSaveSyncBridge.shared.record(editorID: editorID, fingerprint: writtenFP)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let stillCurrentGeneration = (self.autoSaveGeneration == generation)
+                if stillCurrentGeneration {
+                    self.autoSaveInFlight = false
+                }
+                guard stillCurrentGeneration,
+                      let currentEditor = self.editor,
+                      ObjectIdentifier(currentEditor) == editorID,
+                      self.request == targetRequest else { return }
+
+                switch outcome {
+                case .missingFile:
+                    self.onToast?(L("Not saved: the file is gone", "没有保存：文件已经不在了"))
+                case .diskChanged(let currentData):
+                    self.takeDiskVersion(currentData)
+                case .failed(let message):
+                    self.onToast?(L("Not saved: \(message)", "保存失败：\(message)"))
+                case .written(let writtenFP):
+                    _ = AutoSaveSyncBridge.shared.consume(editorID: editorID)
+                    if currentEditor.version == savedVersion {
+                        currentEditor.didWrite(data)
+                        if self.backgroundWrittenDiskFingerprint?.editorID == editorID {
+                            self.backgroundWrittenDiskFingerprint = nil
+                        }
+                        self.signature = Self.signature(for: targetRequest, base: self.loadedStamp)
+                        self.updateDirty()
+                        self.onFileWritten?(targetRequest.root)
+                        self.notifyLSPSaved()
+                        if self.annotating { self.scheduleAnnotations() }
+                        if formatGo {
+                            self.scheduleGoFormatAfterSave(savedData: data, isAutoSave: isAutoSave)
+                        }
+                    } else {
+                        // User typed more while the background write ran: record the new disk fingerprint
+                        // without falsely clearing `isDirty`, then schedule another auto-save for the newer edits.
+                        self.backgroundWrittenDiskFingerprint = (editorID, writtenFP)
+                        self.signature = Self.signature(for: targetRequest, base: self.loadedStamp)
+                        self.onFileWritten?(targetRequest.root)
+                        self.scheduleSave()
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func performDiskWriteOnBackground(
+        data: Data,
+        to url: URL,
+        expectedFingerprint: Data
+    ) -> DiskWriteOutcome {
+        guard let current = Self.readFile(url) else {
+            return .missingFile
+        }
+        guard TextCodec.fingerprint(current) == expectedFingerprint else {
+            return .diskChanged(current)
+        }
+        do {
+            try Self.writeFileInPlace(data, to: url)
+            return .written(TextCodec.fingerprint(data))
+        } catch {
+            return .failed(error.localizedDescription)
+        }
     }
 
     /// ⌘S: writes now.
@@ -175,16 +353,21 @@ extension ViewerModel {
         formatTask?.cancel()
         formatTask = nil
         guard let editor, let request else { return true }
+        drainPendingAutoSave(for: editor)
         container?.canvas.commitComposition()
         guard editor.isDirty else { return true }
         guard let data = editor.encoded() else {
             onToast?(L("Not saved: the text cannot be written in the file's encoding", "没有保存：内容无法用文件原来的编码写入"))
             return false
         }
+        let expectedFingerprint = effectiveDiskFingerprint(for: editor)
         let fingerprint = TextCodec.fingerprint(data)
-        if fingerprint == editor.diskFingerprint {
+        if fingerprint == expectedFingerprint {
             // Typed and undone back to what the file holds.
-            editor.markSaved()
+            editor.didWrite(data)
+            if backgroundWrittenDiskFingerprint?.editorID == ObjectIdentifier(editor) {
+                backgroundWrittenDiskFingerprint = nil
+            }
             updateDirty()
             if formatGo && !isAutoSave {
                 scheduleGoFormatAfterSave(savedData: data)
@@ -195,7 +378,7 @@ extension ViewerModel {
             onToast?(L("Not saved: the file is gone", "没有保存：文件已经不在了"))
             return false
         }
-        guard TextCodec.fingerprint(current) == editor.diskFingerprint else {
+        guard TextCodec.fingerprint(current) == expectedFingerprint else {
             takeDiskVersion(current)
             return false
         }
@@ -206,6 +389,9 @@ extension ViewerModel {
             return false
         }
         editor.didWrite(data)
+        if backgroundWrittenDiskFingerprint?.editorID == ObjectIdentifier(editor) {
+            backgroundWrittenDiskFingerprint = nil
+        }
         // Its new date is this save's, not news to reload for.
         signature = Self.signature(for: request, base: loadedStamp)
         updateDirty()
@@ -219,7 +405,7 @@ extension ViewerModel {
         return true
     }
 
-    private static func writeFileInPlace(_ data: Data, to url: URL) throws {
+    private nonisolated static func writeFileInPlace(_ data: Data, to url: URL) throws {
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
         // New bytes over the old, then cut to length: at no moment is the file empty.
@@ -254,7 +440,7 @@ extension ViewerModel {
         let targetRoot = request.root
         let targetPath = request.path
         let savedVersion = editor.version
-        let savedFingerprint = editor.diskFingerprint
+        let savedFingerprint = effectiveDiskFingerprint(for: editor)
         let formatter = goFormatter
 
         formatTask = Task { @MainActor [weak self] in
@@ -265,17 +451,25 @@ extension ViewerModel {
                   let editor = self.editor, editor === targetEditor,
                   let request = self.request, request.root == targetRoot, request.path == targetPath,
                   !editor.isDirty, editor.version == savedVersion, editor.marked == nil else { return }
-            guard let current = Self.readFile(editor.url),
-                  TextCodec.fingerprint(current) == savedFingerprint else { return }
             guard formatted.count <= TextEditing.maxEditableBytes,
                   let formattedText = TextCodec.decodeForEditing(formatted),
                   !formattedText.lines.contains(where: { $0.utf8.count > TextEditing.maxLineBytes }) else { return }
 
-            do {
-                try Self.writeFileInPlace(formatted, to: editor.url)
-            } catch {
-                return
+            let writeOutcome: DiskWriteOutcome = await withCheckedContinuation { continuation in
+                Self.saveIOQueue.async {
+                    let result = Self.performDiskWriteOnBackground(
+                        data: formatted,
+                        to: targetURL,
+                        expectedFingerprint: savedFingerprint
+                    )
+                    continuation.resume(returning: result)
+                }
             }
+            guard !Task.isCancelled,
+                  case .written = writeOutcome,
+                  let editor = self.editor, editor === targetEditor,
+                  let request = self.request, request.root == targetRoot, request.path == targetPath,
+                  !editor.isDirty, editor.version == savedVersion, editor.marked == nil else { return }
 
             let oldLines = editor.buffer.lines
             let beforeCaret: EditorSession.Selection = self.container?.canvas.editSelection
@@ -299,6 +493,9 @@ extension ViewerModel {
                 editor.applyFormattedText(formattedText, data: formatted, selectionBefore: beforeCaret, selectionAfter: afterCaret)
             }
 
+            if self.backgroundWrittenDiskFingerprint?.editorID == ObjectIdentifier(editor) {
+                self.backgroundWrittenDiskFingerprint = nil
+            }
             self.signature = Self.signature(for: request, base: self.loadedStamp)
             self.updateDirty()
             self.refreshConflicts()
@@ -314,6 +511,9 @@ extension ViewerModel {
     /// The file changed underneath unsaved typing: its version replaces the text, as a step ⌘Z takes back.
     func takeDiskVersion(_ data: Data) {
         guard let editor, let canvas = container?.canvas else { return }
+        if backgroundWrittenDiskFingerprint?.editorID == ObjectIdentifier(editor) {
+            backgroundWrittenDiskFingerprint = nil
+        }
         guard data.count <= TextEditing.maxEditableBytes, let text = TextCodec.decodeForEditing(data),
               !text.lines.contains(where: { $0.utf8.count > TextEditing.maxLineBytes }) else {
             // It became something that cannot be edited here; show it as it is now.
@@ -334,7 +534,7 @@ extension ViewerModel {
                    "文件被其他程序改了，已载入新版本；⌘Z 找回你的修改"))
     }
 
-    static func readFile(_ url: URL) -> Data? {
+    nonisolated static func readFile(_ url: URL) -> Data? {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else { return nil }
         return try? Data(contentsOf: url)
@@ -345,13 +545,13 @@ extension ViewerModel {
         guard observers.isEmpty else { return }
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { _ = self?.saveEdits(formatGo: true) }
+            MainActor.assumeIsolated { self?.autoSaveEdits(formatGo: true, isAutoSave: false) }
         })
         observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { [weak self] note in
             let window = note.object as? NSWindow
             MainActor.assumeIsolated {
                 guard let self, let window, window === self.container?.window else { return }
-                self.saveEdits(formatGo: true)
+                self.autoSaveEdits(formatGo: true, isAutoSave: false)
             }
         })
     }

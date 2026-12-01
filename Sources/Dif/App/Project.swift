@@ -339,6 +339,7 @@ final class Project: Identifiable {
     var compareError: String?
 
     @ObservationIgnored private var watcher: FileWatcher?
+    @ObservationIgnored private var lspFileCoalescer: LSPWatchedFileCoalescer?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var refreshQueued = false
     @ObservationIgnored private var refreshScheduled = false
@@ -1041,23 +1042,20 @@ final class Project: Identifiable {
         } else if let gitDirectory {
             extraGitRoots.append(gitDirectory)
         }
+        let coalescer = LSPWatchedFileCoalescer(root: url) { lspEvents in
+            await LSPManager.shared.didChangeWatchedFiles(lspEvents)
+        }
+        self.lspFileCoalescer = coalescer
         watcher = FileWatcher(
             root: url,
             extraGitRoots: extraGitRoots,
+            shouldTrackFileEvent: { path in
+                guard AppEnvironment.hasLSP else { return false }
+                return coalescer.shouldTrack(path: path)
+            },
             onFileEvents: { events in
                 guard AppEnvironment.hasLSP, !events.isEmpty else { return }
-                let lspEvents = events.map { event -> LSPFileEvent in
-                    let changeType: LSPFileChangeType
-                    switch event.kind {
-                    case .created: changeType = .created
-                    case .changed: changeType = .changed
-                    case .deleted: changeType = .deleted
-                    }
-                    return LSPFileEvent(fileURL: URL(fileURLWithPath: event.path), type: changeType)
-                }
-                Task {
-                    await LSPManager.shared.didChangeWatchedFiles(lspEvents)
-                }
+                coalescer.enqueue(events)
             }
         ) { [weak self] _, gitStateChanged in
             let project = self
@@ -1074,17 +1072,37 @@ final class Project: Identifiable {
     }
 
     func stopWatching() {
+        lspFileCoalescer?.cancel()
+        lspFileCoalescer = nil
         watcher?.stop()
         watcher = nil
     }
 
     @ObservationIgnored var logStale = false
 
-    /// Returns whether this project's git index or HEAD changed since its last status refresh.
-    func hasNewerGitMetadataThanLastRefresh() -> Bool {
+    struct GitMetadataRefreshProbe: Sendable {
+        let projectID: UUID
+        let rootURL: URL
+        let gitDirectory: URL?
+        let lastRefresh: Date
+    }
+
+    /// Captures immutable inputs so git metadata freshness checks can run off the main thread.
+    func gitMetadataRefreshProbe(allowDormant: Bool = false) -> GitMetadataRefreshProbe? {
+        guard lastRefresh > .distantPast, !needsAccess, allowDormant || !isDormant else { return nil }
+        return GitMetadataRefreshProbe(
+            projectID: id,
+            rootURL: url,
+            gitDirectory: gitDirectory,
+            lastRefresh: lastRefresh
+        )
+    }
+
+    /// Background-safe check for whether a repository's git index or HEAD changed since `lastRefresh`.
+    nonisolated static func hasNewerGitMetadata(at root: URL, gitDirectory: URL?, since lastRefresh: Date) -> Bool {
         guard lastRefresh > .distantPast else { return false }
-        let dirs = Git.resolveLocalGitDirectories(in: url)
-        guard let gitDir = gitDirectory ?? dirs?.gitDir else { return false }
+        let resolvedGitDir = gitDirectory ?? Git.resolveLocalGitDirectories(in: root)?.gitDir
+        guard let gitDir = resolvedGitDir else { return false }
         let fm = FileManager.default
         let candidates = [
             gitDir.appendingPathComponent("index").path,
@@ -1098,6 +1116,11 @@ final class Project: Identifiable {
             }
         }
         return false
+    }
+
+    /// Returns whether this project's git index or HEAD changed since its last status refresh.
+    func hasNewerGitMetadataThanLastRefresh() -> Bool {
+        Self.hasNewerGitMetadata(at: url, gitDirectory: gitDirectory, since: lastRefresh)
     }
 
     /// Coalesces bursts of file events (a build can produce thousands) into at most ~1 refresh/second.
@@ -1995,5 +2018,209 @@ final class Project: Identifiable {
             }
         }
         return true
+    }
+}
+
+/// Coalesces FSEvents bursts into debounced, deduplicated batches for LSP watched-file notifications
+/// while filtering noisy build/dependency directories and ensuring at most one delivery task runs at a time.
+final class LSPWatchedFileCoalescer: @unchecked Sendable {
+    static let ignoredDirectoryNames: Set<String> = [
+        ".build",
+        ".swiftpm",
+        "DerivedData",
+        "node_modules",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".gradle",
+        ".cargo",
+        "Pods",
+        "Carthage",
+        ".venv",
+        "venv",
+        ".tox",
+        ".cache",
+    ]
+
+    private let rootPrefixes: [String]
+    private let debounceInterval: TimeInterval
+    private let maxBatchSize: Int
+    private let dispatchHandler: @Sendable ([LSPFileEvent]) async -> Void
+    private let queue = DispatchQueue(label: "dif.lsp.watched-files", qos: .utility)
+
+    private let lock = NSLock()
+    private var pendingByPath: [String: FileWatcher.EventKind] = [:]
+    private var pendingOrder: [String] = []
+    private var debounceWorkItem: DispatchWorkItem?
+    private var inFlightTask: Task<Void, Never>?
+    private var cancelled = false
+
+    init(
+        root: URL,
+        debounceInterval: TimeInterval = 0.25,
+        maxBatchSize: Int = 2048,
+        dispatch: @escaping @Sendable ([LSPFileEvent]) async -> Void
+    ) {
+        let std = root.standardizedFileURL.path
+        let real = root.resolvingSymlinksInPath().path
+        var prefixes: [String] = []
+        for candidate in [std, real] where !candidate.isEmpty {
+            let trimmed = candidate.hasSuffix("/") ? String(candidate.dropLast()) : candidate
+            let prefix = trimmed + "/"
+            if !prefixes.contains(prefix) {
+                prefixes.append(prefix)
+            }
+        }
+        self.rootPrefixes = prefixes
+        self.debounceInterval = max(0.01, debounceInterval)
+        self.maxBatchSize = max(1, maxBatchSize)
+        self.dispatchHandler = dispatch
+    }
+
+    func shouldTrack(path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        var relative: Substring?
+        for prefix in rootPrefixes {
+            if path.hasPrefix(prefix) {
+                relative = path[path.index(path.startIndex, offsetBy: prefix.count)...]
+                break
+            }
+        }
+        let inspected = relative ?? Substring(path)
+        for component in inspected.split(separator: "/") {
+            if Self.ignoredDirectoryNames.contains(String(component)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    func enqueue(_ events: [FileWatcher.FileEvent]) {
+        guard !events.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled else { return }
+
+        var addedAny = false
+        for event in events {
+            guard shouldTrack(path: event.path) else { continue }
+            addedAny = true
+            if let existing = pendingByPath[event.path] {
+                switch (existing, event.kind) {
+                case (.created, .changed), (.created, .created):
+                    pendingByPath[event.path] = .created
+                case (.created, .deleted):
+                    pendingByPath.removeValue(forKey: event.path)
+                case (.deleted, .created):
+                    pendingByPath[event.path] = .changed
+                default:
+                    pendingByPath[event.path] = event.kind
+                }
+            } else {
+                pendingByPath[event.path] = event.kind
+                pendingOrder.append(event.path)
+            }
+        }
+
+        if pendingByPath.count > maxBatchSize {
+            var compacted: [String] = []
+            compacted.reserveCapacity(maxBatchSize)
+            var kept = 0
+            for path in pendingOrder.reversed() where pendingByPath[path] != nil {
+                if kept < maxBatchSize {
+                    compacted.append(path)
+                    kept += 1
+                } else {
+                    pendingByPath.removeValue(forKey: path)
+                }
+            }
+            pendingOrder = compacted.reversed()
+        }
+
+        if addedAny, !pendingByPath.isEmpty {
+            scheduleFlushLocked()
+        }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let work = debounceWorkItem
+        debounceWorkItem = nil
+        let task = inFlightTask
+        inFlightTask = nil
+        pendingByPath.removeAll()
+        pendingOrder.removeAll()
+        lock.unlock()
+
+        work?.cancel()
+        task?.cancel()
+    }
+
+    private func scheduleFlushLocked() {
+        guard !cancelled, inFlightTask == nil, debounceWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.flush()
+        }
+        debounceWorkItem = work
+        queue.asyncAfter(deadline: .now() + debounceInterval, execute: work)
+    }
+
+    private func flush() {
+        lock.lock()
+        debounceWorkItem = nil
+        guard !cancelled, inFlightTask == nil else {
+            lock.unlock()
+            return
+        }
+        guard !pendingByPath.isEmpty else {
+            pendingOrder.removeAll()
+            lock.unlock()
+            return
+        }
+
+        var lspEvents: [LSPFileEvent] = []
+        lspEvents.reserveCapacity(pendingByPath.count)
+        var emitted = Set<String>()
+        emitted.reserveCapacity(pendingByPath.count)
+        for path in pendingOrder {
+            guard emitted.insert(path).inserted, let kind = pendingByPath[path] else { continue }
+            let changeType: LSPFileChangeType
+            switch kind {
+            case .created: changeType = .created
+            case .changed: changeType = .changed
+            case .deleted: changeType = .deleted
+            }
+            lspEvents.append(LSPFileEvent(fileURL: URL(fileURLWithPath: path), type: changeType))
+        }
+        pendingByPath.removeAll(keepingCapacity: true)
+        pendingOrder.removeAll(keepingCapacity: true)
+
+        guard !lspEvents.isEmpty else {
+            lock.unlock()
+            return
+        }
+
+        let handler = dispatchHandler
+        let batch = lspEvents
+        let task = Task { [weak self] in
+            await handler(batch)
+            self?.finishDelivery()
+        }
+        inFlightTask = task
+        lock.unlock()
+    }
+
+    private func finishDelivery() {
+        lock.lock()
+        inFlightTask = nil
+        if !cancelled, !pendingByPath.isEmpty {
+            scheduleFlushLocked()
+        }
+        lock.unlock()
     }
 }

@@ -675,6 +675,129 @@ final class T3CodeFeaturesTests: XCTestCase {
         }
         XCTFail("Timed out waiting for condition")
     }
+
+    @MainActor
+    func testSettingsIncrementalSaveIconMigrationAndSecretStorage() throws {
+        final class MockSecretBackend: SettingsSecretBackend, @unchecked Sendable {
+            private let lock = NSLock()
+            var secrets: [String: String] = [:]
+            var allowWrites = true
+
+            func readSecret(account: String) -> String? {
+                lock.lock()
+                defer { lock.unlock() }
+                return secrets[account]
+            }
+
+            func writeSecret(_ secret: String, account: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard allowWrites else { return false }
+                secrets[account] = secret
+                return true
+            }
+
+            func deleteSecret(account: String) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                secrets.removeValue(forKey: account)
+                return true
+            }
+        }
+
+        let suiteName = "dif.settings.incremental.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let iconDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-icon-migration-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: iconDir) }
+
+        let repoPath = "/tmp/fake-repo-\(UUID().uuidString)"
+        let iconBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        defaults.set([repoPath: iconBytes.base64EncodedString()], forKey: "projectCustomIcons")
+
+        var legacyRelay = RelayConfiguration(isEnabled: true)
+        legacyRelay.environmentCredential = "legacy-relay-secret"
+        let relayJSON = String(data: try JSONEncoder().encode(legacyRelay), encoding: .utf8)!
+        defaults.set(relayJSON, forKey: "relayConfigJSON")
+
+        let backend = MockSecretBackend()
+        let settings = Settings(defaults: defaults, iconDirectory: iconDir, secretBackend: backend)
+
+        // 1. Legacy base64 icon migrated out of UserDefaults onto disk.
+        XCTAssertNil(defaults.object(forKey: "projectCustomIcons"))
+        XCTAssertEqual(settings.projectCustomIconData(forRepoPath: repoPath), iconBytes)
+
+        // 2. Legacy relay secret migrated to secret backend and stripped from UserDefaults plist.
+        XCTAssertEqual(settings.relayConfiguration.environmentCredential, "legacy-relay-secret")
+        XCTAssertFalse((defaults.string(forKey: "relayConfigJSON") ?? "").contains("legacy-relay-secret"))
+
+        // 3. Unchanged save writes 0 keys; single property mutation writes only that key.
+        settings.save()
+        XCTAssertEqual(settings.lastSaveWrittenKeys, [])
+
+        settings.vimMode.toggle()
+        settings.save()
+        XCTAssertEqual(settings.lastSaveWrittenKeys, ["vimMode"])
+
+        // 4. Reload restores icon & secret transparently.
+        let reloaded = Settings(defaults: defaults, iconDirectory: iconDir, secretBackend: backend)
+        XCTAssertEqual(reloaded.projectCustomIconData(forRepoPath: repoPath), iconBytes)
+        XCTAssertEqual(reloaded.relayConfiguration.environmentCredential, "legacy-relay-secret")
+    }
+
+    func testApplyDeltaDeduplicatesToolCallsAndSynthesizesMissingStarts() {
+        var turn = AgentTurnRecord(userMessage: "test")
+        AppStore.applyDelta(.thinkingDelta("hmm"), to: &turn)
+        AppStore.applyDelta(.toolCallStarted(id: "t1", title: "run_cmd", kind: "bash", input: "ls", segmentKey: "s1"), to: &turn)
+        AppStore.applyDelta(.toolCallStarted(id: "t1", title: "run_cmd_v2", kind: "bash", input: "ls -la", segmentKey: "s1"), to: &turn)
+
+        let t1Items = turn.items.filter {
+            if case .toolCall(let id, _, _, _, _, _, _, _) = $0.kind { return id == "t1" }
+            return false
+        }
+        XCTAssertEqual(t1Items.count, 1)
+
+        // Updating a tool call without a prior started delta synthesizes a card instead of dropping it.
+        AppStore.applyDelta(.toolCallUpdated(id: "t2", title: "read_file", status: .outputAvailable, input: "a.swift", output: "ok"), to: &turn)
+        let t2Items = turn.items.filter {
+            if case .toolCall(let id, _, _, _, _, _, _, _) = $0.kind { return id == "t2" }
+            return false
+        }
+        XCTAssertEqual(t2Items.count, 1)
+    }
+
+    @MainActor
+    func testRestoreComposerDraftAfterRollbackRespectsSelectedThread() {
+        let store = AppStore.shared
+        let prevThreads = store.agentWorkspace.threads
+        let prevSelected = store.agentWorkspace.selectedThreadID
+        let prevDraftText = store.agentWorkspace.draftText
+        let prevAttachments = store.agentWorkspace.pendingAttachments
+        let prevUnsent = store.agentWorkspace.unsentComposerByThreadID
+        let prevUnsentIDs = store.agentWorkspace.threadIDsWithUnsentInput
+        defer {
+            store.agentWorkspace.threads = prevThreads
+            store.agentWorkspace.selectedThreadID = prevSelected
+            store.agentWorkspace.draftText = prevDraftText
+            store.agentWorkspace.pendingAttachments = prevAttachments
+            store.agentWorkspace.unsentComposerByThreadID = prevUnsent
+            store.agentWorkspace.threadIDsWithUnsentInput = prevUnsentIDs
+        }
+
+        let threadA = UUID()
+        let threadB = UUID()
+        store.agentWorkspace.activeDraftID = nil
+        store.agentWorkspace.selectedThreadID = threadB
+        store.agentWorkspace.draftText = "keep-thread-B-input"
+        store.agentWorkspace.pendingAttachments = []
+
+        store.restoreComposerDraftAfterRollback((text: "rolled-back-A", attachments: []), threadID: threadA)
+        // Must NOT overwrite active thread B's composer.
+        XCTAssertEqual(store.agentWorkspace.draftText, "keep-thread-B-input")
+        XCTAssertEqual(store.agentWorkspace.unsentComposerByThreadID[threadA]?.text, "rolled-back-A")
+    }
 }
 
 private final class DualSessionMockDriver: T3ProviderDriver, @unchecked Sendable {

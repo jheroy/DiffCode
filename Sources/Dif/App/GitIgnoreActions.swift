@@ -64,16 +64,35 @@ extension AppStore {
         let valid = Self.validGitignoreTargets(targets)
         guard !valid.isEmpty else { return }
 
-        let gitignoreURL = GitIgnore.gitignoreURL(in: project.url).standardizedFileURL
+        let rootURL = project.url
+        let projectID = project.id
+        let gitignoreURL = GitIgnore.gitignoreURL(in: rootURL).standardizedFileURL
         if viewer.isDirty, viewer.request?.fileURL.standardizedFileURL == gitignoreURL {
             guard viewer.saveEdits() else { return }
         }
 
-        do {
-            let result = try GitIgnore.add(valid, in: project.url)
+        Task { @MainActor [weak self, weak project] in
+            let writeResult: Result<GitIgnore.UpdateResult, Error> = await Task.detached(priority: .userInitiated) {
+                Result { try GitIgnore.add(valid, in: rootURL) }
+            }.value
+
+            guard let self else { return }
+
+            let result: GitIgnore.UpdateResult
+            switch writeResult {
+            case .success(let updated):
+                result = updated
+            case .failure(let error):
+                if self.selectedProjectID == projectID {
+                    self.showFailure(L("Could not update .gitignore", "无法更新 .gitignore"), error)
+                }
+                return
+            }
+
             guard result.didModifyFile else {
+                guard self.selectedProjectID == projectID else { return }
                 let label = Self.gitignoreDisplayLabel(for: valid[0])
-                showToast(
+                self.showToast(
                     valid.count == 1
                         ? L("\(label) is already in .gitignore", "\(label) 已在 .gitignore 中")
                         : L("All selected items are already in .gitignore", "所选项均已在 .gitignore 中")
@@ -81,14 +100,16 @@ extension AppStore {
                 return
             }
 
-            if viewer.request?.root == project.url,
-               viewer.request?.fileURL.standardizedFileURL == gitignoreURL {
-                viewer.reload()
+            if self.viewer.request?.root == rootURL,
+               self.viewer.request?.fileURL.standardizedFileURL == gitignoreURL {
+                self.viewer.reload()
             }
-            project.invalidateFiles()
-            project.refresh()
-            if project.tab == .files {
-                project.loadTree()
+            if let project, self.projects.contains(where: { $0.id == projectID }) {
+                project.invalidateFiles()
+                project.refresh()
+                if project.tab == .files {
+                    project.loadTree()
+                }
             }
 
             let addedSet = Set(result.addedRules)
@@ -98,29 +119,24 @@ extension AppStore {
             let count = result.addedRules.count
             let label = addedTargets.first.map(Self.gitignoreDisplayLabel(for:)) ?? result.addedRules[0]
             let queryPaths = addedTargets.map { $0.isDirectory ? "\($0.path)/" : $0.path }
-            let rootURL = project.url
 
-            Task { @MainActor [weak self] in
-                let hasTracked = await Git.containsTrackedPath(queryPaths, in: rootURL)
-                guard let self else { return }
-                if hasTracked {
-                    self.showToast(
-                        count == 1
-                            ? L("Added \(label) to .gitignore (already tracked by Git — untrack to stop tracking changes)",
-                                "已将 \(label) 加入 .gitignore（已被 Git 跟踪，需取消跟踪才会停止追踪改动）")
-                            : L("Added \(count) items to .gitignore (some are already tracked by Git — untrack to stop tracking changes)",
-                                "已将 \(count) 项加入 .gitignore（其中包含已被 Git 跟踪的文件，需取消跟踪才会停止追踪改动）")
-                    )
-                } else {
-                    self.showToast(
-                        count == 1
-                            ? L("Added \(label) to .gitignore", "已将 \(label) 加入 .gitignore")
-                            : L("Added \(count) items to .gitignore", "已将 \(count) 项加入 .gitignore")
-                    )
-                }
+            let hasTracked = await Git.containsTrackedPath(queryPaths, in: rootURL)
+            guard self.selectedProjectID == projectID else { return }
+            if hasTracked {
+                self.showToast(
+                    count == 1
+                        ? L("Added \(label) to .gitignore (already tracked by Git — untrack to stop tracking changes)",
+                            "已将 \(label) 加入 .gitignore（已被 Git 跟踪，需取消跟踪才会停止追踪改动）")
+                        : L("Added \(count) items to .gitignore (some are already tracked by Git — untrack to stop tracking changes)",
+                            "已将 \(count) 项加入 .gitignore（其中包含已被 Git 跟踪的文件，需取消跟踪才会停止追踪改动）")
+                )
+            } else {
+                self.showToast(
+                    count == 1
+                        ? L("Added \(label) to .gitignore", "已将 \(label) 加入 .gitignore")
+                        : L("Added \(count) items to .gitignore", "已将 \(count) 项加入 .gitignore")
+                )
             }
-        } catch {
-            showFailure(L("Could not update .gitignore", "无法更新 .gitignore"), error)
         }
     }
 

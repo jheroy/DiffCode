@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Helpers for adding repository-relative file and directory rules to a repository or worktree's `.gitignore`.
@@ -24,6 +25,7 @@ enum GitIgnore {
         case noValidTargets
         case gitignoreIsDirectory
         case invalidEncoding
+        case symlinkLoop
 
         var errorDescription: String? {
             switch self {
@@ -33,6 +35,8 @@ enum GitIgnore {
                 return L(".gitignore is a directory.", ".gitignore 是一个目录，无法写入。")
             case .invalidEncoding:
                 return L("Could not decode .gitignore as UTF-8.", "无法以 UTF-8 解码 .gitignore。")
+            case .symlinkLoop:
+                return L(".gitignore symlink points in a loop.", ".gitignore 符号链接存在循环指向。")
             }
         }
     }
@@ -78,44 +82,113 @@ enum GitIgnore {
         return clean
     }
 
-    /// Formats a `Target` as a `.gitignore` rule relative to the repository root (trailing `/` for directories).
+    /// Formats a `Target` as a `.gitignore` rule anchored to the repository root:
+    /// - Escapes glob metacharacters (`\`, `*`, `?`, `[`, `]`) and unescaped trailing spaces.
+    /// - Anchors single-segment root items with a leading `/` so they do not ignore identically named nested items.
+    /// - Escapes leading `#` / `!` on nested paths and appends a trailing `/` for directories.
     static func formattedRule(for target: Target) -> String? {
         guard let clean = cleanRelativePath(target.path) else { return nil }
-        let escaped: String
-        if clean.hasPrefix("#") || clean.hasPrefix("!") {
-            escaped = "\\" + clean
-        } else {
-            escaped = clean
-        }
-        return target.isDirectory ? escaped + "/" : escaped
-    }
+        let isSingleSegment = !clean.contains("/")
 
-    /// Checks whether `content` already contains a rule line matching `rule` (ignoring surrounding whitespace and
-    /// normalizing leading/trailing `/` consistently for files vs. directories).
-    static func containsRule(_ rule: String, in content: String) -> Bool {
-        let isDirectoryRule = rule.hasSuffix("/")
-        let targetKey = normalizeRuleForComparison(rule, stripTrailingSlash: true)
-        guard !targetKey.isEmpty else { return false }
-
-        for rawLine in content.split(separator: "\n", omittingEmptySubsequences: true) {
-            let line = rawLine.trimmingCharacters(in: CharacterSet(charactersIn: "\r")).trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("!") else { continue }
-            if isDirectoryRule {
-                if normalizeRuleForComparison(line, stripTrailingSlash: true) == targetKey {
-                    return true
-                }
-            } else {
-                // A trailing-slash line only ignores directories, so it does not already cover a file target.
-                if line.hasSuffix("/") { continue }
-                if normalizeRuleForComparison(line, stripTrailingSlash: false) == targetKey {
-                    return true
-                }
+        var escaped = ""
+        escaped.reserveCapacity(clean.count + 4)
+        for ch in clean {
+            switch ch {
+            case "\\", "*", "?", "[", "]":
+                escaped.append("\\")
+                escaped.append(ch)
+            default:
+                escaped.append(ch)
             }
         }
-        return false
+
+        if isSingleSegment {
+            escaped = "/" + escaped
+        } else if escaped.hasPrefix("#") || escaped.hasPrefix("!") {
+            escaped = "\\" + escaped
+        }
+
+        if target.isDirectory {
+            return escaped + "/"
+        }
+
+        // Git strips unescaped trailing spaces from ignore lines, so quote every trailing space.
+        if escaped.hasSuffix(" ") {
+            var trailingSpaces = 0
+            while escaped.last == " " {
+                escaped.removeLast()
+                trailingSpaces += 1
+            }
+            for _ in 0..<trailingSpaces {
+                escaped.append("\\ ")
+            }
+        }
+        return escaped
+    }
+
+    /// Checks whether `content` currently ignores `rule` according to `.gitignore` last-match semantics
+    /// (handling UTF-8 BOM, CRLF/CR line endings, trailing-space escaping, leading `/` anchoring, and `!` negations).
+    static func containsRule(_ rule: String, in content: String) -> Bool {
+        let isDirectoryRule = rule.hasSuffix("/")
+        let targetKey = normalizeRuleForComparison(rule, stripTrailingSlash: true, allowLeadingTrim: false)
+        guard !targetKey.isEmpty else { return false }
+        let targetStartsWithWhitespace = targetKey.first == " " || targetKey.first == "\t"
+
+        var text = content
+        if text.hasPrefix("\u{FEFF}") {
+            text.removeFirst()
+        }
+        let normalizedNewlines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        var matched = false
+        for rawLine in normalizedNewlines.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = stripUnescapedTrailingSpaces(String(rawLine))
+            if line.hasPrefix("\u{FEFF}") {
+                line.removeFirst()
+            }
+            if !targetStartsWithWhitespace {
+                while line.first == " " || line.first == "\t" {
+                    line.removeFirst()
+                }
+            }
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("#") { continue }
+
+            let isNegation = line.hasPrefix("!")
+            let pattern = isNegation ? String(line.dropFirst()) : line
+            guard !pattern.isEmpty else { continue }
+
+            let patternMatches: Bool
+            if isDirectoryRule {
+                patternMatches = normalizeRuleForComparison(
+                    pattern,
+                    stripTrailingSlash: true,
+                    allowLeadingTrim: !targetStartsWithWhitespace
+                ) == targetKey
+            } else {
+                // A trailing-slash line only applies to directories, not to files.
+                if pattern.hasSuffix("/") {
+                    patternMatches = false
+                } else {
+                    patternMatches = normalizeRuleForComparison(
+                        pattern,
+                        stripTrailingSlash: false,
+                        allowLeadingTrim: !targetStartsWithWhitespace
+                    ) == targetKey
+                }
+            }
+
+            if patternMatches {
+                matched = !isNegation
+            }
+        }
+        return matched
     }
 
     /// Appends unique, non-duplicate rules for `targets` into `<root>/.gitignore`, creating the file if needed.
+    /// Preserves `.gitignore` when it is a symbolic link by updating its resolved target instead of replacing the link.
     @discardableResult
     static func add(_ targets: [Target], in root: URL) throws -> UpdateResult {
         var uniqueTargets: [Target] = []
@@ -131,9 +204,10 @@ enum GitIgnore {
         }
 
         let fileURL = gitignoreURL(in: root)
+        let writeURL = try resolveWritableURL(for: fileURL)
         let fm = FileManager.default
         var isDirectory: ObjCBool = false
-        let exists = fm.fileExists(atPath: fileURL.path, isDirectory: &isDirectory)
+        let exists = fm.fileExists(atPath: writeURL.path, isDirectory: &isDirectory)
         if exists && isDirectory.boolValue {
             throw UpdateError.gitignoreIsDirectory
         }
@@ -141,7 +215,7 @@ enum GitIgnore {
         let existingData: Data
         let existingText: String
         if exists {
-            existingData = try Data(contentsOf: fileURL)
+            existingData = try Data(contentsOf: writeURL)
             guard let decoded = String(data: existingData, encoding: .utf8) else {
                 throw UpdateError.invalidEncoding
             }
@@ -166,20 +240,81 @@ enum GitIgnore {
             return UpdateResult(gitignoreURL: fileURL, addedRules: [], alreadyIgnoredRules: alreadyIgnoredRules)
         }
 
+        let lineEnding = existingText.contains("\r\n") ? "\r\n" : "\n"
         var output = existingData
-        if !output.isEmpty && output.last != 0x0A {
-            output.append(0x0A)
+        if !output.isEmpty {
+            if output.last == 0x0D, lineEnding == "\r\n" {
+                output.append(0x0A)
+            } else if output.last != 0x0A && output.last != 0x0D {
+                output.append(Data(lineEnding.utf8))
+            }
         }
-        let block = addedRules.joined(separator: "\n") + "\n"
+        let block = addedRules.joined(separator: lineEnding) + lineEnding
         output.append(Data(block.utf8))
-        try output.write(to: fileURL, options: .atomic)
+        try output.write(to: writeURL, options: .atomic)
 
         return UpdateResult(gitignoreURL: fileURL, addedRules: addedRules, alreadyIgnoredRules: alreadyIgnoredRules)
     }
 
-    private static func normalizeRuleForComparison(_ rawRule: String, stripTrailingSlash: Bool) -> String {
-        var rule = rawRule.trimmingCharacters(in: .whitespaces)
+    private static func resolveWritableURL(for fileURL: URL) throws -> URL {
+        var current = fileURL.standardizedFileURL
+        let fm = FileManager.default
+        for _ in 0..<40 {
+            var st = stat()
+            guard lstat(current.path, &st) == 0 else {
+                // Path does not exist yet: safe to write here (preserving any earlier symlink traversed).
+                return current
+            }
+            guard (st.st_mode & S_IFMT) == S_IFLNK else {
+                return current
+            }
+            let destination = try fm.destinationOfSymbolicLink(atPath: current.path)
+            if destination.hasPrefix("/") {
+                current = URL(fileURLWithPath: destination).standardizedFileURL
+            } else {
+                current = URL(fileURLWithPath: destination, relativeTo: current.deletingLastPathComponent()).standardizedFileURL
+            }
+        }
+        throw UpdateError.symlinkLoop
+    }
+
+    private static func stripUnescapedTrailingSpaces(_ line: String) -> String {
+        var result = line
+        while result.last == " " {
+            let beforeSpace = result.index(before: result.endIndex)
+            var backslashes = 0
+            var cursor = beforeSpace
+            while cursor > result.startIndex {
+                let prev = result.index(before: cursor)
+                if result[prev] == "\\" {
+                    backslashes += 1
+                    cursor = prev
+                } else {
+                    break
+                }
+            }
+            if backslashes % 2 == 1 {
+                break
+            }
+            result.removeLast()
+        }
+        return result
+    }
+
+    private static func normalizeRuleForComparison(
+        _ rawRule: String,
+        stripTrailingSlash: Bool,
+        allowLeadingTrim: Bool
+    ) -> String {
+        var rule = stripUnescapedTrailingSpaces(rawRule)
+        if allowLeadingTrim {
+            while rule.first == " " || rule.first == "\t" {
+                rule.removeFirst()
+            }
+        }
         if rule.hasPrefix("/") {
+            rule.removeFirst()
+        } else if rule.hasPrefix("\\#") || rule.hasPrefix("\\!") {
             rule.removeFirst()
         }
         if stripTrailingSlash {

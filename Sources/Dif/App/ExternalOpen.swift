@@ -133,6 +133,11 @@ enum ExternalOpenParser {
         guard !reconstructed.isEmpty else { return nil }
         let baseDir = rootURL ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
         var target = parsePathAndPosition(reconstructed, currentDirectory: baseDir, forcePositionSplit: true)
+        if let rootURL, !reconstructed.hasPrefix("/") {
+            guard isWithinRoot(target.fileURL, rootURL: rootURL) else { return nil }
+        } else if let rootURL, containsParentTraversalSegment(reconstructed) {
+            guard isWithinRoot(target.fileURL, rootURL: rootURL) else { return nil }
+        }
         target.rootURL = rootURL
         return target
     }
@@ -206,6 +211,11 @@ enum ExternalOpenParser {
                 if column == nil {
                     column = parsedSuffix.column
                 }
+            }
+        }
+        if let rootURL {
+            if !rawPath.hasPrefix("/") || containsParentTraversalSegment(rawPath) {
+                guard isWithinRoot(resolvedFileURL, rootURL: rootURL) else { return nil }
             }
         }
         return ExternalOpenTarget(
@@ -389,6 +399,48 @@ enum ExternalOpenParser {
         }
 
         return ExternalOpenTarget(fileURL: directURL, line: nil, column: nil)
+    }
+
+    /// Returns true if `candidate` resolves inside `rootURL` both lexically (blocking `..` traversal)
+    /// and after symlink resolution (blocking symlinks that escape `rootURL`).
+    static func isWithinRoot(_ candidate: URL, rootURL: URL) -> Bool {
+        let stdRoot = rootURL.standardizedFileURL.path
+        let stdCandidate = candidate.standardizedFileURL.path
+        guard isPath(stdCandidate, within: stdRoot) else { return false }
+
+        let realRoot = resolveRealPathPreservingMissingTail(rootURL).path
+        let realCandidate = resolveRealPathPreservingMissingTail(candidate).path
+        return isPath(realCandidate, within: realRoot)
+    }
+
+    private static func containsParentTraversalSegment(_ rawPath: String) -> Bool {
+        rawPath.split(separator: "/").contains("..")
+    }
+
+    private static func isPath(_ candidate: String, within root: String) -> Bool {
+        if candidate == root { return true }
+        let prefix = root == "/" ? "/" : (root.hasSuffix("/") ? root : root + "/")
+        return candidate.hasPrefix(prefix)
+    }
+
+    /// Resolves symlinks on the deepest existing ancestor of `url`, then re-appends any non-existent trailing segments.
+    private static func resolveRealPathPreservingMissingTail(_ url: URL) -> URL {
+        let fm = FileManager.default
+        var current = url.standardizedFileURL
+        var trailing: [String] = []
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                break
+            }
+            trailing.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in trailing.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
     }
 
     private static func resolvePath(_ path: String, currentDirectory: URL) -> URL {
