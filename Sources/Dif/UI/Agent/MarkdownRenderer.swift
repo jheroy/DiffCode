@@ -1574,19 +1574,23 @@ struct MarkdownTypographyStyle: Equatable, Hashable, Sendable {
         ).font
     }
 
-    func swiftUICodeFont(pointSize: CGFloat, weight: CodeFontWeight = .regular) -> Font {
+    func nsCodeFont(pointSize: CGFloat, weight: CodeFontWeight = .regular) -> NSFont {
         let codeSlot = resolvedSlotStyle(for: .code)
         let size = scaledPointSize(codeSlot.fontSize.map { CGFloat($0) } ?? pointSize)
         let family = resolvedFamily(for: .code)
         let baseW = codeSlot.fontWeight ?? weight
         let effectiveW = codeSlot.emphasis.isBold ? boostedBoldWeight(from: baseW) : baseW
-        return Font(CodeFont.resolveFont(
+        return CodeFont.resolveFont(
             family: family,
             size: size,
             weight: effectiveW,
             italic: codeSlot.emphasis.isItalic,
             ligatures: false
-        ))
+        ) as NSFont
+    }
+
+    func swiftUICodeFont(pointSize: CGFloat, weight: CodeFontWeight = .regular) -> Font {
+        Font(nsCodeFont(pointSize: pointSize, weight: weight))
     }
 
     var codeBlockNeedsFauxBold: Bool {
@@ -1692,7 +1696,12 @@ enum MarkdownInlineRichParser {
     static func parse(_ linkedMarkdown: String) -> [MarkdownInlineStyledRun] {
         guard !linkedMarkdown.isEmpty else { return [] }
 
-        let (prepared, deltasByID, sentinel) = preparePairedHTMLTags(in: linkedMarkdown)
+        let htmlPrepared = preparePairedHTMLTags(in: linkedMarkdown)
+        let (prepared, deltasByID, sentinel) = prepareCJKFriendlyAsteriskEmphasis(
+            in: htmlPrepared.prepared,
+            existingDeltas: htmlPrepared.deltas,
+            existingSentinel: htmlPrepared.sentinel
+        )
 
         if let attr = try? AttributedString(
             markdown: prepared,
@@ -1820,6 +1829,372 @@ enum MarkdownInlineRichParser {
         }
         output.append(contentsOf: text[last..<text.endIndex])
         return (output, deltasByID, sentinel)
+    }
+
+    private struct AsteriskDelimiterRun {
+        let range: Range<String.Index>
+        let originalCount: Int
+        var remaining: Int
+        let canOpen: Bool
+        let canClose: Bool
+        var linkScopeID: Int
+    }
+
+    private struct PairedEmphasisTag {
+        let pairID: Int
+        let openDelimIndex: Int
+        let closeDelimIndex: Int
+        let isBold: Bool
+    }
+
+    /// Resolves `*` / `**` / `***` emphasis delimiters using CommonMark's delimiter-stack rules
+    /// while relaxing punctuation-adjacent flanking checks so CJK text & fullwidth punctuation
+    /// immediately adjacent to `**...**` (e.g. `一套**规则（Resolver）**把`) render reliably.
+    private static func prepareCJKFriendlyAsteriskEmphasis(
+        in text: String,
+        existingDeltas: [Int: TagDelta],
+        existingSentinel: Character?
+    ) -> (prepared: String, deltas: [Int: TagDelta], sentinel: Character?) {
+        guard text.contains("*") else {
+            return (text, existingDeltas, existingSentinel)
+        }
+
+        var delimiters: [AsteriskDelimiterRun] = []
+        var bracketStack: [Int] = []
+        var nextLinkScopeID = 1
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+
+            // Skip backslash escapes (`\*`, `\\`, ...).
+            if ch == "\\" {
+                let next = text.index(after: cursor)
+                cursor = next < text.endIndex ? text.index(after: next) : next
+                continue
+            }
+
+            // Skip inline code spans (`...`, ``...``, ...).
+            if ch == "`" {
+                cursor = advancePastCodeSpan(in: text, from: cursor)
+                continue
+            }
+
+            // Skip existing sentinel tokens (`\u{E000}O0\u{E000}`).
+            if let existingSentinel, ch == existingSentinel,
+               let afterToken = advancePastSentinelToken(in: text, from: cursor, sentinel: existingSentinel) {
+                cursor = afterToken
+                continue
+            }
+
+            // Skip autolinks (`<https://...>`, `<mailto:...>`).
+            if ch == "<", let afterAutolink = advancePastAutolink(in: text, from: cursor) {
+                cursor = afterAutolink
+                continue
+            }
+
+            // Track `[...]` link text boundaries so delimiters inside link text don't pair outside.
+            if ch == "[" {
+                bracketStack.append(delimiters.count)
+                cursor = text.index(after: cursor)
+                continue
+            }
+
+            if ch == "]",
+               case let afterBracket = text.index(after: cursor),
+               afterBracket < text.endIndex,
+               text[afterBracket] == "(" {
+                if let openDelimStart = bracketStack.popLast(), openDelimStart < delimiters.count {
+                    let scope = nextLinkScopeID
+                    nextLinkScopeID += 1
+                    for idx in openDelimStart..<delimiters.count where delimiters[idx].linkScopeID == 0 {
+                        delimiters[idx].linkScopeID = scope
+                    }
+                }
+                cursor = advancePastLinkDestination(in: text, fromOpenParen: afterBracket)
+                continue
+            }
+
+            if ch == "]" {
+                _ = bracketStack.popLast()
+                cursor = text.index(after: cursor)
+                continue
+            }
+
+            if ch == "*" {
+                var runEnd = cursor
+                var count = 0
+                while runEnd < text.endIndex, text[runEnd] == "*" {
+                    count += 1
+                    runEnd = text.index(after: runEnd)
+                }
+                let charBefore = previousVisibleChar(in: text, before: cursor, sentinel: existingSentinel)
+                let charAfter = nextVisibleChar(in: text, from: runEnd, sentinel: existingSentinel)
+                let precededByWhitespace = charBefore?.isWhitespace ?? true
+                let followedByWhitespace = charAfter?.isWhitespace ?? true
+                delimiters.append(AsteriskDelimiterRun(
+                    range: cursor..<runEnd,
+                    originalCount: count,
+                    remaining: count,
+                    canOpen: !followedByWhitespace,
+                    canClose: !precededByWhitespace,
+                    linkScopeID: 0
+                ))
+                cursor = runEnd
+                continue
+            }
+
+            cursor = text.index(after: cursor)
+        }
+
+        guard delimiters.count >= 2 else {
+            return (text, existingDeltas, existingSentinel)
+        }
+
+        var nextPairID = (existingDeltas.keys.max() ?? -1) + 1
+        var pairedTags: [PairedEmphasisTag] = []
+        var openerStack: [Int] = []
+
+        for closerIdx in delimiters.indices {
+            // Evaluate as a closer first, then push as a potential opener if remaining > 0.
+            while delimiters[closerIdx].canClose && delimiters[closerIdx].remaining > 0 {
+                let closerScope = delimiters[closerIdx].linkScopeID
+                var matchedPos: Int? = nil
+                var searchPos = openerStack.count - 1
+                while searchPos >= 0 {
+                    let openerIdx = openerStack[searchPos]
+                    let opener = delimiters[openerIdx]
+                    let closer = delimiters[closerIdx]
+                    if opener.remaining > 0 && opener.linkScopeID == closerScope {
+                        // CommonMark rule of 3: prevent accidental mismatched runs when either can both open and close.
+                        let ruleOfThreeBlocked = (opener.canOpen && opener.canClose || closer.canOpen && closer.canClose)
+                            && (opener.originalCount + closer.originalCount) % 3 == 0
+                            && (opener.originalCount % 3 != 0 || closer.originalCount % 3 != 0)
+                        if !ruleOfThreeBlocked {
+                            matchedPos = searchPos
+                            break
+                        }
+                    }
+                    searchPos -= 1
+                }
+
+                guard let pos = matchedPos else { break }
+                let openerIdx = openerStack[pos]
+                let useBold = delimiters[openerIdx].remaining >= 2 && delimiters[closerIdx].remaining >= 2
+                let consumed = useBold ? 2 : 1
+
+                let pairID = nextPairID
+                nextPairID += 1
+                pairedTags.append(PairedEmphasisTag(
+                    pairID: pairID,
+                    openDelimIndex: openerIdx,
+                    closeDelimIndex: closerIdx,
+                    isBold: useBold
+                ))
+
+                delimiters[openerIdx].remaining -= consumed
+                delimiters[closerIdx].remaining -= consumed
+
+                // Discard any unmatched openers strictly between openerIdx and closerIdx.
+                if pos + 1 < openerStack.count {
+                    openerStack.removeSubrange((pos + 1)..<openerStack.count)
+                }
+                if delimiters[openerIdx].remaining == 0 {
+                    openerStack.remove(at: pos)
+                }
+            }
+
+            if delimiters[closerIdx].canOpen && delimiters[closerIdx].remaining > 0 {
+                openerStack.append(closerIdx)
+            }
+        }
+
+        guard !pairedTags.isEmpty else {
+            return (text, existingDeltas, existingSentinel)
+        }
+
+        let sentinel = existingSentinel ?? pickSentinel(avoiding: text)
+        var deltas = existingDeltas
+        var openingByDelim: [Int: [PairedEmphasisTag]] = [:]
+        var closingByDelim: [Int: [PairedEmphasisTag]] = [:]
+
+        for tag in pairedTags {
+            deltas[tag.pairID] = tag.isBold ? TagDelta(bold: true) : TagDelta(italic: true)
+            openingByDelim[tag.openDelimIndex, default: []].append(tag)
+            closingByDelim[tag.closeDelimIndex, default: []].append(tag)
+        }
+
+        var output = ""
+        output.reserveCapacity(text.count + pairedTags.count * 8)
+        var last = text.startIndex
+
+        for idx in delimiters.indices {
+            let delim = delimiters[idx]
+            let opens = (openingByDelim[idx] ?? []).sorted { lhs, rhs in
+                if lhs.closeDelimIndex != rhs.closeDelimIndex {
+                    return lhs.closeDelimIndex > rhs.closeDelimIndex
+                }
+                return lhs.isBold && !rhs.isBold
+            }
+            let closes = (closingByDelim[idx] ?? []).sorted { lhs, rhs in
+                if lhs.openDelimIndex != rhs.openDelimIndex {
+                    return lhs.openDelimIndex > rhs.openDelimIndex
+                }
+                return !lhs.isBold && rhs.isBold
+            }
+
+            if opens.isEmpty && closes.isEmpty {
+                continue
+            }
+
+            output.append(contentsOf: text[last..<delim.range.lowerBound])
+            for tag in closes {
+                output.append(sentinel)
+                output.append("C")
+                output.append(String(tag.pairID))
+                output.append(sentinel)
+            }
+            if delim.remaining > 0 {
+                output.append(String(repeating: "*", count: delim.remaining))
+            }
+            for tag in opens {
+                output.append(sentinel)
+                output.append("O")
+                output.append(String(tag.pairID))
+                output.append(sentinel)
+            }
+            last = delim.range.upperBound
+        }
+
+        output.append(contentsOf: text[last..<text.endIndex])
+        return (output, deltas, sentinel)
+    }
+
+    private static func advancePastCodeSpan(in text: String, from start: String.Index) -> String.Index {
+        var tickEnd = start
+        var tickCount = 0
+        while tickEnd < text.endIndex, text[tickEnd] == "`" {
+            tickCount += 1
+            tickEnd = text.index(after: tickEnd)
+        }
+        var search = tickEnd
+        while search < text.endIndex {
+            if text[search] == "`" {
+                var runEnd = search
+                var runCount = 0
+                while runEnd < text.endIndex, text[runEnd] == "`" {
+                    runCount += 1
+                    runEnd = text.index(after: runEnd)
+                }
+                if runCount == tickCount {
+                    return runEnd
+                }
+                search = runEnd
+            } else {
+                search = text.index(after: search)
+            }
+        }
+        return tickEnd
+    }
+
+    private static func advancePastSentinelToken(
+        in text: String,
+        from start: String.Index,
+        sentinel: Character
+    ) -> String.Index? {
+        guard start < text.endIndex, text[start] == sentinel else { return nil }
+        let kindIdx = text.index(after: start)
+        guard kindIdx < text.endIndex, text[kindIdx] == "O" || text[kindIdx] == "C" else { return nil }
+        var cursor = text.index(after: kindIdx)
+        let digitStart = cursor
+        while cursor < text.endIndex, text[cursor].isASCII && text[cursor].isNumber {
+            cursor = text.index(after: cursor)
+        }
+        guard digitStart < cursor, cursor < text.endIndex, text[cursor] == sentinel else { return nil }
+        return text.index(after: cursor)
+    }
+
+    private static func advancePastAutolink(in text: String, from start: String.Index) -> String.Index? {
+        guard start < text.endIndex, text[start] == "<" else { return nil }
+        var cursor = text.index(after: start)
+        var sawSchemeOrAt = false
+        while cursor < text.endIndex {
+            let ch = text[cursor]
+            if ch == ">" {
+                return sawSchemeOrAt ? text.index(after: cursor) : nil
+            }
+            if ch.isWhitespace || ch == "<" {
+                return nil
+            }
+            if ch == ":" || ch == "@" {
+                sawSchemeOrAt = true
+            }
+            cursor = text.index(after: cursor)
+        }
+        return nil
+    }
+
+    private static func advancePastLinkDestination(in text: String, fromOpenParen openParen: String.Index) -> String.Index {
+        var urlCursor = text.index(after: openParen)
+        var depth = 1
+        var escaped = false
+        while urlCursor < text.endIndex, depth > 0 {
+            let uCh = text[urlCursor]
+            if escaped {
+                escaped = false
+            } else if uCh == "\\" {
+                escaped = true
+            } else if uCh == "(" {
+                depth += 1
+            } else if uCh == ")" {
+                depth -= 1
+            }
+            urlCursor = text.index(after: urlCursor)
+        }
+        return urlCursor
+    }
+
+    private static func previousVisibleChar(
+        in text: String,
+        before index: String.Index,
+        sentinel: Character?
+    ) -> Character? {
+        var cursor = index
+        while cursor > text.startIndex {
+            cursor = text.index(before: cursor)
+            if let sentinel, text[cursor] == sentinel {
+                var tokenStart = cursor
+                while tokenStart > text.startIndex {
+                    let prev = text.index(before: tokenStart)
+                    if text[prev] == sentinel {
+                        cursor = prev
+                        break
+                    }
+                    tokenStart = prev
+                }
+                continue
+            }
+            return text[cursor]
+        }
+        return nil
+    }
+
+    private static func nextVisibleChar(
+        in text: String,
+        from index: String.Index,
+        sentinel: Character?
+    ) -> Character? {
+        var cursor = index
+        while cursor < text.endIndex {
+            if let sentinel,
+               text[cursor] == sentinel,
+               let after = advancePastSentinelToken(in: text, from: cursor, sentinel: sentinel) {
+                cursor = after
+                continue
+            }
+            return text[cursor]
+        }
+        return nil
     }
 
     private static func parseHTMLTag(in text: String, from start: String.Index) -> ScannedTag? {
@@ -2109,6 +2484,96 @@ enum MarkdownInlineRichParser {
     }
 }
 
+// MARK: - Source Line Locator
+
+/// Maps rendered Markdown selections back to approximate 1-based line ranges in raw `.md` source.
+enum MarkdownDocumentSourceLocator {
+    static func lineRange(forSelectedText selectedText: String, in markdownSource: String) -> ClosedRange<Int> {
+        let trimmedSelection = selectedText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSelection.isEmpty, !markdownSource.isEmpty else { return 1...1 }
+
+        let normalizedSource = markdownSource
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let sourceLines = normalizedSource.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard !sourceLines.isEmpty else { return 1...1 }
+
+        let strippedLines = sourceLines.map(stripInlineAndBlockSyntax)
+        let selectionLines = trimmedSelection
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let firstSeg = selectionLines.first else { return 1...1 }
+
+        if selectionLines.count == 1 {
+            if let idx = findLineIndex(matching: firstSeg, in: sourceLines, strippedLines: strippedLines, from: 0) {
+                return (idx + 1)...(idx + 1)
+            }
+            return 1...1
+        }
+
+        let lastSeg = selectionLines.last ?? firstSeg
+        if let startIdx = findLineIndex(matching: firstSeg, in: sourceLines, strippedLines: strippedLines, from: 0) {
+            if let endIdx = findLineIndex(matching: lastSeg, in: sourceLines, strippedLines: strippedLines, from: startIdx) {
+                return (startIdx + 1)...(endIdx + 1)
+            }
+            return (startIdx + 1)...(startIdx + 1)
+        }
+        return 1...1
+    }
+
+    private static func findLineIndex(
+        matching needle: String,
+        in sourceLines: [String],
+        strippedLines: [String],
+        from startIndex: Int
+    ) -> Int? {
+        guard startIndex < sourceLines.count else { return nil }
+        let normalizedNeedle = collapseWhitespace(needle)
+        guard !normalizedNeedle.isEmpty else { return nil }
+
+        for idx in startIndex..<sourceLines.count {
+            if sourceLines[idx].contains(needle) || collapseWhitespace(sourceLines[idx]).contains(normalizedNeedle) {
+                return idx
+            }
+        }
+        for idx in startIndex..<strippedLines.count {
+            let stripped = strippedLines[idx]
+            if !stripped.isEmpty && (stripped.contains(normalizedNeedle) || (normalizedNeedle.count >= 6 && normalizedNeedle.contains(stripped))) {
+                return idx
+            }
+        }
+        return nil
+    }
+
+    private static func collapseWhitespace(_ text: String) -> String {
+        text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func stripInlineAndBlockSyntax(_ line: String) -> String {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        // Strip blockquote prefixes (`> `)
+        while s.hasPrefix(">") {
+            s = String(s.dropFirst()).trimmingCharacters(in: .whitespaces)
+        }
+        // Strip ATX heading markers (`# `)
+        s = s.replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+        // Strip task/list markers (`- [x] `, `* `, `1. `)
+        s = s.replacingOccurrences(of: #"^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?"#, with: "", options: .regularExpression)
+        // Strip markdown links `[label](url)` -> `label`
+        s = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        // Strip emphasis, code backticks, strikethrough, and simple HTML tags
+        s = s.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        for token in ["***", "**", "__", "~~", "`"] {
+            s = s.replacingOccurrences(of: token, with: "")
+        }
+        return collapseWhitespace(s)
+    }
+}
+
 // MARK: - SwiftUI Markdown Renderer
 
 /// Native, zero-dependency Alma-style GFM renderer with DiffCode syntax highlighting and `diffcode://` link dispatch.
@@ -2118,12 +2583,19 @@ struct AlmaMarkdownView: View, Equatable {
     var fontSize: CGFloat? = nil
     var isStreaming: Bool = false
     var useLazyLayout: Bool = false
+    var showsBuiltInSelectionPill: Bool = true
+    var enableMultiBlockSelection: Bool = false
+    var externalSelectionClearToken: Int = 0
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onAskSelection: ((String) -> Void)? = nil
     var onCiteSelection: ((String, String?, String?) -> Void)? = nil
     var onSideChatSelection: ((String) -> Void)? = nil
+    var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)? = nil
+    var onViewerAskSelection: ((String, CGRect) -> Void)? = nil
+    var onViewerQuoteSelection: ((String, CGRect) -> Void)? = nil
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
+    @Environment(\.almaMarkdownExternalAnchorView) private var externalAnchorView
 
     nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
         lhs.markdown == rhs.markdown
@@ -2131,9 +2603,20 @@ struct AlmaMarkdownView: View, Equatable {
             && lhs.fontSize == rhs.fontSize
             && lhs.isStreaming == rhs.isStreaming
             && lhs.useLazyLayout == rhs.useLazyLayout
+            && lhs.showsBuiltInSelectionPill == rhs.showsBuiltInSelectionPill
+            && lhs.enableMultiBlockSelection == rhs.enableMultiBlockSelection
+            && lhs.externalSelectionClearToken == rhs.externalSelectionClearToken
     }
 
     private var selectionEnabled: Bool {
+        onAskSelection != nil
+            || onCiteSelection != nil
+            || onSideChatSelection != nil
+            || onExternalSelectionChanged != nil
+            || enableMultiBlockSelection
+    }
+
+    private var hasBuiltInPillActions: Bool {
         onAskSelection != nil || onCiteSelection != nil || onSideChatSelection != nil
     }
 
@@ -2180,21 +2663,36 @@ struct AlmaMarkdownView: View, Equatable {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if selectionEnabled {
+                AlmaMarkdownDocumentHostBridge(coordinator: selectionCoordinator)
+            }
+        }
         .modifier(OptionalOpenURLModifier(onOpenURL: onOpenURL))
         .environment(\.almaMarkdownSelectionCoordinator, selectionEnabled ? selectionCoordinator : nil)
         .environment(\.almaMarkdownTypography, typography)
         .overlay(alignment: .topLeading) {
-            if selectionEnabled && !selectionCoordinator.selectedText.isEmpty {
+            if showsBuiltInSelectionPill && hasBuiltInPillActions && !selectionCoordinator.selectedText.isEmpty {
                 AlmaMarkdownSelectionOverlay(coordinator: selectionCoordinator)
             }
         }
-        .zIndex(selectionEnabled && !selectionCoordinator.selectedText.isEmpty ? 300 : 0)
+        .zIndex(showsBuiltInSelectionPill && hasBuiltInPillActions && !selectionCoordinator.selectedText.isEmpty ? 300 : 0)
+        .onChange(of: externalSelectionClearToken) { _, _ in
+            if !selectionCoordinator.selectedText.isEmpty {
+                selectionCoordinator.clearSelection()
+            }
+        }
     }
 
     private func syncSelectionCallbacks() {
         selectionCoordinator.onAskSelection = onAskSelection
         selectionCoordinator.onCiteSelection = onCiteSelection
         selectionCoordinator.onSideChatSelection = onSideChatSelection
+        selectionCoordinator.supportsMultiBlockSelection = enableMultiBlockSelection
+        selectionCoordinator.externalAnchorCoordinateView = externalAnchorView
+        selectionCoordinator.onExternalSelectionChanged = onExternalSelectionChanged
+        selectionCoordinator.onViewerAskSelection = onViewerAskSelection
+        selectionCoordinator.onViewerQuoteSelection = onViewerQuoteSelection
     }
 }
 
@@ -2433,6 +2931,7 @@ struct MarkdownTableView: View {
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownTypography) private var envTypography
+    @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
     @State private var copiedMode: String? = nil
     @State private var tableViewportWidth: CGFloat = 0
 
@@ -2947,6 +3446,7 @@ private struct MarkdownCodeBlockView: View {
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownTypography) private var envTypography
+    @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
     @State private var copied = false
     @State private var copiedKind: String? = nil
     @State private var showMermaidSource = false
@@ -3195,13 +3695,13 @@ private struct MarkdownCodeBlockView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     ScrollView(.horizontal, showsIndicators: true) {
-                        Text(highlightedAttributedCode)
-                            .font(codeFont)
-                            .shadow(color: fauxBoldShadow, radius: 0, x: fauxBoldOffset, y: 0)
-                            .lineSpacing(activeTypography.codeLineSpacing)
-                            .textSelection(.enabled)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        AlmaSelectablePrestyledText(
+                            attributedString: highlightedNSAttributedCode,
+                            selectionCoordinator: selectionCoordinator,
+                            horizontalPadding: 10,
+                            verticalPadding: 10,
+                            minWidth: effectiveAvailableWidth ?? 0
+                        )
                     }
                     .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
                 }
@@ -3303,6 +3803,66 @@ private struct MarkdownCodeBlockView: View {
         return result
     }
 
+    private var highlightedNSAttributedCode: NSAttributedString {
+        let activeTypography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+        let isDark = colorScheme == .dark
+        let theme: CanvasTheme = isDark ? .dark : .light
+        let nsFont = activeTypography.nsCodeFont(pointSize: fontSize * 0.92)
+        let lineSpacing = max(0, activeTypography.codeLineSpacing)
+        let halfSpacing = lineSpacing * 0.5
+        let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 0
+        paragraph.minimumLineHeight = baseLineHeight + lineSpacing
+
+        var baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: nsFont,
+            .foregroundColor: NSColor(cgColor: theme.text) ?? NSColor.labelColor,
+            .paragraphStyle: paragraph,
+        ]
+        if activeTypography.codeBlockNeedsFauxBold {
+            baseAttrs[.strokeWidth] = NSNumber(value: Double(activeTypography.fauxBoldStrokeWidthPercent))
+            baseAttrs[.strokeColor] = NSColor(cgColor: theme.text) ?? NSColor.labelColor
+        }
+        if halfSpacing > 0.001 {
+            baseAttrs[.baselineOffset] = halfSpacing
+        }
+
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
+        guard spec.family != .plain, lines.count <= 450 else {
+            return NSAttributedString(string: code, attributes: baseAttrs)
+        }
+
+        let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
+        let output = NSMutableAttributedString()
+
+        for index in lines.indices {
+            if index > 0 {
+                output.append(NSAttributedString(string: "\n", attributes: baseAttrs))
+            }
+            let line = lines[index]
+            let attrLine = NSMutableAttributedString(string: line, attributes: baseAttrs)
+            let utf16Count = (line as NSString).length
+            let spans = index < lineSpans.count ? lineSpans[index] : []
+            for span in spans {
+                let start = max(0, Int(span.start))
+                let end = min(utf16Count, start + max(0, Int(span.length)))
+                guard start < end else { continue }
+                let style = theme.style(for: span.kind, language: spec)
+                let color = NSColor(cgColor: style.color) ?? (NSColor(cgColor: theme.text) ?? NSColor.labelColor)
+                let range = NSRange(location: start, length: end - start)
+                attrLine.addAttribute(.foregroundColor, value: color, range: range)
+                if activeTypography.codeBlockNeedsFauxBold {
+                    attrLine.addAttribute(.strokeColor, value: color, range: range)
+                }
+            }
+            output.append(attrLine)
+        }
+        return output
+    }
+
     private func copyToPasteboard(_ value: String, kind: String = "text") {
         AgentSnapshotClipboard.copyText(value)
         flashCopied(kind: kind)
@@ -3368,6 +3928,7 @@ private struct MarkdownDiffBlockView: View {
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownTypography) private var envTypography
+    @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
     @State private var copied = false
 
     private var activeTypography: MarkdownTypographyStyle {
@@ -3459,31 +4020,70 @@ private struct MarkdownDiffBlockView: View {
                 .padding(.vertical, 4)
             } else {
                 ScrollView(.horizontal, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                            let lineColor = foreground(for: line.kind)
-                            Text(line.text.isEmpty ? " " : line.text)
-                                .font(activeCodeFont)
-                                .foregroundStyle(lineColor)
-                                .shadow(
-                                    color: activeTypography.codeBlockNeedsFauxBold ? lineColor.opacity(0.85) : .clear,
-                                    radius: 0,
-                                    x: activeTypography.codeBlockNeedsFauxBold ? activeTypography.fauxBoldShadowOffset : 0,
-                                    y: 0
-                                )
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, diffLineVerticalPadding)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(background(for: line.kind))
-                        }
-                    }
-                    .textSelection(.enabled)
-                    .padding(.vertical, 4)
+                    AlmaSelectablePrestyledText(
+                        attributedString: diffNSAttributedString(lines: lines),
+                        selectionCoordinator: selectionCoordinator,
+                        horizontalPadding: 10,
+                        verticalPadding: 4,
+                        minWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil } ?? 0,
+                        lineBackgrounds: lines.map { nsBackground(for: $0.kind) }
+                    )
                 }
             }
         }
         .almaGlassPanel(.diffBlock, cornerRadius: 10)
         .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
+    }
+
+    private func diffNSAttributedString(lines: [MarkdownDiffLine]) -> NSAttributedString {
+        let nsFont = activeTypography.nsCodeFont(pointSize: fontSize * 0.91)
+        let extraLineHeight = diffLineVerticalPadding * 2
+        let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 0
+        paragraph.minimumLineHeight = baseLineHeight + extraLineHeight
+
+        let output = NSMutableAttributedString()
+        for (index, line) in lines.enumerated() {
+            let lineColor = nsForeground(for: line.kind)
+            var attrs: [NSAttributedString.Key: Any] = [
+                .font: nsFont,
+                .foregroundColor: lineColor,
+                .paragraphStyle: paragraph,
+            ]
+            if activeTypography.codeBlockNeedsFauxBold {
+                attrs[.strokeWidth] = NSNumber(value: Double(activeTypography.fauxBoldStrokeWidthPercent))
+                attrs[.strokeColor] = lineColor
+            }
+            if diffLineVerticalPadding > 0.001 {
+                attrs[.baselineOffset] = diffLineVerticalPadding
+            }
+            let suffix = index + 1 < lines.count ? "\n" : ""
+            let displayLine = (line.text.isEmpty ? " " : line.text) + suffix
+            output.append(NSAttributedString(string: displayLine, attributes: attrs))
+        }
+        return output
+    }
+
+    private func nsForeground(for kind: MarkdownDiffLineKind) -> NSColor {
+        switch kind {
+        case .added: return NSColor(Color.difAdded)
+        case .removed: return NSColor(Color.difRemoved)
+        case .hunkHeader: return NSColor(Color.difAccent)
+        case .fileHeader: return NSColor(Color.difText2)
+        case .context: return NSColor(Color.difText)
+        }
+    }
+
+    private func nsBackground(for kind: MarkdownDiffLineKind) -> NSColor? {
+        switch kind {
+        case .added: return NSColor(Color.difAdded).withAlphaComponent(0.13)
+        case .removed: return NSColor(Color.difRemoved).withAlphaComponent(0.13)
+        case .hunkHeader: return NSColor(Color.difAccent).withAlphaComponent(0.10)
+        case .fileHeader: return NSColor(Color.difChip).withAlphaComponent(0.45)
+        case .context: return nil
+        }
     }
 
     private func foreground(for kind: MarkdownDiffLineKind) -> Color {
@@ -3647,6 +4247,11 @@ final class AlmaActiveSelectionRegistry {
     static let shared = AlmaActiveSelectionRegistry()
     weak var activeCoordinator: AlmaMarkdownSelectionCoordinator?
 
+    private struct WeakPillHost {
+        weak var view: NSView?
+    }
+    private var externalPillHosts: [WeakPillHost] = []
+
     private init() {}
 
     func activate(_ coordinator: AlmaMarkdownSelectionCoordinator) {
@@ -3663,11 +4268,38 @@ final class AlmaActiveSelectionRegistry {
             activeCoordinator = nil
         }
     }
+
+    func registerExternalPillHost(_ view: NSView) {
+        externalPillHosts.removeAll { $0.view == nil || $0.view === view }
+        externalPillHosts.append(WeakPillHost(view: view))
+    }
+
+    func unregisterExternalPillHost(_ view: NSView) {
+        externalPillHosts.removeAll { $0.view == nil || $0.view === view }
+    }
+
+    func containsPointInExternalPillHost(_ event: NSEvent) -> Bool {
+        externalPillHosts.removeAll { $0.view == nil }
+        for box in externalPillHosts {
+            guard let host = box.view,
+                  let hostWindow = host.window,
+                  event.window === hostWindow else { continue }
+            let pt = host.convert(event.locationInWindow, from: nil)
+            if host.bounds.contains(pt) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 @Observable
 @MainActor
 final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
+    struct WeakTextView {
+        weak var view: AlmaSelectableMarkdownText.SelectableTextView?
+    }
+
     var selectedText: String = ""
     var selectionLocalRect: CGRect = .zero
     var selectionVersion: Int = 0
@@ -3676,13 +4308,39 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     weak var activeTextView: NSTextView?
 
     @ObservationIgnored weak var pillHostView: NSView?
+    @ObservationIgnored weak var documentHostView: NSView?
+    @ObservationIgnored weak var externalAnchorCoordinateView: NSView?
+    @ObservationIgnored private var registeredTextViews: [WeakTextView] = []
+    @ObservationIgnored private var selectedTextViews: [WeakTextView] = []
+    @ObservationIgnored private var isMultiBlockSelectionActive = false
     @ObservationIgnored nonisolated(unsafe) private var eventMonitor: Any?
     @ObservationIgnored private var selectionActivationID: Int = 0
     @ObservationIgnored private var isScrollRefreshScheduled = false
 
+    @ObservationIgnored var supportsMultiBlockSelection: Bool = false
     @ObservationIgnored var onAskSelection: ((String) -> Void)?
     @ObservationIgnored var onCiteSelection: ((String, String?, String?) -> Void)?
     @ObservationIgnored var onSideChatSelection: ((String) -> Void)?
+    @ObservationIgnored var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)?
+    @ObservationIgnored var onViewerAskSelection: ((String, CGRect) -> Void)?
+    @ObservationIgnored var onViewerQuoteSelection: ((String, CGRect) -> Void)?
+
+    var hasMultiBlockSelection: Bool {
+        isMultiBlockSelectionActive && activeSelectedTextViews.count > 1
+    }
+
+    private var activeSelectedTextViews: [AlmaSelectableMarkdownText.SelectableTextView] {
+        selectedTextViews.compactMap(\.view).filter { $0.selectedRange().length > 0 }
+    }
+
+    func registerTextView(_ textView: AlmaSelectableMarkdownText.SelectableTextView) {
+        registeredTextViews.removeAll { $0.view == nil || $0.view === textView }
+        registeredTextViews.append(WeakTextView(view: textView))
+    }
+
+    func unregisterTextView(_ textView: AlmaSelectableMarkdownText.SelectableTextView) {
+        registeredTextViews.removeAll { $0.view == nil || $0.view === textView }
+    }
 
     deinit {
         if let eventMonitor {
@@ -3693,15 +4351,19 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     func updateSelection(text: String, localRect: CGRect, from textView: NSTextView) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            if activeTextView === textView {
+            if activeTextView === textView && !isMultiBlockSelectionActive {
                 clearSelection()
             }
             return
         }
         AlmaActiveSelectionRegistry.shared.activate(self)
-        if activeTextView !== textView {
-            // Deselect the previously active sibling text view so only one block shows selection at a time.
-            activeTextView?.setSelectedRange(NSRange(location: 0, length: 0))
+        clearMultiBlockTextViewHighlights(except: textView)
+        isMultiBlockSelectionActive = false
+        if let selectable = textView as? AlmaSelectableMarkdownText.SelectableTextView {
+            selectable.applyUnifiedSelectionAppearance(false)
+            selectedTextViews = [WeakTextView(view: selectable)]
+        } else {
+            selectedTextViews = []
         }
         activeTextView = textView
         selectedText = trimmed
@@ -3727,9 +4389,44 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectionActivationID &+= 1
         selectionVersion &+= 1
         installEventMonitorIfNeeded()
+        publishExternalSelectionIfNeeded()
+    }
+
+    func updateMultiBlockSelection(_ textViews: [AlmaSelectableMarkdownText.SelectableTextView]) {
+        let ordered = textViews.filter { $0.selectedRange().length > 0 }
+        let chunks = ordered.compactMap { tv -> String? in
+            let range = tv.selectedRange()
+            let ns = tv.string as NSString
+            guard range.location != NSNotFound, range.location + range.length <= ns.length else { return nil }
+            let sub = ns.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            return sub.isEmpty ? nil : sub
+        }
+        let joined = chunks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !joined.isEmpty, let firstTV = ordered.first else {
+            clearSelection()
+            return
+        }
+        AlmaActiveSelectionRegistry.shared.activate(self)
+        isMultiBlockSelectionActive = ordered.count > 1
+        selectedTextViews = ordered.map { WeakTextView(view: $0) }
+        for tv in ordered {
+            tv.applyUnifiedSelectionAppearance(ordered.count > 1)
+        }
+        activeTextView = firstTV
+        selectedText = joined
+        selectedPrefix = nil
+        selectedSuffix = nil
+        selectionLocalRect = firstTV.boundingRectForSelectedRange(firstTV.selectedRange())
+        selectionActivationID &+= 1
+        selectionVersion &+= 1
+        installEventMonitorIfNeeded()
+        publishExternalSelectionIfNeeded()
     }
 
     func clearIfActive(_ textView: NSTextView) {
+        if isMultiBlockSelectionActive {
+            return
+        }
         guard activeTextView === textView else { return }
         clearSelection()
     }
@@ -3738,8 +4435,11 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         removeEventMonitor()
         isScrollRefreshScheduled = false
         pillHostView = nil
+        clearMultiBlockTextViewHighlights(except: nil)
         activeTextView?.setSelectedRange(NSRange(location: 0, length: 0))
         activeTextView = nil
+        selectedTextViews = []
+        isMultiBlockSelectionActive = false
         selectedText = ""
         selectedPrefix = nil
         selectedSuffix = nil
@@ -3747,6 +4447,14 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectionActivationID &+= 1
         selectionVersion &+= 1
         AlmaActiveSelectionRegistry.shared.deactivateIfActive(self)
+        onExternalSelectionChanged?(nil)
+    }
+
+    func copySelectedTextToPasteboard() {
+        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(trimmed, forType: .string)
     }
 
     func triggerAsk() {
@@ -3767,6 +4475,343 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         guard !snippet.isEmpty else { return }
         clearSelection()
         onSideChatSelection?(snippet)
+    }
+
+    func triggerViewerAsk() {
+        let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !snippet.isEmpty else { return }
+        let anchor = resolvedAnchorRectInExternalSpace() ?? selectionLocalRect
+        clearSelection()
+        onViewerAskSelection?(snippet, anchor)
+    }
+
+    func triggerViewerQuote() {
+        let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !snippet.isEmpty else { return }
+        let anchor = resolvedAnchorRectInExternalSpace() ?? selectionLocalRect
+        clearSelection()
+        onViewerQuoteSelection?(snippet, anchor)
+    }
+
+    func selectAllBlocks(in fallbackTV: AlmaSelectableMarkdownText.SelectableTextView? = nil) {
+        guard let host = documentHostView ?? externalAnchorCoordinateView ?? fallbackTV?.superview else {
+            if let fallbackTV {
+                let len = (fallbackTV.string as NSString).length
+                fallbackTV.setSelectedRange(NSRange(location: 0, length: len))
+                fallbackTV.publishSelectionIfNeeded()
+            }
+            return
+        }
+        let all = discoverSelectableTextViews(in: host)
+        guard !all.isEmpty else { return }
+        var selected: [AlmaSelectableMarkdownText.SelectableTextView] = []
+        for tv in all {
+            let len = (tv.string as NSString).length
+            if len > 0 {
+                tv.setSelectedRange(NSRange(location: 0, length: len))
+                selected.append(tv)
+            }
+        }
+        if let first = selected.first {
+            (host.window ?? first.window)?.makeFirstResponder(first)
+        }
+        updateMultiBlockSelection(selected)
+    }
+
+    func trackDragSelection(
+        startingIn startTV: AlmaSelectableMarkdownText.SelectableTextView?,
+        initialEvent: NSEvent
+    ) {
+        guard let host = documentHostView,
+              let window = host.window ?? startTV?.window else {
+            return
+        }
+
+        let startDocPt = host.convert(initialEvent.locationInWindow, from: nil)
+        let startCharIdx: Int = {
+            guard let startTV else { return 0 }
+            let local = startTV.convert(initialEvent.locationInWindow, from: nil)
+            return startTV.characterIndexForInsertion(at: local)
+        }()
+        let startFrameInHost = startTV.map { host.convert($0.bounds, from: $0) } ?? .zero
+        var multiBlockActive = (startTV == nil)
+
+        if let startTV, !initialEvent.modifierFlags.contains(.shift) {
+            clearMultiBlockTextViewHighlights(except: startTV)
+        }
+
+        window.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: .greatestFiniteMagnitude,
+            mode: .eventTracking
+        ) { [weak self] event, stop in
+            guard let self, let event else {
+                stop.pointee = true
+                return
+            }
+
+            switch event.type {
+            case .leftMouseDragged:
+                self.autoScrollHostIfNeeded(host: host, event: event)
+                let curDocPt = host.convert(event.locationInWindow, from: nil)
+
+                if !multiBlockActive, let startTV {
+                    let verticallyInsideStart = curDocPt.y >= startFrameInHost.minY - 3
+                        && curDocPt.y <= startFrameInHost.maxY + 3
+                    if verticallyInsideStart {
+                        let local = startTV.convert(event.locationInWindow, from: nil)
+                        let curIdx = startTV.characterIndexForInsertion(at: local)
+                        let loc = min(startCharIdx, curIdx)
+                        let len = abs(curIdx - startCharIdx)
+                        startTV.setSelectedRange(NSRange(location: loc, length: len))
+                        return
+                    }
+                    multiBlockActive = true
+                }
+
+                self.applyMultiBlockDrag(
+                    in: host,
+                    startDocPt: startDocPt,
+                    curDocPt: curDocPt
+                )
+
+            case .leftMouseUp:
+                stop.pointee = true
+                if !multiBlockActive, let startTV {
+                    let range = startTV.selectedRange()
+                    let ns = startTV.string as NSString
+                    let raw = (range.length > 0 && range.location + range.length <= ns.length)
+                        ? ns.substring(with: range)
+                        : ""
+                    if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.clearSelection()
+                        window.makeFirstResponder(startTV)
+                    } else {
+                        window.makeFirstResponder(startTV)
+                        let rect = startTV.boundingRectForSelectedRange(range)
+                        self.updateSelection(text: raw, localRect: rect, from: startTV)
+                    }
+                } else {
+                    let all = self.discoverSelectableTextViews(in: host)
+                    let selected = all.filter { tv in
+                        let r = tv.selectedRange()
+                        guard r.length > 0 else { return false }
+                        let ns = tv.string as NSString
+                        guard r.location + r.length <= ns.length else { return false }
+                        return !ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    }
+                    if selected.isEmpty {
+                        self.clearSelection()
+                        if let startTV {
+                            window.makeFirstResponder(startTV)
+                        }
+                    } else {
+                        if let first = selected.first {
+                            window.makeFirstResponder(first)
+                        }
+                        if selected.count == 1, let only = selected.first {
+                            let r = only.selectedRange()
+                            let raw = (only.string as NSString).substring(with: r)
+                            let rect = only.boundingRectForSelectedRange(r)
+                            self.updateSelection(text: raw, localRect: rect, from: only)
+                        } else {
+                            self.updateMultiBlockSelection(selected)
+                        }
+                    }
+                }
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func applyMultiBlockDrag(
+        in host: NSView,
+        startDocPt: CGPoint,
+        curDocPt: CGPoint
+    ) {
+        let all = discoverSelectableTextViews(in: host)
+        guard !all.isEmpty else { return }
+
+        let frames: [CGRect] = all.map { host.convert($0.bounds, from: $0) }
+        let draggingBackward = curDocPt.y < startDocPt.y
+            || (abs(curDocPt.y - startDocPt.y) < 1 && curDocPt.x < startDocPt.x)
+        let topPt = draggingBackward ? curDocPt : startDocPt
+        let bottomPt = draggingBackward ? startDocPt : curDocPt
+
+        let topIdx = findEndpointTextViewIndex(point: topPt, frames: frames, pickFirstAfter: true)
+        let bottomIdx = findEndpointTextViewIndex(point: bottomPt, frames: frames, pickFirstAfter: false)
+
+        guard let topIdx, let bottomIdx, topIdx <= bottomIdx else {
+            for tv in all {
+                tv.applyUnifiedSelectionAppearance(false)
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            }
+            return
+        }
+
+        for (idx, tv) in all.enumerated() {
+            let nsLen = (tv.string as NSString).length
+            guard nsLen > 0 else {
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+                continue
+            }
+            if idx < topIdx || idx > bottomIdx {
+                tv.applyUnifiedSelectionAppearance(false)
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            } else if topIdx == bottomIdx {
+                let p1 = tv.convert(topPt, from: host)
+                let p2 = tv.convert(bottomPt, from: host)
+                let i1 = tv.characterIndexForInsertion(at: p1)
+                let i2 = tv.characterIndexForInsertion(at: p2)
+                tv.applyUnifiedSelectionAppearance(false)
+                tv.setSelectedRange(NSRange(location: min(i1, i2), length: abs(i2 - i1)))
+            } else if idx == topIdx {
+                let p = tv.convert(topPt, from: host)
+                let startChar = min(nsLen, max(0, tv.characterIndexForInsertion(at: p)))
+                tv.applyUnifiedSelectionAppearance(true)
+                tv.setSelectedRange(NSRange(location: startChar, length: max(0, nsLen - startChar)))
+            } else if idx == bottomIdx {
+                let p = tv.convert(bottomPt, from: host)
+                let endChar = min(nsLen, max(0, tv.characterIndexForInsertion(at: p)))
+                tv.applyUnifiedSelectionAppearance(true)
+                tv.setSelectedRange(NSRange(location: 0, length: endChar))
+            } else {
+                tv.applyUnifiedSelectionAppearance(true)
+                tv.setSelectedRange(NSRange(location: 0, length: nsLen))
+            }
+        }
+    }
+
+    private func findEndpointTextViewIndex(
+        point: CGPoint,
+        frames: [CGRect],
+        pickFirstAfter: Bool
+    ) -> Int? {
+        // First check if point is horizontally & vertically inside a text view (handles multi-column table rows).
+        if let exact = frames.firstIndex(where: { $0.insetBy(dx: -8, dy: -4).contains(point) }) {
+            return exact
+        }
+        if pickFirstAfter {
+            // Find the first text view whose bottom is at or below `point.y`.
+            if let idx = frames.firstIndex(where: { $0.maxY >= point.y }) {
+                return idx
+            }
+            return nil
+        } else {
+            // Find the last text view whose top is at or above `point.y`.
+            if let idx = frames.lastIndex(where: { $0.minY <= point.y }) {
+                return idx
+            }
+            return nil
+        }
+    }
+
+    private func discoverSelectableTextViews(in root: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+        registeredTextViews.removeAll { $0.view == nil }
+        let targetWindow = root.window
+        let live = registeredTextViews.compactMap(\.view).filter { tv in
+            guard !tv.isHidden, tv.alphaValue > 0.01, !tv.bounds.isEmpty else { return false }
+            if let targetWindow {
+                return tv.window === targetWindow
+            }
+            return true
+        }
+        return live.sorted { lhs, rhs in
+            let lf = root.convert(lhs.bounds, from: lhs)
+            let rf = root.convert(rhs.bounds, from: rhs)
+            if abs(lf.minY - rf.minY) > 3 {
+                return lf.minY < rf.minY
+            }
+            return lf.minX < rf.minX
+        }
+    }
+
+    private func autoScrollHostIfNeeded(host: NSView, event: NSEvent) {
+        guard let scrollView = host.enclosingScrollView else { return }
+        let clipView = scrollView.contentView
+        let ptInClip = clipView.convert(event.locationInWindow, from: nil)
+        let bounds = clipView.bounds
+        let edgeThreshold: CGFloat = 22
+        var dy: CGFloat = 0
+        if ptInClip.y < bounds.minY + edgeThreshold {
+            dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
+        } else if ptInClip.y > bounds.maxY - edgeThreshold {
+            dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
+        }
+        guard abs(dy) > 0.5 else { return }
+        let docHeight = scrollView.documentView?.bounds.height ?? 0
+        let maxY = max(0, docHeight - bounds.height)
+        let targetY = min(maxY, max(0, bounds.origin.y + dy))
+        if abs(targetY - bounds.origin.y) > 0.5 {
+            clipView.scroll(to: NSPoint(x: bounds.origin.x, y: targetY))
+            scrollView.reflectScrolledClipView(clipView)
+        }
+    }
+
+    private func clearMultiBlockTextViewHighlights(except keeping: NSTextView?) {
+        for box in selectedTextViews {
+            guard let tv = box.view, tv !== keeping else { continue }
+            tv.applyUnifiedSelectionAppearance(false)
+            tv.setSelectedRange(NSRange(location: 0, length: 0))
+        }
+        for box in registeredTextViews {
+            guard let tv = box.view, tv !== keeping else { continue }
+            tv.applyUnifiedSelectionAppearance(false)
+            if tv.selectedRange().length > 0 {
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            }
+        }
+    }
+
+    func resolvedAnchorRectInExternalSpace() -> CGRect? {
+        guard !selectedText.isEmpty,
+              let coordView = externalAnchorCoordinateView ?? documentHostView,
+              coordView.window != nil else {
+            return nil
+        }
+
+        let views = activeSelectedTextViews
+        var unionRect: CGRect? = nil
+        if views.isEmpty, let active = activeTextView as? AlmaSelectableMarkdownText.SelectableTextView {
+            let local = active.boundingRectForSelectedRange(active.selectedRange())
+            unionRect = coordView.convert(local, from: active)
+        } else {
+            for tv in views where tv.window === coordView.window {
+                let local = tv.boundingRectForSelectedRange(tv.selectedRange())
+                let converted = coordView.convert(local, from: tv)
+                unionRect = unionRect?.union(converted) ?? converted
+            }
+        }
+        guard var rect = unionRect else { return nil }
+        if let clipView = (views.first ?? activeTextView)?.enclosingScrollView?.contentView {
+            let visibleInCoord = coordView.convert(clipView.bounds, from: clipView)
+            let clipped = rect.intersection(visibleInCoord)
+            if clipped.isNull || clipped.isEmpty {
+                return nil
+            }
+            rect = clipped
+        }
+        return rect
+    }
+
+    private func publishExternalSelectionIfNeeded() {
+        guard let onExternalSelectionChanged else { return }
+        guard !selectedText.isEmpty else {
+            onExternalSelectionChanged(nil)
+            return
+        }
+        if let rect = resolvedAnchorRectInExternalSpace() {
+            onExternalSelectionChanged((selectedText, rect))
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.selectedText.isEmpty else { return }
+                if let deferredRect = self.resolvedAnchorRectInExternalSpace() {
+                    self.onExternalSelectionChanged?((self.selectedText, deferredRect))
+                }
+            }
+        }
     }
 
     private func installEventMonitorIfNeeded() {
@@ -3800,6 +4845,20 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 let pointInPill = pillHostView.convert(event.locationInWindow, from: nil)
                 if pillHostView.bounds.contains(pointInPill) {
                     return event
+                }
+            }
+            if AlmaActiveSelectionRegistry.shared.containsPointInExternalPillHost(event) {
+                return event
+            }
+
+            let selectedViews = activeSelectedTextViews
+            if !selectedViews.isEmpty {
+                for tv in selectedViews {
+                    guard let tvWindow = tv.window, event.window === tvWindow else { continue }
+                    let pt = tv.convert(event.locationInWindow, from: nil)
+                    if !tv.visibleRect.isEmpty, tv.visibleRect.contains(pt) {
+                        return event
+                    }
                 }
             }
 
@@ -3856,6 +4915,15 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                   textView.window != nil else {
                 return
             }
+            if self.onExternalSelectionChanged != nil {
+                if let rect = self.resolvedAnchorRectInExternalSpace() {
+                    self.selectionVersion &+= 1
+                    self.onExternalSelectionChanged?((self.selectedText, rect))
+                } else {
+                    self.clearSelection()
+                }
+                return
+            }
             let visible = textView.visibleRect
             let target = self.selectionLocalRect
             let minVisibleOverlap = min(6, max(1, target.height * 0.35))
@@ -3877,6 +4945,10 @@ private struct AlmaMarkdownMaxWidthKey: EnvironmentKey {
     static let defaultValue: CGFloat? = nil
 }
 
+private struct AlmaMarkdownExternalAnchorViewKey: EnvironmentKey {
+    static let defaultValue: NSView? = nil
+}
+
 extension EnvironmentValues {
     fileprivate var almaMarkdownSelectionCoordinator: AlmaMarkdownSelectionCoordinator? {
         get { self[AlmaMarkdownSelectionKey.self] }
@@ -3886,6 +4958,11 @@ extension EnvironmentValues {
     var almaMarkdownMaxWidth: CGFloat? {
         get { self[AlmaMarkdownMaxWidthKey.self] }
         set { self[AlmaMarkdownMaxWidthKey.self] = newValue }
+    }
+
+    var almaMarkdownExternalAnchorView: NSView? {
+        get { self[AlmaMarkdownExternalAnchorViewKey.self] }
+        set { self[AlmaMarkdownExternalAnchorViewKey.self] = newValue }
     }
 }
 
@@ -4086,12 +5163,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
 
     final class SelectableTextView: NSTextView {
-        weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator?
+        weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator? {
+            didSet {
+                if oldValue !== selectionCoordinator {
+                    oldValue?.unregisterTextView(self)
+                    selectionCoordinator?.registerTextView(self)
+                }
+            }
+        }
         var onOpenURL: ((URL) -> Void)?
         var isDraggingSelection = false
         var isUpdatingFromSwiftUI = false
         var lastAppliedSignature: Coordinator.RenderSignature?
         var lastAppliedEnvMaxWidth: CGFloat?
+        var lastAppliedPrestyledKey: String?
+        var prestyledLineBackgrounds: [NSColor?] = []
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         private var isPublishScheduled = false
 
@@ -4109,10 +5195,61 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nil
         }
 
+        func applyUnifiedSelectionAppearance(_ unified: Bool) {
+            if unified {
+                selectedTextAttributes = [
+                    .backgroundColor: NSColor.controlAccentColor.withAlphaComponent(0.28),
+                ]
+            } else {
+                selectedTextAttributes = [
+                    .backgroundColor: NSColor.selectedTextBackgroundColor,
+                ]
+            }
+            needsDisplay = true
+        }
+
+        override func drawBackground(in rect: NSRect) {
+            super.drawBackground(in: rect)
+            guard !prestyledLineBackgrounds.isEmpty,
+                  let layoutManager,
+                  let textContainer else {
+                return
+            }
+            let nsText = string as NSString
+            guard nsText.length > 0 else { return }
+
+            var lineIndex = 0
+            var charLocation = 0
+            while charLocation <= nsText.length && lineIndex < prestyledLineBackgrounds.count {
+                let lineRange = nsText.lineRange(for: NSRange(location: min(charLocation, max(0, nsText.length - 1)), length: 0))
+                if let bg = prestyledLineBackgrounds[lineIndex] {
+                    let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                    if glyphRange.length > 0 {
+                        var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                        lineRect.origin.y += textContainerOrigin.y
+                        let band = NSRect(x: rect.minX, y: lineRect.minY, width: rect.width, height: lineRect.height)
+                        if band.intersects(rect) {
+                            bg.setFill()
+                            band.fill()
+                        }
+                    }
+                }
+                let nextLocation = lineRange.location + lineRange.length
+                if nextLocation <= charLocation { break }
+                charLocation = nextLocation
+                lineIndex += 1
+                if charLocation == nsText.length { break }
+            }
+        }
+
         override func setFrameSize(_ newSize: NSSize) {
             let widthChanged = abs(bounds.width - newSize.width) > 0.5
             super.setFrameSize(newSize)
-            if widthChanged, newSize.width > 1, let textContainer, let layoutManager {
+            if widthChanged,
+               newSize.width > 1,
+               let textContainer,
+               let layoutManager,
+               textContainer.widthTracksTextView {
                 textContainer.containerSize = NSSize(
                     width: max(1, newSize.width - textContainerInset.width * 2),
                     height: .greatestFiniteMagnitude
@@ -4126,7 +5263,38 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nextResponder?.scrollWheel(with: event)
         }
 
+        private func isClickOnLink(_ event: NSEvent) -> Bool {
+            guard let layoutManager, let textContainer, let storage = textStorage, storage.length > 0 else {
+                return false
+            }
+            var viewPt = convert(event.locationInWindow, from: nil)
+            viewPt.x -= textContainerOrigin.x
+            viewPt.y -= textContainerOrigin.y
+            var fraction: CGFloat = 0
+            let glyphIdx = layoutManager.glyphIndex(
+                for: viewPt,
+                in: textContainer,
+                fractionOfDistanceThroughGlyph: &fraction
+            )
+            guard glyphIdx < layoutManager.numberOfGlyphs else { return false }
+            let glyphRect = layoutManager.boundingRect(
+                forGlyphRange: NSRange(location: glyphIdx, length: 1),
+                in: textContainer
+            )
+            guard glyphRect.insetBy(dx: -2, dy: -2).contains(viewPt) else { return false }
+            let charIdx = layoutManager.characterIndexForGlyph(at: glyphIdx)
+            guard charIdx < storage.length else { return false }
+            return storage.attribute(.link, at: charIdx, effectiveRange: nil) != nil
+        }
+
         override func mouseDown(with event: NSEvent) {
+            if let coordinator = selectionCoordinator,
+               coordinator.supportsMultiBlockSelection,
+               event.clickCount == 1,
+               !isClickOnLink(event) {
+                coordinator.trackDragSelection(startingIn: self, initialEvent: event)
+                return
+            }
             isDraggingSelection = true
             defer {
                 isDraggingSelection = false
@@ -4146,7 +5314,27 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             publishSelectionIfNeeded()
         }
 
+        override func copy(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, coordinator.hasMultiBlockSelection {
+                coordinator.copySelectedTextToPasteboard()
+                return
+            }
+            super.copy(sender)
+        }
+
+        override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+            if menuItem.action == #selector(copy(_:)),
+               selectionCoordinator?.hasMultiBlockSelection == true {
+                return true
+            }
+            return super.validateMenuItem(menuItem)
+        }
+
         override func selectAll(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, coordinator.supportsMultiBlockSelection {
+                coordinator.selectAllBlocks(in: self)
+                return
+            }
             super.selectAll(sender)
             publishSelectionIfNeeded()
         }
@@ -4173,12 +5361,35 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func menu(for event: NSEvent) -> NSMenu? {
             let baseMenu = super.menu(for: event) ?? NSMenu()
+            let hasMulti = selectionCoordinator?.hasMultiBlockSelection == true
             let range = selectedRange()
-            guard range.length > 0 else { return baseMenu }
-            let selected = (string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !selected.isEmpty else { return baseMenu }
+            let selectedSingle = (range.length > 0 && range.location + range.length <= (string as NSString).length)
+                ? (string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+                : ""
+            let hasSelection = hasMulti || !selectedSingle.isEmpty
+            guard hasSelection else { return baseMenu }
 
             var customItems: [NSMenuItem] = []
+            if selectionCoordinator?.onViewerAskSelection != nil {
+                let askViewerItem = NSMenuItem(
+                    title: L("Ask Agent…", "向 Agent 提问…"),
+                    action: #selector(handleViewerAsk(_:)),
+                    keyEquivalent: ""
+                )
+                askViewerItem.target = self
+                askViewerItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+                customItems.append(askViewerItem)
+            }
+            if selectionCoordinator?.onViewerQuoteSelection != nil {
+                let quoteViewerItem = NSMenuItem(
+                    title: L("Insert Selection into Agent Thread", "插入到 Agent 会话输入框"),
+                    action: #selector(handleViewerQuote(_:)),
+                    keyEquivalent: ""
+                )
+                quoteViewerItem.target = self
+                quoteViewerItem.image = NSImage(systemSymbolName: "text.quote", accessibilityDescription: nil)
+                customItems.append(quoteViewerItem)
+            }
             if selectionCoordinator?.onAskSelection != nil || selectionCoordinator?.onCiteSelection != nil {
                 let askItem = NSMenuItem(
                     title: L("Cite & Ask in Thread", "引用并在当前会话提问"),
@@ -4200,6 +5411,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 customItems.append(sideItem)
             }
 
+            if hasMulti {
+                let menu = NSMenu()
+                for item in customItems { menu.addItem(item) }
+                if !customItems.isEmpty { menu.addItem(.separator()) }
+                let copyItem = NSMenuItem(
+                    title: L("Copy", "复制"),
+                    action: #selector(handleCopyMultiBlock(_:)),
+                    keyEquivalent: "c"
+                )
+                copyItem.keyEquivalentModifierMask = .command
+                copyItem.target = self
+                menu.addItem(copyItem)
+                return menu
+            }
+
             if !customItems.isEmpty {
                 let menu = NSMenu()
                 for item in customItems { menu.addItem(item) }
@@ -4214,7 +5440,23 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             return baseMenu
         }
 
+        @objc private func handleCopyMultiBlock(_ sender: Any?) {
+            selectionCoordinator?.copySelectedTextToPasteboard()
+        }
+
+        @objc private func handleViewerAsk(_ sender: Any?) {
+            selectionCoordinator?.triggerViewerAsk()
+        }
+
+        @objc private func handleViewerQuote(_ sender: Any?) {
+            selectionCoordinator?.triggerViewerQuote()
+        }
+
         @objc private func handleAskInCurrentThread(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, coordinator.hasMultiBlockSelection {
+                coordinator.triggerAsk()
+                return
+            }
             let range = selectedRange()
             guard range.length > 0 else { return }
             let nsFull = string as NSString
@@ -4237,6 +5479,10 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         @objc private func handleAskInSideChat(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, coordinator.hasMultiBlockSelection {
+                coordinator.triggerSideChat()
+                return
+            }
             let range = selectedRange()
             guard range.length > 0 else { return }
             let selected = (string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4253,6 +5499,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 guard let self else { return }
                 self.isPublishScheduled = false
                 guard !self.isUpdatingFromSwiftUI, !self.isDraggingSelection else { return }
+                if self.selectionCoordinator?.hasMultiBlockSelection == true {
+                    return
+                }
                 let range = self.selectedRange()
                 guard range.length > 0 else {
                     self.selectionCoordinator?.clearIfActive(self)
@@ -4268,7 +5517,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             }
         }
 
-        private func boundingRectForSelectedRange(_ charRange: NSRange) -> CGRect {
+        func boundingRectForSelectedRange(_ charRange: NSRange) -> CGRect {
             guard let layoutManager, let textContainer else {
                 return CGRect(x: 0, y: 0, width: max(1, bounds.width), height: 18)
             }
@@ -5024,6 +6273,202 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
         nsView.coordinator = coordinator
         nsView.onResolveRect = onResolveRect
         nsView.scheduleResolveIfReady()
+    }
+}
+
+private struct AlmaSelectablePrestyledText: NSViewRepresentable {
+    let attributedString: NSAttributedString
+    let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
+    var horizontalPadding: CGFloat = 10
+    var verticalPadding: CGFloat = 10
+    var minWidth: CGFloat = 0
+    var lineBackgrounds: [NSColor?] = []
+    var onOpenURL: (URL) -> Void = { _ in }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: AlmaSelectablePrestyledText
+
+        init(_ parent: AlmaSelectablePrestyledText) {
+            self.parent = parent
+        }
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            if let url = link as? URL {
+                parent.onOpenURL(url)
+                return true
+            }
+            if let str = link as? String, let url = URL(string: str) {
+                parent.onOpenURL(url)
+                return true
+            }
+            return false
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let tv = notification.object as? AlmaSelectableMarkdownText.SelectableTextView else { return }
+            tv.publishSelectionIfNeeded()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> AlmaSelectableMarkdownText.SelectableTextView {
+        let tv = AlmaSelectableMarkdownText.SelectableTextView()
+        tv.delegate = context.coordinator
+        tv.selectionCoordinator = selectionCoordinator
+        tv.onOpenURL = onOpenURL
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.clipsToBounds = true
+        tv.drawsBackground = false
+        tv.isRichText = true
+        tv.importsGraphics = false
+        tv.displaysLinkToolTips = true
+        tv.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
+        tv.textContainer?.lineFragmentPadding = 0
+        tv.textContainer?.widthTracksTextView = false
+        tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        tv.isVerticallyResizable = false
+        tv.isHorizontallyResizable = false
+        tv.prestyledLineBackgrounds = lineBackgrounds
+        tv.textStorage?.setAttributedString(attributedString)
+        return tv
+    }
+
+    func updateNSView(_ nsView: AlmaSelectableMarkdownText.SelectableTextView, context: Context) {
+        context.coordinator.parent = self
+        nsView.selectionCoordinator = selectionCoordinator
+        nsView.onOpenURL = onOpenURL
+        nsView.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
+        nsView.prestyledLineBackgrounds = lineBackgrounds
+        if nsView.attributedString() != attributedString {
+            nsView.isUpdatingFromSwiftUI = true
+            let prevSelection = nsView.selectedRange()
+            nsView.textStorage?.setAttributedString(attributedString)
+            if prevSelection.length > 0 && prevSelection.location + prevSelection.length <= attributedString.length {
+                nsView.setSelectedRange(prevSelection)
+            }
+            nsView.isUpdatingFromSwiftUI = false
+            nsView.invalidateIntrinsicContentSize()
+            nsView.needsLayout = true
+            nsView.needsDisplay = true
+        }
+    }
+
+    func sizeThatFits(
+        _ proposal: ProposedViewSize,
+        nsView: AlmaSelectableMarkdownText.SelectableTextView,
+        context: Context
+    ) -> CGSize? {
+        guard let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager else {
+            return nil
+        }
+        textContainer.containerSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        layoutManager.ensureLayout(for: textContainer)
+        let used = layoutManager.usedRect(for: textContainer)
+        let naturalWidth = ceil(used.width) + horizontalPadding * 2
+        let width = max(1, max(minWidth, max(proposal.width ?? 0, naturalWidth)))
+        let height = max(1, ceil(used.height) + verticalPadding * 2)
+        return CGSize(width: width, height: height)
+    }
+}
+
+private struct AlmaMarkdownDocumentHostBridge: NSViewRepresentable {
+    let coordinator: AlmaMarkdownSelectionCoordinator
+
+    final class HostView: NSView {
+        weak var coordinator: AlmaMarkdownSelectionCoordinator?
+        override var isFlipped: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                coordinator?.documentHostView = self
+            } else if coordinator?.documentHostView === self {
+                coordinator?.documentHostView = nil
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            if let coordinator,
+               coordinator.supportsMultiBlockSelection,
+               event.clickCount == 1 {
+                coordinator.trackDragSelection(startingIn: nil, initialEvent: event)
+                return
+            }
+            super.mouseDown(with: event)
+        }
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        let view = HostView()
+        view.coordinator = coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: HostView, context: Context) {
+        nsView.coordinator = coordinator
+        if nsView.window != nil {
+            coordinator.documentHostView = nsView
+        }
+    }
+}
+
+/// Registers an external selection overlay view (e.g. `SelectionQuickAskOverlay`) so clicking it
+/// does not clear the active `AlmaMarkdownSelectionCoordinator` on mouseDown.
+struct AlmaExternalSelectionPillHostBridge: NSViewRepresentable {
+    final class HostView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil {
+                AlmaActiveSelectionRegistry.shared.registerExternalPillHost(self)
+            } else {
+                AlmaActiveSelectionRegistry.shared.unregisterExternalPillHost(self)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> HostView { HostView() }
+    func updateNSView(_ nsView: HostView, context: Context) {
+        if nsView.window != nil {
+            AlmaActiveSelectionRegistry.shared.registerExternalPillHost(nsView)
+        }
+    }
+}
+
+/// Provides a stable flipped `NSView` coordinate space for anchoring viewer selection popups.
+struct AlmaMarkdownAnchorCoordinateBridge: NSViewRepresentable {
+    @Binding var anchorView: NSView?
+
+    final class HostView: NSView {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> HostView {
+        let view = HostView()
+        DispatchQueue.main.async {
+            if anchorView !== view {
+                anchorView = view
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: HostView, context: Context) {
+        if anchorView !== nsView {
+            DispatchQueue.main.async {
+                if anchorView !== nsView {
+                    anchorView = nsView
+                }
+            }
+        }
     }
 }
 

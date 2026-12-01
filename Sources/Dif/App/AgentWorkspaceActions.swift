@@ -3990,11 +3990,89 @@ extension AppStore {
         return (displayText, fullPrompt)
     }
 
-    /// Inserts a main editor/diff code selection reference into the currently active thread composer.
-    func quoteViewerSelectionIntoCurrentThread(overlay: ViewerSelectionOverlay) {
+    private func resolveViewerSelectionTargetProject(explicit targetProject: Project?) -> Project? {
+        if let requestRoot = viewer.request?.root.path,
+           let requestProject = matchingOpenProject(forPath: requestRoot) {
+            return requestProject
+        }
+        return targetProject ?? currentProject
+    }
+
+    private func owningProject(projectID: UUID?, repoRootPath: String?, worktreePath: String?) -> Project? {
+        let wtMatch = worktreePath.flatMap { matchingOpenProject(forPath: $0) }
+        if let pid = projectID, let direct = project(pid) {
+            if let wtMatch, wtMatch.id != direct.id,
+               wtMatch.worktreeOf == direct.id || wtMatch.url.path.hasPrefix(direct.url.path + "/") {
+                return wtMatch
+            }
+            return direct
+        }
+        if let wtMatch { return wtMatch }
+        if let repoPath = repoRootPath, let repoMatch = matchingOpenProject(forPath: repoPath) {
+            return repoMatch
+        }
+        return nil
+    }
+
+    private func activeAgentComposerBelongs(to targetProject: Project?) -> Bool {
+        if let thread = agentWorkspace.selectedThread {
+            guard !thread.isArchived, !thread.isSettled else { return false }
+            let owner = owningProject(
+                projectID: thread.projectID,
+                repoRootPath: thread.repoRootPath,
+                worktreePath: thread.worktreePath
+            )
+            if let targetProject {
+                return owner?.id == targetProject.id
+            }
+            return owner == nil && thread.projectID == nil && thread.repoRootPath == nil
+        }
+        if let draft = agentWorkspace.activeDraft {
+            let owner = owningProject(
+                projectID: draft.projectID,
+                repoRootPath: draft.repoRootPath,
+                worktreePath: draft.worktreePath
+            )
+            if let targetProject {
+                return owner?.id == targetProject.id
+            }
+            return owner == nil && draft.projectID == nil && draft.repoRootPath == nil
+        }
+        return false
+    }
+
+    /// Inserts a main editor/diff selection reference into the target project's active Agent thread/draft
+    /// (creating a new draft bound to that project whenever no matching active thread/draft exists).
+    func quoteViewerSelectionIntoCurrentThread(
+        overlay: ViewerSelectionOverlay,
+        targetProject: Project? = nil
+    ) {
         guard !AppEnvironment.isAppStore else { return }
         startAgentServicesIfNeeded()
-        openAgentWorkspace(autoCollapseListIfNeeded: true)
+
+        let resolvedProject = resolveViewerSelectionTargetProject(explicit: targetProject)
+        let selectInMainWindow = settings.agentLayoutMode != .detachedWindow
+
+        if activeAgentComposerBelongs(to: resolvedProject) {
+            if selectInMainWindow, let resolvedProject, selectedProjectID != resolvedProject.id {
+                select(resolvedProject)
+            }
+            openAgentWorkspace(autoCollapseListIfNeeded: true)
+        } else {
+            if let resolvedProject {
+                openNewAgentDraft(
+                    in: resolvedProject,
+                    createNewWorktree: false,
+                    selectProjectInMainWindow: selectInMainWindow
+                )
+            } else {
+                openNewNoProjectAgentDraft(selectProjectInMainWindow: selectInMainWindow)
+            }
+            if !selectInMainWindow {
+                openAgentWorkspace(autoCollapseListIfNeeded: true)
+            }
+        }
+
         let filePath = viewer.request?.path ?? "selection"
         let lineLabel = overlay.lineRange.lowerBound == overlay.lineRange.upperBound
             ? "L\(overlay.lineRange.lowerBound)"
@@ -4006,6 +4084,11 @@ extension AppStore {
             agentWorkspace.draftText = block
         } else {
             agentWorkspace.draftText += "\n\n" + block
+        }
+        if let activeThreadID = agentWorkspace.selectedThread?.id {
+            agentWorkspace.syncActiveRealThreadUnsentState(for: activeThreadID)
+        } else {
+            agentWorkspace.syncActiveDraftContent()
         }
         viewer.selectionOverlay = nil
         agentWorkspace.composerFocusToken += 1
@@ -4023,9 +4106,28 @@ extension AppStore {
         guard !trimmedQuestion.isEmpty else { return nil }
 
         startAgentServicesIfNeeded()
+
+        let project = resolveViewerSelectionTargetProject(explicit: targetProject)
+        if let project,
+           settings.agentLayoutMode != .detachedWindow,
+           selectedProjectID != project.id {
+            select(project)
+        }
+
+        if let currentThreadID = agentWorkspace.selectedThread?.id {
+            agentWorkspace.syncActiveRealThreadUnsentState(for: currentThreadID)
+        } else if agentWorkspace.activeDraftID != nil {
+            agentWorkspace.syncActiveDraftContent()
+        }
+        if !agentWorkspace.draftText.isEmpty {
+            agentWorkspace.draftText = ""
+        }
+        if !agentWorkspace.pendingAttachments.isEmpty {
+            agentWorkspace.pendingAttachments = []
+        }
+
         openAgentWorkspace(autoCollapseListIfNeeded: true)
 
-        let project = targetProject ?? currentProject
         let filePath = viewer.request?.path ?? "selection"
         let isDiff = (viewer.document?.isPlainFile == false)
         let composed = Self.composeViewerSelectionPrompt(
@@ -4040,7 +4142,33 @@ extension AppStore {
         let newThreadID = UUID()
         let newTurnID = UUID()
         let activeProvider = agentWorkspace.selectedModelSelection.provider
-        agentWorkspace.selectedRuntimeMode = settings.runtimeMode(for: activeProvider)
+        let runtimeMode = settings.runtimeMode(for: activeProvider)
+        agentWorkspace.selectedRuntimeMode = runtimeMode
+
+        let repoRootPathOverride: String? = project.map { proj in
+            proj.worktreeOf.flatMap { self.project($0)?.url.path } ?? proj.url.path
+        }
+        let worktreePathOverride = project?.url.path
+        let personaID = settings.defaultAgentPersonaID
+            ?? agentWorkspace.selectedPersonaID
+            ?? agentWorkspace.availablePersonas.first(where: \.isDefault)?.id
+            ?? "soul-engineer"
+        let now = Date()
+        let explicitDraftContext = AgentDraftThread(
+            id: newThreadID,
+            projectID: project?.id,
+            repoRootPath: repoRootPathOverride,
+            worktreePath: worktreePathOverride,
+            createNewWorktree: false,
+            draftText: "",
+            pendingAttachments: [],
+            modelSelection: agentWorkspace.selectedModelSelection,
+            runtimeMode: runtimeMode,
+            interactionMode: agentWorkspace.selectedInteractionMode,
+            personaID: personaID,
+            createdAt: now,
+            updatedAt: now
+        )
 
         viewer.selectionOverlay = nil
         applyOptimisticOutgoingMessage(
@@ -4048,15 +4176,11 @@ extension AppStore {
             turnID: newTurnID,
             text: composed.fullPrompt,
             attachments: [],
-            mode: .startImmediately
+            mode: .startImmediately,
+            draftContext: explicitDraftContext
         )
         agentWorkspace.markRecentSentTurn(newTurnID)
         agentWorkspace.scrollToBottomOnSendToken += 1
-
-        let repoRootPathOverride: String? = project.map { proj in
-            proj.worktreeOf.flatMap { self.project($0)?.url.path } ?? proj.url.path
-        }
-        let worktreePathOverride = project?.url.path
 
         Task { [weak self] in
             guard let self else { return }
@@ -4065,6 +4189,7 @@ extension AppStore {
                 id: newThreadID,
                 title: nil,
                 project: project,
+                allowUnboundProject: project == nil,
                 repoRootPathOverride: repoRootPathOverride,
                 worktreePathOverride: worktreePathOverride
             )

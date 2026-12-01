@@ -1201,4 +1201,90 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertGreaterThan(layout.canvasSize.width, 0)
         XCTAssertGreaterThan(layout.canvasSize.height, 0)
     }
+
+    func testCJKPunctuationAdjacentDoubleAsteriskBoldRendersProperly() {
+        // Exact user-reported case: fullwidth closing parenthesis right before `**` followed by CJK character.
+        let reported = "我们可以通过一套**多级确定性归因规则（Reply Threading Resolver）**把扁平消息还原成清晰的论坛父子楼层"
+        let reportedRuns = MarkdownInlineRichParser.parse(reported)
+        XCTAssertEqual(reportedRuns.map(\.text).joined(), "我们可以通过一套多级确定性归因规则（Reply Threading Resolver）把扁平消息还原成清晰的论坛父子楼层")
+        let boldRun = reportedRuns.first { $0.text == "多级确定性归因规则（Reply Threading Resolver）" }
+        XCTAssertEqual(boldRun?.style.isBold, true)
+        XCTAssertFalse(reportedRuns.contains { $0.text.contains("**") })
+
+        // Additional CJK + punctuation flanking edge cases.
+        let extraCases: [(input: String, expectedBold: [String], expectedJoined: String)] = [
+            ("在**（测试）**中", ["（测试）"], "在（测试）中"),
+            ("这是**「重要」**和**《规范》**文档", ["「重要」", "《规范》"], "这是「重要」和《规范》文档"),
+            ("支持**100%**可用", ["100%"], "支持100%可用"),
+            ("使用**`code`**片段", ["code"], "使用code片段"),
+            ("a**(b)**c", ["(b)"], "a(b)c"),
+            ("**[`link`](https://example.com)**测试", ["link"], "link测试"),
+            ("测试**a**和**b（c）**结束", ["a", "b（c）"], "测试a和b（c）结束"),
+        ]
+        for testCase in extraCases {
+            let runs = MarkdownInlineRichParser.parse(testCase.input)
+            XCTAssertEqual(runs.map(\.text).joined(), testCase.expectedJoined, "Input: \(testCase.input)")
+            for snippet in testCase.expectedBold {
+                XCTAssertEqual(
+                    runs.first(where: { $0.text == snippet })?.style.isBold,
+                    true,
+                    "Expected '\(snippet)' to be bold in: \(testCase.input)"
+                )
+            }
+        }
+
+        // Bold+italic `***...***` next to CJK punctuation.
+        let boldItalicRuns = MarkdownInlineRichParser.parse("测试***粗斜体（说明）***后")
+        let biRun = boldItalicRuns.first { $0.text == "粗斜体（说明）" }
+        XCTAssertEqual(biRun?.style.isBold, true)
+        XCTAssertEqual(biRun?.style.isItalic, true)
+
+        // Negative cases: spaced `**`, code spans, and escaped `\**` must remain literal.
+        let spacedRuns = MarkdownInlineRichParser.parse("a ** b ** c")
+        XCTAssertEqual(spacedRuns.map(\.text).joined(), "a ** b ** c")
+        XCTAssertFalse(spacedRuns.contains { $0.style.isBold })
+
+        let codeSpanRuns = MarkdownInlineRichParser.parse("keep `**literal**` and **bold（1）**ok")
+        XCTAssertEqual(codeSpanRuns.first { $0.text == "**literal**" }?.style.isCode, true)
+        XCTAssertEqual(codeSpanRuns.first { $0.text == "**literal**" }?.style.isBold, false)
+        XCTAssertEqual(codeSpanRuns.first { $0.text == "bold（1）" }?.style.isBold, true)
+    }
+
+    func testMarkdownDocumentSourceLocatorFindsRenderedSelectionLines() {
+        let source = """
+        # Architecture Overview
+
+        我们可以通过一套**多级确定性归因规则（Reply Threading Resolver）**把扁平消息还原成清晰的论坛父子楼层。
+
+        - First bullet item
+        - Second bullet with [Docs](https://example.com)
+
+        ```swift
+        let answer = 42
+        ```
+        """
+
+        XCTAssertEqual(
+            MarkdownDocumentSourceLocator.lineRange(forSelectedText: "Architecture Overview", in: source),
+            1...1
+        )
+        XCTAssertEqual(
+            MarkdownDocumentSourceLocator.lineRange(
+                forSelectedText: "多级确定性归因规则（Reply Threading Resolver）",
+                in: source
+            ),
+            3...3
+        )
+        XCTAssertEqual(
+            MarkdownDocumentSourceLocator.lineRange(
+                forSelectedText: "First bullet item\nSecond bullet with Docs",
+                in: source
+            ),
+            5...6
+        )
+        XCTAssertEqual(
+            MarkdownDocumentSourceLocator.lineRange(forSelectedText: "let answer = 42", in: source),
+            9...9
+        )
+    }
 }
