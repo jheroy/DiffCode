@@ -2280,47 +2280,6 @@ struct AgentWorkspaceView: View {
             .buttonStyle(.plain)
             .difHelp(L("New Thread", "新建会话"))
 
-            Button {
-                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                    onOpenSettingsTab("agent")
-                } else {
-                    schedulesInitialTab = .schedules
-                    showSchedulesSkillsSheet = true
-                }
-            } label: {
-                Image(systemName: "calendar.badge.clock")
-                    .font(.ui(size: 11, weight: .medium))
-                    .foregroundStyle(Color.difText2)
-                    .frame(width: UI.s(22), height: UI.s(22))
-                    .liquidGlassControl(.neutral, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .difHelp(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
-
-            Button {
-                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                    onOpenSettingsTab("agent")
-                } else {
-                    showConnectSheet = true
-                }
-            } label: {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: "qrcode")
-                        .font(.ui(size: 11, weight: .medium))
-                        .foregroundStyle(viewModel.isConnectRunning ? Color.difAccent : Color.difText2)
-                    if viewModel.isConnectRunning {
-                        Circle()
-                            .fill(Color.difAdded)
-                            .frame(width: 5, height: 5)
-                            .offset(x: 2, y: -2)
-                    }
-                }
-                .frame(width: UI.s(22), height: UI.s(22))
-                .liquidGlassControl(viewModel.isConnectRunning ? .accent : .neutral, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .difHelp(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
-
             if viewModel.layoutMode != .rightPane {
                 AgentChatWidthSwitcher(
                     currentMode: viewModel.chatWidthMode,

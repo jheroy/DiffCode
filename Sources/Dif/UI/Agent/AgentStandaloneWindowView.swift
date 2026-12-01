@@ -802,35 +802,6 @@ struct AgentStandaloneWindowView: View {
 
             Spacer()
 
-            Button {
-                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                    onOpenSettingsTab("agent")
-                } else {
-                    schedulesInitialTab = .schedules
-                    showSchedulesSkillsSheet = true
-                }
-            } label: {
-                Image(systemName: "calendar.badge.clock")
-                    .font(.ui(size: 11.5))
-                    .foregroundStyle(Color.difText2)
-            }
-            .buttonStyle(.plain)
-            .difHelp(L("Schedules, Skills, Personas & Permissions", "定时任务、Skills、人设与权限"))
-
-            Button {
-                if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
-                    onOpenSettingsTab("agent")
-                } else {
-                    showConnectSheet = true
-                }
-            } label: {
-                Image(systemName: "qrcode")
-                    .font(.ui(size: 11.5))
-                    .foregroundStyle(viewModel.isConnectRunning ? Color.difAccent : Color.difText2)
-            }
-            .buttonStyle(.plain)
-            .difHelp(L("T3 Connect Pairing & Notifications", "T3 Connect 配对与通知"))
-
             if let onOpenSettingsTab = viewModel.onOpenSettingsTab {
                 Button {
                     onOpenSettingsTab("providers")

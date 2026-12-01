@@ -369,4 +369,105 @@ final class WorkingTreeTests: XCTestCase {
         XCTAssertEqual(now["scratch.txt"]?.kind, .untracked)
         XCTAssertEqual(now["src/New.kt"]?.kind, .added)
     }
+
+    @MainActor
+    func testStashLeavingOnlyUntrackedFilesKeepsRemainingChangeRowsAndClampsScrollOffset() async throws {
+        // Reproduce many tracked modifications + several untracked files, then stash tracked changes only.
+        for idx in 1...12 {
+            try write("src/Tracked\(idx).kt", "class Tracked\(idx) {}\n")
+        }
+        try git("add", "-A")
+        try git("commit", "-q", "-m", "Add tracked files")
+        for idx in 1...12 {
+            try write("src/Tracked\(idx).kt", "class Tracked\(idx) { val edited = true }\n")
+        }
+        for idx in 1...4 {
+            try write("new_file_\(idx).txt", "untracked \(idx)\n")
+        }
+
+        let project = Project(url: root)
+        await project.refreshAndWait()
+        XCTAssertEqual(project.changes.count, 16)
+
+        let beforeRows = ChangeTree.rows(
+            changes: project.changes,
+            flat: false,
+            collapsed: project.collapsed,
+            filter: project.filter,
+            splitUnversioned: true
+        )
+        let beforeHeight = KeyboardListScrollBounds.expectedContentHeight(rowCount: beforeRows.count, rowHeight: 24)
+
+        let entry = try await Git.stashPush(message: "", includeUntracked: false, in: root)
+        XCTAssertNotNil(entry)
+        project.invalidateFiles()
+        await project.refreshAndWait()
+
+        XCTAssertEqual(project.changes.count, 4)
+        XCTAssertTrue(project.changes.allSatisfy { $0.kind == .untracked })
+
+        let afterRows = ChangeTree.rows(
+            changes: project.changes,
+            flat: false,
+            collapsed: project.collapsed,
+            filter: project.filter,
+            splitUnversioned: true
+        )
+        XCTAssertEqual(afterRows.first?.id, "g:unversioned")
+        XCTAssertEqual(afterRows.compactMap(\.file).map(\.path), [
+            "new_file_1.txt",
+            "new_file_2.txt",
+            "new_file_3.txt",
+            "new_file_4.txt",
+        ])
+
+        // If the list was scrolled down near the bottom before stash, shrinking below the viewport must
+        // clamp back to 0 even before AppKit finishes shrinking documentBounds.
+        let afterHeight = KeyboardListScrollBounds.expectedContentHeight(rowCount: afterRows.count, rowHeight: 24)
+        XCTAssertGreaterThan(beforeHeight, afterHeight)
+        XCTAssertEqual(
+            KeyboardListScrollBounds.clampedOriginYIfOvershot(
+                currentOriginY: beforeHeight - 240,
+                documentBounds: CGRect(x: 0, y: 0, width: 300, height: beforeHeight),
+                expectedContentHeight: afterHeight,
+                viewportHeight: 360,
+                isFlipped: true
+            ),
+            0
+        )
+
+        // When remaining rows still exceed viewport height, clamp to the new bottom rather than jumping to top.
+        XCTAssertEqual(
+            KeyboardListScrollBounds.clampedOriginYIfOvershot(
+                currentOriginY: 600,
+                documentBounds: CGRect(x: 0, y: 0, width: 300, height: 900),
+                expectedContentHeight: 720,
+                viewportHeight: 360,
+                isFlipped: true
+            ),
+            360
+        )
+
+        // Non-flipped AppKit coordinates also clamp cleanly once documentBounds shrinks.
+        XCTAssertEqual(
+            KeyboardListScrollBounds.clampedOriginYIfOvershot(
+                currentOriginY: 320,
+                documentBounds: CGRect(x: 0, y: 0, width: 300, height: afterHeight),
+                viewportHeight: 360,
+                isFlipped: false
+            ),
+            0
+        )
+
+        // An offset already inside bounds is untouched.
+        XCTAssertNil(
+            KeyboardListScrollBounds.clampedOriginYIfOvershot(
+                currentOriginY: 120,
+                documentBounds: CGRect(x: 0, y: 0, width: 300, height: 720),
+                expectedContentHeight: 720,
+                viewportHeight: 360,
+                isFlipped: true
+            )
+        )
+    }
 }

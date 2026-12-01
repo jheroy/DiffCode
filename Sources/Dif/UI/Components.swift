@@ -1089,9 +1089,25 @@ struct KeyboardList<Row: Identifiable, Content: View>: View where Row.ID == Stri
                 }
                 .padding(.vertical, 4)
                 .background(alignment: .topLeading) {
-                    if let onScroll { ScrollProbe(onScroll: onScroll).frame(width: 1, height: 1) }
+                    ScrollProbe(
+                        rowCount: rows.count,
+                        expectedContentHeight: KeyboardListScrollBounds.expectedContentHeight(
+                            rowCount: rows.count,
+                            rowHeight: UI.s(rowHeight)
+                        ),
+                        onScroll: onScroll,
+                        onClampedToTop: {
+                            if let firstID = rows.first?.id {
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo(firstID, anchor: .top)
+                                }
+                            }
+                        }
+                    )
+                    .frame(width: 1, height: 1)
                 }
             }
+            .defaultScrollAnchor(.top)
             .background(KeyCatcher(focus: focus, focusToken: focusToken, name: name, onKey: { handle($0, proxy) },
                                    onFocusChange: { isFocused = $0 },
                                    onSelectAll: multiSelection.map { multi in { multi.wrappedValue = Set(rows.map(\.id)) } }))
@@ -1278,17 +1294,83 @@ private struct RowMenuCatcher: NSViewRepresentable {
     }
 }
 
-/// Reports how far the scroll view around it is scrolled. Sits inside the scrolled content and
-/// listens to the clip view: SwiftUI's own geometry preferences do not change while a list scrolls on macOS.
+enum KeyboardListScrollBounds {
+    static func expectedContentHeight(rowCount: Int, rowHeight: CGFloat, verticalPadding: CGFloat = 4) -> CGFloat {
+        guard rowCount > 0 else { return 0 }
+        return CGFloat(rowCount) * rowHeight + verticalPadding * 2
+    }
+
+    /// Returns a clamped clip origin Y when `currentOriginY` extends past document bounds (for example when
+    /// a stash, rollback, or filter shrinks a scrolled `LazyVStack` list while leaving the viewport stranded
+    /// in blank space below the shrunk content), or `nil` when already inside bounds.
+    static func clampedOriginYIfOvershot(
+        currentOriginY: CGFloat,
+        documentBounds: CGRect,
+        expectedContentHeight: CGFloat? = nil,
+        viewportHeight: CGFloat,
+        isFlipped: Bool,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0,
+        tolerance: CGFloat = 0.5
+    ) -> CGFloat? {
+        guard viewportHeight > 1 else { return nil }
+        let effectiveMaxY: CGFloat
+        if isFlipped, let expectedContentHeight {
+            effectiveMaxY = min(documentBounds.maxY, documentBounds.minY + expectedContentHeight)
+        } else {
+            effectiveMaxY = documentBounds.maxY
+        }
+        let minValidY = isFlipped ? (documentBounds.minY - topInset) : (documentBounds.minY - bottomInset)
+        let maxValidY = max(
+            minValidY,
+            isFlipped
+                ? (effectiveMaxY + bottomInset - viewportHeight)
+                : (effectiveMaxY + topInset - viewportHeight)
+        )
+        if currentOriginY > maxValidY + tolerance {
+            return maxValidY
+        }
+        if currentOriginY < minValidY - tolerance {
+            return minValidY
+        }
+        return nil
+    }
+}
+
+/// Reports how far the scroll view around it is scrolled and synchronously clamps overshot clip origins when a
+/// `LazyVStack` shrinks below the current scroll offset.
 private struct ScrollProbe: NSViewRepresentable {
-    var onScroll: (CGFloat) -> Void
+    var rowCount: Int
+    var expectedContentHeight: CGFloat
+    var onScroll: ((CGFloat) -> Void)?
+    var onClampedToTop: (() -> Void)?
 
     func makeNSView(context: Context) -> ProbeView { ProbeView() }
-    func updateNSView(_ view: ProbeView, context: Context) { view.onScroll = onScroll }
+    func updateNSView(_ view: ProbeView, context: Context) {
+        let shrank = rowCount < view.rowCount || expectedContentHeight + 0.5 < view.expectedContentHeight
+        view.rowCount = rowCount
+        view.expectedContentHeight = expectedContentHeight
+        view.onScroll = onScroll
+        view.onClampedToTop = onClampedToTop
+        view.attach()
+        if shrank {
+            view.clampToBoundsIfOvershot()
+            view.scheduleAsyncClamp()
+        }
+    }
 
     final class ProbeView: NSView {
+        var rowCount: Int = 0
+        var expectedContentHeight: CGFloat = 0
         var onScroll: ((CGFloat) -> Void)?
-        private weak var observed: NSClipView?
+        var onClampedToTop: (() -> Void)?
+
+        private weak var observedScrollView: NSScrollView?
+        private weak var observedClipView: NSClipView?
+        private weak var observedDocumentView: NSView?
+        private var isUserLiveScrolling = false
+        private var asyncClampGeneration: UInt64 = 0
+        nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -1300,26 +1382,104 @@ private struct ScrollProbe: NSViewRepresentable {
             attach()
         }
 
-        private func attach() {
-            let clip = window == nil ? nil : enclosingScrollView?.contentView
-            guard clip !== observed else { return }
-            if let observed {
-                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: observed)
+        func attach() {
+            let scrollView = window == nil ? nil : enclosingScrollView
+            let clipView = scrollView?.contentView
+            let docView = scrollView?.documentView
+            guard scrollView !== observedScrollView || clipView !== observedClipView || docView !== observedDocumentView else {
+                return
             }
-            observed = clip
-            guard let clip else { return }
-            clip.postsBoundsChangedNotifications = true
-            NotificationCenter.default.addObserver(self, selector: #selector(boundsChanged),
-                                                   name: NSView.boundsDidChangeNotification, object: clip)
+            removeObservers()
+            observedScrollView = scrollView
+            observedClipView = clipView
+            observedDocumentView = docView
+            isUserLiveScrolling = false
+
+            let nc = NotificationCenter.default
+            if let clipView {
+                clipView.postsBoundsChangedNotifications = true
+                observers.append(nc.addObserver(forName: NSView.boundsDidChangeNotification, object: clipView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.boundsChanged() }
+                })
+            }
+            if let docView {
+                docView.postsFrameChangedNotifications = true
+                observers.append(nc.addObserver(forName: NSView.frameDidChangeNotification, object: docView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.clampToBoundsIfOvershot() }
+                })
+            }
+            if let scrollView {
+                observers.append(nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.isUserLiveScrolling = true }
+                })
+                observers.append(nc.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.isUserLiveScrolling = false
+                        self?.clampToBoundsIfOvershot()
+                    }
+                })
+            }
             boundsChanged()
+            clampToBoundsIfOvershot()
         }
 
-        @objc private func boundsChanged() {
-            guard let observed else { return }
-            onScroll?(max(0, observed.bounds.origin.y))
+        func scheduleAsyncClamp() {
+            asyncClampGeneration &+= 1
+            let generation = asyncClampGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.asyncClampGeneration == generation else { return }
+                self.clampToBoundsIfOvershot()
+            }
+        }
+
+        func clampToBoundsIfOvershot() {
+            guard !isUserLiveScrolling,
+                  let scrollView = observedScrollView,
+                  let clipView = observedClipView,
+                  let docView = scrollView.documentView else { return }
+            let currentY = clipView.bounds.origin.y
+            guard let clampedY = KeyboardListScrollBounds.clampedOriginYIfOvershot(
+                currentOriginY: currentY,
+                documentBounds: docView.bounds,
+                expectedContentHeight: expectedContentHeight,
+                viewportHeight: clipView.bounds.height,
+                isFlipped: docView.isFlipped,
+                topInset: clipView.contentInsets.top,
+                bottomInset: clipView.contentInsets.bottom
+            ) else { return }
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+            scrollView.reflectScrolledClipView(clipView)
+            docView.needsLayout = true
+            onScroll?(max(0, clipView.bounds.origin.y))
+            let minValidY = docView.isFlipped
+                ? (docView.bounds.minY - clipView.contentInsets.top)
+                : (docView.bounds.minY - clipView.contentInsets.bottom)
+            if currentY > clampedY + 0.5, clampedY <= minValidY + 0.5 {
+                onClampedToTop?()
+            }
+        }
+
+        private func boundsChanged() {
+            guard let clipView = observedClipView else { return }
+            onScroll?(max(0, clipView.bounds.origin.y))
+        }
+
+        private func removeObservers() {
+            let nc = NotificationCenter.default
+            for observer in observers {
+                nc.removeObserver(observer)
+            }
+            observers.removeAll()
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        deinit {
+            let nc = NotificationCenter.default
+            for observer in observers {
+                nc.removeObserver(observer)
+            }
+        }
     }
 }
 

@@ -243,6 +243,7 @@ struct ChangesList: View {
                             ChangeRowView(row: row, showDirectory: store.settings.flatList, inclusion: ticks[row.id],
                                           onToggleInclusion: { toggleInclusion(row) }) { toggle(row) }
                         }
+                        .id(project.id)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
