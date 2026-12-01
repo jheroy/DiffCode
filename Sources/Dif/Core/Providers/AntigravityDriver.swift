@@ -2633,8 +2633,13 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             let rawName = (update["name"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let title = rawTitle.isEmpty ? rawName : rawTitle
             let toolKind = update["kind"]?.stringValue
-            let rawStatus = update["status"]?.stringValue?.lowercased()
-            let mappedStatus: ToolCallStatus = kind == "tool_call" ? .inputAvailable : mapACPToolStatus(rawStatus)
+            let rawStatus = update["status"]?.stringValue?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let hasExplicitStatus = rawStatus.map { !$0.isEmpty } ?? false
+            let mappedStatus: ToolCallStatus = (kind == "tool_call" && !hasExplicitStatus)
+                ? .inputAvailable
+                : mapACPToolStatus(rawStatus)
 
             if isUpdateStepsToolCall(
                 title: rawTitle,
@@ -2734,13 +2739,28 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             }
             let output = (update["rawOutput"] ?? update["content"])?.compactText()
             if kind == "tool_call" {
-                return [.toolCallStarted(
-                    id: id,
-                    title: formatted.title.isEmpty ? "tool" : formatted.title,
-                    kind: resolvedKind,
-                    input: input,
-                    segmentKey: resolvedKind
-                )]
+                let resolvedTitle = formatted.title.isEmpty ? "tool" : formatted.title
+                var events: [ProviderStreamDelta] = [
+                    .toolCallStarted(
+                        id: id,
+                        title: resolvedTitle,
+                        kind: resolvedKind,
+                        input: input,
+                        segmentKey: resolvedKind
+                    ),
+                ]
+                // Respect explicit status/output on initial `tool_call` frames (e.g. `in_progress`,
+                // already-`completed` fast reads queued behind slower edits, or `session/load` replays).
+                if (hasExplicitStatus && mappedStatus != .inputStreaming) || output != nil {
+                    events.append(.toolCallUpdated(
+                        id: id,
+                        title: formatted.title.isEmpty ? nil : formatted.title,
+                        status: hasExplicitStatus ? mappedStatus : .inputAvailable,
+                        input: input,
+                        output: output
+                    ))
+                }
+                return events
             } else {
                 return [.toolCallUpdated(
                     id: id,
@@ -2944,14 +2964,97 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     private static func mapACPToolStatus(_ raw: String?) -> ToolCallStatus {
-        switch raw {
-        case "completed", "success", "succeeded": return .outputAvailable
+        switch raw?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: "-", with: "_") {
+        case "completed", "success", "succeeded", "done": return .outputAvailable
         case "failed", "error": return .outputError
         case "denied", "rejected": return .outputDenied
         case "cancelled", "canceled": return .cancelled
         case "pending": return .inputStreaming
         default: return .inputAvailable
         }
+    }
+}
+
+/// Tracks open synchronous read-only tool calls (`read`, `search`, `fetch`) in an ACP stream and
+/// reconciles any missing `tool_call_update` completion if the model already advances to the next
+/// reasoning or reply chunk without an explicit terminal update.
+struct AntigravityToolCallTracker: Sendable {
+    private struct OpenTool: Sendable {
+        let title: String?
+        let input: String?
+    }
+
+    private static let reconcilableKinds: Set<String> = ["read", "search", "fetch"]
+    private var openByID: [String: OpenTool] = [:]
+    private var orderedIDs: [String] = []
+
+    mutating func reset() {
+        openByID.removeAll(keepingCapacity: true)
+        orderedIDs.removeAll(keepingCapacity: true)
+    }
+
+    mutating func process(
+        _ delta: ProviderStreamDelta,
+        pendingReplyIDs: Set<String> = []
+    ) -> [ProviderStreamDelta] {
+        switch delta {
+        case .toolCallStarted(let id, let title, let kind, let input, _):
+            if let kindLower = kind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               Self.reconcilableKinds.contains(kindLower) {
+                if openByID[id] == nil {
+                    orderedIDs.append(id)
+                }
+                openByID[id] = OpenTool(title: title.isEmpty ? nil : title, input: input)
+            }
+            return [delta]
+
+        case .toolCallUpdated(let id, _, let status, _, _):
+            if status.isTerminal {
+                removeOpenTool(id: id)
+            }
+            return [delta]
+
+        case .thinkingDelta, .messageDelta:
+            var reconciled = drainReconcilableCompletions(excluding: pendingReplyIDs)
+            reconciled.append(delta)
+            return reconciled
+
+        default:
+            return [delta]
+        }
+    }
+
+    mutating func drainReconcilableCompletions(excluding pendingReplyIDs: Set<String> = []) -> [ProviderStreamDelta] {
+        guard !orderedIDs.isEmpty else { return [] }
+        var completions: [ProviderStreamDelta] = []
+        var remainingIDs: [String] = []
+        remainingIDs.reserveCapacity(orderedIDs.count)
+
+        for id in orderedIDs {
+            guard let info = openByID[id] else { continue }
+            if pendingReplyIDs.contains(id) {
+                remainingIDs.append(id)
+                continue
+            }
+            openByID.removeValue(forKey: id)
+            completions.append(.toolCallUpdated(
+                id: id,
+                title: info.title,
+                status: .outputAvailable,
+                input: info.input,
+                output: nil
+            ))
+        }
+        orderedIDs = remainingIDs
+        return completions
+    }
+
+    private mutating func removeOpenTool(id: String) {
+        guard openByID.removeValue(forKey: id) != nil else { return }
+        orderedIDs.removeAll { $0 == id }
     }
 }
 
@@ -3106,6 +3209,7 @@ private actor AntigravitySessionActor {
     private var preExistingChildTranscriptSizes: [String: Int64] = [:]
     private var subagentPollTask: Task<Void, Never>?
     private var suppressedTaskStepToolCallIDs: Set<String> = []
+    private var toolCallTracker = AntigravityToolCallTracker()
 
     init(
         executable: String,
@@ -3335,6 +3439,7 @@ private actor AntigravitySessionActor {
         self.activeDeltaHandler = onDelta
         self.isThinking = false
         self.thinkingStart = nil
+        self.toolCallTracker.reset()
         onDelta(.sessionStarted(sessionID: sessionID, metadata: ["version": agentVersion?.description ?? "unknown"]))
         if !pendingSlashCommands.isEmpty {
             let buffered = pendingSlashCommands
@@ -3411,10 +3516,16 @@ private actor AntigravitySessionActor {
         }
         finishThinkingIfNeeded(onDelta: onDelta)
         stopSubagentPollingAndFlush(onDelta: onDelta)
+        let stopReason = response["stopReason"]?.stringValue
+        if !turnCancelled && stopReason?.lowercased() != "cancelled" {
+            let pendingIDs = Set(pendingReplies.keys)
+            for reconciled in toolCallTracker.drainReconcilableCompletions(excluding: pendingIDs) {
+                onDelta(reconciled)
+            }
+        }
         if let usage = AntigravityDriver.parseUsage(from: response["usage"]) {
             onDelta(.usageUpdated(usage))
         }
-        let stopReason = response["stopReason"]?.stringValue
         onDelta(.turnCompleted(stopReason: stopReason))
     }
 
@@ -3627,42 +3738,45 @@ private actor AntigravitySessionActor {
             sawSwarmActivity: &sawSwarmActivity,
             sawDelegatedChildActivity: &sawDelegatedChildActivity
         )
-        for delta in deltas {
-            if case .slashCommandsUpdated(let cmds) = delta {
+        for parsedDelta in deltas {
+            if case .slashCommandsUpdated(let cmds) = parsedDelta {
                 onSlashCommandsUpdated?(cmds)
                 if activeDeltaHandler == nil {
                     pendingSlashCommands = cmds
                 }
             }
             guard let onDelta = activeDeltaHandler else { continue }
-            switch delta {
-            case .thinkingDelta:
-                if !isThinking {
-                    isThinking = true
-                    thinkingStart = Date()
-                }
-                onDelta(delta)
-            case .messageDelta, .taskStepsUpdated:
-                finishThinkingIfNeeded(onDelta: onDelta)
-                onDelta(delta)
-            case .toolCallStarted:
-                finishThinkingIfNeeded(onDelta: onDelta)
-                onDelta(delta)
-                if sawSwarmActivity {
+            let pendingIDs = Set(pendingReplies.keys)
+            for delta in toolCallTracker.process(parsedDelta, pendingReplyIDs: pendingIDs) {
+                switch delta {
+                case .thinkingDelta:
+                    if !isThinking {
+                        isThinking = true
+                        thinkingStart = Date()
+                    }
+                    onDelta(delta)
+                case .messageDelta, .taskStepsUpdated:
+                    finishThinkingIfNeeded(onDelta: onDelta)
+                    onDelta(delta)
+                case .toolCallStarted:
+                    finishThinkingIfNeeded(onDelta: onDelta)
+                    onDelta(delta)
+                    if sawSwarmActivity {
+                        startSubagentPollingIfNeeded()
+                    }
+                case .toolCallUpdated:
+                    onDelta(delta)
+                    if sawSwarmActivity {
+                        startSubagentPollingIfNeeded()
+                    }
+                case .subagentUpdated(let payload):
+                    finishThinkingIfNeeded(onDelta: onDelta)
+                    recordTrackedSubagentLaunch(payload)
+                    onDelta(delta)
                     startSubagentPollingIfNeeded()
+                default:
+                    onDelta(delta)
                 }
-            case .toolCallUpdated:
-                onDelta(delta)
-                if sawSwarmActivity {
-                    startSubagentPollingIfNeeded()
-                }
-            case .subagentUpdated(let payload):
-                finishThinkingIfNeeded(onDelta: onDelta)
-                recordTrackedSubagentLaunch(payload)
-                onDelta(delta)
-                startSubagentPollingIfNeeded()
-            default:
-                onDelta(delta)
             }
         }
         if (sawSwarmActivity || sawDelegatedChildActivity), activeDeltaHandler != nil {

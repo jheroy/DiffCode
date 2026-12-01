@@ -501,4 +501,140 @@ final class CommandToolCardTests: XCTestCase {
         XCTAssertNotNil(computedDurationMs)
         XCTAssertGreaterThanOrEqual(computedDurationMs ?? 0, 3000)
     }
+
+    func testAntigravityInitialToolCallHonorsExplicitStatusAndOutput() {
+        let completedRead: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call-read-done"),
+                "name": .string("read_file"),
+                "kind": .string("read"),
+                "status": .string("completed"),
+                "title": .string("File Sources/Dif/UI/Agent/AlmaMessageViews.swift"),
+                "rawInput": .object([
+                    "Path": .string("/repo/Sources/Dif/UI/Agent/AlmaMessageViews.swift"),
+                    "StartLine": .int(1075),
+                    "EndLine": .int(1135),
+                ]),
+                "rawOutput": .string("Showing lines 1075-1135"),
+            ]),
+        ])
+        let completedDeltas = AntigravityDriver.parseSessionUpdate(completedRead)
+        XCTAssertEqual(completedDeltas, [
+            .toolCallStarted(
+                id: "call-read-done",
+                title: "AlmaMessageViews.swift:1075-1135",
+                kind: "read",
+                input: nil,
+                segmentKey: "read"
+            ),
+            .toolCallUpdated(
+                id: "call-read-done",
+                title: "AlmaMessageViews.swift:1075-1135",
+                status: .outputAvailable,
+                input: nil,
+                output: "Showing lines 1075-1135"
+            ),
+        ])
+
+        let inProgressRead: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call-read-run"),
+                "name": .string("read_file"),
+                "kind": .string("read"),
+                "status": .string("in_progress"),
+                "rawInput": .object([
+                    "Path": .string("/repo/Sources/Dif/UI/Agent/AlmaMessageViews.swift"),
+                    "StartLine": .int(1375),
+                    "EndLine": .int(1430),
+                ]),
+            ]),
+        ])
+        let runningDeltas = AntigravityDriver.parseSessionUpdate(inProgressRead)
+        XCTAssertEqual(runningDeltas, [
+            .toolCallStarted(
+                id: "call-read-run",
+                title: "AlmaMessageViews.swift:1375-1430",
+                kind: "read",
+                input: nil,
+                segmentKey: "read"
+            ),
+            .toolCallUpdated(
+                id: "call-read-run",
+                title: "AlmaMessageViews.swift:1375-1430",
+                status: .inputAvailable,
+                input: nil,
+                output: nil
+            ),
+        ])
+
+        let failedRead: JSONValue = .object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("call-read-fail"),
+                "name": .string("read_file"),
+                "kind": .string("read"),
+                "status": .string("failed"),
+                "rawOutput": .string("File not found"),
+            ]),
+        ])
+        let failedDeltas = AntigravityDriver.parseSessionUpdate(failedRead)
+        XCTAssertEqual(failedDeltas, [
+            .toolCallStarted(
+                id: "call-read-fail",
+                title: "read_file",
+                kind: "read",
+                input: nil,
+                segmentKey: "read"
+            ),
+            .toolCallUpdated(
+                id: "call-read-fail",
+                title: "read_file",
+                status: .outputError,
+                input: nil,
+                output: "File not found"
+            ),
+        ])
+    }
+
+    func testAntigravityToolCallTrackerReconcilesUnclosedReadToolsOnNextModelStep() {
+        var tracker = AntigravityToolCallTracker()
+
+        XCTAssertEqual(
+            tracker.process(.toolCallStarted(id: "r1", title: "AlmaMessageViews.swift:1075-1135", kind: "read", input: nil, segmentKey: "read")),
+            [.toolCallStarted(id: "r1", title: "AlmaMessageViews.swift:1075-1135", kind: "read", input: nil, segmentKey: "read")]
+        )
+        XCTAssertEqual(
+            tracker.process(.toolCallStarted(id: "r2", title: "AlmaMessageViews.swift:1375-1430", kind: "read", input: nil, segmentKey: "read")),
+            [.toolCallStarted(id: "r2", title: "AlmaMessageViews.swift:1375-1430", kind: "read", input: nil, segmentKey: "read")]
+        )
+        XCTAssertEqual(
+            tracker.process(.toolCallStarted(id: "r3", title: "DoneRead.swift:1-10", kind: "read", input: nil, segmentKey: "read")),
+            [.toolCallStarted(id: "r3", title: "DoneRead.swift:1-10", kind: "read", input: nil, segmentKey: "read")]
+        )
+        XCTAssertEqual(
+            tracker.process(.toolCallStarted(id: "cmd-1", title: "Run build", kind: "execute", input: "swift build", segmentKey: "execute")),
+            [.toolCallStarted(id: "cmd-1", title: "Run build", kind: "execute", input: "swift build", segmentKey: "execute")]
+        )
+        XCTAssertEqual(
+            tracker.process(.toolCallUpdated(id: "r3", title: nil, status: .outputAvailable, input: nil, output: "ok")),
+            [.toolCallUpdated(id: "r3", title: nil, status: .outputAvailable, input: nil, output: "ok")]
+        )
+
+        // When next thinking chunk arrives, only unclosed r1 (r2 held in pendingReplyIDs) reconciles; cmd-1 stays untouched.
+        let onThinking = tracker.process(.thinkingDelta("Next step..."), pendingReplyIDs: ["r2"])
+        XCTAssertEqual(onThinking, [
+            .toolCallUpdated(id: "r1", title: "AlmaMessageViews.swift:1075-1135", status: .outputAvailable, input: nil, output: nil),
+            .thinkingDelta("Next step..."),
+        ])
+
+        // Once r2 is no longer awaiting permission, messageDelta reconciles it in order and drains tracker.
+        let onMessage = tracker.process(.messageDelta("All checked."), pendingReplyIDs: [])
+        XCTAssertEqual(onMessage, [
+            .toolCallUpdated(id: "r2", title: "AlmaMessageViews.swift:1375-1430", status: .outputAvailable, input: nil, output: nil),
+            .messageDelta("All checked."),
+        ])
+        XCTAssertTrue(tracker.drainReconcilableCompletions().isEmpty)
+    }
 }
