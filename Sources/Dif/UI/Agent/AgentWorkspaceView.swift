@@ -231,7 +231,6 @@ final class AgentWorkspaceViewModel {
     }
     var pendingTimelineJump: TimelineCitationJumpTarget? = nil
     var highlightedTurnID: UUID? = nil
-    var pendingComposerCitationEdit: AssistantCitation? = nil
     @ObservationIgnored private var citationHighlightTask: Task<Void, Never>?
     @ObservationIgnored private var nextTimelineJumpToken = 0
     var availableProviders: [ProviderHealthStatus] = []
@@ -4992,7 +4991,7 @@ struct AgentTimelineScrollView: View {
     var ignoreChatWidthMax: Bool = false
     var isSideChatTimeline: Bool = false
     var onAskSelectionOverride: ((String) -> Void)? = nil
-    var onCiteSelectionOverride: ((UUID, String, String?, String?) -> Void)? = nil
+    var onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)? = nil
 
     static func formatSelectionQuote(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5732,7 +5731,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let isPendingNewWorktree: Bool
     let scratchWorkingPath: String?
     let onAskSelectionOverride: ((String) -> Void)?
-    let onCiteSelectionOverride: ((UUID, String, String?, String?) -> Void)?
+    let onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.thread == rhs.thread
@@ -6517,14 +6516,17 @@ private struct AgentTimelineScrollBody: View, Equatable {
         turnID: UUID,
         text: String,
         prefix: String?,
-        suffix: String?
+        suffix: String?,
+        comment: String?
     ) {
         if let onCiteSelectionOverride {
-            onCiteSelectionOverride(turnID, text, prefix, suffix)
+            onCiteSelectionOverride(turnID, text, prefix, suffix, comment)
             return
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let trimmedComment = comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedComment = (trimmedComment?.isEmpty == false) ? trimmedComment : nil
         let citation = AssistantCitation(
             version: 1,
             environmentID: "local",
@@ -6534,7 +6536,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             text: String(trimmed.prefix(AssistantCitation.maxTextLength)),
             prefix: prefix,
             suffix: suffix,
-            comment: nil,
+            comment: normalizedComment,
             sourceOrigin: thread.origin
         )
         let token = citation.encodeMarkdownLink()
@@ -6544,7 +6546,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
             let separator = viewModel.draftText.hasSuffix("\n") || viewModel.draftText.hasSuffix(" ") ? "" : " "
             viewModel.draftText += separator + token + " "
         }
-        viewModel.pendingComposerCitationEdit = citation
         viewModel.composerFocusToken += 1
     }
 
@@ -6931,13 +6932,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
             onAskSelectionInCurrentThread: { quote in
                 quoteTextIntoComposer(quote)
             },
-            onCiteSelectionInCurrentThread: { selectedTurnID, snippet, prefix, suffix in
+            onCiteSelectionInCurrentThread: { selectedTurnID, snippet, prefix, suffix, comment in
                 citeTextIntoComposer(
                     thread: thread,
                     turnID: selectedTurnID,
                     text: snippet,
                     prefix: prefix,
-                    suffix: suffix
+                    suffix: suffix,
+                    comment: comment
                 )
             },
             onOpenSelectionInSideChat: { quote in
@@ -8413,11 +8415,6 @@ struct AgentComposerPanel: View {
                                 viewModel.composerFocusToken += 1
                             }
                         )
-                    }
-                    .onChange(of: viewModel.pendingComposerCitationEdit) { _, pending in
-                        guard let pending else { return }
-                        editingCitation = pending
-                        viewModel.pendingComposerCitationEdit = nil
                     }
 
                     HStack(spacing: 6) {
@@ -10081,9 +10078,11 @@ struct AgentSideChatDrawer: View {
                         }
                         sideFocusToken += 1
                     },
-                    onCiteSelectionOverride: { turnID, snippet, prefix, suffix in
+                    onCiteSelectionOverride: { turnID, snippet, prefix, suffix, comment in
                         let trimmed = snippet.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !trimmed.isEmpty else { return }
+                        let trimmedComment = comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let normalizedComment = (trimmedComment?.isEmpty == false) ? trimmedComment : nil
                         let citation = AssistantCitation(
                             version: 1,
                             environmentID: "local",
@@ -10093,7 +10092,7 @@ struct AgentSideChatDrawer: View {
                             text: String(trimmed.prefix(AssistantCitation.maxTextLength)),
                             prefix: prefix,
                             suffix: suffix,
-                            comment: nil,
+                            comment: normalizedComment,
                             sourceOrigin: .sideChat
                         )
                         let token = citation.encodeMarkdownLink()
@@ -10103,7 +10102,6 @@ struct AgentSideChatDrawer: View {
                             let sep = sideDraftText.hasSuffix("\n") || sideDraftText.hasSuffix(" ") ? "" : " "
                             sideDraftText += sep + token + " "
                         }
-                        sideEditingCitation = citation
                         sideFocusToken += 1
                     }
                 )

@@ -952,7 +952,7 @@ struct AlmaThreadTurnView: View, Equatable {
     var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
     var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
     var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
-    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?) -> Void)? = nil
+    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
     var onOpenSelectionInSideChat: ((String) -> Void)? = nil
     var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
     var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
@@ -1324,8 +1324,8 @@ struct AlmaThreadTurnView: View, Equatable {
                             onOpenURL: onOpenURL,
                             onAskSelection: onAskSelectionInCurrentThread,
                             onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
-                                { snippet, prefix, suffix in
-                                    cb(turn.id, snippet, prefix, suffix)
+                                { snippet, prefix, suffix, comment in
+                                    cb(turn.id, snippet, prefix, suffix, comment)
                                 }
                             },
                             onSideChatSelection: onOpenSelectionInSideChat
@@ -1595,8 +1595,8 @@ struct AlmaThreadTurnView: View, Equatable {
                     onOpenURL: onOpenURL,
                     onAskSelection: onAskSelectionInCurrentThread,
                     onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
-                        { snippet, prefix, suffix in
-                            cb(turn.id, snippet, prefix, suffix)
+                        { snippet, prefix, suffix, comment in
+                            cb(turn.id, snippet, prefix, suffix, comment)
                         }
                     },
                     onSideChatSelection: onOpenSelectionInSideChat
@@ -1768,7 +1768,7 @@ struct AlmaThreadTurnView: View, Equatable {
                         Button {
                             let excerpt = selectionExcerpt()
                             if let onCiteSelectionInCurrentThread {
-                                onCiteSelectionInCurrentThread(turn.id, excerpt, nil, nil)
+                                onCiteSelectionInCurrentThread(turn.id, excerpt, nil, nil, nil)
                             } else {
                                 onAskSelectionInCurrentThread?(excerpt)
                             }

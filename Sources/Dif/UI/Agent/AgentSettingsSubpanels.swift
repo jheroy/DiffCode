@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import Foundation
+import Observation
 import SwiftUI
 
 // MARK: - Shared Styling Helpers
@@ -2282,6 +2283,180 @@ struct AgentSettingsPanel: View {
 
 // MARK: - Dedicated Providers Multi-Instance Settings Panel
 
+private enum AntigravityLoginPhase: Equatable {
+    case idle
+    case starting
+    case waitingForCode(authorizationURL: String)
+    case verifying
+    case failed(String)
+}
+
+@Observable
+@MainActor
+private final class AntigravityLoginSession {
+    var phase: AntigravityLoginPhase = .idle
+    var codeInput = ""
+    var inlineValidationError: String?
+    var copiedLink = false
+
+    @ObservationIgnored private var loginTask: Task<Void, Never>?
+    @ObservationIgnored private var copyResetTask: Task<Void, Never>?
+    @ObservationIgnored private var codeContinuation: CheckedContinuation<String?, Never>?
+
+    var isActive: Bool {
+        switch phase {
+        case .starting, .waitingForCode, .verifying:
+            return true
+        case .idle, .failed:
+            return false
+        }
+    }
+
+    func start(
+        config: ProviderInstanceConfig,
+        onSucceeded: @escaping @MainActor () async -> Void
+    ) {
+        cancel(resetPhase: false)
+        phase = .starting
+        codeInput = ""
+        inlineValidationError = nil
+        copiedLink = false
+
+        loginTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let driver = (await ProviderRegistry.shared.driver(for: .agy) as? AntigravityDriver) ?? AntigravityDriver()
+                let result = try await driver.runInteractiveLogin(
+                    config: config,
+                    onAuthorizationURL: { [weak self] url in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isActive else { return }
+                            self.phase = .waitingForCode(authorizationURL: url)
+                            self.openAuthorizationURL(url)
+                        }
+                    },
+                    provideAuthCode: { [weak self] in
+                        guard let self else { return nil }
+                        return await self.waitForSubmittedCode()
+                    }
+                )
+                guard !Task.isCancelled else { return }
+                if result.succeeded {
+                    self.phase = .idle
+                    self.codeInput = ""
+                    self.inlineValidationError = nil
+                    await onSucceeded()
+                } else if self.phase != .idle {
+                    let detail = result.errorMessage
+                        ?? L("Sign-in did not complete. Please try again.", "登录未完成，请重试。")
+                    self.phase = .failed(detail)
+                }
+            } catch is CancellationError {
+                // Cancellation resets state explicitly in `cancel()`.
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.phase = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    func submitCode() {
+        guard case .waitingForCode(let url) = phase else { return }
+        do {
+            let pending = AntigravityDriver.parseAuthorizationURL(url)
+            let code = try AntigravityDriver.extractAuthorizationCode(from: codeInput, pending: pending)
+            inlineValidationError = nil
+            phase = .verifying
+            let cont = codeContinuation
+            codeContinuation = nil
+            cont?.resume(returning: code)
+        } catch {
+            inlineValidationError = error.localizedDescription
+        }
+    }
+
+    func cancel(resetPhase: Bool = true) {
+        let cont = codeContinuation
+        codeContinuation = nil
+        cont?.resume(returning: nil)
+        loginTask?.cancel()
+        loginTask = nil
+        copyResetTask?.cancel()
+        copyResetTask = nil
+        if resetPhase {
+            phase = .idle
+            codeInput = ""
+            inlineValidationError = nil
+            copiedLink = false
+        }
+    }
+
+    func dismissFailed() {
+        if case .failed = phase {
+            phase = .idle
+            inlineValidationError = nil
+        }
+    }
+
+    func openAuthorizationURL(_ rawURL: String) {
+        guard let url = URL(string: rawURL),
+              url.scheme?.lowercased() == "https" else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    func copyAuthorizationURL(_ rawURL: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(rawURL, forType: .string)
+        copiedLink = true
+        copyResetTask?.cancel()
+        copyResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.copiedLink = false
+        }
+    }
+
+    private func waitForSubmittedCode() async -> String? {
+        await withCheckedContinuation { cont in
+            if let prior = codeContinuation {
+                prior.resume(returning: nil)
+            }
+            codeContinuation = cont
+        }
+    }
+}
+
+@Observable
+@MainActor
+private final class AntigravityLoginCoordinator {
+    private var sessions: [String: AntigravityLoginSession] = [:]
+
+    func existingSession(for instanceID: String) -> AntigravityLoginSession? {
+        sessions[instanceID]
+    }
+
+    func session(for instanceID: String) -> AntigravityLoginSession {
+        if let existing = sessions[instanceID] {
+            return existing
+        }
+        let created = AntigravityLoginSession()
+        sessions[instanceID] = created
+        return created
+    }
+
+    func cancel(for instanceID: String) {
+        sessions[instanceID]?.cancel()
+    }
+
+    func cancelAll() {
+        for session in sessions.values {
+            session.cancel()
+        }
+    }
+}
+
 /// Master-detail multi-instance settings panel for all 9 `T3ProviderKind` drivers, modeled after `t3code`.
 struct ProvidersSettingsPanel: View {
     let store: AppStore
@@ -2315,6 +2490,7 @@ struct ProvidersSettingsPanel: View {
     @State private var feedbackIsError = false
     @State private var testingQuotaInstanceID: String?
     @State private var usageScriptError: String?
+    @State private var agyLoginCoordinator = AntigravityLoginCoordinator()
 
     private var isDirty: Bool {
         guard let draft, let originalSnapshot else { return false }
@@ -2345,6 +2521,9 @@ struct ProvidersSettingsPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task {
             await bootstrapInstancesIfNeeded()
+        }
+        .onDisappear {
+            agyLoginCoordinator.cancelAll()
         }
         .onChange(of: viewModel.providerInstances) { _, instances in
             if let selectedInstanceID,
@@ -2524,6 +2703,11 @@ struct ProvidersSettingsPanel: View {
                     VStack(alignment: .leading, spacing: 14) {
                         detailHeaderCard(currentDraft)
                         healthCard(currentDraft)
+                        if currentDraft.kind == .agy,
+                           let loginSession = agyLoginCoordinator.existingSession(for: currentDraft.id),
+                           loginSession.phase != .idle {
+                            antigravityLoginCard(currentDraft, session: loginSession)
+                        }
                         connectionAndBinarySection(currentDraft)
                         providerSpecificSection(currentDraft)
                         modelsSection(currentDraft)
@@ -2692,6 +2876,11 @@ struct ProvidersSettingsPanel: View {
     private func healthCard(_ currentDraft: ProviderInstanceConfig) -> some View {
         let status = resolvedStatus(for: currentDraft)
         let isProbing = probingInstanceIDs.contains(currentDraft.id)
+        let loginSession = currentDraft.kind == .agy ? agyLoginCoordinator.existingSession(for: currentDraft.id) : nil
+        let isLoginActive = loginSession?.isActive ?? false
+        let showAntigravitySignIn = currentDraft.kind == .agy
+            && Self.supportsInteractiveAntigravityLogin(currentDraft.authMethod)
+            && !AppEnvironment.isAppStore
 
         return HStack(alignment: .top, spacing: 10) {
             Circle()
@@ -2736,34 +2925,256 @@ struct ProvidersSettingsPanel: View {
 
             Spacer(minLength: 6)
 
-            Button {
-                probeHealth(for: currentDraft)
-            } label: {
-                HStack(spacing: 4) {
-                    if isProbing {
-                        ProgressView()
-                            .controlSize(.small)
-                            .scaleEffect(0.55)
-                            .frame(width: 11, height: 11)
-                    } else {
-                        Image(systemName: "stethoscope")
-                            .font(.ui(size: 10.5, weight: .semibold))
+            HStack(spacing: 6) {
+                if showAntigravitySignIn {
+                    let isAuthenticated = status?.isAuthenticated == true
+                    Button {
+                        startAntigravityLogin(for: currentDraft)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isLoginActive {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.55)
+                                    .frame(width: 11, height: 11)
+                            } else {
+                                Image(systemName: "person.badge.key")
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                            }
+                            Text(
+                                isLoginActive
+                                    ? L("Signing in…", "登录中…")
+                                    : (isAuthenticated ? L("Re-sign In", "重新登录") : L("Sign In", "登录"))
+                            )
+                            .font(.ui(size: 11, weight: .semibold))
+                        }
+                        .foregroundStyle(isAuthenticated ? Color.difText : Color.difAccent)
+                        .padding(.horizontal, 10)
+                        .frame(height: UI.s(24))
+                        .liquidGlassControl(isAuthenticated ? .neutral : .accent, in: Capsule())
                     }
-                    Text(L("Probe Health", "检测状态"))
-                        .font(.ui(size: 11, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .disabled(isLoginActive)
+                    .difHelp(L("Sign in to Antigravity via browser authorization code", "通过浏览器授权码登录 Antigravity"))
                 }
-                .foregroundStyle(Color.difAccent)
-                .padding(.horizontal, 10)
-                .frame(height: UI.s(24))
-                .liquidGlassControl(.accent, in: Capsule())
+
+                Button {
+                    probeHealth(for: currentDraft)
+                } label: {
+                    HStack(spacing: 4) {
+                        if isProbing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.55)
+                                .frame(width: 11, height: 11)
+                        } else {
+                            Image(systemName: "stethoscope")
+                                .font(.ui(size: 10.5, weight: .semibold))
+                        }
+                        Text(L("Probe Health", "检测状态"))
+                            .font(.ui(size: 11, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 10)
+                    .frame(height: UI.s(24))
+                    .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isProbing)
+                .difHelp(L("Check CLI/endpoint reachability and authentication status", "检测该 Provider 可用性、登录与接口连通性"))
             }
-            .buttonStyle(.plain)
-            .disabled(isProbing)
-            .difHelp(L("Check CLI/endpoint reachability and authentication status", "检测该 Provider 可用性、登录与接口连通性"))
         }
         .padding(11)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
+    }
+
+    @ViewBuilder
+    private func antigravityLoginCard(
+        _ currentDraft: ProviderInstanceConfig,
+        session: AntigravityLoginSession
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            switch session.phase {
+            case .idle:
+                EmptyView()
+
+            case .starting:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.65)
+                        .frame(width: 13, height: 13)
+                    Text(L("Starting Google sign-in…", "正在启动 Google 登录流程…"))
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                    Spacer()
+                    Button {
+                        session.cancel()
+                    } label: {
+                        Text(L("Cancel", "取消"))
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+            case .waitingForCode(let authorizationURL):
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "safari")
+                            .font(.ui(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.difAccent)
+                        Text(L("Google Sign-in", "Google 账号登录"))
+                            .font(.ui(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.difText)
+                        Spacer()
+                        Button {
+                            session.cancel()
+                        } label: {
+                            Text(L("Cancel", "取消"))
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 9)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text(L(
+                        "Finish signing in on the opened webpage, then paste the authorization code (or full callback URL) below:",
+                        "请在已打开的网页中完成登录，然后将页面上显示的授权码（或完整回调页 URL）粘贴到下方："
+                    ))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText2)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        Button {
+                            session.openAuthorizationURL(authorizationURL)
+                        } label: {
+                            Label(L("Open Browser", "打开浏览器"), systemImage: "arrow.up.right.square")
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 9)
+                                .frame(height: UI.s(23))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            session.copyAuthorizationURL(authorizationURL)
+                        } label: {
+                            Label(
+                                session.copiedLink ? L("Copied", "已复制") : L("Copy Sign-in Link", "复制登录链接"),
+                                systemImage: session.copiedLink ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(23))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            L("Paste code from the Antigravity page, or full callback URL", "粘贴页面上的授权码或完整回调 URL"),
+                            text: Bindable(session).codeInput
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.code(11))
+                        .onSubmit {
+                            session.submitCode()
+                        }
+
+                        Button {
+                            session.submitCode()
+                        } label: {
+                            Text(L("Connect", "提交并登录"))
+                                .font(.ui(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 11)
+                                .frame(height: UI.s(24))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(session.codeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if let err = session.inlineValidationError, !err.isEmpty {
+                        Text(err)
+                            .font(.ui(size: 10.5))
+                            .foregroundStyle(Color.difRemoved)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+            case .verifying:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.65)
+                        .frame(width: 13, height: 13)
+                    Text(L("Verifying authorization code…", "正在验证授权码并完成登录…"))
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color.difText)
+                    Spacer()
+                    Button {
+                        session.cancel()
+                    } label: {
+                        Text(L("Cancel", "取消"))
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(Color.difText2)
+                            .padding(.horizontal, 9)
+                            .frame(height: UI.s(22))
+                            .liquidGlassControl(.neutral, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+
+            case .failed(let message):
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(message)
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difRemoved)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Button {
+                            startAntigravityLogin(for: currentDraft)
+                        } label: {
+                            Text(L("Retry", "重试"))
+                                .font(.ui(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.difAccent)
+                                .padding(.horizontal, 10)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.accent, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            session.dismissFailed()
+                        } label: {
+                            Text(L("Dismiss", "关闭"))
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 10)
+                                .frame(height: UI.s(22))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(11)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difAccent.opacity(0.35), lineWidth: 0.75))
     }
 
     private func connectionAndBinarySection(_ currentDraft: ProviderInstanceConfig) -> some View {
@@ -3961,6 +4372,7 @@ struct ProvidersSettingsPanel: View {
 
     private func removeInstance(id: String) {
         guard viewModel.providerInstances.count > 1 else { return }
+        agyLoginCoordinator.cancel(for: id)
         viewModel.providerInstances.removeAll { $0.id == id }
         viewModel.availableProviders.removeAll { $0.instanceID == id }
         localProbedStatuses.removeValue(forKey: id)
@@ -3981,6 +4393,31 @@ struct ProvidersSettingsPanel: View {
         }
         feedbackMessage = L("Removed instance", "已删除实例")
         feedbackIsError = false
+    }
+
+    private static func supportsInteractiveAntigravityLogin(_ method: ProviderAuthMethod) -> Bool {
+        switch method {
+        case .oauthPersonal, .oauthBusiness, .cliLogin, .none:
+            return true
+        case .geminiApiKey, .apiKey, .agentPlatform:
+            return false
+        }
+    }
+
+    private func startAntigravityLogin(for config: ProviderInstanceConfig) {
+        guard !AppEnvironment.isAppStore, config.kind == .agy else { return }
+        let clean = normalizedForComparison(config)
+        let session = agyLoginCoordinator.session(for: clean.id)
+        feedbackMessage = nil
+        feedbackIsError = false
+        session.start(config: clean) { @MainActor in
+            await ProviderRegistry.shared.clearModelCache(for: clean.id)
+            await probeHealthAsync(for: clean)
+            viewModel.onRefreshProviders?()
+            viewModel.onRefreshProviderQuota?(clean.id, true)
+            feedbackMessage = L("Signed in to Antigravity", "Antigravity 登录成功")
+            feedbackIsError = false
+        }
     }
 
     private func probeHealth(for config: ProviderInstanceConfig) {

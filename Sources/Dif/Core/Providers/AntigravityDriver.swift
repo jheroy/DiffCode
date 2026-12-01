@@ -642,9 +642,18 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         var checkedAt: Date
     }
 
+    static let codeRedirectURI = "https://antigravity.google/oauth-callback"
+
+    struct ParsedAuthorizationURL: Sendable, Equatable {
+        var url: URL
+        var redirectURI: String
+        var state: String
+    }
+
     struct InteractiveLoginResult: Sendable, Equatable {
         var authorizationURL: String?
         var succeeded: Bool
+        var errorMessage: String? = nil
     }
 
     let kind: T3ProviderKind = .agy
@@ -1213,6 +1222,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             let fm = FileManager.default
             let profile = profileDirectory(for: config)
             let profileMarkers = [
+                "antigravity-acp/antigravity-oauth-token",
                 "antigravity-acp/acp_token.json",
                 "antigravity-acp/jetski_state.pbtxt",
                 "antigravity-acp/installation_id",
@@ -1246,6 +1256,119 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             }
             return false
         }
+    }
+
+    /// Parses and validates the Google OAuth URL emitted by `agy acp --login`.
+    static func parseAuthorizationURL(_ raw: String) -> ParsedAuthorizationURL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              components.scheme?.lowercased() == "https",
+              components.host?.lowercased() == "accounts.google.com",
+              components.port == nil,
+              components.path == "/o/oauth2/auth",
+              let url = components.url else {
+            return nil
+        }
+        let items = components.queryItems ?? []
+        let responseTypes = items.filter { $0.name == "response_type" }.compactMap(\.value)
+        let states = items.filter { $0.name == "state" }.compactMap(\.value)
+        let redirects = items.filter { $0.name == "redirect_uri" }.compactMap(\.value)
+        guard responseTypes == ["code"],
+              redirects == [Self.codeRedirectURI],
+              states.count == 1,
+              let state = states.first,
+              !state.isEmpty,
+              state.count <= 512,
+              state.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else {
+            return nil
+        }
+        return ParsedAuthorizationURL(url: url, redirectURI: Self.codeRedirectURI, state: state)
+    }
+
+    /// Extracts an OAuth authorization code from either a raw code string or the full Antigravity callback URL.
+    static func extractAuthorizationCode(
+        from input: String,
+        pending: ParsedAuthorizationURL? = nil
+    ) throws -> String {
+        let invalidMessage = L(
+            "Paste the code from the Antigravity page, or that page's full URL.",
+            "请粘贴 Antigravity 页面上的授权码，或该页面的完整 URL。"
+        )
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw ProviderDriverError.configurationInvalid(.agy, detail: invalidMessage)
+        }
+
+        if trimmed.contains("://") {
+            guard trimmed.count <= 16_384,
+                  trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+                  let components = URLComponents(string: trimmed),
+                  let scheme = components.scheme?.lowercased(),
+                  (scheme == "https" || scheme == "http"),
+                  let host = components.host?.lowercased(),
+                  !host.isEmpty else {
+                throw ProviderDriverError.configurationInvalid(.agy, detail: invalidMessage)
+            }
+            let portPart = components.port.map { ":\($0)" } ?? ""
+            let callbackBase = "\(scheme)://\(host)\(portPart)\(components.path)"
+            let expectedBase = pending?.redirectURI ?? Self.codeRedirectURI
+            guard callbackBase == expectedBase else {
+                throw ProviderDriverError.configurationInvalid(.agy, detail: invalidMessage)
+            }
+
+            let items = components.queryItems ?? []
+            if let errorVal = items.first(where: { $0.name == "error" })?.value,
+               !errorVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw ProviderDriverError.configurationInvalid(.agy, detail: errorVal)
+            }
+            if let pending {
+                let states = items.filter { $0.name == "state" }.compactMap(\.value)
+                guard states == [pending.state] else {
+                    throw ProviderDriverError.configurationInvalid(.agy, detail: invalidMessage)
+                }
+            }
+            let codes = items.filter { $0.name == "code" }.compactMap(\.value)
+            guard codes.count == 1,
+                  let code = codes.first,
+                  Self.isValidRawAuthorizationCode(code) else {
+                throw ProviderDriverError.configurationInvalid(.agy, detail: invalidMessage)
+            }
+            return code
+        }
+
+        guard Self.isValidRawAuthorizationCode(trimmed) else {
+            throw ProviderDriverError.configurationInvalid(.agy, detail: invalidMessage)
+        }
+        return trimmed
+    }
+
+    private static func isValidRawAuthorizationCode(_ code: String) -> Bool {
+        guard !code.isEmpty, code.count <= 2048 else { return false }
+        return code.unicodeScalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x30...0x39, // 0-9
+                 0x41...0x5A, // A-Z
+                 0x61...0x7A, // a-z
+                 0x5F,        // _
+                 0x2E,        // .
+                 0x2F,        // /
+                 0x7E,        // ~
+                 0x2D,        // -
+                 0x3D:        // =
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    private static func extractGoogleAuthURL(fromLine line: String) -> String? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let range = trimmed.range(of: "https://accounts.google.com/") else { return nil }
+        let suffix = trimmed[range.lowerBound...]
+        let token = suffix.prefix(while: { !$0.isWhitespace })
+        return token.isEmpty ? nil : String(token)
     }
 
     /// Runs `agy acp --login` for `oauthPersonal` with `SSH_CONNECTION`, `AGY_ACP_FORCE_FILE_STORAGE=1`,
@@ -1292,22 +1415,63 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             workingDirectory: tmpWork
         )
 
-        var capturedURL: String?
-        var codeTask: Task<Void, Never>?
-        for await lineData in proc.lines {
-            let text = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.hasPrefix("https://accounts.google.com/"), capturedURL == nil {
-                capturedURL = text
-                onAuthorizationURL(text)
-                codeTask = Task {
-                    if let code = await provideAuthCode(), !code.isEmpty {
-                        try? proc.sendLine(Data(code.utf8))
-                    }
-                    proc.closeStdin()
-                }
+        final class LoginCodeTaskBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var task: Task<Void, Never>?
+            func set(_ newTask: Task<Void, Never>) {
+                lock.lock()
+                task = newTask
+                lock.unlock()
+            }
+            func cancel() {
+                lock.lock()
+                let current = task
+                lock.unlock()
+                current?.cancel()
+            }
+            func wait() async {
+                lock.lock()
+                let current = task
+                lock.unlock()
+                await current?.value
             }
         }
-        _ = await codeTask?.value
+
+        let codeTaskBox = LoginCodeTaskBox()
+        var capturedURL: String?
+        var stdoutErrors: [String] = []
+        await withTaskCancellationHandler {
+            for await lineData in proc.lines {
+                let text = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                if capturedURL == nil, let urlText = Self.extractGoogleAuthURL(fromLine: text) {
+                    capturedURL = urlText
+                    onAuthorizationURL(urlText)
+                    let pending = Self.parseAuthorizationURL(urlText)
+                    let task = Task {
+                        if let rawCode = await provideAuthCode(),
+                           let code = try? Self.extractAuthorizationCode(from: rawCode, pending: pending),
+                           !code.isEmpty {
+                            try? proc.sendLine(Data(code.utf8))
+                            proc.closeStdin()
+                        } else {
+                            proc.terminate()
+                        }
+                    }
+                    codeTaskBox.set(task)
+                } else if !text.isEmpty,
+                          !text.hasPrefix("Open this link"),
+                          !text.hasPrefix("Please enter") {
+                    stdoutErrors.append(text)
+                    if stdoutErrors.count > 8 {
+                        stdoutErrors.removeFirst()
+                    }
+                }
+            }
+            await codeTaskBox.wait()
+        } onCancel: {
+            codeTaskBox.cancel()
+            proc.terminate()
+        }
 
         if capturedURL == nil,
            let fileText = try? String(contentsOf: captureFile, encoding: .utf8)
@@ -1318,7 +1482,20 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }
 
         let succeeded = (proc.terminationStatus ?? 1) == 0
-        return InteractiveLoginResult(authorizationURL: capturedURL, succeeded: succeeded)
+        var errorMessage: String?
+        if !succeeded && !Task.isCancelled {
+            let stderrText = proc.stderrTail
+            if !stderrText.isEmpty {
+                errorMessage = stderrText
+            } else if !stdoutErrors.isEmpty {
+                errorMessage = stdoutErrors.joined(separator: "\n")
+            }
+        }
+        return InteractiveLoginResult(
+            authorizationURL: capturedURL,
+            succeeded: succeeded,
+            errorMessage: errorMessage
+        )
     }
 
     func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] {

@@ -1467,6 +1467,60 @@ final class MarkdownRendererTests: XCTestCase {
         coordB.clearSelection()
         XCTAssertNil(host.activeCoordinator)
     }
+
+    @MainActor
+    func testInlineCitationAnnotationPreservesSelectionUntilConfirmOrCancel() async throws {
+        let coordinator = AlmaMarkdownSelectionCoordinator()
+        let tv = AlmaSelectableMarkdownText.SelectableTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        tv.string = "Prefix snippet suffix"
+        tv.isEditable = false
+        tv.selectionCoordinator = coordinator
+
+        var captured: [(String, String?, String?, String?)] = []
+        coordinator.onCiteSelection = { snippet, prefix, suffix, comment in
+            captured.append((snippet, prefix, suffix, comment))
+        }
+
+        tv.setSelectedRange(NSRange(location: 7, length: 7))
+        coordinator.updateSelection(text: "snippet", localRect: CGRect(x: 40, y: 0, width: 60, height: 18), from: tv)
+        XCTAssertFalse(coordinator.isAnnotatingCitation)
+
+        // Triggering citation annotation keeps selection intact.
+        coordinator.triggerAsk()
+        XCTAssertTrue(coordinator.isAnnotatingCitation)
+        XCTAssertEqual(coordinator.selectedText, "snippet")
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 7, length: 7))
+        XCTAssertTrue(captured.isEmpty)
+
+        // Resigning first responder (e.g. focusing the inline TextField) must NOT clear selection while annotating.
+        _ = tv.resignFirstResponder()
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertTrue(coordinator.isAnnotatingCitation)
+        XCTAssertEqual(coordinator.selectedText, "snippet")
+        XCTAssertEqual(tv.selectedRange(), NSRange(location: 7, length: 7))
+
+        // Confirming passes the trimmed comment and clears selection.
+        coordinator.submitCitationAnnotation("  explain this  ")
+        XCTAssertFalse(coordinator.isAnnotatingCitation)
+        XCTAssertEqual(coordinator.selectedText, "")
+        XCTAssertEqual(tv.selectedRange().length, 0)
+        XCTAssertEqual(captured.count, 1)
+        XCTAssertEqual(captured.first?.0, "snippet")
+        XCTAssertEqual(captured.first?.1, "Prefix")
+        XCTAssertEqual(captured.first?.2, "suffix")
+        XCTAssertEqual(captured.first?.3, "explain this")
+
+        // Canceling (Esc) clears selection without emitting a citation.
+        tv.setSelectedRange(NSRange(location: 7, length: 7))
+        coordinator.updateSelection(text: "snippet", localRect: CGRect(x: 40, y: 0, width: 60, height: 18), from: tv)
+        coordinator.triggerAsk()
+        XCTAssertTrue(coordinator.isAnnotatingCitation)
+        coordinator.clearSelection()
+        XCTAssertFalse(coordinator.isAnnotatingCitation)
+        XCTAssertEqual(coordinator.selectedText, "")
+        XCTAssertEqual(tv.selectedRange().length, 0)
+        XCTAssertEqual(captured.count, 1)
+    }
 }
 
 private extension NSColor {

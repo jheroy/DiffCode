@@ -2693,7 +2693,7 @@ struct AlmaMarkdownView: View, Equatable {
     var externalSelectionClearToken: Int = 0
     var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
     var onAskSelection: ((String) -> Void)? = nil
-    var onCiteSelection: ((String, String?, String?) -> Void)? = nil
+    var onCiteSelection: ((String, String?, String?, String?) -> Void)? = nil
     var onSideChatSelection: ((String) -> Void)? = nil
     var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)? = nil
     var onViewerAskSelection: ((String, CGRect) -> Void)? = nil
@@ -4473,6 +4473,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     var selectionVersion: Int = 0
     var selectedPrefix: String? = nil
     var selectedSuffix: String? = nil
+    var isAnnotatingCitation: Bool = false
     weak var activeTextView: NSTextView?
 
     @ObservationIgnored weak var pillHostView: NSView?
@@ -4490,7 +4491,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
     @ObservationIgnored var supportsMultiBlockSelection: Bool = false
     @ObservationIgnored var onAskSelection: ((String) -> Void)?
-    @ObservationIgnored var onCiteSelection: ((String, String?, String?) -> Void)?
+    @ObservationIgnored var onCiteSelection: ((String, String?, String?, String?) -> Void)?
     @ObservationIgnored var onSideChatSelection: ((String) -> Void)?
     @ObservationIgnored var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)?
     @ObservationIgnored var onViewerAskSelection: ((String, CGRect) -> Void)?
@@ -4533,6 +4534,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         AlmaActiveSelectionRegistry.shared.activate(self)
         clearMultiBlockTextViewHighlights(except: textView)
         isMultiBlockSelectionActive = false
+        isAnnotatingCitation = false
         if let selectable = textView as? AlmaSelectableMarkdownText.SelectableTextView {
             selectable.applyUnifiedSelectionAppearance(false)
             selectedTextViews = [WeakTextView(view: selectable)]
@@ -4584,6 +4586,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         }
         AlmaActiveSelectionRegistry.shared.activate(self)
         isMultiBlockSelectionActive = ordered.count > 1
+        isAnnotatingCitation = false
         selectedTextViews = ordered.map { WeakTextView(view: $0) }
         for tv in ordered {
             tv.applyUnifiedSelectionAppearance(ordered.count > 1)
@@ -4614,8 +4617,15 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         removeClipBoundsObserver()
         isScrollRefreshScheduled = false
         pillHostView = nil
+        let prevActiveTextView = activeTextView
+        let prevSelectedTextViews = activeSelectedTextViews
+        isAnnotatingCitation = false
         clearMultiBlockTextViewHighlights(except: nil)
         activeTextView?.setSelectedRange(NSRange(location: 0, length: 0))
+        prevActiveTextView?.needsDisplay = true
+        for tv in prevSelectedTextViews {
+            tv.needsDisplay = true
+        }
         activeTextView = nil
         selectedTextViews = []
         isMultiBlockSelectionActive = false
@@ -4637,15 +4647,45 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         NSPasteboard.general.setString(trimmed, forType: .string)
     }
 
+    func beginCitationAnnotation() {
+        let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !snippet.isEmpty, onCiteSelection != nil else { return }
+        isAnnotatingCitation = true
+        refreshSelectionTextViewsDisplay()
+    }
+
+    func submitCitationAnnotation(_ comment: String?) {
+        let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !snippet.isEmpty else {
+            clearSelection()
+            return
+        }
+        let prefix = selectedPrefix
+        let suffix = selectedSuffix
+        let trimmedComment = comment?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedComment = (trimmedComment?.isEmpty == false) ? trimmedComment : nil
+        clearSelection()
+        if let onCiteSelection {
+            onCiteSelection(snippet, prefix, suffix, normalizedComment)
+        } else {
+            onAskSelection?(snippet)
+        }
+    }
+
+    private func refreshSelectionTextViewsDisplay() {
+        activeTextView?.needsDisplay = true
+        for box in selectedTextViews {
+            box.view?.needsDisplay = true
+        }
+    }
+
     func triggerAsk() {
         let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !snippet.isEmpty else { return }
-        let prefix = selectedPrefix
-        let suffix = selectedSuffix
-        clearSelection()
-        if let onCiteSelection {
-            onCiteSelection(snippet, prefix, suffix)
+        if onCiteSelection != nil {
+            beginCitationAnnotation()
         } else {
+            clearSelection()
             onAskSelection?(snippet)
         }
     }
@@ -5091,10 +5131,12 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             if let textView = activeTextView,
                let textWindow = textView.window,
                event.window === textWindow,
-               event.keyCode == 53,
-               !textView.hasMarkedText() {
-                clearSelection()
-                return nil
+               event.keyCode == 53 {
+                let firstResponderHasMarkedText = (textWindow.firstResponder as? NSTextView)?.hasMarkedText() == true
+                if !textView.hasMarkedText() && !firstResponderHasMarkedText {
+                    clearSelection()
+                    return nil
+                }
             }
             return event
 
@@ -5430,6 +5472,32 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
         override func drawBackground(in rect: NSRect) {
             super.drawBackground(in: rect)
+            if let coordinator = selectionCoordinator,
+               coordinator.isAnnotatingCitation,
+               window?.firstResponder !== self {
+                let sel = selectedRange()
+                if sel.length > 0,
+                   let layoutManager,
+                   let textContainer,
+                   sel.location + sel.length <= (string as NSString).length {
+                    let glyphRange = layoutManager.glyphRange(forCharacterRange: sel, actualCharacterRange: nil)
+                    if glyphRange.length > 0 {
+                        NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+                        layoutManager.enumerateEnclosingRects(
+                            forGlyphRange: glyphRange,
+                            withinSelectedGlyphRange: glyphRange,
+                            in: textContainer
+                        ) { enclosingRect, _ in
+                            var r = enclosingRect
+                            r.origin.x += self.textContainerOrigin.x
+                            r.origin.y += self.textContainerOrigin.y
+                            if r.intersects(rect) {
+                                r.fill()
+                            }
+                        }
+                    }
+                }
+            }
             guard !prestyledLineBackgrounds.isEmpty,
                   let layoutManager,
                   let textContainer else {
@@ -5570,7 +5638,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                           self.window?.firstResponder !== self,
                           let coordinator = self.selectionCoordinator,
                           coordinator.activeTextView === self,
-                          coordinator.selectionVersion == capturedVersion else {
+                          coordinator.selectionVersion == capturedVersion,
+                          !coordinator.isAnnotatingCitation else {
                         return
                     }
                     coordinator.clearIfActive(self)
@@ -5682,20 +5751,19 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             let nsFull = string as NSString
             let selected = nsFull.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !selected.isEmpty else { return }
-            let pStart = max(0, range.location - 32)
-            let rawPrefix = nsFull.substring(with: NSRange(location: pStart, length: range.location - pStart))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let sStart = min(nsFull.length, range.location + range.length)
-            let sLen = min(32, max(0, nsFull.length - sStart))
-            let rawSuffix = nsFull.substring(with: NSRange(location: sStart, length: sLen))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let coordinator = selectionCoordinator
-            coordinator?.clearSelection()
-            if let onCite = coordinator?.onCiteSelection {
-                onCite(selected, rawPrefix.isEmpty ? nil : rawPrefix, rawSuffix.isEmpty ? nil : rawSuffix)
-            } else {
-                coordinator?.onAskSelection?(selected)
+            if let coordinator = selectionCoordinator, coordinator.onCiteSelection != nil {
+                if coordinator.activeTextView !== self || coordinator.selectedText != selected {
+                    coordinator.updateSelection(
+                        text: selected,
+                        localRect: boundingRectForSelectedRange(range),
+                        from: self
+                    )
+                }
+                coordinator.beginCitationAnnotation()
+                return
             }
+            selectionCoordinator?.clearSelection()
+            selectionCoordinator?.onAskSelection?(selected)
         }
 
         @objc private func handleAskInSideChat(_ sender: Any?) {
@@ -6413,6 +6481,8 @@ private struct AlmaMarkdownSelectionOverlay: View {
 
     @State private var resolvedAnchor: ResolvedAnchor? = nil
     @State private var pillSize: CGSize = CGSize(width: 232, height: 28)
+    @State private var draftAnnotation: String = ""
+    @FocusState private var annotationFocused: Bool
 
     var body: some View {
         GeometryReader { proxy in
@@ -6449,59 +6519,24 @@ private struct AlmaMarkdownSelectionOverlay: View {
                        bottomExclusionInset: bottomExclusionInset,
                        clampToVisibleBounds: clampToVisibleBounds
                    ) {
-                    HStack(spacing: 4) {
-                        if coordinator.onAskSelection != nil || coordinator.onCiteSelection != nil {
-                            Button {
-                                coordinator.triggerAsk()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "quote.bubble")
-                                        .font(.ui(size: 10, weight: .semibold))
-                                    Text(L("Cite & Ask", "引用提问"))
-                                        .font(.ui(size: 10.5, weight: .medium))
-                                }
-                                .foregroundStyle(Color.difText)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .difHelp(L("Cite selection as a reference chip in the current composer", "将选中内容以引用卡片插入当前输入框提问"))
-                        }
-
-                        if (coordinator.onAskSelection != nil || coordinator.onCiteSelection != nil) && coordinator.onSideChatSelection != nil {
-                            Rectangle()
-                                .fill(Color.difHairline)
-                                .frame(width: 1, height: 14)
-                        }
-
-                        if coordinator.onSideChatSelection != nil {
-                            Button {
-                                coordinator.triggerSideChat()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "rectangle.split.2x1")
-                                        .font(.ui(size: 10, weight: .semibold))
-                                    Text(L("Side Chat", "旁聊"))
-                                        .font(.ui(size: 10.5, weight: .medium))
-                                }
-                                .foregroundStyle(Color.difAccent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                            .difHelp(L("Open selection in a focused side chat drawer", "用选中内容打开旁聊深入讨论"))
+                    Group {
+                        if coordinator.isAnnotatingCitation {
+                            inlineAnnotationCard(containerWidth: proxy.size.width)
+                        } else {
+                            selectionActionPill
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 2)
-                    .contentShape(Capsule())
                     .background(
                         ZStack {
-                            Capsule()
-                                .fill(Color.difElevated)
-                                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                            if coordinator.isAnnotatingCitation {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color.difElevated)
+                                    .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+                            } else {
+                                Capsule()
+                                    .fill(Color.difElevated)
+                                    .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+                            }
                             GeometryReader { pillProxy in
                                 Color.clear
                                     .onChange(of: pillProxy.size, initial: true) { _, newSize in
@@ -6515,15 +6550,147 @@ private struct AlmaMarkdownSelectionOverlay: View {
                         }
                     )
                     .overlay(
-                        Capsule()
-                            .strokeBorder(Color.difHairline, lineWidth: 1)
+                        Group {
+                            if coordinator.isAnnotatingCitation {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(Color.difHairline, lineWidth: 1)
+                            } else {
+                                Capsule()
+                                    .strokeBorder(Color.difHairline, lineWidth: 1)
+                            }
+                        }
                     )
                     .offset(x: placement.x, y: placement.y)
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
         }
+        .onChange(of: coordinator.isAnnotatingCitation) { _, active in
+            if active {
+                draftAnnotation = ""
+                Task { @MainActor in
+                    await Task.yield()
+                    if coordinator.isAnnotatingCitation {
+                        annotationFocused = true
+                    }
+                }
+            } else {
+                draftAnnotation = ""
+                annotationFocused = false
+            }
+        }
         .zIndex(300)
+    }
+
+    private var selectionActionPill: some View {
+        HStack(spacing: 4) {
+            if coordinator.onAskSelection != nil || coordinator.onCiteSelection != nil {
+                Button {
+                    coordinator.triggerAsk()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "quote.bubble")
+                            .font(.ui(size: 10, weight: .semibold))
+                        Text(L("Cite & Ask", "引用提问"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Add a comment and cite selection in the composer", "为选中内容添加批注并引用到输入框"))
+            }
+
+            if (coordinator.onAskSelection != nil || coordinator.onCiteSelection != nil) && coordinator.onSideChatSelection != nil {
+                Rectangle()
+                    .fill(Color.difHairline)
+                    .frame(width: 1, height: 14)
+            }
+
+            if coordinator.onSideChatSelection != nil {
+                Button {
+                    coordinator.triggerSideChat()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "rectangle.split.2x1")
+                            .font(.ui(size: 10, weight: .semibold))
+                        Text(L("Side Chat", "旁聊"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Open selection in a focused side chat drawer", "用选中内容打开旁聊深入讨论"))
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .contentShape(Capsule())
+    }
+
+    private func inlineAnnotationCard(containerWidth: CGFloat) -> some View {
+        HStack(spacing: 6) {
+            TextField(
+                L("Add a comment or instruction… (Enter)", "输入批注说明（可选，Enter 确认）…"),
+                text: $draftAnnotation
+            )
+            .textFieldStyle(.plain)
+            .font(.ui(size: 11.5))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.difPanel.opacity(0.85))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.difHairline, lineWidth: 0.75)
+            )
+            .focused($annotationFocused)
+            .onSubmit {
+                submitAnnotation()
+            }
+            .onExitCommand {
+                coordinator.clearSelection()
+            }
+
+            Button {
+                submitAnnotation()
+            } label: {
+                Text(L("Done", "确定"))
+                    .font(.ui(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .liquidGlassControl(.accent, in: Capsule())
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 6)
+        .frame(width: min(320, max(220, containerWidth - 16)))
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onAppear {
+            Task { @MainActor in
+                await Task.yield()
+                if coordinator.isAnnotatingCitation {
+                    annotationFocused = true
+                }
+            }
+        }
+    }
+
+    private func submitAnnotation() {
+        let comment = draftAnnotation
+        draftAnnotation = ""
+        annotationFocused = false
+        coordinator.submitCitationAnnotation(comment)
     }
 }
 

@@ -280,6 +280,92 @@ final class ProviderDriversTests: XCTestCase {
         XCTAssertTrue(fm.isExecutableFile(atPath: script.path))
     }
 
+    func testAntigravityAuthorizationURLCodeExtractionAndInteractiveLogin() async throws {
+        let validURL = "https://accounts.google.com/o/oauth2/auth?access_type=offline&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code&state=state_abc_123"
+        let parsed = try XCTUnwrap(AntigravityDriver.parseAuthorizationURL(validURL))
+        XCTAssertEqual(parsed.redirectURI, AntigravityDriver.codeRedirectURI)
+        XCTAssertEqual(parsed.state, "state_abc_123")
+
+        XCTAssertNil(AntigravityDriver.parseAuthorizationURL("https://example.com/o/oauth2/auth?response_type=code&state=s&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"))
+        XCTAssertNil(AntigravityDriver.parseAuthorizationURL("https://accounts.google.com/o/oauth2/auth?response_type=code&state=s&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcallback"))
+
+        // Raw code and full callback URL extraction
+        XCTAssertEqual(try AntigravityDriver.extractAuthorizationCode(from: "  4/0AeanS0-test_code  ", pending: parsed), "4/0AeanS0-test_code")
+        let fullCallback = "https://antigravity.google/oauth-callback?state=state_abc_123&code=4%2F0AeanS0-url_code"
+        XCTAssertEqual(try AntigravityDriver.extractAuthorizationCode(from: fullCallback, pending: parsed), "4/0AeanS0-url_code")
+
+        XCTAssertThrowsError(try AntigravityDriver.extractAuthorizationCode(from: "   ", pending: parsed))
+        XCTAssertThrowsError(try AntigravityDriver.extractAuthorizationCode(from: "code with spaces", pending: parsed))
+        XCTAssertThrowsError(try AntigravityDriver.extractAuthorizationCode(from: "https://antigravity.google/oauth-callback?state=wrong&code=abc", pending: parsed))
+        XCTAssertThrowsError(try AntigravityDriver.extractAuthorizationCode(from: "https://evil.example/oauth-callback?state=state_abc_123&code=abc", pending: parsed))
+        XCTAssertThrowsError(try AntigravityDriver.extractAuthorizationCode(from: "https://antigravity.google/oauth-callback?state=state_abc_123&error=access_denied", pending: parsed))
+
+        // End-to-end runInteractiveLogin with mock `agy` binary
+        let tmp = try makeTempDir("agy-login-e2e")
+        let supportDir = tmp.appendingPathComponent("support", isDirectory: true)
+        let fakeHome = tmp.appendingPathComponent("home", isDirectory: true)
+        try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        let receivedCodeFile = tmp.appendingPathComponent("received-code.txt")
+        let mockScript = """
+        #!/bin/sh
+        if [ "$1" = "acp" ]; then
+          echo "Open this link in a browser to log in with Google:"
+          echo "  \(validURL)"
+          IFS= read -r CODE
+          printf '%s' "$CODE" > '\(receivedCodeFile.path)'
+          if [ "$CODE" = "4/0AeanS0-url_code" ]; then
+            exit 0
+          fi
+          echo "invalid code" >&2
+          exit 1
+        fi
+        exit 0
+        """
+        let mockExe = try makeExecutable(mockScript, name: "agy", in: tmp)
+        let driver = AntigravityDriver(baseSupportDirectory: supportDir, userHome: fakeHome.path)
+        let cfg = ProviderInstanceConfig(
+            id: "agy-login-test",
+            kind: .agy,
+            executablePath: mockExe.path,
+            authMethod: .oauthPersonal
+        )
+
+        final class CapturedURLBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var value: String?
+            func set(_ v: String) {
+                lock.lock()
+                value = v
+                lock.unlock()
+            }
+            func get() -> String? {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let captured = CapturedURLBox()
+        let result = try await driver.runInteractiveLogin(
+            config: cfg,
+            onAuthorizationURL: { url in
+                captured.set(url)
+            },
+            provideAuthCode: {
+                fullCallback
+            }
+        )
+        XCTAssertTrue(result.succeeded)
+        XCTAssertEqual(result.authorizationURL, validURL)
+        XCTAssertEqual(captured.get(), validURL)
+        XCTAssertEqual(try String(contentsOf: receivedCodeFile, encoding: .utf8), "4/0AeanS0-url_code")
+
+        // Verify antigravity-oauth-token marker detection
+        XCTAssertFalse(driver.checkAuthTokenOrKeyPresent(config: cfg))
+        let tokenURL = driver.profileDirectory(for: cfg).appendingPathComponent("antigravity-acp/antigravity-oauth-token")
+        try Data("{}".utf8).write(to: tokenURL)
+        XCTAssertTrue(driver.checkAuthTokenOrKeyPresent(config: cfg))
+    }
+
     // MARK: - Codex, Claude, OpenCode v2, Pi, GenericACP Frame Codecs
 
     func testCodexAppServerFrameEncodingAndDecoding() throws {
