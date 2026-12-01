@@ -5601,11 +5601,24 @@ final class CodeScrollContainer: NSView {
     }
 
     var documentWidth: CGFloat { spacer.frame.width }
+    var scrollOrigin: CGPoint { scrollView.contentView.bounds.origin }
     var scrollY: CGFloat { scrollView.contentView.bounds.origin.y }
     /// Target Y of any active scroll animation, or the current scroll position when idle.
     var targetScrollY: CGFloat { animationTargetY ?? scrollY }
     var maxScrollY: CGFloat { max(0, spacer.frame.height - scrollView.contentView.bounds.height) }
     private var maxScrollX: CGFloat { max(0, spacer.frame.width - scrollView.contentView.bounds.width) }
+
+    /// Restores a previously captured scroll origin, clamped to the current document bounds.
+    func restoreScrollOrigin(_ origin: CGPoint) {
+        animationTimer?.invalidate()
+        animationTimer = nil
+        animationTargetY = nil
+        let clamped = CGPoint(
+            x: min(max(0, origin.x), maxScrollX),
+            y: min(max(0, origin.y), maxScrollY)
+        )
+        setOrigin(clamped)
+    }
 
     func updateDocumentSize() {
         let size = canvas.documentSize(viewport: bounds.size)

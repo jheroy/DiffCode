@@ -153,12 +153,51 @@ final class AgentWorkspaceViewModel {
     var threadIDsWithUnsentInput: Set<UUID> = []
 
     @ObservationIgnored var isSendingCurrentComposer = false
+    struct TimelineScrollMemory: Equatable, Sendable {
+        var offsetY: CGFloat
+        var wasAtBottom: Bool
+    }
+
     @ObservationIgnored var isMainComposerFocused = false
     @ObservationIgnored var isSideChatComposerFocused = false
     @ObservationIgnored var suppressDraftPersistence = false
     @ObservationIgnored var onDraftStateChanged: ((PersistedAgentDraftState, Bool) -> Void)? = nil
     @ObservationIgnored var unsentComposerByThreadID: [UUID: (text: String, attachments: [ChatAttachment])] = [:]
     @ObservationIgnored var timelineVisibleWindowByThreadID: [UUID: Int] = [:]
+    @ObservationIgnored var timelineScrollMemoryByThreadID: [UUID: TimelineScrollMemory] = [:]
+
+    func recordTimelineScrollMemory(_ memory: TimelineScrollMemory, for threadID: UUID) {
+        guard let thread = threads.first(where: { $0.id == threadID }),
+              !thread.isRunning,
+              !thread.isSettled,
+              !thread.isArchived else {
+            return
+        }
+        timelineScrollMemoryByThreadID[threadID] = memory
+    }
+
+    func clearTimelineScrollMemory(for threadID: UUID) {
+        timelineScrollMemoryByThreadID.removeValue(forKey: threadID)
+    }
+
+    /// Clears the currently selected real thread or draft when switching to a worktree with no open session.
+    func clearActiveSelectionForWorktreeSwitch() {
+        if let currentID = selectedThread?.id {
+            saveComposerForRealThread(currentID)
+        } else if activeDraftID != nil {
+            syncActiveDraftContent()
+        }
+        closeSideChat()
+        activeSubagentPreview = nil
+        activeDraftID = nil
+        pendingDraft = nil
+        selectedThreadID = nil
+        hasClosedActiveSession = true
+        if !draftText.isEmpty { draftText = "" }
+        if !pendingAttachments.isEmpty { pendingAttachments = [] }
+        composerUndoResetToken += 1
+        notifyDraftStateChanged(immediate: false)
+    }
 
     // Composer & provider controls
     var draftText: String = ""
@@ -4108,6 +4147,12 @@ private final class TimelineTurnFramesCache {
     /// Per-frame scroll bookkeeping kept out of `@State` so scrolling never re-evaluates the whole timeline body.
     var lastContentOffsetY: CGFloat = 0
     var lastDistanceFromBottom: CGFloat = 0
+    /// Thread currently applying a remembered non-bottom scroll offset (prevents intermediate layout passes from overwriting it).
+    var restoringThreadID: UUID?
+    var abortedRestoreThreadID: UUID?
+    var lastObservedThreadID: UUID?
+    var lastObservedScrollEligible: Bool = false
+    var lastObservedNearBottom: Bool = true
     /// Sticky lazy/eager boundary anchor so appends & streaming never re-parent already mounted turn rows.
     var splitThreadID: UUID?
     var eagerStartTurnID: UUID?
@@ -4173,6 +4218,8 @@ private final class TimelineDampedScroller {
     private var lastScrollerFlashAt: CFTimeInterval = 0
 
     var isContinuousBottomPinEnabled = false
+    /// Top-down offset applied immediately when the hosting `NSScrollView` attaches.
+    var pendingRestoreTopOffsetY: CGFloat?
     /// Keeps the overlay scroller track above the floating composer dock so the knob is never hidden behind it.
     var scrollerBottomInset: CGFloat = 0 {
         didSet {
@@ -4216,6 +4263,10 @@ private final class TimelineDampedScroller {
         guard let candidate else { return }
         if candidate === scrollView {
             attachDocumentObserverIfNeeded(on: candidate)
+        if let pendingY = pendingRestoreTopOffsetY {
+            pendingRestoreTopOffsetY = nil
+            _ = scrollToTopOffsetY(pendingY)
+        }
             syncScrollerVisibility()
             clampToBoundsIfOvershot()
             return
@@ -4225,6 +4276,10 @@ private final class TimelineDampedScroller {
         applyScrollerInsets()
         syncScrollerVisibility()
         attachDocumentObserverIfNeeded(on: candidate)
+        if let pendingY = pendingRestoreTopOffsetY {
+            pendingRestoreTopOffsetY = nil
+            _ = scrollToTopOffsetY(pendingY)
+        }
         liveScrollObserver = NotificationCenter.default.addObserver(
             forName: NSScrollView.willStartLiveScrollNotification,
             object: candidate,
@@ -4488,6 +4543,33 @@ private final class TimelineDampedScroller {
         return abs(scrollView.contentView.bounds.origin.y - targetY) <= 1.0
     }
 
+    static func topOffsetY(of scrollView: NSScrollView) -> CGFloat? {
+        guard let docView = scrollView.documentView else { return nil }
+        let clipView = scrollView.contentView
+        if docView.isFlipped {
+            return max(0, clipView.bounds.origin.y - (docView.bounds.minY - clipView.contentInsets.top))
+        } else {
+            let topOriginY = docView.bounds.maxY + clipView.contentInsets.top - clipView.bounds.height
+            return max(0, topOriginY - clipView.bounds.origin.y)
+        }
+    }
+
+    func currentTopOffsetY() -> CGFloat? {
+        guard let scrollView else { return nil }
+        return Self.topOffsetY(of: scrollView)
+    }
+
+    static func isScrollViewAtBottom(_ scrollView: NSScrollView) -> Bool {
+        guard let docView = scrollView.documentView else { return false }
+        let docBounds = docView.bounds
+        let clipView = scrollView.contentView
+        let clipHeight = clipView.bounds.height
+        let targetY = docView.isFlipped
+            ? max(docBounds.minY - clipView.contentInsets.top, docBounds.maxY + clipView.contentInsets.bottom - clipHeight)
+            : docBounds.minY - clipView.contentInsets.bottom
+        return abs(clipView.bounds.origin.y - targetY) <= 1.0
+    }
+
     /// Snaps immediately without spring animation (used when switching threads or clamping blank voids).
     func snapToBottom() {
         stop()
@@ -4502,6 +4584,40 @@ private final class TimelineDampedScroller {
             scrollView.reflectScrolledClipView(clipView)
         }
         syncScrollerVisibility()
+    }
+
+    /// Restores a previously recorded top-down scroll offset without animation.
+    @discardableResult
+    func scrollToTopOffsetY(_ offsetY: CGFloat) -> Bool {
+        stop()
+        hideManualScroller()
+        guard let scrollView, let docView = scrollView.documentView else { return false }
+        scrollView.layoutSubtreeIfNeeded()
+        docView.layoutSubtreeIfNeeded()
+        let clipView = scrollView.contentView
+        let docBounds = docView.bounds
+        let clipHeight = clipView.bounds.height
+        let minValidY = docView.isFlipped ? (docBounds.minY - clipView.contentInsets.top) : (docBounds.minY - clipView.contentInsets.bottom)
+        let maxValidY = max(
+            minValidY,
+            docView.isFlipped
+                ? (docBounds.maxY + clipView.contentInsets.bottom - clipHeight)
+                : (docBounds.maxY + clipView.contentInsets.top - clipHeight)
+        )
+        let desiredOriginY: CGFloat
+        if docView.isFlipped {
+            desiredOriginY = (docBounds.minY - clipView.contentInsets.top) + max(0, offsetY)
+        } else {
+            let topOriginY = docBounds.maxY + clipView.contentInsets.top - clipHeight
+            desiredOriginY = topOriginY - max(0, offsetY)
+        }
+        let clampedY = min(max(desiredOriginY, minValidY), maxValidY)
+        if abs(clipView.bounds.origin.y - clampedY) > 0.5 {
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: clampedY))
+            scrollView.reflectScrolledClipView(clipView)
+        }
+        syncScrollerVisibility()
+        return true
     }
 
     /// Synchronously keeps `contentView` locked to the live bottom while cards expand with SwiftUI springs so content never leaks below the pinned status bar.
@@ -4639,14 +4755,20 @@ private final class TimelineDampedScroller {
 /// Passive probe view inside `ScrollView` that resolves the backing AppKit `NSScrollView` without intercepting events.
 private struct TimelineNSScrollViewBridge: NSViewRepresentable {
     let scroller: TimelineDampedScroller
+    let threadID: UUID
+    var isScrollMemoryEligible: Bool
     var pinToBottomOnResize: Bool = false
     var scrollerBottomInset: CGFloat = 0
+    var onCaptureOnDismantle: ((UUID, NSScrollView) -> Void)? = nil
 
     final class Coordinator {
         weak var lastScrollView: NSScrollView?
         var lastScrollerID: ObjectIdentifier?
         var lastPinToBottomOnResize: Bool?
         var lastScrollerBottomInset: CGFloat?
+        var threadID: UUID?
+        var isScrollMemoryEligible: Bool = false
+        var onCaptureOnDismantle: ((UUID, NSScrollView) -> Void)?
     }
 
     final class ProbeNSView: NSView {
@@ -4703,11 +4825,17 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
         context.coordinator.lastScrollerID = ObjectIdentifier(scroller)
         context.coordinator.lastPinToBottomOnResize = pinToBottomOnResize
         context.coordinator.lastScrollerBottomInset = scrollerBottomInset
+        context.coordinator.threadID = threadID
+        context.coordinator.isScrollMemoryEligible = isScrollMemoryEligible
+        context.coordinator.onCaptureOnDismantle = onCaptureOnDismantle
         return view
     }
 
     func updateNSView(_ nsView: ProbeNSView, context: Context) {
         let coordinator = context.coordinator
+        coordinator.threadID = threadID
+        coordinator.isScrollMemoryEligible = isScrollMemoryEligible
+        coordinator.onCaptureOnDismantle = onCaptureOnDismantle
         let scrollerID = ObjectIdentifier(scroller)
         let scrollerChanged = coordinator.lastScrollerID != scrollerID
         let pinChanged = coordinator.lastPinToBottomOnResize != pinToBottomOnResize
@@ -4737,6 +4865,11 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: ProbeNSView, coordinator: Coordinator) {
         let enclosing = nsView.enclosingScrollView
+        if let threadID = coordinator.threadID,
+           coordinator.isScrollMemoryEligible,
+           let enclosing {
+            coordinator.onCaptureOnDismantle?(threadID, enclosing)
+        }
         nsView.scroller?.isContinuousBottomPinEnabled = false
         nsView.scroller?.detach(ifOwnedBy: enclosing)
         nsView.scroller = nil
@@ -5333,6 +5466,22 @@ struct AgentTimelineScrollView: View {
         }
     }
 
+    /// Only finished (non-running), active (non-settled, non-archived) threads keep a remembered scroll offset.
+    nonisolated static func isScrollMemoryEligible(for thread: AgentThreadRecord) -> Bool {
+        !thread.isRunning && !thread.isSettled && !thread.isArchived
+    }
+
+    nonisolated static func shouldRestoreSavedScroll(
+        for thread: AgentThreadRecord,
+        memory: AgentWorkspaceViewModel.TimelineScrollMemory?,
+        hasTimelineJump: Bool
+    ) -> Bool {
+        guard !hasTimelineJump, isScrollMemoryEligible(for: thread), let memory else {
+            return false
+        }
+        return !memory.wasAtBottom
+    }
+
     /// Detects SwiftUI `ScrollView` / `LazyVStack` landing in blank space below content after an active block collapses.
     nonisolated static func isViewportStrandedBelowContent(
         contentFrame: CGRect,
@@ -5716,6 +5865,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 && dampedScroller.hasRecentUserScrollInput
                                 && contentOffsetY < 96
                                 && contentOffsetY < framesCache.lastContentOffsetY
+                            if framesCache.restoringThreadID == thread.id, dampedScroller.hasRecentUserScrollInput {
+                                framesCache.restoringThreadID = nil
+                            }
                             framesCache.lastContentOffsetY = contentOffsetY
                             framesCache.lastDistanceFromBottom = distanceFromBottom
                             if near != isNearBottom {
@@ -5724,6 +5876,16 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                     pinnedTurnID = nil
                                 }
                                 refreshActiveTurnIndex(turns: thread.turns)
+                            }
+                            let eligible = AgentTimelineScrollView.isScrollMemoryEligible(for: thread)
+                            framesCache.lastObservedThreadID = thread.id
+                            framesCache.lastObservedScrollEligible = eligible
+                            framesCache.lastObservedNearBottom = isNearBottom
+                            if eligible, framesCache.restoringThreadID != thread.id {
+                                viewModel.recordTimelineScrollMemory(
+                                    .init(offsetY: contentOffsetY, wasAtBottom: isNearBottom),
+                                    for: thread.id
+                                )
                             }
                             if scrollingUpNearTop {
                                 setVisibleWindowCount(
@@ -5828,22 +5990,35 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         }
                     }
                     .onAppear {
-                        let appearThreadID = thread.id
-                        resetScrollState(for: thread.turns)
-                        proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
-                        scheduleBottomSettle(for: appearThreadID, proxy: proxy)
+                        applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
                     }
                     .onDisappear {
+                        if AgentTimelineScrollView.isScrollMemoryEligible(for: thread),
+                           framesCache.restoringThreadID != thread.id {
+                            let offsetY = dampedScroller.currentTopOffsetY() ?? framesCache.lastContentOffsetY
+                            let atBottom = dampedScroller.isAttached ? (isNearBottom && dampedScroller.isAtBottom) : isNearBottom
+                            viewModel.recordTimelineScrollMemory(
+                                .init(offsetY: offsetY, wasAtBottom: atBottom),
+                                for: thread.id
+                            )
+                        }
+                        framesCache.restoringThreadID = nil
                         scrollThrottleTask?.cancel()
                         scrollThrottleTask = nil
                         postCompletionClampTask?.cancel()
                         postCompletionClampTask = nil
                         dampedScroller.detach()
                     }
-                    .onChange(of: thread.id) { _, newThreadID in
-                        resetScrollState(for: thread.turns)
-                        proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
-                        scheduleBottomSettle(for: newThreadID, proxy: proxy)
+                    .onChange(of: thread.id) { oldThreadID, _ in
+                        if framesCache.lastObservedThreadID == oldThreadID,
+                           framesCache.lastObservedScrollEligible,
+                           framesCache.restoringThreadID != oldThreadID {
+                            viewModel.recordTimelineScrollMemory(
+                                .init(offsetY: framesCache.lastContentOffsetY, wasAtBottom: framesCache.lastObservedNearBottom),
+                                for: oldThreadID
+                            )
+                        }
+                        applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
                     }
                     .onChange(of: thread.turns.count) { oldCount, newCount in
                         pinnedTurnID = nil
@@ -5874,7 +6049,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         }
                     }
                     .onChange(of: thread.isRunning) { wasRunning, nowRunning in
-                        if wasRunning && !nowRunning {
+                        if !wasRunning && nowRunning {
+                            viewModel.clearTimelineScrollMemory(for: thread.id)
+                            if framesCache.restoringThreadID == thread.id {
+                                framesCache.restoringThreadID = nil
+                            }
+                        } else if wasRunning && !nowRunning {
                             postCompletionClampTask?.cancel()
                             postCompletionClampTask = Task { @MainActor in
                                 await Task.yield()
@@ -5893,6 +6073,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 } else {
                                     dampedScroller.clampToBoundsIfOvershot()
                                 }
+                            }
+                        }
+                    }
+                    .onChange(of: thread.isSettled) { _, isSettled in
+                        if isSettled {
+                            viewModel.clearTimelineScrollMemory(for: thread.id)
+                            if framesCache.restoringThreadID == thread.id {
+                                framesCache.restoringThreadID = nil
                             }
                         }
                     }
@@ -6059,7 +6247,16 @@ private struct AgentTimelineScrollBody: View, Equatable {
             } else {
                 setVisibleWindowCount(targetWindowCount, for: activeThread.id)
             }
-            resetScrollState(for: activeThread.turns)
+            let hasJump = matchingTimelineJump?.threadID == activeThread.id
+            let shouldRestore = AgentTimelineScrollView.shouldRestoreSavedScroll(
+                for: activeThread,
+                memory: viewModel.timelineScrollMemoryByThreadID[activeThread.id],
+                hasTimelineJump: hasJump
+            )
+            resetScrollState(for: activeThread.turns, initialNearBottom: !shouldRestore)
+            if shouldRestore {
+                framesCache.restoringThreadID = activeThread.id
+            }
             let targetID = activeThread.id
             guard AgentTimelineScrollView.needsDeferredHydration(for: activeThread) else {
                 hydratedThreadID = targetID
@@ -6232,20 +6429,78 @@ private struct AgentTimelineScrollBody: View, Equatable {
         }
     }
 
-    private func resetScrollState(for turns: [AgentTurnRecord]) {
+    private func resetScrollState(for turns: [AgentTurnRecord], initialNearBottom: Bool = true) {
         scrollThrottleTask?.cancel()
         scrollThrottleTask = nil
         postCompletionClampTask?.cancel()
         postCompletionClampTask = nil
         dampedScroller.stop()
+        dampedScroller.pendingRestoreTopOffsetY = nil
         framesCache.frames = [:]
+        framesCache.abortedRestoreThreadID = framesCache.restoringThreadID
+        framesCache.restoringThreadID = nil
+        framesCache.lastObservedThreadID = nil
+        framesCache.lastObservedScrollEligible = false
+        framesCache.lastObservedNearBottom = initialNearBottom
         pinnedTurnID = nil
-        isNearBottom = true
+        isNearBottom = initialNearBottom
         hasContentReachedBottom = false
         framesCache.lastContentOffsetY = 0
         framesCache.lastDistanceFromBottom = 0
         activeTurnIndex = turns.isEmpty ? nil : turns.count - 1
         lastAutoScrollAt = Date()
+    }
+
+    private func applyScrollPositionOnAppearOrSwitch(for thread: AgentThreadRecord, proxy: ScrollViewProxy) {
+        let hasJump = matchingTimelineJump?.threadID == thread.id
+        let memory = viewModel.timelineScrollMemoryByThreadID[thread.id]
+        if AgentTimelineScrollView.shouldRestoreSavedScroll(for: thread, memory: memory, hasTimelineJump: hasJump),
+           let savedOffset = memory?.offsetY {
+            resetScrollState(for: thread.turns, initialNearBottom: false)
+            framesCache.restoringThreadID = thread.id
+            framesCache.lastContentOffsetY = savedOffset
+            dampedScroller.pendingRestoreTopOffsetY = savedOffset
+            scheduleSavedScrollRestore(for: thread.id, offsetY: savedOffset)
+        } else {
+            resetScrollState(for: thread.turns, initialNearBottom: true)
+            proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+            scheduleBottomSettle(for: thread.id, proxy: proxy)
+        }
+    }
+
+    private func scheduleSavedScrollRestore(for targetThreadID: UUID, offsetY: CGFloat) {
+        postCompletionClampTask?.cancel()
+        postCompletionClampTask = Task { @MainActor in
+            if dampedScroller.isAttached {
+                _ = dampedScroller.scrollToTopOffsetY(offsetY)
+                refreshActiveTurnIndex(turns: thread?.turns ?? [])
+            }
+            await Task.yield()
+            guard !Task.isCancelled, self.thread?.id == targetThreadID, !dampedScroller.hasRecentUserScrollInput else {
+                if framesCache.restoringThreadID == targetThreadID {
+                    framesCache.restoringThreadID = nil
+                }
+                return
+            }
+            if dampedScroller.isAttached {
+                _ = dampedScroller.scrollToTopOffsetY(offsetY)
+                refreshActiveTurnIndex(turns: thread?.turns ?? [])
+            }
+            try? await Task.sleep(for: .milliseconds(90))
+            guard !Task.isCancelled, self.thread?.id == targetThreadID, !dampedScroller.hasRecentUserScrollInput else {
+                if framesCache.restoringThreadID == targetThreadID {
+                    framesCache.restoringThreadID = nil
+                }
+                return
+            }
+            if dampedScroller.isAttached {
+                _ = dampedScroller.scrollToTopOffsetY(offsetY)
+                refreshActiveTurnIndex(turns: thread?.turns ?? [])
+            }
+            if framesCache.restoringThreadID == targetThreadID {
+                framesCache.restoringThreadID = nil
+            }
+        }
     }
 
     private func scheduleBottomSettle(for targetThreadID: UUID, proxy: ScrollViewProxy) {
@@ -6386,8 +6641,21 @@ private struct AgentTimelineScrollBody: View, Equatable {
         .background(
             TimelineNSScrollViewBridge(
                 scroller: dampedScroller,
+                threadID: thread.id,
+                isScrollMemoryEligible: AgentTimelineScrollView.isScrollMemoryEligible(for: thread),
                 pinToBottomOnResize: isPinningActiveTraceFooter && !dampedScroller.hasRecentUserScrollInput,
-                scrollerBottomInset: max(0, bottomOverlayInset)
+                scrollerBottomInset: max(0, bottomOverlayInset),
+                onCaptureOnDismantle: { capturedThreadID, scrollView in
+                    guard framesCache.restoringThreadID != capturedThreadID,
+                          framesCache.abortedRestoreThreadID != capturedThreadID else { return }
+                    if let offsetY = TimelineDampedScroller.topOffsetY(of: scrollView) {
+                        let atBottom = TimelineDampedScroller.isScrollViewAtBottom(scrollView)
+                        viewModel.recordTimelineScrollMemory(
+                            .init(offsetY: offsetY, wasAtBottom: atBottom),
+                            for: capturedThreadID
+                        )
+                    }
+                }
             )
         )
     }

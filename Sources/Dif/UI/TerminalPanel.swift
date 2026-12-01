@@ -35,7 +35,10 @@ struct TerminalPanel: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .topTrailing) {
             HStack(spacing: 2) {
-                IconButton(symbol: "plus", help: L("New Terminal (⌘T)", "新建终端 (⌘T)"), size: 11.5) { manager.open(in: project) }
+                IconButton(symbol: "plus", help: L("New Terminal (⌘T)", "新建终端 (⌘T)"), size: 11.5) {
+                    let targetDir = project.id == store.terminalPanelProject?.id ? store.resolveMainWindowTerminalTarget().directory : nil
+                    manager.open(in: project, directory: targetDir)
+                }
                 IconButton(symbol: "chevron.down", help: L("Hide Terminal (⌥F12)", "隐藏终端 (⌥F12)"), size: 11) { manager.hide() }
             }
             .padding(.trailing, 6)
@@ -56,7 +59,8 @@ struct TerminalPanel: View {
             }
             .foregroundStyle(Color.difText3)
             Button {
-                store.terminals.open(in: project)
+                let targetDir = project.id == store.terminalPanelProject?.id ? store.resolveMainWindowTerminalTarget().directory : nil
+                store.terminals.open(in: project, directory: targetDir)
             } label: {
                 HStack(spacing: 7) {
                     Image(systemName: "plus")

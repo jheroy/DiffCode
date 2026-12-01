@@ -74,6 +74,9 @@ final class AppStore {
     let agentWorkspace = AgentWorkspaceViewModel()
     var agentPaneVisible = false
     @ObservationIgnored var integratedAgentVisibleByWorktree: [String: Bool] = [:]
+    @ObservationIgnored var worktreeStates: [UUID: WorktreeWorkspaceState] = [:]
+    @ObservationIgnored var preForeignAgentSnapshot: PreForeignAgentSnapshot?
+    @ObservationIgnored var transientTerminalHostsByPath: [String: Project] = [:]
     @ObservationIgnored var agentServices: AgentServicesCoordinator?
     @ObservationIgnored var suppressAgentSwitchReconcile = false
     @ObservationIgnored var lastWorkspaceFilesRootKey: String?
@@ -104,8 +107,8 @@ final class AppStore {
             }
         }
     }
-    @ObservationIgnored private var suppressListVisiblePersistence = false
-    @ObservationIgnored private var suppressListOpenDefaultTab = false
+    @ObservationIgnored var suppressListVisiblePersistence = false
+    @ObservationIgnored var suppressListOpenDefaultTab = false
     var toast: String?
     /// A button shown with the toast ("Undo"); the toast stays up longer while it has one.
     var toastAction: ToastAction?
@@ -184,6 +187,31 @@ final class AppStore {
         case agentPane
         case viewerDocument
         case none
+    }
+
+    struct WorktreeWorkspaceState {
+        var listVisible: Bool
+        var lastFocusedContentSurface: WorkspaceContentSurface
+        var agentPaneVisible: Bool
+        var selectedAgentThreadID: UUID?
+        var selectedAgentThreadWasSettled: Bool
+        var activeAgentDraftID: UUID?
+        var activeSideChatThreadID: UUID?
+        var hasClosedAgentSession: Bool
+        var externalRequest: DiffRequest?
+        var isMarkdownRendered: Bool
+        var viewerRestore: ViewerModel.PendingWorktreeRestore?
+    }
+
+    struct PreForeignAgentSnapshot {
+        var baseProjectID: UUID
+        var agentPaneVisible: Bool
+        var lastFocusedContentSurface: WorkspaceContentSurface
+        var selectedAgentThreadID: UUID?
+        var selectedAgentThreadWasSettled: Bool
+        var activeAgentDraftID: UUID?
+        var activeSideChatThreadID: UUID?
+        var hasClosedAgentSession: Bool
     }
 
     @ObservationIgnored var lastFocusedContentSurface: WorkspaceContentSurface = .viewer
@@ -902,6 +930,10 @@ final class AppStore {
         }
         deletePersistedAIGroups(for: project)
         deletePersistedLogState(for: project)
+        worktreeStates.removeValue(forKey: project.id)
+        if preForeignAgentSnapshot?.baseProjectID == project.id {
+            preForeignAgentSnapshot = nil
+        }
         project.stopWatching()
         projects.removeAll { $0.id == project.id }
         FolderAccess.shared.release(project.url.path, keepingFor: projects.map(\.url.path))
@@ -1061,23 +1093,36 @@ final class AppStore {
     }
 
     func select(_ project: Project, reconcileAgentPane: Bool = true, syncViewerImmediately: Bool = true) {
-        exitExternalFileMode()
         // Chosen from elsewhere (Quick Open, a new repository found): it must be in sight.
         if let index = projects.firstIndex(where: { $0.id == project.id }) {
             let folded = ProjectTree.ancestors(of: index, parents: projectParents).map { projects[$0].url.path }
             if !collapsedProjects.isDisjoint(with: folded) { collapsedProjects.subtract(folded) }
         }
+        let hadSavedStateForTarget = worktreeStates[project.id] != nil
         if selectedProjectID != project.id {
+            if let oldProject = currentProject {
+                captureWorktreeState(for: oldProject)
+            }
+            preForeignAgentSnapshot = nil
+            exitExternalFileMode()
             currentProject?.cancelAIGroupGeneration()
             pendingGroupHunkFocus = nil
-            suppressAgentSwitchReconcile = !reconcileAgentPane
+            suppressAgentSwitchReconcile = true
             selectedProjectID = project.id
             suppressAgentSwitchReconcile = false
             persistProjects()
+            restoreWorktreeState(for: project, reconcileAgentPane: reconcileAgentPane)
+        } else {
+            exitExternalFileMode()
+            if reconcileAgentPane && (preForeignAgentSnapshot != nil || isCurrentAgentSessionForeign(to: project)) {
+                restoreWorktreeFocusAfterForeignPeek(for: project)
+            }
         }
         updateDormancy()
         project.refresh()
-        applyEmptyChangesLogDefaultIfNeeded(in: project)
+        if !hadSavedStateForTarget {
+            applyEmptyChangesLogDefaultIfNeeded(in: project)
+        }
         if listVisible && project.tab == .files { project.loadTree() }
         if syncViewerImmediately {
             syncViewer()
@@ -2288,9 +2333,11 @@ final class AppStore {
             case .closedSideChat:
                 return .agentSession
             case .closedDraft, .closedThread:
+                preForeignAgentSnapshot = nil
                 hideIntegratedAgentPaneFromCommandW()
                 return .agentSession
             case .none:
+                preForeignAgentSnapshot = nil
                 hideIntegratedAgentPaneFromCommandW()
                 return .agentPane
             }
@@ -2320,9 +2367,13 @@ final class AppStore {
                     return .subagentPreview
                 case .closedProjectPicker:
                     return .projectPicker
-                case .closedSideChat, .closedDraft, .closedThread:
+                case .closedSideChat:
+                    return .agentSession
+                case .closedDraft, .closedThread:
+                    preForeignAgentSnapshot = nil
                     return .agentSession
                 case .none:
+                    preForeignAgentSnapshot = nil
                     hideIntegratedAgentPaneFromCommandW()
                     return .agentPane
                 }
@@ -2341,9 +2392,13 @@ final class AppStore {
                 return .subagentPreview
             case .closedProjectPicker:
                 return .projectPicker
-            case .closedSideChat, .closedDraft, .closedThread:
+            case .closedSideChat:
+                return .agentSession
+            case .closedDraft, .closedThread:
+                preForeignAgentSnapshot = nil
                 return .agentSession
             case .none:
+                preForeignAgentSnapshot = nil
                 hideIntegratedAgentPaneFromCommandW()
                 return .agentPane
             }

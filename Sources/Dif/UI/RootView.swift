@@ -62,7 +62,7 @@ struct RootView: View {
                         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
                         .clipped()
 
-                        if let project = store.currentProject, store.terminals.isVisible {
+                        if let project = store.terminalPanelProject, store.terminals.isVisible {
                             // Keep enough height above the terminals for the viewer header and a usable code strip.
                             let ceiling = max(120, Double(proxy.size.height - SidebarView.minimumHeight(titlebar: store.titlebarHeight) - IslandStyle.gap))
                             HorizontalResizeHandle(height: $settings.terminalHeight, range: 120...ceiling, islandGap: true) { settings.save() }
