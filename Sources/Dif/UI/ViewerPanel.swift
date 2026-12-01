@@ -63,6 +63,8 @@ struct ViewerPanel: View {
                     attach: { viewer.attach($0) },
                     onDetach: { viewer.detach($0) }
                 )
+                .opacity(viewer.isShowingRenderedMarkdown ? 0 : 1)
+                .allowsHitTesting(!viewer.isShowingRenderedMarkdown)
                 overlay(viewer)
                 if !viewer.isShowingRenderedMarkdown, let hover = viewer.annotationHover {
                     AnnotationCard(hover: hover, lineHeight: (store.settings.fontSize * 1.5).rounded())
@@ -919,7 +921,6 @@ private struct MarkdownFilePreviewView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.difWindow)
     }
 
     private struct PrewarmKey: Hashable {
