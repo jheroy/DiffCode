@@ -118,6 +118,7 @@ extension AppStore {
         }
 
         if !coordinator.callbacksWired {
+            agentWorkspace.isAwaitingInitialDraftHydration = true
             wireAgentWorkspaceCallbacks(coordinator: coordinator)
             coordinator.callbacksWired = true
         }
@@ -185,12 +186,14 @@ extension AppStore {
         MacDeviceService.shared.endAllKeepAwake()
         MacDeviceService.shared.setDockBadge(nil)
 
-        if let currentID = agentWorkspace.selectedThread?.id {
-            agentWorkspace.syncActiveRealThreadUnsentState(for: currentID)
-        } else if agentWorkspace.activeDraftID != nil {
-            agentWorkspace.syncActiveDraftContent()
+        if !agentWorkspace.isAwaitingInitialDraftHydration {
+            if let currentID = agentWorkspace.selectedThread?.id {
+                agentWorkspace.syncActiveRealThreadUnsentState(for: currentID)
+            } else if agentWorkspace.activeDraftID != nil {
+                agentWorkspace.syncActiveDraftContent()
+            }
+            AgentDraftStorage.shared.saveImmediately(agentWorkspace.persistedDraftStateSnapshot())
         }
-        AgentDraftStorage.shared.saveImmediately(agentWorkspace.persistedDraftStateSnapshot())
 
         coordinator.detachedWindowController?.closeProgrammatically()
         coordinator.detachedWindowController = nil
@@ -493,13 +496,19 @@ extension AppStore {
             }
             if let threadID = saved.selectedAgentThreadID,
                let thread = agentWorkspace.threads.first(where: { $0.id == threadID && !$0.isArchived }) {
-                if saved.selectedAgentThreadWasSettled || !thread.isSettled {
+                if saved.selectedAgentThreadWasSettled || !thread.isSettled || agentWorkspace.hasUnsentInput(for: thread.id) {
                     return true
                 }
             }
             if saved.hasClosedAgentSession {
                 return false
             }
+        }
+        if let selected = agentWorkspace.selectedThread,
+           !selected.isArchived,
+           owningProject(forThread: selected)?.id == project.id,
+           (!selected.isSettled || agentWorkspace.hasUnsentInput(for: selected.id)) {
+            return true
         }
         return !ownedVisibleDrafts(for: project).isEmpty || !ownedActiveThreads(for: project).isEmpty
     }
@@ -677,7 +686,7 @@ extension AppStore {
         }
         if let currentThread = agentWorkspace.selectedThread,
            !currentThread.isArchived,
-           !currentThread.isSettled,
+           (!currentThread.isSettled || agentWorkspace.hasUnsentInput(for: currentThread.id)),
            owningProject(forThread: currentThread)?.id == project.id {
             return true
         }
@@ -1256,7 +1265,7 @@ extension AppStore {
             }
         }
         if settings.agentLayoutMode != .detachedWindow, let currentProject {
-            let hasSession = hasOpenedAgentSession(for: currentProject)
+            let hasSession = agentWorkspace.restoredPersistedActiveSelectionOnLaunch || hasOpenedAgentSession(for: currentProject)
             if agentPaneVisible && !hasSession {
                 agentPaneVisible = false
                 settings.agentPaneVisible = false

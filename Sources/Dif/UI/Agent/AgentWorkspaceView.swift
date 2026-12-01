@@ -161,6 +161,8 @@ final class AgentWorkspaceViewModel {
     @ObservationIgnored var isMainComposerFocused = false
     @ObservationIgnored var isSideChatComposerFocused = false
     @ObservationIgnored var suppressDraftPersistence = false
+    @ObservationIgnored var isAwaitingInitialDraftHydration = false
+    @ObservationIgnored var restoredPersistedActiveSelectionOnLaunch = false
     @ObservationIgnored var onDraftStateChanged: ((PersistedAgentDraftState, Bool) -> Void)? = nil
     @ObservationIgnored var unsentComposerByThreadID: [UUID: (text: String, attachments: [ChatAttachment])] = [:]
     @ObservationIgnored var timelineVisibleWindowByThreadID: [UUID: Int] = [:]
@@ -182,6 +184,7 @@ final class AgentWorkspaceViewModel {
 
     /// Clears the currently selected real thread or draft when switching to a worktree with no open session.
     func clearActiveSelectionForWorktreeSwitch() {
+        restoredPersistedActiveSelectionOnLaunch = false
         if let currentID = selectedThread?.id {
             saveComposerForRealThread(currentID)
         } else if activeDraftID != nil {
@@ -764,6 +767,7 @@ final class AgentWorkspaceViewModel {
             updatedAt: now
         )
         hasClosedActiveSession = false
+        restoredPersistedActiveSelectionOnLaunch = false
         selectedThreadID = nil
         pendingDraft = fresh
         activeDraftID = fresh.id
@@ -929,6 +933,7 @@ final class AgentWorkspaceViewModel {
     }
 
     func selectRealThread(_ threadID: UUID) {
+        restoredPersistedActiveSelectionOnLaunch = false
         if selectedThreadID == threadID,
            activeDraftID == nil,
            pendingDraft == nil,
@@ -951,6 +956,7 @@ final class AgentWorkspaceViewModel {
     }
 
     func selectDraft(_ draftID: UUID) {
+        restoredPersistedActiveSelectionOnLaunch = false
         guard let draft = draftThreads.first(where: { $0.id == draftID }) ?? (pendingDraft?.id == draftID ? pendingDraft : nil) else {
             return
         }
@@ -1171,6 +1177,7 @@ final class AgentWorkspaceViewModel {
     /// Restores persisted draft threads and per-thread unsent composer inputs after launch hydration.
     func restorePersistedDraftState(_ state: PersistedAgentDraftState) {
         suppressDraftPersistence = true
+        isAwaitingInitialDraftHydration = false
         defer { suppressDraftPersistence = false }
 
         let validThreadIDs = Set(threads.map(\.id))
@@ -1190,9 +1197,9 @@ final class AgentWorkspaceViewModel {
         if let savedDraftID = state.activeDraftID,
            let savedDraft = draftThreads.first(where: { $0.id == savedDraftID }) {
             hasClosedActiveSession = false
-            selectedThreadID = nil
             pendingDraft = nil
             activeDraftID = savedDraft.id
+            selectedThreadID = nil
             selectedModelSelection = savedDraft.modelSelection
             selectedRuntimeMode = savedDraft.runtimeMode
             selectedInteractionMode = savedDraft.interactionMode
@@ -1200,6 +1207,7 @@ final class AgentWorkspaceViewModel {
             draftText = savedDraft.draftText
             pendingAttachments = savedDraft.pendingAttachments
             composerUndoResetToken += 1
+            restoredPersistedActiveSelectionOnLaunch = true
         } else if let savedThreadID = state.selectedThreadID,
                   threads.contains(where: { $0.id == savedThreadID && !$0.isArchived && !$0.origin.isChildThread }) {
             hasClosedActiveSession = false
@@ -1208,11 +1216,14 @@ final class AgentWorkspaceViewModel {
             selectedThreadID = savedThreadID
             restoreComposerForRealThread(savedThreadID)
             composerUndoResetToken += 1
+            restoredPersistedActiveSelectionOnLaunch = true
+        } else {
+            restoredPersistedActiveSelectionOnLaunch = false
         }
     }
 
     private func notifyDraftStateChanged(immediate: Bool) {
-        guard !suppressDraftPersistence else { return }
+        guard !suppressDraftPersistence, !isAwaitingInitialDraftHydration else { return }
         onDraftStateChanged?(persistedDraftStateSnapshot(), immediate)
     }
 

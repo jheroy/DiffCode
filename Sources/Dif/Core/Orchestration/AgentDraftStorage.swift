@@ -54,6 +54,8 @@ final class AgentDraftStorage: @unchecked Sendable {
     func load() -> PersistedAgentDraftState {
         lock.lock()
         defer { lock.unlock() }
+        pendingWorkItem?.cancel()
+        pendingWorkItem = nil
         guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
             return PersistedAgentDraftState()
         }

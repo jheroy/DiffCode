@@ -3409,6 +3409,70 @@ extension ProviderAPIAndUXTests {
     }
 
     @MainActor
+    func testPreHydrationWorktreeSwitchDoesNotWipeOldThreadUnsentDrafts() async throws {
+        let dir = try makeTempDir("draft-hydration-guard")
+        let storageURL = dir.appendingPathComponent("agent-drafts.json", isDirectory: false)
+        let storage = AgentDraftStorage(fileURL: storageURL)
+
+        let oldThread = AgentThreadRecord(
+            title: "Settled Old Thread",
+            origin: .chat,
+            repoRootPath: dir.path,
+            worktreePath: dir.path,
+            isRunning: false,
+            settledOverride: .settled
+        )
+        let newDraft = AgentDraftThread(
+            id: UUID(),
+            repoRootPath: dir.path,
+            worktreePath: dir.path,
+            createNewWorktree: false,
+            draftText: "Brand new draft",
+            pendingAttachments: [],
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            personaID: nil,
+            createdAt: Date(),
+            updatedAt: Date()
+        )
+        storage.saveImmediately(PersistedAgentDraftState(
+            draftThreads: [newDraft],
+            unsentComposersByThreadID: [
+                oldThread.id.uuidString: PersistedUnsentComposer(text: "Unsent on old thread", attachments: [])
+            ],
+            activeDraftID: nil,
+            selectedThreadID: oldThread.id
+        ))
+
+        let vm = AgentWorkspaceViewModel()
+        vm.isAwaitingInitialDraftHydration = true
+        vm.onDraftStateChanged = { state, immediate in
+            if immediate {
+                storage.saveImmediately(state)
+            } else {
+                storage.scheduleSave(state, delaySeconds: 0.02)
+            }
+        }
+
+        // Simulate a worktree switch firing before `reloadAgentBootstrapState` finishes hydration.
+        vm.clearActiveSelectionForWorktreeSwitch()
+        try await Task.sleep(for: .milliseconds(60))
+
+        // Disk state must stay intact and hydrate cleanly once threads + persisted drafts load.
+        let reloaded = storage.load()
+        vm.threads = [oldThread]
+        vm.restorePersistedDraftState(reloaded)
+
+        XCTAssertFalse(vm.isAwaitingInitialDraftHydration)
+        XCTAssertTrue(vm.restoredPersistedActiveSelectionOnLaunch)
+        XCTAssertEqual(vm.selectedThreadID, oldThread.id)
+        XCTAssertEqual(vm.draftText, "Unsent on old thread")
+        XCTAssertTrue(vm.hasUnsentInput(for: oldThread.id))
+        XCTAssertEqual(vm.draftThreads.map(\.id), [newDraft.id])
+    }
+
+    @MainActor
     func testWorktreeStateMemoryRestoresViewerScrollCaretAndPanels() async throws {
         let dirA = try makeTempDir("wt-mem-a")
         let dirB = try makeTempDir("wt-mem-b")

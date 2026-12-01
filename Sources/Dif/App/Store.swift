@@ -1085,14 +1085,47 @@ final class AppStore {
                 worktree.refresh()
                 if let awaited = self.awaitedSelection, real(awaited) == real(entry.path) {
                     self.awaitedSelection = nil
-                    self.select(worktree)
+                    self.selectAwaitedWorktreeOnLaunch(worktree)
                 }
             }
             self.updateDormancy()
         }
     }
 
+    /// Completes deferred startup selection of a derived worktree once `syncWorktrees` discovers it,
+    /// without treating the fallback root repo -> worktree resolution as a user worktree switch.
+    private func selectAwaitedWorktreeOnLaunch(_ worktree: Project) {
+        if let index = projects.firstIndex(where: { $0.id == worktree.id }) {
+            let folded = ProjectTree.ancestors(of: index, parents: projectParents).map { projects[$0].url.path }
+            if !collapsedProjects.isDisjoint(with: folded) { collapsedProjects.subtract(folded) }
+        }
+        let hadSavedStateForTarget = worktreeStates[worktree.id] != nil
+        if selectedProjectID != worktree.id {
+            preForeignAgentSnapshot = nil
+            exitExternalFileMode()
+            currentProject?.cancelAIGroupGeneration()
+            pendingGroupHunkFocus = nil
+            suppressAgentSwitchReconcile = true
+            selectedProjectID = worktree.id
+            suppressAgentSwitchReconcile = false
+            persistProjects()
+            if !agentWorkspace.isAwaitingInitialDraftHydration && !agentWorkspace.restoredPersistedActiveSelectionOnLaunch {
+                restoreWorktreeState(for: worktree, reconcileAgentPane: true)
+            } else if settings.agentLayoutMode != .detachedWindow, agentPaneVisible {
+                integratedAgentVisibleByWorktree[Self.canonicalWorktreeKey(for: worktree.url.path)] = true
+            }
+        }
+        updateDormancy()
+        worktree.refresh()
+        if !hadSavedStateForTarget {
+            applyEmptyChangesLogDefaultIfNeeded(in: worktree)
+        }
+        if listVisible && worktree.tab == .files { worktree.loadTree() }
+        syncViewer()
+    }
+
     func select(_ project: Project, reconcileAgentPane: Bool = true, syncViewerImmediately: Bool = true) {
+        agentWorkspace.restoredPersistedActiveSelectionOnLaunch = false
         // Chosen from elsewhere (Quick Open, a new repository found): it must be in sight.
         if let index = projects.firstIndex(where: { $0.id == project.id }) {
             let folded = ProjectTree.ancestors(of: index, parents: projectParents).map { projects[$0].url.path }
