@@ -519,8 +519,22 @@ final class TerminalManager {
     var focused: TerminalSession? { focusedID.flatMap { id in sessions.first { $0.id == id } } }
 
     /// The terminal that commands act on: the focused one, else the one last used in this project.
-    func active(for project: Project) -> TerminalSession? {
+    func active(for project: Project, matchingDirectory directory: URL? = nil) -> TerminalSession? {
         let own = sessions(for: project)
+        if let directory {
+            let targetPath = CanonicalPathCache.resolve(directory.path)
+            if let focused,
+               focused.projectID == project.id,
+               CanonicalPathCache.resolve(focused.directory.path) == targetPath {
+                return focused
+            }
+            if let id = lastActive[project.id],
+               let session = own.first(where: { $0.id == id }),
+               CanonicalPathCache.resolve(session.directory.path) == targetPath {
+                return session
+            }
+            return own.last { CanonicalPathCache.resolve($0.directory.path) == targetPath }
+        }
         if let focused, focused.projectID == project.id { return focused }
         if let id = lastActive[project.id], let session = own.first(where: { $0.id == id }) { return session }
         return own.last
@@ -550,7 +564,7 @@ final class TerminalManager {
     /// screen; with no terminal, a hidden panel or a covered window there is nothing to look at and no timer.
     func updatePolling() {
         let needed = isVisible && store.map { store in
-            store.isWindowVisible && store.currentProject.map { hasSessions($0) } == true
+            store.isWindowVisible && store.terminalPanelProject.map { hasSessions($0) } == true
         } == true
         if needed, pollTimer == nil {
             let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.poll() } }
@@ -565,20 +579,31 @@ final class TerminalManager {
     }
 
     private func poll() {
-        guard isVisible, let store, store.isWindowVisible, let project = store.currentProject else { return }
+        guard isVisible, let store, store.isWindowVisible, let project = store.terminalPanelProject else { return }
         for session in sessions(for: project) { session.pollForeground() }
     }
 
     // MARK: Actions
 
-    /// ⌥F12, as in the IDE: show and focus the terminal, or hide it when it already has focus.
+    /// ⌥F12 / ⌘T: show and focus the terminal for the main window's active project context, or hide it when it already has focus.
     func toggle() {
-        guard AppEnvironment.hasTerminal, let store, let project = store.currentProject else { return }
-        if isVisible, focused?.projectID == project.id {
+        guard AppEnvironment.hasTerminal, let store else { return }
+        let target = store.resolveMainWindowTerminalTarget()
+        guard let project = target.project else { return }
+        let directory = target.directory ?? project.url
+        let targetPath = CanonicalPathCache.resolve(directory.path)
+        if isVisible,
+           let focused,
+           focused.projectID == project.id,
+           CanonicalPathCache.resolve(focused.directory.path) == targetPath {
             hide()
         } else {
             isVisible = true
-            if let session = active(for: project) { focus(session) } else { open(in: project) }
+            if let session = active(for: project, matchingDirectory: directory) {
+                focus(session)
+            } else {
+                open(in: project, directory: directory)
+            }
         }
     }
 
@@ -604,8 +629,10 @@ final class TerminalManager {
     }
 
     func openInCurrentProject() {
-        guard let project = store?.currentProject else { return }
-        open(in: project)
+        guard let store else { return }
+        let target = store.resolveMainWindowTerminalTarget()
+        guard let project = target.project else { return }
+        open(in: project, directory: target.directory ?? project.url)
     }
 
     func focus(_ session: TerminalSession) {
@@ -618,14 +645,16 @@ final class TerminalManager {
     }
 
     func focusActive() {
-        guard let project = store?.currentProject, let session = active(for: project) else { return }
+        guard let store, let project = store.terminalPanelProject else { return }
+        let targetDir = store.resolveMainWindowTerminalTarget().directory
+        guard let session = active(for: project, matchingDirectory: targetDir) ?? active(for: project) else { return }
         if !isVisible { isVisible = true }
         focus(session)
     }
 
     /// Moves focus to the neighbouring terminal. Returns false when no terminal has focus.
     func cycle(_ delta: Int) -> Bool {
-        guard let focused, let project = store?.project(focused.projectID) else { return false }
+        guard let focused, let project = store?.project(focused.projectID) ?? store?.terminalPanelProject else { return false }
         let own = sessions(for: project)
         guard own.count > 1, let index = own.firstIndex(where: { $0.id == focused.id }) else { return true }
         focus(own[(index + delta + own.count) % own.count])
@@ -691,7 +720,7 @@ final class TerminalManager {
         let remaining = sessions.filter { $0.projectID == session.projectID }
         if let next = remaining.last {
             if wasFocused { focus(next) }
-        } else if store.currentProject?.id == session.projectID {
+        } else if store.terminalPanelProject?.id == session.projectID {
             isVisible = false
             if wasFocused { store.viewer.focusCanvas() }
         }

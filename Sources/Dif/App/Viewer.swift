@@ -297,6 +297,18 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var signature: String?
     @ObservationIgnored private var magnification: CGFloat = 0
 
+    /// Captured viewer viewport state used to restore a worktree's exact scroll/caret/hunk/folds on switch.
+    struct PendingWorktreeRestore {
+        var request: DiffRequest
+        var scrollOrigin: CGPoint?
+        var caret: TextPosition?
+        var focusedHunk: Int?
+        var expandedFoldSegments: Set<Int>
+    }
+
+    @ObservationIgnored var pendingWorktreeRestore: PendingWorktreeRestore?
+    @ObservationIgnored private var lastDetachedState: PendingWorktreeRestore?
+
     // Editing the file on screen (see ViewerEditing.swift). Observed only where the header shows it.
     /// The text on screen has changes that are not in the file yet.
     var isDirty = false
@@ -616,6 +628,18 @@ final class ViewerModel: CodeCanvasDelegate {
             self?.refreshLineDiff(side: side, line: line)
         }
         container.onUserScroll = { [weak self] in self?.detachedFromFocus = true }
+        if pendingWorktreeRestore == nil,
+           let detached = lastDetachedState,
+           detached.request == self.request,
+           pendingLine == nil,
+           document != nil,
+           !isLoading {
+            pendingWorktreeRestore = detached
+        }
+        if let restore = pendingWorktreeRestore, restore.request == self.request {
+            expandedFoldSegments = restore.expandedFoldSegments
+        }
+        lastDetachedState = nil
         container.show(document, mode: canvasMode, preserveScroll: false)
         container.canvas.setFolding(enabled: settings.collapseUnchanged, expandedSegments: expandedFoldSegments)
         container.canvas.showsRevertButtons = canRevertHunks
@@ -633,7 +657,66 @@ final class ViewerModel: CodeCanvasDelegate {
     /// so an incoming file load never consumes `pendingLine` on an unmounted container.
     func detach(_ candidate: CodeScrollContainer) {
         if container === candidate {
+            if let req = request, !isLoading, document != nil {
+                lastDetachedState = PendingWorktreeRestore(
+                    request: req,
+                    scrollOrigin: candidate.scrollOrigin,
+                    caret: isTextDocument ? currentCaretPosition() : nil,
+                    focusedHunk: focusedHunk,
+                    expandedFoldSegments: expandedFoldSegments
+                )
+            }
             container = nil
+        }
+    }
+
+    /// Captures the active document request, scroll origin, caret, focused hunk, and expanded folds for worktree memory.
+    func captureWorktreeState() -> PendingWorktreeRestore? {
+        guard let req = request else { return nil }
+        if let container, !isLoading, document != nil {
+            return PendingWorktreeRestore(
+                request: req,
+                scrollOrigin: container.scrollOrigin,
+                caret: isTextDocument ? currentCaretPosition() : nil,
+                focusedHunk: focusedHunk,
+                expandedFoldSegments: expandedFoldSegments
+            )
+        }
+        if let detached = lastDetachedState, detached.request == req {
+            return detached
+        }
+        if let pending = pendingWorktreeRestore, pending.request == req {
+            return pending
+        }
+        return PendingWorktreeRestore(
+            request: req,
+            scrollOrigin: nil,
+            caret: nil,
+            focusedHunk: focusedHunk,
+            expandedFoldSegments: expandedFoldSegments
+        )
+    }
+
+    private func applyWorktreeRestore(_ restore: PendingWorktreeRestore, doc: DiffDocument, in container: CodeScrollContainer) {
+        expandedFoldSegments = restore.expandedFoldSegments
+        container.canvas.setFolding(enabled: settings.collapseUnchanged, expandedSegments: expandedFoldSegments)
+        if let hunk = restore.focusedHunk, hunk < doc.hunks.count {
+            focusedHunk = hunk
+            container.canvas.focusedHunk = hunk
+        } else {
+            focusedHunk = nil
+            container.canvas.focusedHunk = nil
+        }
+        if case .text = doc.content, !doc.right.lines.isEmpty, let caret = restore.caret {
+            let clampedRow = max(0, min(caret.row, doc.right.lines.count - 1))
+            let maxCol = (doc.right.lines[clampedRow] as NSString).length
+            let clampedCol = max(0, min(caret.column, maxCol))
+            container.canvas.placeCaret(line: clampedRow, column: clampedCol)
+            refreshLineDiff(side: .right, line: clampedRow)
+        }
+        if let origin = restore.scrollOrigin {
+            container.restoreScrollOrigin(origin)
+            detachedFromFocus = true
         }
     }
 
@@ -668,6 +751,16 @@ final class ViewerModel: CodeCanvasDelegate {
             } else if let line {
                 pendingLine = line
                 pendingColumn = column
+            } else if let restore = pendingWorktreeRestore,
+                      restore.request == request,
+                      let doc = document,
+                      !isLoading,
+                      let container {
+                pendingWorktreeRestore = nil
+                container.whenLaidOut { [weak self, weak container] in
+                    guard let self, let container, self.document === doc else { return }
+                    self.applyWorktreeRestore(restore, doc: doc, in: container)
+                }
             }
             if !isLoading, document != nil {
                 ensureLSPSyncedAfterEarlyReturn()
@@ -786,6 +879,8 @@ final class ViewerModel: CodeCanvasDelegate {
         isLoading = false
         hunkCount = 0
         focusedHunk = nil
+        pendingWorktreeRestore = nil
+        lastDetachedState = nil
         container?.show(nil, mode: canvasMode, preserveScroll: false)
         container?.canvas.showsRevertButtons = false
         container?.canvas.isLSPEnabled = false
@@ -802,6 +897,12 @@ final class ViewerModel: CodeCanvasDelegate {
     private func load(_ rawRequest: DiffRequest, line: Int?, column: Int? = nil, preserveScroll: Bool) {
         var request = rawRequest
         if let settings { request.semantic = settings.semanticDiffOptions }
+        if pendingWorktreeRestore?.request != request {
+            pendingWorktreeRestore = nil
+        }
+        if lastDetachedState?.request != request {
+            lastDetachedState = nil
+        }
         // Leaving the text, or reading it again: what was typed goes to the file first.
         saveEdits()
         self.request = request
@@ -853,6 +954,9 @@ final class ViewerModel: CodeCanvasDelegate {
             doc.semanticOptions.collapseUnchanged = settings.collapseUnchanged
         }
         expandedFoldSegments = []
+        if let restore = pendingWorktreeRestore, restore.request == request, pendingLine == nil, !preserveScroll {
+            expandedFoldSegments = restore.expandedFoldSegments
+        }
         clearSymbolOccurrenceState()
         document = doc
         activeLineDiffLocation = preservedLineDiffLocation
@@ -927,7 +1031,11 @@ final class ViewerModel: CodeCanvasDelegate {
                 let col = self.pendingColumn
                 self.pendingLine = nil
                 self.pendingColumn = nil
+                self.pendingWorktreeRestore = nil
                 self.reveal(line: line, column: col)
+            } else if let restore = self.pendingWorktreeRestore, restore.request == self.request {
+                self.pendingWorktreeRestore = nil
+                self.applyWorktreeRestore(restore, doc: doc, in: container)
             } else if !doc.hunks.isEmpty, case .text = doc.content, !doc.isPlainFile {
                 var index = self.landOnLastHunk ? doc.hunks.count - 1 : 0
                 if doc.isGroupFiltered,
