@@ -753,6 +753,155 @@ final class ProviderAPIAndUXTests: XCTestCase {
         XCTAssertEqual(store.resolveCurrentProjectForNewThread(preferDetachedThreadContext: true)?.id, projWorktree.id)
     }
 
+    @MainActor
+    func testProjectSwitcherShortcutCommandAndPopupToggle() {
+        let store = AppStore.shared
+        let prevPopup = store.popup
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        defer {
+            store.popup = prevPopup
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+        }
+
+        let switchCmd = store.commands.first { $0.id == "nav.switchProject" }
+        XCTAssertNotNil(switchCmd)
+        XCTAssertEqual(switchCmd?.key, "p")
+        XCTAssertEqual(switchCmd?.modifiers, [.command, .shift])
+        XCTAssertEqual(switchCmd?.group, .navigate)
+        KeymapTests().testNoDuplicateShortcutsAcrossCommandsAndStandardMenus()
+
+        let projA = Project(url: URL(fileURLWithPath: "/tmp/proj-switch-a-\(UUID().uuidString)"))
+        let projB = Project(url: URL(fileURLWithPath: "/tmp/proj-switch-b-\(UUID().uuidString)"))
+        store.projects = [projA, projB]
+        store.selectedProjectID = projA.id
+        store.popup = nil
+
+        let tokenBefore = store.projectPickerFocusToken
+        store.presentProjectSwitcher()
+        XCTAssertEqual(store.popup, .projectPicker)
+        XCTAssertEqual(store.projectPickerFocusToken, tokenBefore + 1)
+
+        // Calling again toggles the popup closed.
+        store.presentProjectSwitcher()
+        XCTAssertNil(store.popup)
+
+        // Selecting project B via snapshot switches project focus cleanly.
+        let snapshot = store.workspaceProjectItemsSnapshot()
+        XCTAssertEqual(snapshot.map(\.id), [projA.id, projB.id])
+        store.select(projB)
+        XCTAssertEqual(store.selectedProjectID, projB.id)
+    }
+
+    @MainActor
+    func testNoProjectPickerRowsScratchDirectoryAndSidebarGrouping() async throws {
+        let rootA = UUID()
+        let items = [
+            WorkspaceProjectItem(id: rootA, name: "MyDiffCode", branch: "main", path: "/Users/dev/MyDiffCode"),
+        ]
+
+        let newThreadRows = NewThreadProjectPickerLogic.rows(from: items, query: "", includeNoProject: true)
+        XCTAssertEqual(newThreadRows.first?.id, "no-project")
+        XCTAssertEqual(newThreadRows.count, 2)
+
+        let switchRows = NewThreadProjectPickerLogic.rows(from: items, query: "", includeNoProject: false)
+        XCTAssertEqual(switchRows.count, 1)
+        XCTAssertFalse(switchRows.contains { $0.id == "no-project" })
+
+        let filteredProjectOnly = NewThreadProjectPickerLogic.rows(from: items, query: "MyDiff", includeNoProject: true)
+        XCTAssertFalse(filteredProjectOnly.contains { $0.id == "no-project" })
+        XCTAssertEqual(filteredProjectOnly.count, 1)
+
+        for keyword in ["no project", "tmp", "无项目", "自由对话"] {
+            let matched = NewThreadProjectPickerLogic.rows(from: items, query: keyword, includeNoProject: true)
+            XCTAssertEqual(matched.first?.id, "no-project", "Expected no-project option for query '\(keyword)'")
+        }
+
+        // Empty project list still offers the No Project option for ⌘⇧N.
+        let emptyProjectRows = NewThreadProjectPickerLogic.rows(from: [], query: "", includeNoProject: true)
+        XCTAssertEqual(emptyProjectRows.map(\.id), ["no-project"])
+
+        // Scratch working directory is created under /tmp/ and recognized as a scratch path.
+        let scratchPath = AppStore.createScratchWorkspaceDirectory()
+        defer { try? FileManager.default.removeItem(atPath: scratchPath) }
+        XCTAssertTrue(scratchPath.hasPrefix("/tmp/dif-scratch-"))
+        XCTAssertTrue(AppStore.isScratchWorkspacePath(scratchPath))
+        var isDir: ObjCBool = false
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scratchPath, isDirectory: &isDir) && isDir.boolValue)
+
+        // No-project draft does not leak into real projects in SidebarView or branchLabel.
+        let projA = Project(url: URL(fileURLWithPath: "/tmp/proj-unlinked-\(UUID().uuidString)"))
+        let vm = AgentWorkspaceViewModel()
+        vm.projectsSnapshot = [WorkspaceProjectItem(id: projA.id, name: projA.name, branch: "main", path: projA.url.path)]
+        vm.beginNewDraft(
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: scratchPath,
+            createNewWorktree: false,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .fullAccess,
+            interactionMode: .default,
+            personaID: nil
+        )
+        XCTAssertNil(vm.branchLabel(forThread: nil))
+        vm.draftText = "问一个和任何项目无关的问题"
+        vm.syncActiveDraftContent()
+        XCTAssertTrue(SidebarView.draftsByProjectID(projects: [projA], drafts: vm.visibleDraftThreads).isEmpty)
+        XCTAssertEqual(SidebarView.unlinkedDrafts(projects: [projA], drafts: vm.visibleDraftThreads).count, 1)
+
+        // Active no-project thread goes to unlinkedActiveThreads and detached "other-detached" group.
+        let unlinkedThread = AgentThreadRecord(
+            title: "General Question",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: scratchPath,
+            modelSelection: ModelSelection(provider: .agy)
+        )
+        XCTAssertNil(vm.branchLabel(forThread: unlinkedThread))
+        XCTAssertTrue(SidebarView.activeThreadsByProjectID(projects: [projA], threads: [unlinkedThread]).isEmpty)
+        XCTAssertEqual(SidebarView.unlinkedActiveThreads(projects: [projA], threads: [unlinkedThread]).map(\.id), [unlinkedThread.id])
+        let detachedGroups = AgentStandaloneWindowView.buildActiveProjectGroups(
+            projects: vm.projectsSnapshot,
+            unsettledThreads: [unlinkedThread],
+            filter: ""
+        )
+        XCTAssertEqual(detachedGroups.map(\.id), ["other-detached"])
+
+        // OrchestrationEngine recreates a deleted /tmp/dif-scratch-* directory when resuming a no-project thread.
+        try FileManager.default.removeItem(atPath: scratchPath)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scratchPath))
+        let threadStoreDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scratch-orch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: threadStoreDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: threadStoreDir) }
+
+        let engine = OrchestrationEngine(
+            threadStore: ThreadStore(directoryURL: threadStoreDir),
+            driverLookup: { _ in SlowSessionStubDriver() }
+        )
+        let created = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Scratch",
+            origin: .chat,
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: scratchPath,
+            modelSelection: ModelSelection(provider: .agy),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default
+        )))
+        _ = try await engine.dispatchMessage(
+            threadID: created.id,
+            text: "Hello from /tmp",
+            attachments: [],
+            mode: .startImmediately
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: scratchPath, isDirectory: &isDir) && isDir.boolValue)
+        _ = try? await engine.execute(.stopThread(threadID: created.id))
+    }
+
     func testOptimisticDispatchMessageReturnsImmediatelyBeforeSlowSessionStarts() async throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("fast-send-test-\(UUID().uuidString)", isDirectory: true)

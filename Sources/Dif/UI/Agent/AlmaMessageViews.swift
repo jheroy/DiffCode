@@ -978,6 +978,71 @@ struct AlmaThreadTurnView: View, Equatable {
         let stepCount: Int
     }
 
+    private nonisolated static func isSubstantiveReplyMarkdown(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.count >= 180 || trimmed.contains("\n\n") || trimmed.contains("```") {
+            return true
+        }
+
+        let lines = trimmed
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if lines.count >= 3 {
+            return true
+        }
+
+        var listItemCount = 0
+        for line in lines {
+            if line.hasPrefix("#") {
+                let afterHashes = line.drop(while: { $0 == "#" })
+                if afterHashes.first == " " {
+                    return true
+                }
+            }
+            if line.hasPrefix("|") && line.contains("---") {
+                return true
+            }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("+ ") {
+                listItemCount += 1
+            } else if let dotIdx = line.firstIndex(of: "."),
+                      dotIdx != line.startIndex,
+                      line[..<dotIdx].allSatisfy(\.isNumber),
+                      line.index(after: dotIdx) < line.endIndex,
+                      line[line.index(after: dotIdx)] == " " {
+                listItemCount += 1
+            }
+            if listItemCount >= 2 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private nonisolated static func segmentContainsExecutionWork(_ segment: AlmaTimelineSegment) -> Bool {
+        switch segment {
+        case .toolGroup, .subagentGroup:
+            return true
+        case .activityGroup(_, let steps):
+            return steps.contains {
+                switch $0 {
+                case .toolCall, .permissionDecision:
+                    return true
+                case .thinking:
+                    return false
+                }
+            }
+        case .item(let item):
+            switch item.kind {
+            case .toolCall, .subagent, .runtimeRequest:
+                return true
+            case .thinking, .markdown, .statusNote, .error, .userSteerMessage:
+                return false
+            }
+        }
+    }
+
     /// Collapses multi-segment intermediate tool/thinking/prose preamble inside large completed turns
     /// into a single expandable summary bar while leaving the final reply visible (similar to t3code `deriveTurnFolds`).
     nonisolated static func deriveHistoricalProcessFold(
@@ -991,15 +1056,28 @@ struct AlmaThreadTurnView: View, Equatable {
         if hasFallbackAssistantMarkdown {
             splitIndex = segments.count
         } else {
-            guard let lastMarkdownIdx = segments.lastIndex(where: {
-                if case .item(let item) = $0, case .markdown(let text) = item.kind {
-                    return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            var hasExecutionAfter = Array(repeating: false, count: segments.count)
+            var seenExecution = false
+            for idx in segments.indices.reversed() {
+                hasExecutionAfter[idx] = seenExecution
+                if segmentContainsExecutionWork(segments[idx]) {
+                    seenExecution = true
                 }
-                return false
+            }
+
+            // Never fold a substantive reply (e.g. a full report before a late subagent addendum)
+            // or any reply markdown that is no longer followed by tool/subagent execution.
+            guard let firstReplyIdx = segments.indices.first(where: { idx in
+                guard case .item(let item) = segments[idx],
+                      case .markdown(let text) = item.kind,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return false
+                }
+                return isSubstantiveReplyMarkdown(text) || !hasExecutionAfter[idx]
             }) else {
                 return nil
             }
-            splitIndex = lastMarkdownIdx
+            splitIndex = firstReplyIdx
         }
 
         guard splitIndex >= 2 else { return nil }

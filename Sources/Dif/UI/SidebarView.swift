@@ -8,21 +8,28 @@ struct SidebarView: View {
     @State private var dragStart: CGFloat?
     @State private var topChromeHeight: CGFloat = 60
     @State private var footerHeight: CGFloat = 35
+    @State private var unlinkedGroupCollapsed = false
 
     var body: some View {
         let rows = store.projectRows
         let activeByProject = AppEnvironment.isAppStore
             ? [UUID: [AgentThreadRecord]]()
             : Self.activeThreadsByProjectID(projects: store.projects, threads: store.agentWorkspace.threads)
+        let unlinkedActive = AppEnvironment.isAppStore
+            ? [AgentThreadRecord]()
+            : Self.unlinkedActiveThreads(projects: store.projects, threads: store.agentWorkspace.threads)
         let draftsByProject = AppEnvironment.isAppStore
             ? [UUID: [AgentDraftThread]]()
             : Self.draftsByProjectID(projects: store.projects, drafts: store.agentWorkspace.visibleDraftThreads)
+        let unlinkedDrafts = AppEnvironment.isAppStore
+            ? [AgentDraftThread]()
+            : Self.unlinkedDrafts(projects: store.projects, drafts: store.agentWorkspace.visibleDraftThreads)
         let activeThreadCount = rows.reduce(0) {
             let pid = store.projects[$1.index].id
             return $0 + (activeByProject[pid]?.count ?? 0) + (draftsByProject[pid]?.count ?? 0)
-        }
+        } + unlinkedActive.count + unlinkedDrafts.count
         let showSettledIsland = !AppEnvironment.isAppStore
-            && (!store.projects.isEmpty || !store.agentWorkspace.settledThreads.isEmpty)
+            && (!store.projects.isEmpty || !unlinkedActive.isEmpty || !unlinkedDrafts.isEmpty || !store.agentWorkspace.settledThreads.isEmpty)
             && !store.gitMissing
             && !(store.currentProject?.needsAccess ?? false)
 
@@ -32,7 +39,7 @@ struct SidebarView: View {
                 // Projects + nested active threads take the room they need up to a balanced cap;
                 // once the divider has been dragged, respect that height while leaving room for the settled island.
                 let height = Self.projectsHeight(
-                    count: rows.count,
+                    count: rows.count + ((unlinkedActive.isEmpty && unlinkedDrafts.isEmpty) ? 0 : 1),
                     available: proxy.size.height,
                     chosen: store.settings.projectsHeight,
                     room: room,
@@ -45,7 +52,13 @@ struct SidebarView: View {
                             .background(heightReader { value in
                                 if abs(topChromeHeight - value) > 0.5 { topChromeHeight = value }
                             })
-                        projects(rows: rows, activeByProject: activeByProject, draftsByProject: draftsByProject)
+                        projects(
+                            rows: rows,
+                            activeByProject: activeByProject,
+                            draftsByProject: draftsByProject,
+                            unlinkedActiveThreads: unlinkedActive,
+                            unlinkedDrafts: unlinkedDrafts
+                        )
                             .frame(height: height)
                     }
                     .islandCard(background: .difSidebar)
@@ -78,7 +91,13 @@ struct SidebarView: View {
             } else {
                 VStack(spacing: 0) {
                     projectsHeader
-                    projects(rows: rows, activeByProject: activeByProject, draftsByProject: draftsByProject)
+                    projects(
+                        rows: rows,
+                        activeByProject: activeByProject,
+                        draftsByProject: draftsByProject,
+                        unlinkedActiveThreads: unlinkedActive,
+                        unlinkedDrafts: unlinkedDrafts
+                    )
                         .frame(maxHeight: .infinity)
                     sidebarFooter
                 }
@@ -126,7 +145,9 @@ struct SidebarView: View {
     private func projects(
         rows: [ProjectTree.Row],
         activeByProject: [UUID: [AgentThreadRecord]],
-        draftsByProject: [UUID: [AgentDraftThread]]
+        draftsByProject: [UUID: [AgentDraftThread]],
+        unlinkedActiveThreads: [AgentThreadRecord],
+        unlinkedDrafts: [AgentDraftThread]
     ) -> some View {
         ScrollView {
             // Use eager VStack rather than LazyVStack so nested active-thread rows always re-render
@@ -207,11 +228,97 @@ struct SidebarView: View {
                         }
                     }
                 }
+
+                if !AppEnvironment.isAppStore && (!unlinkedDrafts.isEmpty || !unlinkedActiveThreads.isEmpty) {
+                    unlinkedGroupHeader(count: unlinkedDrafts.count + unlinkedActiveThreads.count)
+                        .frame(height: UI.s(30))
+
+                    AlmaCollapsibleContent(isExpanded: !unlinkedGroupCollapsed) {
+                        VStack(spacing: Self.rowSpacing) {
+                            ForEach(unlinkedDrafts) { draft in
+                                SidebarDraftThreadRow(
+                                    project: nil,
+                                    draft: draft,
+                                    depth: 0,
+                                    isSelected: store.agentWorkspace.selectedThread == nil
+                                        && store.agentWorkspace.activeDraftID == draft.id
+                                )
+                                .frame(height: Self.threadRowHeight)
+                            }
+
+                            ForEach(unlinkedActiveThreads) { thread in
+                                SidebarActiveThreadRow(
+                                    project: nil,
+                                    thread: thread,
+                                    depth: 0,
+                                    isSelected: store.agentWorkspace.selectedThreadID == thread.id
+                                        && store.agentWorkspace.activeDraftID == nil
+                                )
+                                .frame(height: Self.threadRowHeight)
+                            }
+                        }
+                    }
+                }
             }
             .animation(.almaDisclosureSpring, value: store.collapsedProjects)
             .animation(.almaDisclosureSpring, value: rows.map(\.index))
             .padding(.horizontal, 8)
             .padding(.bottom, Self.bottomPadding)
+        }
+    }
+
+    private func unlinkedGroupHeader(count: Int) -> some View {
+        HStack(spacing: 6) {
+            Button {
+                withAnimation(.almaDisclosureSpring) {
+                    unlinkedGroupCollapsed.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.ui(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.difText3)
+                        .rotationEffect(.degrees(unlinkedGroupCollapsed ? 0 : 90))
+                        .frame(width: UI.s(12))
+
+                    Image(systemName: "bubble.left.and.text.bubble.right")
+                        .font(.ui(size: 11, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                        .frame(width: UI.s(16))
+
+                    Text(L("No Project", "无项目会话"))
+                        .font(.ui(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.difText2)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    Text("\(count)")
+                        .font(.ui(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(Color.difText3)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.difText.opacity(0.08)))
+                }
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                store.openNewNoProjectAgentDraft(
+                    selectProjectInMainWindow: store.settings.agentLayoutMode != .detachedWindow
+                )
+            } label: {
+                Image(systemName: "plus")
+                    .font(.ui(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+                    .frame(width: UI.s(20), height: UI.s(20))
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 4)
+            .difHelp(L("New General Chat (No Project)", "无项目新建自由对话"))
         }
     }
 
@@ -343,30 +450,58 @@ struct SidebarView: View {
         return grouped
     }
 
+    static func unlinkedActiveThreads(projects: [Project], threads: [AgentThreadRecord]) -> [AgentThreadRecord] {
+        let (byID, byPath) = projectLookup(for: projects)
+        return threads
+            .filter { !$0.isSettled && !$0.isArchived && !$0.origin.isChildThread }
+            .filter { owningProject(for: $0, byID: byID, byPath: byPath) == nil }
+            .sorted { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+    }
+
+    static func owningDraftProject(
+        for draft: AgentDraftThread,
+        projects: [Project],
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> Project? {
+        let wtMatch = canonicalPath(draft.worktreePath).flatMap { byPath[$0] }
+        if let pid = draft.projectID, let direct = byID[pid] {
+            if let wtMatch, wtMatch.id != direct.id,
+               wtMatch.worktreeOf == direct.id || wtMatch.url.path.hasPrefix(direct.url.path + "/") {
+                return wtMatch
+            }
+            return direct
+        }
+        if let wtMatch { return wtMatch }
+        if let repoMatch = canonicalPath(draft.repoRootPath).flatMap({ byPath[$0] }) {
+            return repoMatch
+        }
+        if draft.projectID == nil && draft.repoRootPath == nil && draft.worktreePath != nil {
+            return nil
+        }
+        return projects.first
+    }
+
     static func draftsByProjectID(projects: [Project], drafts: [AgentDraftThread]) -> [UUID: [AgentDraftThread]] {
         let (byID, byPath) = projectLookup(for: projects)
         var grouped: [UUID: [AgentDraftThread]] = [:]
         for draft in drafts where draft.hasUserContent {
-            let wtMatch = canonicalPath(draft.worktreePath).flatMap { byPath[$0] }
-            let owner: Project? = {
-                if let pid = draft.projectID, let direct = byID[pid] {
-                    if let wtMatch, wtMatch.id != direct.id,
-                       wtMatch.worktreeOf == direct.id || wtMatch.url.path.hasPrefix(direct.url.path + "/") {
-                        return wtMatch
-                    }
-                    return direct
-                }
-                if let wtMatch { return wtMatch }
-                if let repoMatch = canonicalPath(draft.repoRootPath).flatMap({ byPath[$0] }) {
-                    return repoMatch
-                }
-                return projects.first
-            }()
-            if let owner {
+            if let owner = owningDraftProject(for: draft, projects: projects, byID: byID, byPath: byPath) {
                 grouped[owner.id, default: []].append(draft)
             }
         }
         return grouped
+    }
+
+    static func unlinkedDrafts(projects: [Project], drafts: [AgentDraftThread]) -> [AgentDraftThread] {
+        let (byID, byPath) = projectLookup(for: projects)
+        return drafts.filter { draft in
+            guard draft.hasUserContent else { return false }
+            return owningDraftProject(for: draft, projects: projects, byID: byID, byPath: byPath) == nil
+        }
     }
 
     struct SettledThreadProjectGroup: Identifiable {
@@ -1057,7 +1192,7 @@ private struct SidebarWorktreeTrunkPassThroughLine: View {
 }
 
 private struct SidebarDraftThreadRow: View {
-    let project: Project
+    let project: Project?
     let draft: AgentDraftThread
     var depth: Int
     var isWorktreeOwner: Bool = false
@@ -1160,7 +1295,7 @@ private struct SidebarDraftThreadRow: View {
 }
 
 private struct SidebarActiveThreadRow: View {
-    let project: Project
+    let project: Project?
     let thread: AgentThreadRecord
     var depth: Int
     var isWorktreeOwner: Bool = false

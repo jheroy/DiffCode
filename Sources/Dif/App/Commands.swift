@@ -272,6 +272,8 @@ extension AppStore {
                        key: "]", modifiers: [.command, .option]) { [weak self] in self?.selectProject(offset: 1) },
             AppCommand(id: "nav.prevProject", title: L("Previous Project", "上一个项目"), symbol: "chevron.up.square", group: .navigate,
                        key: "[", modifiers: [.command, .option]) { [weak self] in self?.selectProject(offset: -1) },
+            AppCommand(id: "nav.switchProject", title: L("Switch Project…", "切换项目…"), symbol: "folder", group: .navigate,
+                       key: "p", modifiers: [.command, .shift]) { [weak self] in self?.presentProjectSwitcher() },
             AppCommand(id: "help.keymap", title: L("Keymap Reference", "快捷键一览"), symbol: "keyboard", group: .navigate,
                        key: "/", modifiers: .command, separatorBefore: true) { [weak self] in self?.present(.keymap) },
 

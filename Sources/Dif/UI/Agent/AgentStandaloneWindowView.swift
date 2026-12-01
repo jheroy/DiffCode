@@ -174,12 +174,17 @@ struct AgentStandaloneWindowView: View {
                             viewModel.newThreadProjectPickerPresented = false
                         }
                     AgentNewThreadProjectPickerView(
+                        mode: .newThread,
                         projects: viewModel.projectsSnapshot,
                         activeProjectID: viewModel.selectedThread?.projectID ?? viewModel.activeProjectID,
                         focusToken: viewModel.newThreadProjectPickerFocusToken,
                         onSelectProject: { projectID in
                             viewModel.newThreadProjectPickerPresented = false
                             viewModel.onCreateThreadInProject?(projectID, false)
+                        },
+                        onCreateWithoutProject: {
+                            viewModel.newThreadProjectPickerPresented = false
+                            viewModel.onCreateThreadWithoutProject?()
                         },
                         onAddProject: viewModel.onAddProject.map { addAction in
                             {

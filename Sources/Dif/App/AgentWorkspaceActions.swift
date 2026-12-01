@@ -516,6 +516,55 @@ extension AppStore {
         )
     }
 
+    nonisolated static let scratchWorkspaceDirectoryPrefix = "dif-scratch-"
+
+    /// Creates a dedicated temporary working directory under `/tmp/` for project-free ("No Project") agent threads.
+    nonisolated static func createScratchWorkspaceDirectory(id: UUID = UUID()) -> String {
+        let baseURL = URL(fileURLWithPath: "/tmp", isDirectory: true)
+        let folderName = "\(scratchWorkspaceDirectoryPrefix)\(id.uuidString.prefix(8).lowercased())"
+        let dirURL = baseURL.appendingPathComponent(folderName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        return dirURL.path
+    }
+
+    nonisolated static func isScratchWorkspacePath(_ path: String?) -> Bool {
+        guard let path else { return false }
+        let standardized = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        let parent = (standardized as NSString).deletingLastPathComponent
+        let name = (standardized as NSString).lastPathComponent
+        return (parent == "/tmp" || parent == "/private/tmp") && name.hasPrefix(scratchWorkspaceDirectoryPrefix)
+    }
+
+    /// Opens an empty composer draft unbound from any project, backed by a fresh `/tmp/` working directory.
+    func openNewNoProjectAgentDraft(selectProjectInMainWindow: Bool = true) {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        if selectProjectInMainWindow {
+            openAgentWorkspace(autoCollapseListIfNeeded: true)
+        }
+        syncAgentWorkspaceContext()
+
+        let scratchPath = Self.createScratchWorkspaceDirectory()
+        let modelSelection = settings.defaultAgentModelSelection
+        let runtimeMode = settings.runtimeMode(for: modelSelection.provider)
+        let personaID = settings.defaultAgentPersonaID
+            ?? agentWorkspace.selectedPersonaID
+            ?? agentWorkspace.availablePersonas.first(where: \.isDefault)?.id
+            ?? "soul-engineer"
+
+        agentWorkspace.beginNewDraft(
+            projectID: nil,
+            repoRootPath: nil,
+            worktreePath: scratchPath,
+            createNewWorktree: false,
+            modelSelection: modelSelection,
+            runtimeMode: runtimeMode,
+            interactionMode: agentWorkspace.selectedInteractionMode,
+            personaID: personaID
+        )
+        refreshAgentWorkspaceFiles()
+    }
+
     /// Opens an empty composer draft bound to `project` (optionally marked to provision a random worktree upon Send),
     /// matching t3code so nothing appears in the sidebar or touches disk until the user types or sends.
     func openNewAgentDraft(
@@ -719,24 +768,12 @@ extension AppStore {
     func syncAgentWorkspaceContext() {
         guard !AppEnvironment.isAppStore else { return }
         agentWorkspace.activeProjectID = currentProject?.id
+        let snapshot = workspaceProjectItemsSnapshot()
         var branchCache = agentWorkspace.branchCacheByWorktreePath
-        agentWorkspace.projectsSnapshot = projects.map { proj in
-            let canonical = Self.canonicalWorktreeKey(for: proj.url.path)
-            if !proj.branchLabel.isEmpty {
-                branchCache[canonical] = proj.branchLabel
-            }
-            let ownerPath = iconOwnerPath(for: proj)
-            return WorkspaceProjectItem(
-                id: proj.id,
-                name: proj.name,
-                branch: proj.branchLabel,
-                path: proj.url.path,
-                isWorktree: proj.worktreeOf != nil,
-                parentID: proj.worktreeOf,
-                changesCount: proj.changes.count,
-                customIconData: settings.projectCustomIconData(forRepoPath: ownerPath)
-            )
+        for item in snapshot where !item.branch.isEmpty {
+            branchCache[Self.canonicalWorktreeKey(for: item.path)] = item.branch
         }
+        agentWorkspace.projectsSnapshot = snapshot
         agentWorkspace.branchCacheByWorktreePath = branchCache
         if let project = currentProject {
             agentWorkspace.activeWorktreePath = project.url.path
@@ -1495,6 +1532,48 @@ extension AppStore {
                 createNewWorktree: createNewWorktree,
                 selectProjectInMainWindow: self.settings.agentLayoutMode != .detachedWindow
             )
+        }
+
+        agentWorkspace.onCreateThreadWithoutProject = { [weak self] in
+            guard let self else { return }
+            self.openNewNoProjectAgentDraft(
+                selectProjectInMainWindow: self.settings.agentLayoutMode != .detachedWindow
+            )
+        }
+
+        agentWorkspace.onSwitchToNoProject = { [weak self, weak coordinator] threadID in
+            guard let self else { return }
+            let currentThread = threadID.flatMap { tid in self.agentWorkspace.threads.first(where: { $0.id == tid }) }
+            let existingScratch = [currentThread?.worktreePath, self.agentWorkspace.activeDraft?.worktreePath]
+                .compactMap { $0 }
+                .first(where: { Self.isScratchWorkspacePath($0) })
+            let scratchPath = existingScratch ?? Self.createScratchWorkspaceDirectory()
+            try? FileManager.default.createDirectory(atPath: scratchPath, withIntermediateDirectories: true)
+
+            if currentThread == nil {
+                self.agentWorkspace.updateActiveDraftWorktree(
+                    projectID: nil,
+                    repoRootPath: nil,
+                    worktreePath: scratchPath,
+                    createNewWorktree: false
+                )
+                self.refreshAgentWorkspaceFiles()
+                return
+            }
+            guard let currentThread, currentThread.turns.isEmpty, let coordinator else { return }
+            Task { [weak self, weak coordinator] in
+                if let updated = try? await coordinator?.orchestration.execute(
+                    .setThreadWorktree(
+                        threadID: currentThread.id,
+                        projectID: nil,
+                        repoRootPath: nil,
+                        worktreePath: scratchPath
+                    )
+                ) {
+                    self?.upsertThreadInViewModel(updated)
+                    self?.refreshAgentWorkspaceFiles()
+                }
+            }
         }
 
         agentWorkspace.onSwitchThreadWorktree = { [weak self, weak coordinator] threadID, targetProjectID in
@@ -2407,6 +2486,7 @@ extension AppStore {
         id: UUID? = nil,
         title: String? = nil,
         project: Project? = nil,
+        allowUnboundProject: Bool = false,
         repoRootPathOverride: String? = nil,
         worktreePathOverride: String? = nil,
         modelSelectionOverride: ModelSelection? = nil,
@@ -2416,8 +2496,10 @@ extension AppStore {
     ) async -> AgentThreadRecord? {
         guard let coordinator = agentServices else { return nil }
         syncAgentWorkspaceContext()
-        let boundProject = project ?? currentProject
-        let resolvedWorktree = worktreePathOverride ?? boundProject?.url.path ?? agentWorkspace.activeWorktreePath
+        let boundProject = allowUnboundProject ? project : (project ?? currentProject)
+        let resolvedWorktree = worktreePathOverride
+            ?? boundProject?.url.path
+            ?? (allowUnboundProject ? nil : agentWorkspace.activeWorktreePath)
         let resolvedRepoRoot = repoRootPathOverride ?? {
             if let boundProject {
                 if let parentID = boundProject.worktreeOf,
@@ -2426,8 +2508,14 @@ extension AppStore {
                 }
                 return boundProject.url.path
             }
-            return agentWorkspace.activeRepoRootPath
+            return allowUnboundProject ? nil : agentWorkspace.activeRepoRootPath
         }()
+        if boundProject == nil,
+           let resolvedWorktree,
+           Self.isScratchWorkspacePath(resolvedWorktree),
+           !FileManager.default.fileExists(atPath: resolvedWorktree) {
+            try? FileManager.default.createDirectory(atPath: resolvedWorktree, withIntermediateDirectories: true)
+        }
         let selection = modelSelectionOverride ?? agentWorkspace.selectedModelSelection
         let resolvedRuntimeMode = runtimeModeOverride ?? settings.runtimeMode(for: selection.provider)
         let resolvedInteractionMode = interactionModeOverride ?? agentWorkspace.selectedInteractionMode
@@ -2597,12 +2685,25 @@ extension AppStore {
             agentWorkspace.threads.append(placeholderThread)
             agentWorkspace.activeSideChatThreadID = threadID
         } else {
-            let boundProject = draftContext?.projectID.flatMap { self.project($0) } ?? currentProject
+            let isExplicitDraft = draftContext != nil
+            let boundProject = isExplicitDraft
+                ? draftContext?.projectID.flatMap { self.project($0) }
+                : currentProject
             let fallbackTitle = inputPrefix ?? "New Thread"
-            let resolvedRepoRoot = draftContext?.repoRootPath ?? boundProject.map { proj in
-                proj.worktreeOf.flatMap { self.project($0)?.url.path } ?? proj.url.path
-            } ?? agentWorkspace.activeRepoRootPath
-            let resolvedWorktreePath = draftContext?.worktreePath ?? boundProject?.url.path ?? agentWorkspace.activeWorktreePath
+            let resolvedRepoRoot: String? = if isExplicitDraft {
+                draftContext?.repoRootPath ?? boundProject.map { proj in
+                    proj.worktreeOf.flatMap { self.project($0)?.url.path } ?? proj.url.path
+                }
+            } else {
+                boundProject.map { proj in
+                    proj.worktreeOf.flatMap { self.project($0)?.url.path } ?? proj.url.path
+                } ?? agentWorkspace.activeRepoRootPath
+            }
+            let resolvedWorktreePath: String? = if isExplicitDraft {
+                draftContext?.worktreePath ?? boundProject?.url.path
+            } else {
+                boundProject?.url.path ?? agentWorkspace.activeWorktreePath
+            }
             let selection = draftContext?.modelSelection ?? agentWorkspace.selectedModelSelection
             let rememberedRuntimeMode = draftContext?.runtimeMode ?? settings.runtimeMode(for: selection.provider)
             let interactionMode = draftContext?.interactionMode ?? agentWorkspace.selectedInteractionMode
@@ -2716,6 +2817,7 @@ extension AppStore {
                         id: threadID,
                         title: initialTitle,
                         project: draftProject,
+                        allowUnboundProject: draftContext != nil,
                         repoRootPathOverride: draftContext?.repoRootPath,
                         worktreePathOverride: draftContext?.worktreePath,
                         modelSelectionOverride: draftContext?.modelSelection,
@@ -4380,7 +4482,7 @@ extension AppStore {
         refreshConnectState()
     }
 
-    private func iconOwnerPath(for project: Project) -> String {
+    func iconOwnerPath(for project: Project) -> String {
         var cursor = project
         var steps = 0
         while let pid = cursor.worktreeOf,

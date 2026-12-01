@@ -42,12 +42,40 @@ struct PopupLayer: View {
                 case .newThreadProjectPicker:
                     ResizablePopup(spec: .quickOpen) {
                         AgentNewThreadProjectPickerView(
+                            mode: .newThread,
                             projects: store.agentWorkspace.projectsSnapshot,
                             activeProjectID: store.currentProject?.id,
                             focusToken: store.agentWorkspace.newThreadProjectPickerFocusToken,
                             onSelectProject: { projectID in
                                 store.dismissPopup(restoreFocus: false)
                                 store.agentWorkspace.onCreateThreadInProject?(projectID, false)
+                            },
+                            onCreateWithoutProject: {
+                                store.dismissPopup(restoreFocus: false)
+                                store.agentWorkspace.onCreateThreadWithoutProject?()
+                            },
+                            onAddProject: {
+                                store.dismissPopup(restoreFocus: false)
+                                store.presentAddProject()
+                            },
+                            onDismiss: {
+                                store.dismissPopup()
+                            }
+                        )
+                    }
+                case .projectPicker:
+                    ResizablePopup(spec: .quickOpen) {
+                        AgentNewThreadProjectPickerView(
+                            mode: .switchProject,
+                            projects: store.workspaceProjectItemsSnapshot(),
+                            activeProjectID: store.currentProject?.id,
+                            focusToken: store.projectPickerFocusToken,
+                            onSelectProject: { projectID in
+                                store.dismissPopup(restoreFocus: false)
+                                if let target = store.project(projectID) {
+                                    store.select(target)
+                                    store.viewer.focusCanvas()
+                                }
                             },
                             onAddProject: {
                                 store.dismissPopup(restoreFocus: false)

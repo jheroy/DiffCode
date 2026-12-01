@@ -914,6 +914,96 @@ final class AgentTimelineGroupingTests: XCTestCase {
         )
     }
 
+    func testHistoricalProcessFoldNeverHidesSubstantiveReportBeforeLateFollowUp() {
+        let mainReport = """
+        ## 二、协议层传递链路分析
+
+        从 `OrchestrationEngine.startTurn` 往下到各个 Driver，当前存在两个断层：
+
+        | 通道 | 当前真实发送结构 |
+        | --- | --- |
+        | AGY ACP | 先放 1 个整段 text 块 |
+        | Codex | 追加 `localImage` 在末尾 |
+
+        如果你觉得这个方案合适，我可以接下来直接帮你实现。
+        """
+        let addendum = "补充两个刚刚确认到的边界细节：\n1. steer 差异。\n2. Claude 图片大小限制。"
+
+        let items: [AgentTurnItem] = [
+            AgentTurnItem(kind: .thinking(text: "Investigating", isStreaming: false, durationSeconds: 1.5)),
+            AgentTurnItem(kind: .toolCall(id: "c1", title: "Read Driver A", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "我先去翻一下另一个 Driver 的源码～")),
+            AgentTurnItem(kind: .toolCall(id: "c2", title: "Read Driver B", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .toolCall(id: "c3", title: "Read Driver C", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: mainReport)),
+            AgentTurnItem(kind: .thinking(text: "Late subagent telemetry arrived.", isStreaming: false, durationSeconds: 3.0)),
+            AgentTurnItem(kind: .markdown(text: addendum))
+        ]
+
+        let segments = AlmaTimelineSegment.group(items, isTurnActive: false, hasAssistantMarkdownFallback: false)
+        let fold = AlmaThreadTurnView.deriveHistoricalProcessFold(
+            in: segments,
+            isTurnActive: false,
+            hasFallbackAssistantMarkdown: false
+        )
+        XCTAssertNotNil(fold)
+        XCTAssertEqual(fold?.foldedSegments.count, 3)
+        XCTAssertEqual(fold?.toolCount, 3)
+        XCTAssertEqual(fold?.trailingSegments.count, 3)
+
+        if case .item(let firstTrailing)? = fold?.trailingSegments.first,
+           case .markdown(let firstText) = firstTrailing.kind {
+            XCTAssertEqual(firstText, mainReport)
+        } else {
+            XCTFail("Expected mainReport to remain visible as first trailing segment")
+        }
+
+        // Also ensure a substantive reply followed by a verification tool + short wrap-up is never folded.
+        let verifyItems: [AgentTurnItem] = [
+            AgentTurnItem(kind: .toolCall(id: "v1", title: "Read A", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "我再确认一下配置～")),
+            AgentTurnItem(kind: .toolCall(id: "v2", title: "Read B", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: mainReport)),
+            AgentTurnItem(kind: .toolCall(id: "v3", title: "Verify", kind: "execute", input: "swift test", output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "测试已通过。"))
+        ]
+        let verifySegments = AlmaTimelineSegment.group(verifyItems, isTurnActive: false, hasAssistantMarkdownFallback: false)
+        let verifyFold = AlmaThreadTurnView.deriveHistoricalProcessFold(
+            in: verifySegments,
+            isTurnActive: false,
+            hasFallbackAssistantMarkdown: false
+        )
+        XCTAssertNotNil(verifyFold)
+        XCTAssertEqual(verifyFold?.foldedSegments.count, 3)
+        XCTAssertEqual(verifyFold?.trailingSegments.count, 3)
+    }
+
+    func testHistoricalProcessFoldNeverHidesShortFinalReplyFollowedOnlyByThinkingAndAddendum() {
+        let items: [AgentTurnItem] = [
+            AgentTurnItem(kind: .toolCall(id: "s1", title: "Read A", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "正在核对细节～")),
+            AgentTurnItem(kind: .toolCall(id: "s2", title: "Read B", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "已经全部改好并验证通过了。")),
+            AgentTurnItem(kind: .thinking(text: "Late subagent confirmation.", isStreaming: false, durationSeconds: 2.0)),
+            AgentTurnItem(kind: .markdown(text: "补充：后台子代理也确认无遗漏。"))
+        ]
+        let segments = AlmaTimelineSegment.group(items, isTurnActive: false, hasAssistantMarkdownFallback: false)
+        let fold = AlmaThreadTurnView.deriveHistoricalProcessFold(
+            in: segments,
+            isTurnActive: false,
+            hasFallbackAssistantMarkdown: false
+        )
+        XCTAssertNotNil(fold)
+        XCTAssertEqual(fold?.foldedSegments.count, 3)
+        XCTAssertEqual(fold?.trailingSegments.count, 3)
+        if case .item(let firstTrailing)? = fold?.trailingSegments.first,
+           case .markdown(let firstText) = firstTrailing.kind {
+            XCTAssertEqual(firstText, "已经全部改好并验证通过了。")
+        } else {
+            XCTFail("Expected short final reply to remain visible outside fold")
+        }
+    }
+
     func testToolCallEntryCachesFormattedCommandAndPrewarmsPipeline() {
         let entry = AlmaTimelineSegment.ToolCallEntry(
             itemID: UUID(),

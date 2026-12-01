@@ -20,6 +20,8 @@ enum Popup: Equatable {
     case agentConversation
     /// Searchable Project / Worktree picker for creating a new Agent thread (`⌘⇧N`).
     case newThreadProjectPicker
+    /// Searchable Project / Worktree picker for switching active project focus (`⌘⇧P`).
+    case projectPicker
     /// A question or notice (`AppStore.dialog`).
     case dialog
 }
@@ -64,6 +66,7 @@ final class AppStore {
         }
     }
     var popup: Popup?
+    var projectPickerFocusToken: Int = 0
     /// Currently inspected `AgentConversation` in the `.agentConversation` popup.
     var activeAgentConversationID: UUID? = nil
 
@@ -2342,6 +2345,37 @@ final class AppStore {
         }
         quickOpen.prepare(scope: scope)
         present(.quickOpen)
+    }
+
+    /// Shortcut (`⌘⇧P`): presents a searchable Project / Worktree picker and switches main-window focus to the chosen project.
+    func presentProjectSwitcher() {
+        if window?.isKeyWindow != true {
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        if popup == .projectPicker {
+            dismissPopup()
+            return
+        }
+        projectPickerFocusToken += 1
+        present(.projectPicker)
+    }
+
+    /// Builds hierarchical `WorkspaceProjectItem` snapshots for the project switcher and Agent workspace.
+    func workspaceProjectItemsSnapshot() -> [WorkspaceProjectItem] {
+        projects.map { proj in
+            let ownerPath = iconOwnerPath(for: proj)
+            return WorkspaceProjectItem(
+                id: proj.id,
+                name: proj.name,
+                branch: proj.branchLabel,
+                path: proj.url.path,
+                isWorktree: proj.worktreeOf != nil,
+                parentID: proj.worktreeOf,
+                changesCount: proj.changes.count,
+                customIconData: settings.projectCustomIconData(forRepoPath: ownerPath)
+            )
+        }
     }
 
     func showFindInPath() {

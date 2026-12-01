@@ -2610,12 +2610,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let candidate = record.worktreePath ?? record.repoRootPath
         if let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             var isDir: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir),
+               record.projectID == nil,
+               Self.isScratchTmpDirectory(candidate) {
+                try? FileManager.default.createDirectory(atPath: candidate, withIntermediateDirectories: true)
+            }
             guard FileManager.default.fileExists(atPath: candidate, isDirectory: &isDir), isDir.boolValue else {
                 throw OrchestrationError.invalidWorkingDirectory(candidate)
             }
             return URL(fileURLWithPath: candidate, isDirectory: true)
         }
         return URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    }
+
+    private static func isScratchTmpDirectory(_ path: String) -> Bool {
+        let standardized = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
+        let parent = (standardized as NSString).deletingLastPathComponent
+        let name = (standardized as NSString).lastPathComponent
+        return (parent == "/tmp" || parent == "/private/tmp") && name.hasPrefix("dif-scratch-")
     }
 
     private func cancelPendingRequests(for threadID: UUID, decision: RuntimeRequestDecision) {

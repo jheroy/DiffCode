@@ -231,8 +231,10 @@ final class AgentWorkspaceViewModel {
     var onCreateThread: ((AgentThreadOrigin) -> Void)?
     var onCreateWorktreeAndThread: ((UUID?) -> Void)?
     var onCreateThreadInProject: ((UUID, Bool) -> Void)?
+    var onCreateThreadWithoutProject: (() -> Void)?
     var onAddProject: (() -> Void)?
     var onSwitchThreadWorktree: ((UUID?, UUID?) -> Void)?
+    var onSwitchToNoProject: ((UUID?) -> Void)?
     var onSwitchGitBranch: ((UUID?, WorkspaceBranchChoice) -> Void)?
     var onRefreshBranches: ((String) -> Void)?
     var onSelectProject: ((UUID) -> Void)?
@@ -494,6 +496,9 @@ final class AgentWorkspaceViewModel {
     func branchLabel(forThread thread: AgentThreadRecord?) -> String? {
         guard let thread else {
             if let draft = activeDraft {
+                if draft.projectID == nil && draft.repoRootPath == nil {
+                    return nil
+                }
                 if draft.createNewWorktree {
                     return L("New Worktree", "新建 Worktree")
                 }
@@ -519,6 +524,10 @@ final class AgentWorkspaceViewModel {
             if let path = activeWorktreePath, !path.isEmpty {
                 return (path as NSString).lastPathComponent
             }
+            return nil
+        }
+
+        if thread.projectID == nil && thread.repoRootPath == nil {
             return nil
         }
 
@@ -2092,10 +2101,24 @@ struct AgentComposerWorkspaceControls: View {
         thread == nil && viewModel.activeDraft?.createNewWorktree == true
     }
 
+    private var isNoProjectWorkspace: Bool {
+        if let thread {
+            return thread.projectID == nil && thread.repoRootPath == nil
+        }
+        if let draft = viewModel.activeDraft {
+            return draft.projectID == nil && draft.repoRootPath == nil
+        }
+        return false
+    }
+
     private var targetWorkspacePath: String? {
         if isPendingNewWorktree {
             return ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.repoRootPath)
                 ?? ProviderInstanceConfig.nonEmpty(viewModel.activeRepoRootPath)
+        }
+        if isNoProjectWorkspace {
+            return ProviderInstanceConfig.nonEmpty(thread?.worktreePath)
+                ?? ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.worktreePath)
         }
         return ProviderInstanceConfig.nonEmpty(thread?.worktreePath)
             ?? ProviderInstanceConfig.nonEmpty(viewModel.activeDraft?.worktreePath)
@@ -2106,6 +2129,7 @@ struct AgentComposerWorkspaceControls: View {
     }
 
     private var currentWorkspaceItem: WorkspaceProjectItem? {
+        if isNoProjectWorkspace { return nil }
         let all = viewModel.projectsSnapshot
         guard !all.isEmpty else { return nil }
         if !isPendingNewWorktree, let canon = canonical(targetWorkspacePath),
@@ -2139,12 +2163,12 @@ struct AgentComposerWorkspaceControls: View {
     }
 
     var body: some View {
-        let branchTargetPath = isPendingNewWorktree ? nil : targetWorkspacePath
+        let branchTargetPath = (isPendingNewWorktree || isNoProjectWorkspace) ? nil : targetWorkspacePath
         let branchTargetKey = canonical(branchTargetPath)
         let currentBranchText = isPendingNewWorktree
             ? L("Auto New Branch", "自动新建分支")
             : (viewModel.branchLabel(forThread: thread) ?? L("Branch", "分支"))
-        let showWorkspacePills = !viewModel.projectsSnapshot.isEmpty || thread != nil
+        let showWorkspacePills = !viewModel.projectsSnapshot.isEmpty || thread != nil || viewModel.activeDraft != nil
         let activeSelection = thread?.modelSelection ?? viewModel.selectedModelSelection
         let activeInstance = viewModel.activeInstance(for: activeSelection)
 
@@ -2152,11 +2176,15 @@ struct AgentComposerWorkspaceControls: View {
             if showWorkspacePills {
                 HStack(spacing: 6) {
                     projectWorktreePill
-                    branchSelectorPill(
-                        targetPath: branchTargetPath,
-                        targetKey: branchTargetKey,
-                        branchText: currentBranchText
-                    )
+                    if isNoProjectWorkspace {
+                        scratchDirectoryPill(path: targetWorkspacePath)
+                    } else {
+                        branchSelectorPill(
+                            targetPath: branchTargetPath,
+                            targetKey: branchTargetKey,
+                            branchText: currentBranchText
+                        )
+                    }
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .layoutPriority(0)
@@ -2198,6 +2226,9 @@ struct AgentComposerWorkspaceControls: View {
         let iconData = root?.customIconData ?? current?.customIconData
 
         let workspaceTitle: String = {
+            if isNoProjectWorkspace {
+                return L("No Project", "无项目")
+            }
             if isPendingNewWorktree {
                 return "\(root?.name ?? L("Project", "项目")) / \(L("New Worktree", "新建 Worktree"))"
             }
@@ -2217,14 +2248,23 @@ struct AgentComposerWorkspaceControls: View {
         }()
 
         let pillLabel = HStack(spacing: 4.5) {
-            ProjectAvatarView(
-                name: iconName,
-                repoPath: iconPath,
-                customIconData: iconData,
-                size: 13
-            )
-            .fixedSize()
-            .opacity(canSwitchWorkspace ? 1.0 : 0.72)
+            if isNoProjectWorkspace {
+                Image(systemName: "bubble.left.and.text.bubble.right")
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.difAccent)
+                    .frame(width: 13, height: 13)
+                    .fixedSize()
+                    .opacity(canSwitchWorkspace ? 1.0 : 0.78)
+            } else {
+                ProjectAvatarView(
+                    name: iconName,
+                    repoPath: iconPath,
+                    customIconData: iconData,
+                    size: 13
+                )
+                .fixedSize()
+                .opacity(canSwitchWorkspace ? 1.0 : 0.72)
+            }
 
             Text(workspaceTitle)
                 .font(.ui(size: 11, weight: .medium))
@@ -2247,12 +2287,25 @@ struct AgentComposerWorkspaceControls: View {
 
         if canSwitchWorkspace {
             Menu {
+                if viewModel.onSwitchToNoProject != nil {
+                    AlignedMenuChoiceRow(
+                        title: L("No Project (Temporary /tmp/)", "无项目（临时目录 /tmp/）"),
+                        isSelected: isNoProjectWorkspace
+                    ) {
+                        viewModel.onSwitchToNoProject?(thread?.id)
+                    } icon: {
+                        Image(systemName: "bubble.left.and.text.bubble.right")
+                    }
+
+                    Divider()
+                }
+
                 let roots = viewModel.projectsSnapshot.filter { !$0.isWorktree }
                 let listRoots = roots.isEmpty ? viewModel.projectsSnapshot : roots
                 ForEach(listRoots) { rootProj in
                     let children = viewModel.projectsSnapshot.filter { $0.isWorktree && $0.parentID == rootProj.id }
                     let rootCanon = canonical(rootProj.path)
-                    let rootSelected = !isPendingNewWorktree && rootCanon == canonical(targetWorkspacePath)
+                    let rootSelected = !isNoProjectWorkspace && !isPendingNewWorktree && rootCanon == canonical(targetWorkspacePath)
                     let rootIcon = EntityIconUtils.projectMenuNSImage(
                         name: rootProj.name,
                         repoPath: rootProj.path,
@@ -2272,7 +2325,7 @@ struct AgentComposerWorkspaceControls: View {
 
                     ForEach(children) { wt in
                         let wtCanon = canonical(wt.path)
-                        let wtSelected = !isPendingNewWorktree && wtCanon == canonical(targetWorkspacePath)
+                        let wtSelected = !isNoProjectWorkspace && !isPendingNewWorktree && wtCanon == canonical(targetWorkspacePath)
                         let wtBranch = wt.branch.isEmpty ? "" : " · \(wt.branch)"
                         AlignedMenuChoiceRow(
                             title: "  \(rootProj.name) / \(wt.name)\(wtBranch)",
@@ -2285,18 +2338,20 @@ struct AgentComposerWorkspaceControls: View {
                     }
                 }
 
-                Divider()
+                if root != nil {
+                    Divider()
 
-                let baseTitle = root?.name ?? L("Current Project", "当前项目")
-                AlignedMenuChoiceRow(
-                    title: thread == nil
-                        ? L("New Worktree under \(baseTitle) (On Send)", "在 \(baseTitle) 下新建 Worktree（发送时创建）")
-                        : L("New Worktree…", "新建 Worktree…"),
-                    isSelected: isPendingNewWorktree
-                ) {
-                    viewModel.onSwitchThreadWorktree?(thread?.id, nil)
-                } icon: {
-                    Image(systemName: "plus.circle")
+                    let baseTitle = root?.name ?? L("Current Project", "当前项目")
+                    AlignedMenuChoiceRow(
+                        title: thread == nil
+                            ? L("New Worktree under \(baseTitle) (On Send)", "在 \(baseTitle) 下新建 Worktree（发送时创建）")
+                            : L("New Worktree…", "新建 Worktree…"),
+                        isSelected: isPendingNewWorktree
+                    ) {
+                        viewModel.onSwitchThreadWorktree?(thread?.id, nil)
+                    } icon: {
+                        Image(systemName: "plus.circle")
+                    }
                 }
             } label: {
                 pillLabel
@@ -2308,8 +2363,44 @@ struct AgentComposerWorkspaceControls: View {
             .difHelp(L("Switch Project or Worktree (editable before sending)", "切换项目或 Worktree（发送前可修改）"))
         } else {
             pillLabel
-                .difHelp(L("Project & Worktree locked after sending", "会话发送后已锁定项目与 Worktree"))
+                .difHelp(
+                    isNoProjectWorkspace
+                        ? L("No-project general chat · Working directory: \(targetWorkspacePath ?? "/tmp/")", "无项目自由对话 · 工作目录：\(targetWorkspacePath ?? "/tmp/")")
+                        : L("Project & Worktree locked after sending", "会话发送后已锁定项目与 Worktree")
+                )
         }
+    }
+
+    @ViewBuilder
+    private func scratchDirectoryPill(path: String?) -> some View {
+        let displayPath = path ?? "/tmp/"
+        Button {
+            if let path {
+                let url = URL(fileURLWithPath: path, isDirectory: true)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                }
+            }
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: "folder")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize()
+                Text(displayPath)
+                    .font(.code(10.5))
+                    .foregroundStyle(Color.difText3)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(minWidth: 28, alignment: .leading)
+            }
+            .padding(.horizontal, 4)
+            .frame(minWidth: 0)
+            .frame(height: UI.s(21))
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .buttonStyle(.plain)
+        .difHelp(L("Temporary working directory: \(displayPath) (click to reveal in Finder)", "临时工作目录：\(displayPath)（点击在 Finder 中显示）"))
     }
 
     @ViewBuilder
@@ -5012,6 +5103,9 @@ struct AgentTimelineScrollView: View {
             recentSentTurnIDs: scopedRecentSentTurnIDs,
             isClosedEmpty: thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession,
             isPendingNewWorktree: thread == nil && viewModel.activeDraft?.createNewWorktree == true,
+            scratchWorkingPath: (thread == nil && viewModel.activeDraft?.projectID == nil && viewModel.activeDraft?.repoRootPath == nil)
+                ? viewModel.activeDraft?.worktreePath
+                : nil,
             onAskSelectionOverride: onAskSelectionOverride,
             onCiteSelectionOverride: onCiteSelectionOverride
         )
@@ -5040,6 +5134,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let recentSentTurnIDs: Set<UUID>
     let isClosedEmpty: Bool
     let isPendingNewWorktree: Bool
+    let scratchWorkingPath: String?
     let onAskSelectionOverride: ((String) -> Void)?
     let onCiteSelectionOverride: ((UUID, String, String?, String?) -> Void)?
 
@@ -5061,6 +5156,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && lhs.recentSentTurnIDs == rhs.recentSentTurnIDs
             && lhs.isClosedEmpty == rhs.isClosedEmpty
             && lhs.isPendingNewWorktree == rhs.isPendingNewWorktree
+            && lhs.scratchWorkingPath == rhs.scratchWorkingPath
     }
 
     @State private var isNearBottom = true
@@ -5586,18 +5682,38 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 }
                 }
             } else {
+                let emptySymbol: String = if isPendingNewWorktree {
+                    "arrow.triangle.branch"
+                } else if isClosedEmpty {
+                    "bubble.left"
+                } else {
+                    "bubble.left.and.text.bubble.right"
+                }
+                let resolvedEmptyTitle: String = if isPendingNewWorktree {
+                    L("New Worktree Thread", "新建 Worktree 会话")
+                } else if let scratchWorkingPath, !scratchWorkingPath.isEmpty {
+                    L("General Chat (No Project)", "无项目会话（自由对话）")
+                } else if isClosedEmpty {
+                    L("No Active Thread", "无打开会话")
+                } else {
+                    emptyTitle
+                }
+                let resolvedEmptyDetail: String = if isPendingNewWorktree {
+                    L("Type a prompt below — a new worktree, branch, and thread will be created when you send.",
+                      "在下方输入任务 — 发送时将自动新建 Worktree、分支与会话。")
+                } else if let scratchWorkingPath, !scratchWorkingPath.isEmpty {
+                    L("Ask questions unrelated to any project. Temporary working directory: \(scratchWorkingPath)",
+                      "可询问与任何项目无关的问题，临时工作目录：\(scratchWorkingPath)")
+                } else if isClosedEmpty {
+                    L("Select a thread from the sidebar, press ⌘N, or type below to start a new conversation.",
+                      "可在左侧选择会话、按 ⌘N，或在下方直接输入开始新会话。")
+                } else {
+                    emptyDetail
+                }
                 EmptyListState(
-                    symbol: isPendingNewWorktree ? "arrow.triangle.branch" : (isClosedEmpty ? "bubble.left" : "bubble.left.and.text.bubble.right"),
-                    title: isPendingNewWorktree
-                        ? L("New Worktree Thread", "新建 Worktree 会话")
-                        : (isClosedEmpty ? L("No Active Thread", "无打开会话") : emptyTitle),
-                    detail: isPendingNewWorktree
-                        ? L("Type a prompt below — a new worktree, branch, and thread will be created when you send.",
-                            "在下方输入任务 — 发送时将自动新建 Worktree、分支与会话。")
-                        : (isClosedEmpty
-                            ? L("Select a thread from the sidebar, press ⌘N, or type below to start a new conversation.",
-                                "可在左侧选择会话、按 ⌘N，或在下方直接输入开始新会话。")
-                            : emptyDetail)
+                    symbol: emptySymbol,
+                    title: resolvedEmptyTitle,
+                    detail: resolvedEmptyDetail
                 )
                 .padding(.bottom, max(0, bottomOverlayInset))
             }
@@ -7369,7 +7485,7 @@ struct AgentComposerPanel: View {
             !(viewModel.quotaByInstanceID[$0.id]?.items.isEmpty ?? true)
                 || viewModel.refreshingQuotaInstanceIDs.contains($0.id)
         } ?? false
-        let showWorkspaceControls = !viewModel.projectsSnapshot.isEmpty || thread != nil || hasActiveQuota
+        let showWorkspaceControls = !viewModel.projectsSnapshot.isEmpty || thread != nil || viewModel.activeDraft != nil || hasActiveQuota
 
         return VStack(alignment: .leading, spacing: 8) {
                 if !displayedSlashItems.isEmpty {
@@ -11330,7 +11446,7 @@ struct SchedulesAndSkillsSheet: View {
     }
 }
 
-// MARK: - New Thread Project / Worktree Picker (⌘⇧N)
+// MARK: - Project / Worktree Picker (⌘⇧N / ⌘⇧P)
 
 /// Pure hierarchical ordering, fuzzy matching, and ranking logic for `AgentNewThreadProjectPickerView`.
 enum NewThreadProjectPickerLogic {
@@ -11341,6 +11457,66 @@ enum NewThreadProjectPickerLogic {
         let matchedPositions: [Int]
 
         var id: UUID { item.id }
+    }
+
+    enum PickerRow: Identifiable, Equatable {
+        case noProject(matchedPositions: [Int])
+        case project(Entry)
+
+        var id: String {
+            switch self {
+            case .noProject: return "no-project"
+            case .project(let entry): return "project:\(entry.id.uuidString)"
+            }
+        }
+    }
+
+    static var noProjectTitle: String {
+        L("No Project (General Chat)", "无项目创建（自由对话）")
+    }
+
+    private static let noProjectSearchAliases: [String] = [
+        "no project",
+        "noproject",
+        "general",
+        "scratch",
+        "tmp",
+        "/tmp",
+        "chat",
+        "free",
+        "无项目",
+        "无项目创建",
+        "自由对话",
+        "临时",
+        "无关",
+    ]
+
+    static func rows(
+        from projects: [WorkspaceProjectItem],
+        query: String,
+        includeNoProject: Bool
+    ) -> [PickerRow] {
+        let projectRows = entries(from: projects, query: query).map { PickerRow.project($0) }
+        guard includeNoProject else { return projectRows }
+
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else {
+            return [.noProject(matchedPositions: [])] + projectRows
+        }
+
+        let lowerQuery = trimmedQuery.lowercased()
+        let queryBytes = Array(lowerQuery.utf8)
+        let title = noProjectTitle
+        let titleMatch = Fuzzy.match(query: queryBytes, candidate: title, wantPositions: true)
+        let aliasMatch = noProjectSearchAliases.contains { alias in
+            alias.localizedCaseInsensitiveContains(trimmedQuery)
+                || Fuzzy.match(query: queryBytes, candidate: alias, wantPositions: false) != nil
+        }
+
+        guard titleMatch != nil || aliasMatch else {
+            return projectRows
+        }
+        return [.noProject(matchedPositions: titleMatch?.positions ?? [])] + projectRows
     }
 
     /// Returns projects and their nested worktrees ordered for display, or filtered/ranked by `query`.
@@ -11450,32 +11626,50 @@ enum NewThreadProjectPickerLogic {
     }
 }
 
-/// Spotlight-style searchable Project & Worktree picker for starting a new Agent thread (`⌘⇧N`).
+/// Spotlight-style searchable Project & Worktree picker for starting a new Agent thread (`⌘⇧N`)
+/// or switching active project focus (`⌘⇧P`).
 struct AgentNewThreadProjectPickerView: View {
+    enum Mode: Equatable {
+        case newThread
+        case switchProject
+    }
+
+    var mode: Mode = .newThread
     let projects: [WorkspaceProjectItem]
     let activeProjectID: UUID?
     let focusToken: Int
     let onSelectProject: (UUID) -> Void
+    var onCreateWithoutProject: (() -> Void)? = nil
     var onAddProject: (() -> Void)? = nil
     let onDismiss: () -> Void
 
     @State private var query: String = ""
     @State private var selectedIndex: Int = 0
 
-    private var entries: [NewThreadProjectPickerLogic.Entry] {
-        NewThreadProjectPickerLogic.entries(from: projects, query: query)
+    private var includeNoProject: Bool {
+        mode == .newThread && onCreateWithoutProject != nil
+    }
+
+    private var rows: [NewThreadProjectPickerLogic.PickerRow] {
+        NewThreadProjectPickerLogic.rows(
+            from: projects,
+            query: query,
+            includeNoProject: includeNoProject
+        )
     }
 
     var body: some View {
-        let items = entries
+        let items = rows
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Image(systemName: "folder.badge.plus")
+                Image(systemName: mode == .newThread ? "folder.badge.plus" : "folder")
                     .font(.ui(size: 15, weight: .medium))
                     .foregroundStyle(Color.difAccent)
                 SearchField(
                     text: $query,
-                    placeholder: L("New thread in project or worktree…", "搜索项目或 Worktree 以新建会话…"),
+                    placeholder: mode == .newThread
+                        ? L("New thread in project or worktree…", "搜索项目或 Worktree 以新建会话…")
+                        : L("Switch to project or worktree…", "搜索并切换到项目或 Worktree…"),
                     font: .systemFont(ofSize: 16 * UI.scale),
                     focusToken: focusToken,
                     onMove: { delta in
@@ -11532,13 +11726,24 @@ struct AgentNewThreadProjectPickerView: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 2) {
-                            ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
-                                pickerRow(entry: entry, isSelected: index == min(selectedIndex, items.count - 1))
-                                    .id(entry.id)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture {
-                                        onSelectProject(entry.item.id)
-                                    }
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, row in
+                                let isSelected = index == min(selectedIndex, items.count - 1)
+                                switch row {
+                                case .noProject(let matchedPositions):
+                                    noProjectRow(matchedPositions: matchedPositions, isSelected: isSelected)
+                                        .id(row.id)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            onCreateWithoutProject?()
+                                        }
+                                case .project(let entry):
+                                    pickerRow(entry: entry, isSelected: isSelected)
+                                        .id(row.id)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture {
+                                            onSelectProject(entry.item.id)
+                                        }
+                                }
                             }
                         }
                         .padding(.vertical, 6)
@@ -11561,16 +11766,29 @@ struct AgentNewThreadProjectPickerView: View {
                 }
                 HStack(spacing: 4) {
                     KeyCaps(shortcut: "↩", size: 10)
-                    Text(L("New Thread", "新建会话")).font(.ui(size: 11)).foregroundStyle(Color.difText3)
+                    Text(mode == .newThread ? L("New Thread", "新建会话") : L("Switch Project", "切换项目"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
                 }
                 HStack(spacing: 4) {
                     KeyCaps(shortcut: "Esc", size: 10)
                     Text(L("Close", "关闭")).font(.ui(size: 11)).foregroundStyle(Color.difText3)
                 }
                 Spacer()
-                Text(items.count == 1 ? L("1 target", "1 个工作区") : L("\(items.count) targets", "\(items.count) 个工作区"))
-                    .font(.ui(size: 11))
-                    .foregroundStyle(Color.difText3)
+                if projects.isEmpty, let onAddProject, includeNoProject {
+                    Button {
+                        onAddProject()
+                    } label: {
+                        Label(L("Add Project…", "添加项目…"), systemImage: "plus.rectangle.on.folder")
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(Color.difAccent)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text(items.count == 1 ? L("1 target", "1 个目标") : L("\(items.count) targets", "\(items.count) 个目标"))
+                        .font(.ui(size: 11))
+                        .foregroundStyle(Color.difText3)
+                }
             }
             .padding(.horizontal, 14)
             .frame(height: UI.s(30))
@@ -11584,13 +11802,60 @@ struct AgentNewThreadProjectPickerView: View {
         }
     }
 
-    private func activateSelection(in items: [NewThreadProjectPickerLogic.Entry]) {
+    private func activateSelection(in items: [NewThreadProjectPickerLogic.PickerRow]) {
         guard !items.isEmpty else {
             if projects.isEmpty { onAddProject?() }
             return
         }
         let clamped = min(max(0, selectedIndex), items.count - 1)
-        onSelectProject(items[clamped].item.id)
+        switch items[clamped] {
+        case .noProject:
+            onCreateWithoutProject?()
+        case .project(let entry):
+            onSelectProject(entry.item.id)
+        }
+    }
+
+    private func noProjectRow(matchedPositions: [Int], isSelected: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bubble.left.and.text.bubble.right")
+                .font(.ui(size: 12, weight: .semibold))
+                .foregroundStyle(Color.difAccent)
+                .frame(width: UI.s(18))
+
+            Text(FuzzyHighlight.text(
+                NewThreadProjectPickerLogic.noProjectTitle,
+                positions: matchedPositions,
+                offset: 0,
+                base: Color.difText,
+                size: 13,
+                weight: .medium
+            ))
+            .lineLimit(1)
+            .layoutPriority(1)
+
+            Text(L("Scratch", "自由对话"))
+                .font(.ui(size: 10, weight: .medium))
+                .foregroundStyle(Color.difAccent)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.difAccent.opacity(0.12)))
+                .lineLimit(1)
+
+            Spacer(minLength: 6)
+
+            Text("/tmp/")
+                .font(.code(10.5))
+                .foregroundStyle(Color.difText3)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: UI.s(34))
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isSelected ? Color.difSelection : Color.clear)
+        )
+        .padding(.horizontal, 6)
     }
 
     private func pickerRow(entry: NewThreadProjectPickerLogic.Entry, isSelected: Bool) -> some View {
