@@ -5181,14 +5181,15 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         private var isPublishScheduled = false
 
-        init() {
+        override init(frame frameRect: NSRect = .zero) {
             let textStorage = NSTextStorage()
             textStorage.addLayoutManager(markdownLayoutManager)
-            let textContainer = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+            let width = frameRect.width > 0 ? frameRect.width : 400
+            let textContainer = NSTextContainer(size: NSSize(width: width, height: CGFloat.greatestFiniteMagnitude))
             textContainer.widthTracksTextView = true
             textContainer.lineFragmentPadding = 0
             markdownLayoutManager.addTextContainer(textContainer)
-            super.init(frame: .zero, textContainer: textContainer)
+            super.init(frame: frameRect, textContainer: textContainer)
         }
 
         required init?(coder: NSCoder) {

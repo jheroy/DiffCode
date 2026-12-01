@@ -3998,41 +3998,18 @@ extension AppStore {
         return targetProject ?? currentProject
     }
 
-    private func owningProject(projectID: UUID?, repoRootPath: String?, worktreePath: String?) -> Project? {
-        let wtMatch = worktreePath.flatMap { matchingOpenProject(forPath: $0) }
-        if let pid = projectID, let direct = project(pid) {
-            if let wtMatch, wtMatch.id != direct.id,
-               wtMatch.worktreeOf == direct.id || wtMatch.url.path.hasPrefix(direct.url.path + "/") {
-                return wtMatch
-            }
-            return direct
-        }
-        if let wtMatch { return wtMatch }
-        if let repoPath = repoRootPath, let repoMatch = matchingOpenProject(forPath: repoPath) {
-            return repoMatch
-        }
-        return nil
-    }
-
     private func activeAgentComposerBelongs(to targetProject: Project?) -> Bool {
+        guard !agentWorkspace.hasClosedActiveSession else { return false }
         if let thread = agentWorkspace.selectedThread {
             guard !thread.isArchived, !thread.isSettled else { return false }
-            let owner = owningProject(
-                projectID: thread.projectID,
-                repoRootPath: thread.repoRootPath,
-                worktreePath: thread.worktreePath
-            )
+            let owner = owningProject(forThread: thread)
             if let targetProject {
                 return owner?.id == targetProject.id
             }
             return owner == nil && thread.projectID == nil && thread.repoRootPath == nil
         }
         if let draft = agentWorkspace.activeDraft {
-            let owner = owningProject(
-                projectID: draft.projectID,
-                repoRootPath: draft.repoRootPath,
-                worktreePath: draft.worktreePath
-            )
+            let owner = owningProject(forDraft: draft)
             if let targetProject {
                 return owner?.id == targetProject.id
             }
@@ -4055,7 +4032,7 @@ extension AppStore {
 
         if activeAgentComposerBelongs(to: resolvedProject) {
             if selectInMainWindow, let resolvedProject, selectedProjectID != resolvedProject.id {
-                select(resolvedProject)
+                select(resolvedProject, reconcileAgentPane: false)
             }
             openAgentWorkspace(autoCollapseListIfNeeded: true)
         } else {
@@ -4107,13 +4084,6 @@ extension AppStore {
 
         startAgentServicesIfNeeded()
 
-        let project = resolveViewerSelectionTargetProject(explicit: targetProject)
-        if let project,
-           settings.agentLayoutMode != .detachedWindow,
-           selectedProjectID != project.id {
-            select(project)
-        }
-
         if let currentThreadID = agentWorkspace.selectedThread?.id {
             agentWorkspace.syncActiveRealThreadUnsentState(for: currentThreadID)
         } else if agentWorkspace.activeDraftID != nil {
@@ -4124,6 +4094,13 @@ extension AppStore {
         }
         if !agentWorkspace.pendingAttachments.isEmpty {
             agentWorkspace.pendingAttachments = []
+        }
+
+        let project = resolveViewerSelectionTargetProject(explicit: targetProject)
+        if let project,
+           settings.agentLayoutMode != .detachedWindow,
+           selectedProjectID != project.id {
+            select(project)
         }
 
         openAgentWorkspace(autoCollapseListIfNeeded: true)
