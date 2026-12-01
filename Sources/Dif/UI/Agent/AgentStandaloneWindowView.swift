@@ -45,16 +45,15 @@ struct AgentStandaloneWindowView: View {
         thread?.origin != .subagent && !viewModel.pendingAttachments.isEmpty
     }
 
-    private var composerBaseDockInset: CGFloat {
-        composerDockHeight + (hasQueuedStrip && queuedStripHeight > 0 ? queuedStripHeight + 6 : 0)
-    }
-
-    private var composerPlusAttachmentsInset: CGFloat {
-        composerBaseDockInset + (hasPendingAttachments && attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0)
-    }
-
-    private var totalBottomDockInset: CGFloat {
-        composerPlusAttachmentsInset + (taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + 8 : 0)
+    private var dockInsets: AgentComposerDockInsets {
+        AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: composerDockHeight,
+            queuedStripHeight: queuedStripHeight,
+            hasQueuedStrip: hasQueuedStrip,
+            attachmentStripHeight: attachmentStripHeight,
+            hasPendingAttachments: hasPendingAttachments,
+            taskStepsOverlayHeight: taskStepsOverlayHeight
+        )
     }
 
     var body: some View {
@@ -841,7 +840,7 @@ struct AgentStandaloneWindowView: View {
                     containerWidth: geo.size.width,
                     containerHeight: geo.size.height,
                     chatWidthMode: viewModel.effectiveChatWidthMode,
-                    composerDockHeight: composerPlusAttachmentsInset,
+                    composerDockHeight: dockInsets.taskStepsDockHeight,
                     onHeightChange: { newHeight in
                         if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
                             taskStepsOverlayHeight = newHeight
@@ -854,7 +853,7 @@ struct AgentStandaloneWindowView: View {
                     viewModel: viewModel,
                     thread: thread,
                     containerSize: geo.size,
-                    composerDockHeight: totalBottomDockInset
+                    composerDockHeight: dockInsets.floatingQuestionDockHeight
                 )
             }
             .overlay {
@@ -929,7 +928,7 @@ struct AgentStandaloneWindowView: View {
                     viewModel: viewModel,
                     thread: thread,
                     containerWidth: availableWidth,
-                    bottomOverlayInset: totalBottomDockInset
+                    bottomOverlayInset: dockInsets.timelineBottomOverlayInset
                 )
 
                 VStack(spacing: 6) {

@@ -3665,4 +3665,76 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(targetRightPane.project?.id, projA.id)
         XCTAssertEqual(targetRightPane.directory?.standardizedFileURL.path, dirA.standardizedFileURL.path)
     }
+
+    func testFloatingAttachmentStripDoesNotAlterTimelineBottomOverlayInset() {
+        // Baseline without pending attachments: timeline inset only accounts for composer + queued/task overlays.
+        let baseline = AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: 120,
+            queuedStripHeight: 36,
+            hasQueuedStrip: true,
+            attachmentStripHeight: 0,
+            hasPendingAttachments: false,
+            taskStepsOverlayHeight: 0
+        )
+        XCTAssertEqual(baseline.timelineBottomOverlayInset, 162)
+        XCTAssertEqual(baseline.taskStepsDockHeight, 162)
+        XCTAssertEqual(baseline.floatingQuestionDockHeight, 162)
+
+        // Pasting an image opens the floating attachment strip (82pt tall):
+        // floating overlays shift above it, while timelineBottomOverlayInset stays strictly invariant.
+        let withPastedImage = AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: 120,
+            queuedStripHeight: 36,
+            hasQueuedStrip: true,
+            attachmentStripHeight: 82,
+            hasPendingAttachments: true,
+            taskStepsOverlayHeight: 0
+        )
+        XCTAssertEqual(withPastedImage.timelineBottomOverlayInset, baseline.timelineBottomOverlayInset)
+        XCTAssertEqual(withPastedImage.taskStepsDockHeight, 252)
+        XCTAssertEqual(withPastedImage.floatingQuestionDockHeight, 252)
+
+        // With an active task steps overlay visible too, pasting/removing attachments still leaves timeline inset untouched.
+        let withTaskStepsNoImage = AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: 120,
+            queuedStripHeight: 0,
+            hasQueuedStrip: false,
+            attachmentStripHeight: 0,
+            hasPendingAttachments: false,
+            taskStepsOverlayHeight: 48
+        )
+        let withTaskStepsAndImage = AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: 120,
+            queuedStripHeight: 0,
+            hasQueuedStrip: false,
+            attachmentStripHeight: 82,
+            hasPendingAttachments: true,
+            taskStepsOverlayHeight: 48
+        )
+        XCTAssertEqual(withTaskStepsNoImage.timelineBottomOverlayInset, 176)
+        XCTAssertEqual(withTaskStepsAndImage.timelineBottomOverlayInset, withTaskStepsNoImage.timelineBottomOverlayInset)
+        XCTAssertEqual(withTaskStepsAndImage.taskStepsDockHeight, 210)
+        XCTAssertEqual(withTaskStepsAndImage.floatingQuestionDockHeight, 266)
+
+        // Side-chat compact spacing also keeps timeline inset unchanged when attachments are added or removed.
+        let sideBaseline = AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: 68,
+            attachmentStripHeight: 0,
+            hasPendingAttachments: false,
+            attachmentGap: 6,
+            taskStepsOverlayHeight: 40,
+            taskStepsGap: 6
+        )
+        let sideWithImage = AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: 68,
+            attachmentStripHeight: 74,
+            hasPendingAttachments: true,
+            attachmentGap: 6,
+            taskStepsOverlayHeight: 40,
+            taskStepsGap: 6
+        )
+        XCTAssertEqual(sideBaseline.timelineBottomOverlayInset, 114)
+        XCTAssertEqual(sideWithImage.timelineBottomOverlayInset, sideBaseline.timelineBottomOverlayInset)
+        XCTAssertEqual(sideWithImage.taskStepsDockHeight, 148)
+    }
 }

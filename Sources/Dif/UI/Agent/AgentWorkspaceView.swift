@@ -1949,16 +1949,15 @@ struct AgentWorkspaceView: View {
         thread?.origin != .subagent && !viewModel.pendingAttachments.isEmpty
     }
 
-    private var composerBaseDockInset: CGFloat {
-        composerDockHeight + (hasQueuedStrip && queuedStripHeight > 0 ? queuedStripHeight + 6 : 0)
-    }
-
-    private var composerPlusAttachmentsInset: CGFloat {
-        composerBaseDockInset + (hasPendingAttachments && attachmentStripHeight > 0 ? attachmentStripHeight + 8 : 0)
-    }
-
-    private var totalBottomDockInset: CGFloat {
-        composerPlusAttachmentsInset + (taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + 8 : 0)
+    private var dockInsets: AgentComposerDockInsets {
+        AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: composerDockHeight,
+            queuedStripHeight: queuedStripHeight,
+            hasQueuedStrip: hasQueuedStrip,
+            attachmentStripHeight: attachmentStripHeight,
+            hasPendingAttachments: hasPendingAttachments,
+            taskStepsOverlayHeight: taskStepsOverlayHeight
+        )
     }
 
     var body: some View {
@@ -1993,7 +1992,7 @@ struct AgentWorkspaceView: View {
                         containerWidth: mainColumnWidth,
                         containerHeight: geo.size.height,
                         chatWidthMode: viewModel.effectiveChatWidthMode,
-                        composerDockHeight: composerPlusAttachmentsInset,
+                        composerDockHeight: dockInsets.taskStepsDockHeight,
                         onHeightChange: { newHeight in
                             if abs(newHeight - taskStepsOverlayHeight) > 0.5 {
                                 taskStepsOverlayHeight = newHeight
@@ -2006,7 +2005,7 @@ struct AgentWorkspaceView: View {
                         viewModel: viewModel,
                         thread: thread,
                         containerSize: CGSize(width: mainColumnWidth, height: geo.size.height),
-                        composerDockHeight: totalBottomDockInset
+                        composerDockHeight: dockInsets.floatingQuestionDockHeight
                     )
                 }
                 .overlay {
@@ -2165,7 +2164,7 @@ struct AgentWorkspaceView: View {
                     viewModel: viewModel,
                     thread: thread,
                     containerWidth: availableWidth,
-                    bottomOverlayInset: totalBottomDockInset
+                    bottomOverlayInset: dockInsets.timelineBottomOverlayInset
                 )
 
                 // Floating bottom dock: queued messages + composer (leaving room above for task overlays).
@@ -4364,7 +4363,9 @@ private final class TimelineDampedScroller {
             var insets = scrollView.scrollerInsets
             insets.bottom = inset
             scrollView.scrollerInsets = insets
-            scrollView.tile()
+            if isManualScrollerVisible || scrollView.hasVerticalScroller {
+                scrollView.tile()
+            }
         }
     }
 
@@ -4886,6 +4887,14 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
         nsView.scroller = nil
         coordinator.lastScrollView = nil
     }
+}
+
+/// Resolved bottom dock offsets for floating overlays vs. the timeline scroll area.
+/// The floating attachment strip hovers over the timeline without pushing timeline content insets.
+struct AgentComposerDockInsets: Equatable, Sendable {
+    let taskStepsDockHeight: CGFloat
+    let floatingQuestionDockHeight: CGFloat
+    let timelineBottomOverlayInset: CGFloat
 }
 
 /// Smoothly auto-scrolling timeline shared by the main pane, standalone window, and side-chat drawer.
@@ -5475,6 +5484,31 @@ struct AgentTimelineScrollView: View {
                 }
             }
         }
+    }
+
+    /// Computes bottom dock insets separately for floating overlays and the timeline scroll area.
+    /// Pending attachment strips float above the composer without altering `timelineBottomOverlayInset`.
+    nonisolated static func resolveDockInsets(
+        composerDockHeight: CGFloat,
+        queuedStripHeight: CGFloat = 0,
+        hasQueuedStrip: Bool = false,
+        queuedGap: CGFloat = 6,
+        attachmentStripHeight: CGFloat,
+        hasPendingAttachments: Bool,
+        attachmentGap: CGFloat = 8,
+        taskStepsOverlayHeight: CGFloat,
+        taskStepsGap: CGFloat = 8
+    ) -> AgentComposerDockInsets {
+        let baseDock = composerDockHeight
+            + (hasQueuedStrip && queuedStripHeight > 0 ? queuedStripHeight + queuedGap : 0)
+        let plusAttachments = baseDock
+            + (hasPendingAttachments && attachmentStripHeight > 0 ? attachmentStripHeight + attachmentGap : 0)
+        let taskStepsReserve = taskStepsOverlayHeight > 0 ? taskStepsOverlayHeight + taskStepsGap : 0
+        return AgentComposerDockInsets(
+            taskStepsDockHeight: plusAttachments,
+            floatingQuestionDockHeight: plusAttachments + taskStepsReserve,
+            timelineBottomOverlayInset: baseDock + taskStepsReserve
+        )
     }
 
     /// Only finished (non-running), active (non-settled, non-archived) threads keep a remembered scroll offset.
@@ -6192,9 +6226,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         Task { @MainActor in
                             await Task.yield()
                             guard isNearBottom, !dampedScroller.hasRecentUserScrollInput else { return }
-                            if !dampedScroller.chaseBottom(omega: 10.5, onSettled: {
-                                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
-                            }) {
+                            if !dampedScroller.chaseBottom(omega: 10.5) {
                                 withAnimation(.almaDisclosureSpring) {
                                     proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                                 }
@@ -9803,14 +9835,15 @@ struct AgentSideChatDrawer: View {
 
     private var dark: Bool { colorScheme == .dark }
 
-    private var sidePlusAttachmentsInset: CGFloat {
-        sideComposerDockHeight
-            + (!sidePendingAttachments.isEmpty && sideAttachmentStripHeight > 0 ? sideAttachmentStripHeight + 6 : 0)
-    }
-
-    private var sideTotalBottomDockInset: CGFloat {
-        sidePlusAttachmentsInset
-            + (sideTaskStepsOverlayHeight > 0 ? sideTaskStepsOverlayHeight + 6 : 0)
+    private var sideDockInsets: AgentComposerDockInsets {
+        AgentTimelineScrollView.resolveDockInsets(
+            composerDockHeight: sideComposerDockHeight,
+            attachmentStripHeight: sideAttachmentStripHeight,
+            hasPendingAttachments: !sidePendingAttachments.isEmpty,
+            attachmentGap: 6,
+            taskStepsOverlayHeight: sideTaskStepsOverlayHeight,
+            taskStepsGap: 6
+        )
     }
 
     var body: some View {
@@ -9829,7 +9862,7 @@ struct AgentSideChatDrawer: View {
                     thread: sideThread,
                     horizontalPadding: 12,
                     verticalPadding: 10,
-                    bottomOverlayInset: sideTotalBottomDockInset,
+                    bottomOverlayInset: sideDockInsets.timelineBottomOverlayInset,
                     emptyTitle: L("Focused Side Chat", "专注旁聊"),
                     emptyDetail: L(
                         "Ask follow-up questions about the quoted excerpt without polluting the main thread context.",
@@ -9933,7 +9966,7 @@ struct AgentSideChatDrawer: View {
                 containerWidth: 0,
                 containerHeight: 360,
                 chatWidthMode: .narrow,
-                composerDockHeight: sidePlusAttachmentsInset,
+                composerDockHeight: sideDockInsets.taskStepsDockHeight,
                 horizontalInsetsOverride: (11, 11),
                 useMaxContentWidth: false,
                 isCompact: true,
