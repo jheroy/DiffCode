@@ -2036,6 +2036,7 @@ private struct AlmaUserBubbleBlock: View {
                                 AlmaUserBubbleCoreBody(
                                     trimmedText: trimmedText,
                                     fileAttachments: fileAttachments,
+                                    imageAttachments: imageAttachments,
                                     citations: extracted.citations,
                                     threadReferences: extracted.threadReferences,
                                     isDark: colorScheme == .dark,
@@ -2313,6 +2314,7 @@ private enum AgentBubbleTypography {
 private struct AlmaUserBubbleCoreBody: View {
     let trimmedText: String
     let fileAttachments: [ChatAttachment]
+    var imageAttachments: [ChatAttachment] = []
     var citations: [AssistantCitation] = []
     var threadReferences: [AssistantCitationCodec.ThreadLinkReference] = []
     let isDark: Bool
@@ -2357,42 +2359,74 @@ private struct AlmaUserBubbleCoreBody: View {
 
     @ViewBuilder
     private func userMessageTextView(_ rawText: String) -> some View {
-        let segments = SessionReferenceCodec.parseSegments(from: rawText)
-        let hasSession = segments.contains {
-            if case .session = $0 { return true }
-            return false
-        }
-        if !hasSession {
+        let hasSession = rawText.contains(SessionReferenceCodec.tokenPrefix)
+        let hasImage = ImageReferenceCodec.containsImageReferences(in: rawText)
+        if !hasSession && !hasImage {
             Text(rawText)
         } else {
-            Text(Self.attributedUserMessage(segments: segments, isDark: isDark))
+            Self.composedUserMessageText(rawText: rawText, imageAttachments: imageAttachments, isDark: isDark)
         }
     }
 
-    private static func attributedUserMessage(
-        segments: [SessionReferenceCodec.Segment],
-        isDark: Bool
+    private static func makeInlineBadgeToken(
+        _ label: String,
+        fg: Color,
+        bg: Color,
+        font: Font
     ) -> AttributedString {
-        var result = AttributedString()
-        let badgeFG = isDark ? Color(NSColor(hex: 0x5EEAD4)) : Color(NSColor(hex: 0x0F766E))
-        let badgeBG = Color.teal.opacity(isDark ? 0.22 : 0.14)
-        for segment in segments {
+        var token = AttributedString(label)
+        token[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = fg
+        token[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = bg
+        token[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = font
+        return token
+    }
+
+    private static func composedUserMessageText(
+        rawText: String,
+        imageAttachments: [ChatAttachment],
+        isDark: Bool
+    ) -> Text {
+        let sessionFG = isDark ? Color(NSColor(hex: 0x5EEAD4)) : Color(NSColor(hex: 0x0F766E))
+        let sessionBG = Color.teal.opacity(isDark ? 0.22 : 0.14)
+        let fontSize = CGFloat(Settings.shared.markdownFontSize)
+        let badgeFont = AgentBubbleTypography.readingFont(
+            for: .userBubble,
+            size: fontSize,
+            weight: .semibold
+        )
+        let fontScale = max(0.85, fontSize / 12.0)
+        let baseline = ImageReferencePillRenderer.baselineOffset(fontScale: fontScale)
+
+        var parts: [Text] = []
+        for segment in SessionReferenceCodec.parseSegments(from: rawText) {
             switch segment {
             case .text(let chunk):
-                result.append(AttributedString(chunk))
+                for imageSeg in ImageReferenceCodec.parseSegments(from: chunk) {
+                    switch imageSeg {
+                    case .text(let plain):
+                        if !plain.isEmpty {
+                            parts.append(Text(plain))
+                        }
+                    case .image(let imgRef):
+                        let resolvedIdx = ImageReferenceCodec.displayIndex(
+                            for: imgRef.attachmentID,
+                            fallbackIndex: imgRef.index,
+                            in: imageAttachments
+                        )
+                        let pillImage = ImageReferencePillRenderer.renderPillImage(
+                            reference: imgRef,
+                            resolvedIndex: resolvedIdx,
+                            fontScale: fontScale,
+                            isDark: isDark
+                        )
+                        parts.append(Text(Image(nsImage: pillImage)).baselineOffset(baseline))
+                    }
+                }
             case .session(let ref):
-                var token = AttributedString(" \(ref.title) ")
-                token.foregroundColor = badgeFG
-                token.backgroundColor = badgeBG
-                token.font = AgentBubbleTypography.readingFont(
-                    for: .userBubble,
-                    size: CGFloat(Settings.shared.markdownFontSize),
-                    weight: .semibold
-                )
-                result.append(token)
+                parts.append(Text(makeInlineBadgeToken(" \(ref.title) ", fg: sessionFG, bg: sessionBG, font: badgeFont)))
             }
         }
-        return result
+        return parts.reduce(Text(""), +)
     }
 
     private func attachmentStrip(_ attachments: [ChatAttachment]) -> some View {
@@ -2475,6 +2509,7 @@ private struct AlmaUserBubbleFlightPreview: View {
                     AlmaUserBubbleCoreBody(
                         trimmedText: trimmedText,
                         fileAttachments: fileAttachments,
+                        imageAttachments: imageAttachments,
                         citations: extracted.citations,
                         threadReferences: extracted.threadReferences,
                         isDark: colorScheme == .dark

@@ -2513,6 +2513,18 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
     func close() async {
         await stateActor.close()
     }
+
+    static func buildPromptBlocks(
+        prompt: String,
+        attachments: [ChatAttachment],
+        supportsImages: Bool = true
+    ) -> [JSONValue] {
+        GenericACPSessionActor.buildPromptBlocks(
+            prompt: prompt,
+            attachments: attachments,
+            supportsImages: supportsImages
+        )
+    }
 }
 
 private actor GenericACPSessionActor {
@@ -2526,6 +2538,7 @@ private actor GenericACPSessionActor {
     private let authMethodID: String?
     private var sessionID: String?
     private var rpc: JSONRPCConnection?
+    private var supportsImagePromptBlock = true
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
     private var pendingPermissions: [String: CheckedContinuation<RuntimeRequestDecision, Never>] = [:]
     private var pendingUserInputs: [String: CheckedContinuation<[String: [String]], Never>] = [:]
@@ -2576,6 +2589,9 @@ private actor GenericACPSessionActor {
         self.rpc = conn
 
         let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+        if let imageCap = initResult["agentCapabilities"]?["promptCapabilities"]?["image"]?.boolValue {
+            supportsImagePromptBlock = imageCap
+        }
         if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
             _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
         }
@@ -2648,6 +2664,9 @@ private actor GenericACPSessionActor {
         self.rpc = conn
 
         let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+        if let imageCap = initResult["agentCapabilities"]?["promptCapabilities"]?["image"]?.boolValue {
+            supportsImagePromptBlock = imageCap
+        }
         if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
             _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
         } else if let fallbackAuth = GenericACPDriver.resolvedAuthMethodID(configured: authMethodID, initializeResult: initResult) {
@@ -2713,14 +2732,11 @@ private actor GenericACPSessionActor {
             )
         }
 
-        var promptBlocks: [JSONValue] = [.object(["type": .string("text"), "text": .string(prompt)])]
-        for att in attachments {
-            if let path = att.path {
-                promptBlocks.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
-            } else if let inline = att.inlineText, !inline.isEmpty {
-                promptBlocks.append(.object(["type": .string("text"), "text": .string(inline)]))
-            }
-        }
+        let promptBlocks = Self.buildPromptBlocks(
+            prompt: prompt,
+            attachments: attachments,
+            supportsImages: supportsImagePromptBlock
+        )
 
         turnCancelled = false
         promptGeneration &+= 1
@@ -3012,5 +3028,51 @@ private actor GenericACPSessionActor {
             }
         }
         return .object(["outcome": .object(["outcome": .string("cancelled")])])
+    }
+
+    static func buildPromptBlocks(
+        prompt: String,
+        attachments: [ChatAttachment],
+        supportsImages: Bool = true
+    ) -> [JSONValue] {
+        let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: prompt, attachments: attachments)
+        var blocks: [JSONValue] = []
+        blocks.reserveCapacity(items.count)
+        for item in items {
+            switch item {
+            case .text(let chunk):
+                blocks.append(.object(["type": .string("text"), "text": .string(chunk)]))
+            case .attachment(let att):
+                switch att.kind {
+                case .image:
+                    if supportsImages,
+                       let path = att.path,
+                       !path.isEmpty,
+                       let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                       !data.isEmpty {
+                        let mime = att.mimeType ?? AgentAttachmentImageStore.mimeType(
+                            forExtension: (path as NSString).pathExtension
+                        )
+                        blocks.append(.object([
+                            "type": .string("image"),
+                            "mimeType": .string(mime),
+                            "data": .string(data.base64EncodedString()),
+                        ]))
+                    } else if let path = att.path, !path.isEmpty {
+                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
+                    }
+                case .file, .repoPath:
+                    if let path = att.path, !path.isEmpty {
+                        let range = (att.startLine != nil && att.endLine != nil) ? ":\(att.startLine!)-\(att.endLine!)" : ""
+                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)\(range)")]))
+                    }
+                case .pastedText:
+                    if let inline = att.inlineText, !inline.isEmpty {
+                        blocks.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
+                    }
+                }
+            }
+        }
+        return blocks
     }
 }

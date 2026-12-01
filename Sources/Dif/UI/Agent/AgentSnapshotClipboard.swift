@@ -54,8 +54,11 @@ enum AgentSnapshotClipboard {
         attachments: [ChatAttachment],
         pasteboard: NSPasteboard = .general
     ) {
-        let plainText = AssistantCitationCodec.plainDisplayString(
-            from: SessionReferenceCodec.plainDisplayString(from: text)
+        let plainText = ImageReferenceCodec.plainDisplayString(
+            from: AssistantCitationCodec.plainDisplayString(
+                from: SessionReferenceCodec.plainDisplayString(from: text)
+            ),
+            attachments: attachments
         )
         let hasInlineTokens = plainText != text
 

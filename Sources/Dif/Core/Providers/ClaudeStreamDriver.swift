@@ -428,30 +428,64 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         return args
     }
 
+    private static func makeImageContentBlock(for att: ChatAttachment) -> JSONValue? {
+        guard att.kind == .image,
+              let path = att.path,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              !data.isEmpty,
+              data.count <= 10_000_000 else {
+            return nil
+        }
+        let mediaType = att.mimeType ?? AgentAttachmentImageStore.mimeType(
+            forExtension: (path as NSString).pathExtension
+        )
+        return .object([
+            "type": .string("image"),
+            "source": .object([
+                "type": .string("base64"),
+                "media_type": .string(mediaType),
+                "data": .string(data.base64EncodedString()),
+            ]),
+        ])
+    }
+
     static func makeUserInputFrame(
         prompt: String,
         sessionID: String? = nil,
         attachments: [ChatAttachment] = []
     ) -> JSONValue {
-        var contentBlocks: [JSONValue] = [
-            .object(["type": .string("text"), "text": .string(prompt)]),
-        ]
-        for att in attachments where att.kind == .image {
-            if let path = att.path,
-               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-               !data.isEmpty,
-               data.count <= 10_000_000 {
-                let mediaType = att.mimeType ?? AgentAttachmentImageStore.mimeType(
-                    forExtension: (path as NSString).pathExtension
-                )
-                contentBlocks.append(.object([
-                    "type": .string("image"),
-                    "source": .object([
-                        "type": .string("base64"),
-                        "media_type": .string(mediaType),
-                        "data": .string(data.base64EncodedString()),
-                    ]),
-                ]))
+        var contentBlocks: [JSONValue] = []
+        if ImageReferenceCodec.containsImageReferences(in: prompt) {
+            let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: prompt, attachments: attachments)
+            for item in items {
+                switch item {
+                case .text(let chunk):
+                    contentBlocks.append(.object(["type": .string("text"), "text": .string(chunk)]))
+                case .attachment(let att):
+                    switch att.kind {
+                    case .image:
+                        if let block = makeImageContentBlock(for: att) {
+                            contentBlocks.append(block)
+                        } else if let path = att.path {
+                            contentBlocks.append(.object(["type": .string("text"), "text": .string("Attachment (image): \(path)")]))
+                        }
+                    case .file, .repoPath:
+                        if let path = att.path {
+                            contentBlocks.append(.object(["type": .string("text"), "text": .string("Attachment (\(att.kind.rawValue)): \(path)")]))
+                        }
+                    case .pastedText:
+                        if let inline = att.inlineText, !inline.isEmpty {
+                            contentBlocks.append(.object(["type": .string("text"), "text": .string("Attachment (\(att.name)):\n\(inline)")]))
+                        }
+                    }
+                }
+            }
+        } else {
+            contentBlocks.append(.object(["type": .string("text"), "text": .string(prompt)]))
+            for att in attachments where att.kind == .image {
+                if let block = makeImageContentBlock(for: att) {
+                    contentBlocks.append(block)
+                }
             }
         }
         var obj: [String: JSONValue] = [
@@ -969,9 +1003,11 @@ private actor ClaudeSessionActor {
         )
         self.activeProcess = proc
 
-        let renderedPrompt = Self.renderPromptWithAttachments(prompt, attachments: attachments)
+        let effectivePrompt = ImageReferenceCodec.containsImageReferences(in: prompt)
+            ? prompt
+            : Self.renderPromptWithAttachments(prompt, attachments: attachments)
         try proc.sendJSON(ClaudeDriver.makeUserInputFrame(
-            prompt: renderedPrompt,
+            prompt: effectivePrompt,
             sessionID: currentSessionID.isEmpty ? nil : currentSessionID,
             attachments: attachments
         ))

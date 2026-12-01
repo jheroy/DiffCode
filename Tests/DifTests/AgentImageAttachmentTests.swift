@@ -540,4 +540,146 @@ final class AgentImageAttachmentTests: XCTestCase {
         XCTAssertEqual(attachments.count, 1)
         XCTAssertEqual(attachments.first?.name, "only.png")
     }
+
+    func testImageReferenceCodecRoundTripInterleavingAndCleanup() {
+        let img1 = ChatAttachment(kind: .image, name: "first.png", path: "/tmp/first.png", mimeType: "image/png", byteSize: 10)
+        let img2 = ChatAttachment(kind: .image, name: "second.png", path: "/tmp/second.png", mimeType: "image/png", byteSize: 20)
+        let img3 = ChatAttachment(kind: .image, name: "third.png", path: "/tmp/third.png", mimeType: "image/png", byteSize: 30)
+
+        let tok1 = ImageReferenceCodec.encodeToken(ImageReference(attachment: img1, index: 1))
+        let tok2 = ImageReferenceCodec.encodeToken(ImageReference(attachment: img2, index: 2))
+        let raw = "先看 \(tok1) 再对比 \(tok2) 和重复引用 \(tok1) 结束"
+
+        XCTAssertTrue(ImageReferenceCodec.containsImageReferences(in: raw))
+        XCTAssertEqual(
+            ImageReferenceCodec.plainDisplayString(from: raw, attachments: [img1, img2]),
+            "先看 [Image #1] 再对比 [Image #2] 和重复引用 [Image #1] 结束"
+        )
+
+        // Removing img1 should drop both inline tokens referencing img1 and keep img2
+        let afterRemove = ImageReferenceCodec.removingReferences(for: [img1.id], from: raw)
+        XCTAssertFalse(afterRemove.contains(img1.id.uuidString))
+        XCTAssertTrue(afterRemove.contains(tok2))
+        XCTAssertEqual(
+            ImageReferenceCodec.plainDisplayString(from: afterRemove, attachments: [img2]),
+            "先看 再对比 [Image #1] 和重复引用 结束"
+        )
+
+        // Remapping IDs preserves inline reference bindings when copied across sessions
+        let copiedImg1 = ChatAttachment(kind: .image, name: "first.png", path: "/tmp/copy-first.png", mimeType: "image/png", byteSize: 10)
+        let copiedImg2 = ChatAttachment(kind: .image, name: "second.png", path: "/tmp/copy-second.png", mimeType: "image/png", byteSize: 20)
+        let remapped = ImageReferenceCodec.remappingAttachmentIDs(
+            in: "Compare \(tok1) and \(tok2)",
+            from: [img1, img2],
+            to: [copiedImg1, copiedImg2]
+        )
+        let remappedRefs = ImageReferenceCodec.parseSegments(from: remapped).compactMap { seg -> UUID? in
+            if case .image(let r) = seg { return r.attachmentID }
+            return nil
+        }
+        XCTAssertEqual(remappedRefs, [copiedImg1.id, copiedImg2.id])
+
+        // Interleaving: duplicate img1 emits binary attachment only once; unreferenced img3 appends at end
+        let items = ImageReferenceCodec.buildInterleavedPromptItems(
+            prompt: raw,
+            attachments: [img1, img2, img3]
+        )
+        XCTAssertEqual(items, [
+            .text("先看 [Image #1: first.png]"),
+            .attachment(img1),
+            .text(" 再对比 [Image #2: second.png]"),
+            .attachment(img2),
+            .text(" 和重复引用 [Image #1: first.png] 结束\n[Image #3: third.png]"),
+            .attachment(img3),
+        ])
+    }
+
+    @MainActor
+    func testComposerTextWithImagePasteInsertsInlineReferencePillAndUndoesTogether() {
+        _ = NSApplication.shared
+        let textView = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 320, height: 80))
+        textView.allowsUndo = true
+        var attachments: [ChatAttachment] = []
+        let binding = Binding(get: { attachments }, set: { attachments = $0 })
+        textView.attachmentsProvider = { attachments }
+        textView.onPasteAttachments = { outcome, tv in
+            AlmaComposerAttachmentUndo.applyPasteOutcome(outcome, textView: tv, attachments: binding)
+        }
+
+        // User types text first, then pastes img1
+        textView.insertText("先看这里", replacementRange: NSRange(location: 0, length: 0))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        let img1 = ChatAttachment(kind: .image, name: "a.png", path: "/tmp/a.png", mimeType: "image/png", byteSize: 64)
+        XCTAssertTrue(textView.handleAttachmentOutcome(.attachOnly([img1])))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        let serialized1 = textView.serializedSessionText()
+        XCTAssertTrue(serialized1.hasPrefix("先看这里 "))
+        XCTAssertTrue(ImageReferenceCodec.containsImageReferences(in: serialized1))
+        XCTAssertEqual(attachments.map(\.id), [img1.id])
+
+        // Continue typing and paste img2
+        let end1 = (textView.string as NSString).length
+        textView.insertText("再对比", replacementRange: NSRange(location: end1, length: 0))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        let img2 = ChatAttachment(kind: .image, name: "b.png", path: "/tmp/b.png", mimeType: "image/png", byteSize: 64)
+        XCTAssertTrue(textView.handleAttachmentOutcome(.attachOnly([img2])))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+
+        XCTAssertEqual(attachments.map(\.id), [img1.id, img2.id])
+        let serialized2 = textView.serializedSessionText()
+        func imageIDs(in serialized: String) -> [UUID] {
+            ImageReferenceCodec.parseSegments(from: serialized).compactMap { seg in
+                if case .image(let r) = seg { return r.attachmentID }
+                return nil
+            }
+        }
+        XCTAssertEqual(imageIDs(in: serialized2), [img1.id, img2.id])
+
+        // Single Undo removes img2 + its inline pill together while keeping img1 + text
+        textView.undoManager?.undo()
+        XCTAssertEqual(attachments.map(\.id), [img1.id])
+        XCTAssertEqual(imageIDs(in: textView.serializedSessionText()), [img1.id])
+
+        // Redo restores both together
+        textView.undoManager?.redo()
+        XCTAssertEqual(attachments.map(\.id), [img1.id, img2.id])
+        XCTAssertEqual(imageIDs(in: textView.serializedSessionText()), [img1.id, img2.id])
+    }
+
+    @MainActor
+    func testCodexSteeringWithImageWarningTriggersOnlyWhenCodexIsSteering() {
+        let vm = AgentWorkspaceViewModel()
+        vm.layoutMode = .detachedWindow
+
+        let codexRunning = AgentThreadRecord(
+            title: "Codex Thread",
+            origin: .chat,
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5"),
+            isRunning: true
+        )
+        let img = ChatAttachment(kind: .image, name: "shot.png", path: "/tmp/shot.png", mimeType: "image/png", byteSize: 120)
+
+        vm.threads = [codexRunning]
+        vm.selectedThreadID = codexRunning.id
+        vm.activeTurnSendPreference = .steer
+        vm.warnIfCodexSteeringWithImages([img])
+        XCTAssertNotNil(vm.standaloneToastMessage)
+
+        // Switching to Queue should not warn
+        vm.standaloneToastMessage = nil
+        vm.activeTurnSendPreference = .queue
+        vm.warnIfCodexSteeringWithImages([img])
+        XCTAssertNil(vm.standaloneToastMessage)
+
+        // Non-Codex provider in Steer mode should not warn
+        var claudeRunning = codexRunning
+        claudeRunning.modelSelection = ModelSelection(provider: .claude, modelID: "claude-sonnet-4-5")
+        vm.threads = [claudeRunning]
+        vm.activeTurnSendPreference = .steer
+        vm.warnIfCodexSteeringWithImages([img])
+        XCTAssertNil(vm.standaloneToastMessage)
+    }
 }

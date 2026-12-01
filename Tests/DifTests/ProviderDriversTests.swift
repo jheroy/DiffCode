@@ -2076,6 +2076,68 @@ server.serve_forever()
         let finalizedKilled = try XCTUnwrap(finalizedBoard.members.first { $0.name == "worker-killed" })
         XCTAssertTrue(finalizedKilled.killed)
     }
+
+    func testInterleavedImageReferencesAcrossCodexClaudeAGYAndGenericACP() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("DifInterleavedImg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let img1URL = dir.appendingPathComponent("first.png")
+        let img2URL = dir.appendingPathComponent("second.png")
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: img1URL)
+        try Data([0x89, 0x50, 0x4E, 0x47, 0x01, 0x02, 0x03, 0x04]).write(to: img2URL)
+
+        let att1 = ChatAttachment(kind: .image, name: "first.png", path: img1URL.path, mimeType: "image/png", byteSize: 8)
+        let att2 = ChatAttachment(kind: .image, name: "second.png", path: img2URL.path, mimeType: "image/png", byteSize: 8)
+        let tok1 = ImageReferenceCodec.encodeToken(ImageReference(attachment: att1, index: 1))
+        let tok2 = ImageReferenceCodec.encodeToken(ImageReference(attachment: att2, index: 2))
+        let prompt = "Look at \(tok1) vs \(tok2) carefully"
+
+        // 1. AGY ACP
+        let agyBlocks = try AntigravitySession.buildPromptBlocks(prompt: prompt, attachments: [att1, att2])
+        XCTAssertEqual(agyBlocks.map { $0["type"]?.stringValue }, ["text", "image", "text", "image", "text"])
+        XCTAssertEqual(agyBlocks[0]["text"]?.stringValue, "Look at [Image #1: first.png]")
+        XCTAssertEqual(agyBlocks[1]["mimeType"]?.stringValue, "image/png")
+        XCTAssertEqual(agyBlocks[2]["text"]?.stringValue, " vs [Image #2: second.png]")
+        XCTAssertEqual(agyBlocks[3]["mimeType"]?.stringValue, "image/png")
+        XCTAssertEqual(agyBlocks[4]["text"]?.stringValue, " carefully")
+
+        // 2. Codex App-Server
+        let codexParams = CodexDriver.makeTurnStartParams(
+            threadID: "t1",
+            prompt: prompt,
+            attachments: [att1, att2],
+            cwd: dir,
+            interactionMode: .default,
+            runtimeMode: .autoAcceptEdits,
+            modelSelection: nil
+        )
+        let codexInput = codexParams["input"]?.arrayValue ?? []
+        XCTAssertEqual(codexInput.map { $0["type"]?.stringValue }, ["text", "localImage", "text", "localImage", "text"])
+        XCTAssertEqual(codexInput[1]["path"]?.stringValue, img1URL.path)
+        XCTAssertEqual(codexInput[3]["path"]?.stringValue, img2URL.path)
+
+        // 3. Claude Stream-JSON
+        let claudeFrame = ClaudeDriver.makeUserInputFrame(prompt: prompt, sessionID: "c1", attachments: [att1, att2])
+        let claudeContent = claudeFrame["message"]?["content"]?.arrayValue ?? []
+        XCTAssertEqual(claudeContent.map { $0["type"]?.stringValue }, ["text", "image", "text", "image", "text"])
+        XCTAssertEqual(claudeContent[0]["text"]?.stringValue, "Look at [Image #1: first.png]")
+        XCTAssertEqual(claudeContent[1]["source"]?["media_type"]?.stringValue, "image/png")
+        XCTAssertEqual(claudeContent[2]["text"]?.stringValue, " vs [Image #2: second.png]")
+        XCTAssertEqual(claudeContent[4]["text"]?.stringValue, " carefully")
+
+        // 4. GenericACP (codex-acp / claude-agent-acp / custom ACP)
+        let acpBlocks = GenericACPSession.buildPromptBlocks(prompt: prompt, attachments: [att1, att2], supportsImages: true)
+        XCTAssertEqual(acpBlocks.map { $0["type"]?.stringValue }, ["text", "image", "text", "image", "text"])
+        XCTAssertEqual(acpBlocks[1]["mimeType"]?.stringValue, "image/png")
+        XCTAssertFalse((acpBlocks[1]["data"]?.stringValue ?? "").isEmpty)
+
+        // Fallback when ACP server explicitly reports promptCapabilities.image == false
+        let fallbackBlocks = GenericACPSession.buildPromptBlocks(prompt: prompt, attachments: [att1, att2], supportsImages: false)
+        XCTAssertEqual(fallbackBlocks.map { $0["type"]?.stringValue }, ["text", "text", "text", "text", "text"])
+        XCTAssertEqual(fallbackBlocks[1]["text"]?.stringValue, "@\(img1URL.path)")
+    }
 }
 
 private enum AntigravitySessionConnectHelper {

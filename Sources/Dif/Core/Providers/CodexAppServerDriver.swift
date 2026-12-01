@@ -474,22 +474,27 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) -> JSONValue {
-        var inputItems: [JSONValue] = [
-            .object(["type": .string("text"), "text": .string(prompt)]),
-        ]
-        for att in attachments {
-            switch att.kind {
-            case .pastedText:
-                if let inline = att.inlineText, !inline.isEmpty {
-                    inputItems.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
-                }
-            case .file, .repoPath:
-                if let path = att.path {
-                    inputItems.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
-                }
-            case .image:
-                if let path = att.path {
-                    inputItems.append(.object(["type": .string("localImage"), "path": .string(path)]))
+        let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: prompt, attachments: attachments)
+        var inputItems: [JSONValue] = []
+        inputItems.reserveCapacity(items.count)
+        for item in items {
+            switch item {
+            case .text(let chunk):
+                inputItems.append(.object(["type": .string("text"), "text": .string(chunk)]))
+            case .attachment(let att):
+                switch att.kind {
+                case .pastedText:
+                    if let inline = att.inlineText, !inline.isEmpty {
+                        inputItems.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
+                    }
+                case .file, .repoPath:
+                    if let path = att.path {
+                        inputItems.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
+                    }
+                case .image:
+                    if let path = att.path {
+                        inputItems.append(.object(["type": .string("localImage"), "path": .string(path)]))
+                    }
                 }
             }
         }

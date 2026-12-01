@@ -3700,37 +3700,46 @@ private actor AntigravitySessionActor {
     }
 
     static func buildPromptBlocks(prompt: String, attachments: [ChatAttachment]) throws -> [JSONValue] {
-        var blocks: [JSONValue] = [.object(["type": .string("text"), "text": .string(prompt)])]
-        for att in attachments {
-            switch att.kind {
-            case .pastedText:
-                if let inline = att.inlineText, !inline.isEmpty {
-                    blocks.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
-                }
-            case .file, .repoPath:
-                if let path = att.path {
-                    let range = (att.startLine != nil && att.endLine != nil) ? ":\(att.startLine!)-\(att.endLine!)" : ""
-                    blocks.append(.object(["type": .string("text"), "text": .string("@\(path)\(range)")]))
-                }
-            case .image:
-                guard let path = att.path, !path.isEmpty else {
-                    throw ProviderDriverError.protocolError(.agy, detail: "Missing file path for image attachment '\(att.name)'.")
-                }
-                let data: Data
-                do {
-                    data = try Data(contentsOf: URL(fileURLWithPath: path))
-                } catch {
-                    throw ProviderDriverError.protocolError(
-                        .agy,
-                        detail: "Failed to read image attachment '\(att.name)' at '\(path)': \(error.localizedDescription)"
+        let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: prompt, attachments: attachments)
+        var blocks: [JSONValue] = []
+        blocks.reserveCapacity(items.count)
+        for item in items {
+            switch item {
+            case .text(let chunk):
+                blocks.append(.object(["type": .string("text"), "text": .string(chunk)]))
+            case .attachment(let att):
+                switch att.kind {
+                case .pastedText:
+                    if let inline = att.inlineText, !inline.isEmpty {
+                        blocks.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
+                    }
+                case .file, .repoPath:
+                    if let path = att.path {
+                        let range = (att.startLine != nil && att.endLine != nil) ? ":\(att.startLine!)-\(att.endLine!)" : ""
+                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)\(range)")]))
+                    }
+                case .image:
+                    guard let path = att.path, !path.isEmpty else {
+                        throw ProviderDriverError.protocolError(.agy, detail: "Missing file path for image attachment '\(att.name)'.")
+                    }
+                    let data: Data
+                    do {
+                        data = try Data(contentsOf: URL(fileURLWithPath: path))
+                    } catch {
+                        throw ProviderDriverError.protocolError(
+                            .agy,
+                            detail: "Failed to read image attachment '\(att.name)' at '\(path)': \(error.localizedDescription)"
+                        )
+                    }
+                    let mime = att.mimeType ?? AgentAttachmentImageStore.mimeType(
+                        forExtension: (path as NSString).pathExtension
                     )
+                    blocks.append(.object([
+                        "type": .string("image"),
+                        "mimeType": .string(mime),
+                        "data": .string(data.base64EncodedString()),
+                    ]))
                 }
-                let mime = att.mimeType ?? "image/png"
-                blocks.append(.object([
-                    "type": .string("image"),
-                    "mimeType": .string(mime),
-                    "data": .string(data.base64EncodedString()),
-                ]))
             }
         }
         return blocks

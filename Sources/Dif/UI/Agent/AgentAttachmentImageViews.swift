@@ -842,6 +842,7 @@ struct AgentComposerAttachmentStrip: View {
     let attachments: [ChatAttachment]
     var compact: Bool = false
     var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
+    var onInsertReference: ((ChatAttachment) -> Void)? = nil
     let onRemove: (UUID) -> Void
 
     private var imageAttachments: [ChatAttachment] {
@@ -883,11 +884,15 @@ struct AgentComposerAttachmentStrip: View {
 
     private var imageRowContent: some View {
         HStack(spacing: 8) {
-            ForEach(imageAttachments) { item in
+            ForEach(Array(imageAttachments.enumerated()), id: \.element.id) { idx, item in
                 ComposerImageTile(
                     attachment: item,
+                    indexNumber: idx + 1,
                     onPreview: {
                         onPreviewImage?(imageAttachments, item.id)
+                    },
+                    onInsertReference: onInsertReference.map { handler in
+                        { handler(item) }
                     },
                     onRemove: {
                         onRemove(item.id)
@@ -939,7 +944,9 @@ struct AgentComposerAttachmentStrip: View {
 
 private struct ComposerImageTile: View {
     let attachment: ChatAttachment
+    let indexNumber: Int
     let onPreview: () -> Void
+    var onInsertReference: (() -> Void)? = nil
     let onRemove: () -> Void
 
     @State private var isHovering = false
@@ -947,39 +954,49 @@ private struct ComposerImageTile: View {
     private var tileSize: CGFloat { UI.s(64) }
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Button(action: onPreview) {
-                ZStack {
-                    AgentAttachmentImageContentView(
-                        attachment: attachment,
-                        maxPixel: 256,
-                        contentMode: .fill
-                    )
-                    .frame(width: tileSize, height: tileSize)
-                    .clipped()
-
-                    if isHovering {
-                        Color.black.opacity(0.18)
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.ui(size: 11, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(5)
-                            .background(Circle().fill(Color.black.opacity(0.45)))
-                    }
-                }
-                .frame(width: tileSize, height: tileSize)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(
-                            isHovering ? Color.difAccent.opacity(0.8) : Color.difHairline,
-                            lineWidth: 1
-                        )
+        Button(action: onPreview) {
+            ZStack {
+                AgentAttachmentImageContentView(
+                    attachment: attachment,
+                    maxPixel: 256,
+                    contentMode: .fill
                 )
-            }
-            .buttonStyle(.plain)
-            .help(tooltipLabel)
+                .frame(width: tileSize, height: tileSize)
+                .clipped()
 
+                if isHovering {
+                    Color.black.opacity(0.18)
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(5)
+                        .background(Circle().fill(Color.black.opacity(0.45)))
+                }
+            }
+            .frame(width: tileSize, height: tileSize)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .topLeading) {
+                Text("#\(indexNumber)")
+                    .font(.code(9.5, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.black.opacity(0.65)))
+                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                    .padding(4)
+                    .allowsHitTesting(false)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(
+                        isHovering ? Color.difAccent.opacity(0.8) : Color.difHairline,
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .help(tooltipLabel)
+        .overlay(alignment: .topTrailing) {
             Button(action: onRemove) {
                 Image(systemName: "xmark")
                     .font(.ui(size: 8.5, weight: .bold))
@@ -993,13 +1010,29 @@ private struct ComposerImageTile: View {
             .opacity(isHovering ? 1 : 0.85)
             .help(L("Remove image", "移除图片"))
         }
+        .overlay(alignment: .bottomTrailing) {
+            if let onInsertReference, isHovering {
+                Button(action: onInsertReference) {
+                    Image(systemName: "text.insert")
+                        .font(.ui(size: 8.5, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: UI.s(18), height: UI.s(18))
+                        .background(Circle().fill(Color.difAccent.opacity(0.92)))
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.26), lineWidth: 0.7))
+                }
+                .buttonStyle(.plain)
+                .padding(4)
+                .help(L("Insert image reference #\(indexNumber) at cursor", "在光标处插入图片引用 #\(indexNumber)"))
+            }
+        }
+        .frame(width: tileSize, height: tileSize)
         .onHover { isHovering = $0 }
     }
 
     private var tooltipLabel: String {
-        guard attachment.byteSize > 0 else { return attachment.name }
+        guard attachment.byteSize > 0 else { return "#\(indexNumber) · \(attachment.name)" }
         let formatted = ByteCountFormatter.string(fromByteCount: Int64(attachment.byteSize), countStyle: .file)
-        return "\(attachment.name) · \(formatted)"
+        return "#\(indexNumber) · \(attachment.name) · \(formatted)"
     }
 }
 
@@ -1105,7 +1138,8 @@ struct AgentMessageImageGallery: View {
 
     @ViewBuilder
     private func collageTile(_ item: ChatAttachment, width: CGFloat, height: CGFloat) -> some View {
-        MessageGalleryTileButton(attachment: item, maxPixel: 520) {
+        let ordinal = attachments.firstIndex(where: { $0.id == item.id }).map { $0 + 1 }
+        MessageGalleryTileButton(attachment: item, maxPixel: 520, badgeNumber: attachments.count > 1 ? ordinal : nil) {
             AgentAttachmentImageContentView(
                 attachment: item,
                 maxPixel: 520,
@@ -1123,6 +1157,7 @@ struct AgentMessageImageGallery: View {
 private struct MessageGalleryTileButton<Content: View>: View {
     let attachment: ChatAttachment
     let maxPixel: Int
+    var badgeNumber: Int? = nil
     @ViewBuilder let content: () -> Content
     let onTap: () -> Void
 
@@ -1130,25 +1165,167 @@ private struct MessageGalleryTileButton<Content: View>: View {
 
     var body: some View {
         Button(action: onTap) {
-            ZStack(alignment: .bottomTrailing) {
-                content()
-
-                if isHovering {
-                    Color.black.opacity(0.08)
-                        .allowsHitTesting(false)
-                    Image(systemName: "arrow.up.left.and.arrow.down.right")
-                        .font(.ui(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(6)
-                        .background(Circle().fill(Color.black.opacity(0.55)))
-                        .padding(8)
-                        .allowsHitTesting(false)
+            content()
+                .overlay(alignment: .topLeading) {
+                    if let badgeNumber {
+                        Text("#\(badgeNumber)")
+                            .font(.code(9.5, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.black.opacity(0.60)))
+                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.6))
+                            .padding(6)
+                            .allowsHitTesting(false)
+                    }
                 }
-            }
+                .overlay {
+                    if isHovering {
+                        Color.black.opacity(0.08)
+                            .overlay(alignment: .bottomTrailing) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.ui(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(6)
+                                    .background(Circle().fill(Color.black.opacity(0.55)))
+                                    .padding(8)
+                            }
+                            .allowsHitTesting(false)
+                    }
+                }
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .help(L("Click to inspect \(attachment.name)", "点击查看大图：\(attachment.name)"))
+    }
+}
+
+/// Shared AppKit renderer so composer `ImageReferenceAttachmentCell` and sent user bubbles draw the exact same pill.
+enum ImageReferencePillRenderer {
+    static func pillFont(fontScale: CGFloat) -> NSFont {
+        NSFont.monospacedSystemFont(ofSize: 11.0 * fontScale, weight: .semibold)
+    }
+
+    static func displayLabelAndWidth(
+        reference: ImageReference,
+        resolvedIndex: Int?,
+        fontScale: CGFloat
+    ) -> (title: String, textWidth: CGFloat) {
+        let font = pillFont(fontScale: fontScale)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        if let idx = resolvedIndex ?? reference.index {
+            let label = "#\(idx)"
+            let w = (label as NSString).size(withAttributes: attrs).width
+            return (label, ceil(w))
+        }
+        let maxTextWidth = 140 * fontScale
+        let raw = reference.name.isEmpty ? "Image" : reference.name
+        let fullWidth = (raw as NSString).size(withAttributes: attrs).width
+        if fullWidth <= maxTextWidth {
+            return (raw, ceil(fullWidth))
+        }
+        var end = raw.count
+        while end > 1 {
+            let candidate = String(raw.prefix(end)) + "…"
+            let w = (candidate as NSString).size(withAttributes: attrs).width
+            if w <= maxTextWidth {
+                return (candidate, ceil(w))
+            }
+            end -= 1
+        }
+        return ("…", ceil(("…" as NSString).size(withAttributes: attrs).width))
+    }
+
+    static func size(
+        reference: ImageReference,
+        resolvedIndex: Int?,
+        fontScale: CGFloat
+    ) -> NSSize {
+        let font = pillFont(fontScale: fontScale)
+        let (_, textWidth) = displayLabelAndWidth(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
+        let iconSize = 10.5 * fontScale
+        let hPad = 5.5 * fontScale
+        let gap = 3.5 * fontScale
+        let width = hPad * 2 + iconSize + gap + textWidth
+        let height = ceil(font.ascender - font.descender) + 4
+        return NSSize(width: width, height: height)
+    }
+
+    static func baselineOffset(fontScale: CGFloat) -> CGFloat {
+        pillFont(fontScale: fontScale).descender - 1.5
+    }
+
+    static func draw(
+        in rect: NSRect,
+        reference: ImageReference,
+        resolvedIndex: Int?,
+        fontScale: CGFloat,
+        isDark: Bool
+    ) {
+        let fillColor = NSColor.systemBlue.withAlphaComponent(isDark ? 0.24 : 0.13)
+        let strokeColor = NSColor.systemBlue.withAlphaComponent(isDark ? 0.56 : 0.38)
+        let fgColor = isDark ? NSColor(hex: 0x93C5FD) : NSColor(hex: 0x1D4ED8)
+
+        let pillRect = rect.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: 5.5, yRadius: 5.5)
+        fillColor.setFill()
+        path.fill()
+        strokeColor.setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+
+        let hPad = 5.5 * fontScale
+        let iconSize = 10.5 * fontScale
+        let gap = 3.5 * fontScale
+
+        if let symbol = NSImage(systemSymbolName: "photo.fill", accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: 9.0 * fontScale, weight: .semibold)
+            let configured = symbol.withSymbolConfiguration(config) ?? symbol
+            configured.isTemplate = true
+            let iconRect = NSRect(
+                x: pillRect.minX + hPad,
+                y: pillRect.midY - iconSize * 0.5,
+                width: iconSize,
+                height: iconSize
+            )
+            fgColor.set()
+            configured.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        let (title, _) = displayLabelAndWidth(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: pillFont(fontScale: fontScale),
+            .foregroundColor: fgColor,
+        ]
+        let textSize = (title as NSString).size(withAttributes: attrs)
+        let textRect = NSRect(
+            x: pillRect.minX + hPad + iconSize + gap,
+            y: pillRect.midY - textSize.height * 0.5,
+            width: textSize.width,
+            height: textSize.height
+        )
+        (title as NSString).draw(in: textRect, withAttributes: attrs)
+    }
+
+    static func renderPillImage(
+        reference: ImageReference,
+        resolvedIndex: Int?,
+        fontScale: CGFloat,
+        isDark: Bool
+    ) -> NSImage {
+        let targetSize = size(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
+        let image = NSImage(size: targetSize, flipped: true) { bounds in
+            draw(
+                in: bounds,
+                reference: reference,
+                resolvedIndex: resolvedIndex,
+                fontScale: fontScale,
+                isDark: isDark
+            )
+            return true
+        }
+        image.isTemplate = false
+        return image
     }
 }
 

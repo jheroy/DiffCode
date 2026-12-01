@@ -734,19 +734,21 @@ private enum HTTPModelAPIDriverEngine {
         return trimmed
     }
 
-    private static func enrichedUserText(text: String, attachments: [ChatAttachment]) -> String {
-        var extraBlocks: [String] = []
-        for att in attachments where att.kind != .image {
-            if let inline = ProviderInstanceConfig.nonEmpty(att.inlineText) {
-                extraBlocks.append("[\(att.name)]\n\(inline)")
-            } else if let path = ProviderInstanceConfig.nonEmpty(att.path) {
-                if let fileText = try? String(contentsOfFile: path, encoding: .utf8), fileText.count <= 64_000 {
-                    extraBlocks.append("[\(att.name)]\n\(fileText)")
-                } else {
-                    extraBlocks.append("[Attached file: \(path)]")
-                }
-            }
+    private static func formatNonImageAttachment(_ att: ChatAttachment) -> String? {
+        if let inline = ProviderInstanceConfig.nonEmpty(att.inlineText) {
+            return "[\(att.name)]\n\(inline)"
         }
+        if let path = ProviderInstanceConfig.nonEmpty(att.path) {
+            if let fileText = try? String(contentsOfFile: path, encoding: .utf8), fileText.count <= 64_000 {
+                return "[\(att.name)]\n\(fileText)"
+            }
+            return "[Attached file: \(path)]"
+        }
+        return nil
+    }
+
+    private static func enrichedUserText(text: String, attachments: [ChatAttachment]) -> String {
+        let extraBlocks = attachments.filter { $0.kind != .image }.compactMap(formatNonImageAttachment)
         guard !extraBlocks.isEmpty else { return text }
         let joined = extraBlocks.joined(separator: "\n\n")
         return text.isEmpty ? joined : "\(text)\n\n\(joined)"
@@ -764,6 +766,29 @@ private enum HTTPModelAPIDriverEngine {
     }
 
     private static func buildOpenAIChatContent(text: String, attachments: [ChatAttachment]) -> JSONValue {
+        if ImageReferenceCodec.containsImageReferences(in: text) {
+            let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: text, attachments: attachments)
+            var parts: [JSONValue] = []
+            for item in items {
+                switch item {
+                case .text(let chunk):
+                    if !chunk.isEmpty {
+                        parts.append(.object(["type": .string("text"), "text": .string(chunk)]))
+                    }
+                case .attachment(let att):
+                    if let img = imageBase64AndMime(for: att) {
+                        parts.append(.object([
+                            "type": .string("image_url"),
+                            "image_url": .object(["url": .string("data:\(img.mime);base64,\(img.base64)")]),
+                        ]))
+                    } else if att.kind != .image, let nonImg = formatNonImageAttachment(att) {
+                        parts.append(.object(["type": .string("text"), "text": .string(nonImg)]))
+                    }
+                }
+            }
+            return parts.isEmpty ? .string(text) : .array(parts)
+        }
+
         let effectiveText = enrichedUserText(text: text, attachments: attachments)
         let images = attachments.compactMap { imageBase64AndMime(for: $0) }
         guard !images.isEmpty else {
@@ -788,6 +813,29 @@ private enum HTTPModelAPIDriverEngine {
         attachments: [ChatAttachment]
     ) -> [JSONValue] {
         let textType = role == .assistant ? "output_text" : "input_text"
+        if role == .user, ImageReferenceCodec.containsImageReferences(in: text) {
+            let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: text, attachments: attachments)
+            var parts: [JSONValue] = []
+            for item in items {
+                switch item {
+                case .text(let chunk):
+                    if !chunk.isEmpty {
+                        parts.append(.object(["type": .string(textType), "text": .string(chunk)]))
+                    }
+                case .attachment(let att):
+                    if let img = imageBase64AndMime(for: att) {
+                        parts.append(.object([
+                            "type": .string("input_image"),
+                            "image_url": .string("data:\(img.mime);base64,\(img.base64)"),
+                        ]))
+                    } else if att.kind != .image, let nonImg = formatNonImageAttachment(att) {
+                        parts.append(.object(["type": .string(textType), "text": .string(nonImg)]))
+                    }
+                }
+            }
+            return parts.isEmpty ? [.object(["type": .string(textType), "text": .string(text)])] : parts
+        }
+
         let effectiveText = enrichedUserText(text: text, attachments: attachments)
         var parts: [JSONValue] = []
         if !effectiveText.isEmpty || attachments.isEmpty {
@@ -807,6 +855,33 @@ private enum HTTPModelAPIDriverEngine {
     }
 
     private static func buildAnthropicContentBlocks(text: String, attachments: [ChatAttachment]) -> [JSONValue] {
+        if ImageReferenceCodec.containsImageReferences(in: text) {
+            let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: text, attachments: attachments)
+            var parts: [JSONValue] = []
+            for item in items {
+                switch item {
+                case .text(let chunk):
+                    if !chunk.isEmpty {
+                        parts.append(.object(["type": .string("text"), "text": .string(chunk)]))
+                    }
+                case .attachment(let att):
+                    if let img = imageBase64AndMime(for: att) {
+                        parts.append(.object([
+                            "type": .string("image"),
+                            "source": .object([
+                                "type": .string("base64"),
+                                "media_type": .string(img.mime),
+                                "data": .string(img.base64),
+                            ]),
+                        ]))
+                    } else if att.kind != .image, let nonImg = formatNonImageAttachment(att) {
+                        parts.append(.object(["type": .string("text"), "text": .string(nonImg)]))
+                    }
+                }
+            }
+            return parts.isEmpty ? [.object(["type": .string("text"), "text": .string(text)])] : parts
+        }
+
         let effectiveText = enrichedUserText(text: text, attachments: attachments)
         var parts: [JSONValue] = []
         for att in attachments {

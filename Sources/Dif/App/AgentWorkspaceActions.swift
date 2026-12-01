@@ -2812,10 +2812,15 @@ extension AppStore {
                 guard let self else { return }
                 if let shot = await MacDeviceService.shared.captureScreenshot() {
                     self.agentWorkspace.pendingAttachments.append(shot)
+                    self.agentWorkspace.warnIfCodexSteeringWithImages([shot])
                 } else {
                     self.showToast(L("Screen capture failed (check Screen Recording permission)", "截图失败，请检查屏幕录制权限"))
                 }
             }
+        }
+
+        agentWorkspace.onShowWorkspaceToast = { [weak self] message in
+            self?.showToast(message)
         }
 
         agentWorkspace.onAttachFiles = { [weak self] in
@@ -4698,10 +4703,12 @@ extension AppStore {
         panel.allowsMultipleSelection = true
         panel.begin { [weak self] response in
             guard response == .OK, let self else { return }
+            var added: [ChatAttachment] = []
             for url in panel.urls {
                 if AgentAttachmentImageStore.isImageAttachmentURL(url),
                    let persisted = AgentAttachmentImageStore.persistExistingImageFile(at: url) {
                     self.agentWorkspace.pendingAttachments.append(persisted)
+                    added.append(persisted)
                 } else {
                     let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
                     let byteSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
@@ -4715,8 +4722,10 @@ extension AppStore {
                         byteSize: byteSize
                     )
                     self.agentWorkspace.pendingAttachments.append(attachment)
+                    added.append(attachment)
                 }
             }
+            self.agentWorkspace.warnIfCodexSteeringWithImages(added)
         }
     }
 

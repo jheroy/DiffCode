@@ -87,8 +87,11 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 
     var sidebarPreviewTitle: String {
-        let singleLine = AssistantCitationCodec.plainDisplayString(
-            from: SessionReferenceCodec.plainDisplayString(from: draftText)
+        let singleLine = ImageReferenceCodec.plainDisplayString(
+            from: AssistantCitationCodec.plainDisplayString(
+                from: SessionReferenceCodec.plainDisplayString(from: draftText)
+            ),
+            attachments: pendingAttachments
         )
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -418,7 +421,13 @@ final class AgentWorkspaceViewModel {
         }
     }
 
+    var onShowWorkspaceToast: ((String) -> Void)?
+
     func showStandaloneToast(_ message: String, duration: TimeInterval = 3.0) {
+        if layoutMode != .detachedWindow, let onShowWorkspaceToast {
+            onShowWorkspaceToast(message)
+            return
+        }
         standaloneToastTask?.cancel()
         standaloneToastMessage = message
         standaloneToastTask = Task { @MainActor [weak self] in
@@ -428,6 +437,26 @@ final class AgentWorkspaceViewModel {
                 self?.standaloneToastMessage = nil
             }
         }
+    }
+
+    func warnIfCodexSteeringWithImages(
+        _ addedAttachments: [ChatAttachment],
+        isSideChat: Bool = false,
+        sideChatThread: AgentThreadRecord? = nil
+    ) {
+        guard addedAttachments.contains(where: { $0.kind == .image }) else { return }
+        let targetThread = isSideChat ? sideChatThread : selectedThread
+        let provider = targetThread?.modelSelection.provider ?? selectedModelSelection.provider
+        let isRunning = targetThread?.isRunning ?? false
+        let isSteering = isSideChat ? isRunning : (isRunning && activeTurnSendPreference == .steer)
+        guard provider == .codex && isSteering else { return }
+        showStandaloneToast(
+            L(
+                "Codex does not support images while steering. Switch to Queue or wait for the active turn to finish.",
+                "Codex 在插队状态下暂不支持发送图片，请切换为「排队」或等待当前轮次结束。"
+            ),
+            duration: 4.0
+        )
     }
     var onBringBackSideChat: ((UUID) -> Void)?
     var onOpenSubagentThread: ((UUID) -> Void)?
@@ -7494,7 +7523,11 @@ struct AgentQueuedMessagesStrip: View {
     }
 
     nonisolated static func singleLinePreview(for rawText: String) -> String {
-        let userText = AgentPromptContextEnvelope.extract(from: rawText).userMessage
+        let userText = ImageReferenceCodec.plainDisplayString(
+            from: SessionReferenceCodec.plainDisplayString(
+                from: AgentPromptContextEnvelope.extract(from: rawText).userMessage
+            )
+        )
         let collapsed = userText
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
@@ -8112,6 +8145,7 @@ struct AgentComposerPanel: View {
     @State private var editorHeight: CGFloat = UI.s(42)
     @State private var sendButtonPulse = false
     @State private var editingCitation: AssistantCitation? = nil
+    @State private var pendingImageRefInsertion: AlmaComposerEditor.PendingImageReferenceInsertion? = nil
 
     private var effectiveModelSelection: ModelSelection {
         thread?.modelSelection ?? viewModel.selectedModelSelection
@@ -8203,15 +8237,37 @@ struct AgentComposerPanel: View {
                 }
 
                 if !viewModel.pendingAttachments.isEmpty {
-                    AgentComposerAttachmentStrip(
-                        attachments: viewModel.pendingAttachments,
-                        onPreviewImage: { images, selectedID in
-                            viewModel.presentImagePreview(images, selectedID: selectedID)
-                        },
-                        onRemove: { id in
-                            viewModel.pendingAttachments.removeAll { $0.id == id }
+                    let showCodexSteerImageNotice = isRunning
+                        && activeProvider == .codex
+                        && viewModel.activeTurnSendPreference == .steer
+                        && viewModel.pendingAttachments.contains(where: { $0.kind == .image })
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        AgentComposerAttachmentStrip(
+                            attachments: viewModel.pendingAttachments,
+                            onPreviewImage: { images, selectedID in
+                                viewModel.presentImagePreview(images, selectedID: selectedID)
+                            },
+                            onInsertReference: { attachment in
+                                let nextToken = (pendingImageRefInsertion?.token ?? 0) + 1
+                                pendingImageRefInsertion = AlmaComposerEditor.PendingImageReferenceInsertion(
+                                    token: nextToken,
+                                    attachment: attachment
+                                )
+                            },
+                            onRemove: { id in
+                                viewModel.pendingAttachments.removeAll { $0.id == id }
+                                viewModel.draftText = ImageReferenceCodec.removingReferences(
+                                    for: [id],
+                                    from: viewModel.draftText
+                                )
+                            }
+                        )
+
+                        if showCodexSteerImageNotice {
+                            codexSteerImageNoticeBanner
                         }
-                    )
+                    }
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
                         onAttachmentStripHeightChange?(newHeight)
                     }
@@ -8238,6 +8294,7 @@ struct AgentComposerPanel: View {
                             : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）"),
                         focusToken: viewModel.composerFocusToken,
                         undoResetToken: viewModel.composerUndoResetToken,
+                        pendingImageReferenceInsertion: pendingImageRefInsertion,
                         minHeight: UI.s(42),
                         maxHeight: UI.s(144),
                         onIdealHeightChange: { newHeight in
@@ -8256,9 +8313,10 @@ struct AgentComposerPanel: View {
                             }
                         },
                         onFocusChange: { composerFocused = $0 },
-                                onPasteAttachments: { [weak viewModel] outcome, textView in
+                        onPasteAttachments: { [weak viewModel] outcome, textView in
                             guard let viewModel else { return false }
-                            return AlmaComposerAttachmentUndo.applyPasteOutcome(
+                            let beforeIDs = Set(viewModel.pendingAttachments.map(\.id))
+                            let consumed = AlmaComposerAttachmentUndo.applyPasteOutcome(
                                 outcome,
                                 textView: textView,
                                 attachments: Binding(
@@ -8266,6 +8324,9 @@ struct AgentComposerPanel: View {
                                     set: { [weak viewModel] in viewModel?.pendingAttachments = $0 }
                                 )
                             )
+                            let newlyAdded = viewModel.pendingAttachments.filter { !beforeIDs.contains($0.id) }
+                            viewModel.warnIfCodexSteeringWithImages(newlyAdded)
+                            return consumed
                         },
                         onClickCitation: { citation in
                             editingCitation = citation
@@ -8274,6 +8335,12 @@ struct AgentComposerPanel: View {
                             if let tid = ref.threadID {
                                 viewModel.openReferencedSideChat(tid)
                             }
+                        },
+                        onClickImageReference: { [weak viewModel] ref in
+                            guard let viewModel else { return }
+                            let images = viewModel.pendingAttachments.filter { $0.kind == .image }
+                            guard !images.isEmpty else { return }
+                            viewModel.presentImagePreview(images, selectedID: ref.attachmentID)
                         },
                         onKeyCommand: { keyCode in
                             if !displayedSlashItems.isEmpty {
@@ -8411,6 +8478,7 @@ struct AgentComposerPanel: View {
         .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isDropTargeted) { providers in
             AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
                 viewModel.pendingAttachments.append(contentsOf: dropped)
+                viewModel.warnIfCodexSteeringWithImages(dropped)
             }
         }
         .onChange(of: viewModel.activeRepoOrWorktreeRoot) { _, _ in
@@ -9298,7 +9366,22 @@ struct AgentComposerPanel: View {
             return
         }
 
-        let isQueueing = (thread?.isRunning == true && mode == .queueAfterActive)
+        var effectiveMode = mode
+        if thread?.isRunning == true,
+           mode == .steerActive,
+           effectiveModelSelection.provider == .codex,
+           attachments.contains(where: { $0.kind == .image }) {
+            effectiveMode = .queueAfterActive
+            viewModel.showStandaloneToast(
+                L(
+                    "Codex steering does not support images; queued this message for after the active turn.",
+                    "Codex 插队不支持图片，已自动将本条消息加入排队队列。"
+                ),
+                duration: 3.5
+            )
+        }
+
+        let isQueueing = (thread?.isRunning == true && effectiveMode == .queueAfterActive)
         if !isQueueing {
             sendFlightCoordinator?.beginOutgoingFlight(
                 text: message,
@@ -9316,7 +9399,7 @@ struct AgentComposerPanel: View {
         if thread != nil {
             viewModel.clearUnsentInput(for: targetThreadID)
         }
-        viewModel.onSendMessage?(targetThreadID, message, attachments, mode)
+        viewModel.onSendMessage?(targetThreadID, message, attachments, effectiveMode)
         if !isQueueing {
             sendFlightCoordinator?.bindOptimisticTurnID(viewModel.consumeLastOptimisticBubbleTurnID())
         }
@@ -9327,6 +9410,47 @@ struct AgentComposerPanel: View {
         }
         viewModel.isSendingCurrentComposer = false
         viewModel.flushDraftPersistence()
+    }
+
+    @ViewBuilder
+    private var codexSteerImageNoticeBanner: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.ui(size: 10.5, weight: .semibold))
+                .foregroundStyle(Color.orange)
+            Text(L(
+                "Codex steering cannot include images. Switch to Queue to send them after this turn.",
+                "Codex 插队模式暂不支持发送图片，请切换为「排队」并在本轮结束后发送。"
+            ))
+            .font(.ui(size: 11))
+            .foregroundStyle(Color.difText2)
+            .lineLimit(2)
+
+            Spacer(minLength: 4)
+
+            Button {
+                viewModel.activeTurnSendPreference = .queue
+                viewModel.onChangeActiveTurnSendPreference?(.queue)
+            } label: {
+                Text(L("Switch to Queue", "切换为排队"))
+                    .font(.ui(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .liquidGlassControl(.accent, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 0.75)
+        )
     }
 
     private func applyModelSelection(_ selection: ModelSelection) {
@@ -9897,6 +10021,7 @@ struct AgentSideChatDrawer: View {
     @State private var sideTaskStepsOverlayHeight: CGFloat = 0
     @State private var sideFlightCoordinator = AgentMessageFlightCoordinator()
     @State private var sideEditingCitation: AssistantCitation? = nil
+    @State private var sidePendingImageRefInsertion: AlmaComposerEditor.PendingImageReferenceInsertion? = nil
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -9979,8 +10104,19 @@ struct AgentSideChatDrawer: View {
                             onPreviewImage: { images, selectedID in
                                 viewModel.presentImagePreview(images, selectedID: selectedID)
                             },
+                            onInsertReference: { attachment in
+                                let nextToken = (sidePendingImageRefInsertion?.token ?? 0) + 1
+                                sidePendingImageRefInsertion = AlmaComposerEditor.PendingImageReferenceInsertion(
+                                    token: nextToken,
+                                    attachment: attachment
+                                )
+                            },
                             onRemove: { id in
                                 sidePendingAttachments.removeAll { $0.id == id }
+                                sideDraftText = ImageReferenceCodec.removingReferences(
+                                    for: [id],
+                                    from: sideDraftText
+                                )
                             }
                         )
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
@@ -10013,6 +10149,7 @@ struct AgentSideChatDrawer: View {
                 .onDrop(of: [.fileURL, .image, .png, .tiff], isTargeted: $isSideDropTargeted) { providers in
                     AgentAttachmentImageStore.loadDroppedAttachments(from: providers) { dropped in
                         sidePendingAttachments.append(contentsOf: dropped)
+                        viewModel.warnIfCodexSteeringWithImages(dropped, isSideChat: true, sideChatThread: sideThread)
                     }
                 }
 
@@ -10161,6 +10298,7 @@ struct AgentSideChatDrawer: View {
                 placeholder: L("Ask in side chat…", "在旁聊中追问…"),
                 focusToken: sideFocusToken,
                 undoResetToken: sideUndoResetToken,
+                pendingImageReferenceInsertion: sidePendingImageRefInsertion,
                 minHeight: UI.s(34),
                 maxHeight: UI.s(96),
                 onIdealHeightChange: { newHeight in
@@ -10179,11 +10317,15 @@ struct AgentSideChatDrawer: View {
                     }
                 },
                 onPasteAttachments: { outcome, textView in
-                    AlmaComposerAttachmentUndo.applyPasteOutcome(
+                    let beforeIDs = Set(sidePendingAttachments.map(\.id))
+                    let consumed = AlmaComposerAttachmentUndo.applyPasteOutcome(
                         outcome,
                         textView: textView,
                         attachments: $sidePendingAttachments
                     )
+                    let newlyAdded = sidePendingAttachments.filter { !beforeIDs.contains($0.id) }
+                    viewModel.warnIfCodexSteeringWithImages(newlyAdded, isSideChat: true, sideChatThread: sideThread)
+                    return consumed
                 },
                 onClickCitation: { citation in
                     sideEditingCitation = citation
@@ -10192,6 +10334,11 @@ struct AgentSideChatDrawer: View {
                     if let tid = ref.threadID {
                         viewModel.openReferencedSideChat(tid)
                     }
+                },
+                onClickImageReference: { ref in
+                    let images = sidePendingAttachments.filter { $0.kind == .image }
+                    guard !images.isEmpty else { return }
+                    viewModel.presentImagePreview(images, selectedID: ref.attachmentID)
                 }
             )
             .popover(item: $sideEditingCitation, arrowEdge: .top) { citation in
@@ -10305,11 +10452,22 @@ enum AlmaComposerAttachmentUndo {
     static func applyPasteOutcome(
         _ outcome: AgentAttachmentImageStore.ClipboardPasteOutcome,
         textView: NSTextView,
-        attachments: Binding<[ChatAttachment]>
+        attachments: Binding<[ChatAttachment]>,
+        insertInlineReferencesWhenNonEmpty: Bool = true
     ) -> Bool {
         let items = outcome.attachments
         guard !items.isEmpty else { return false }
+        let composerTV = textView as? AlmaComposerEditor.TextView
+        let existingText = composerTV?.serializedSessionText() ?? textView.string
+        let hadExistingText = !existingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         appendWithUndo(items, target: textView, undoManager: textView.undoManager, attachments: attachments)
+        let allowAutoInsert = insertInlineReferencesWhenNonEmpty && !(composerTV?.suppressAutoInlineImageInsertion ?? false)
+        if outcome.shouldConsumePaste, allowAutoInsert, hadExistingText {
+            let imageItems = items.filter { $0.kind == .image }
+            if !imageItems.isEmpty {
+                composerTV?.insertImageReferencesWithUndo(imageItems, allAttachments: attachments.wrappedValue)
+            }
+        }
         return outcome.shouldConsumePaste
     }
 
@@ -10513,13 +10671,84 @@ final class SessionReferenceTextAttachment: NSTextAttachment {
     }
 }
 
+/// Inline attachment cell rendering an `ImageReference` as a blue pill with photo icon and image index (`#1`, `#2`).
+final class ImageReferenceAttachmentCell: NSTextAttachmentCell {
+    nonisolated let reference: ImageReference
+    nonisolated let resolvedIndex: Int?
+    nonisolated let fontScale: CGFloat
+
+    init(reference: ImageReference, resolvedIndex: Int?, fontScale: CGFloat) {
+        self.reference = reference
+        self.resolvedIndex = resolvedIndex
+        self.fontScale = fontScale
+        super.init(textCell: resolvedIndex.map { "#\($0)" } ?? reference.name)
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func cellSize() -> NSSize {
+        ImageReferencePillRenderer.size(
+            reference: reference,
+            resolvedIndex: resolvedIndex,
+            fontScale: fontScale
+        )
+    }
+
+    override func cellBaselineOffset() -> NSPoint {
+        NSPoint(x: 0, y: ImageReferencePillRenderer.baselineOffset(fontScale: fontScale))
+    }
+
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
+        let isDark = controlView?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        ImageReferencePillRenderer.draw(
+            in: cellFrame,
+            reference: reference,
+            resolvedIndex: resolvedIndex,
+            fontScale: fontScale,
+            isDark: isDark
+        )
+    }
+}
+
+/// Inline `NSTextAttachment` carrying `ImageReference` metadata inside `AlmaComposerEditor`.
+final class ImageReferenceTextAttachment: NSTextAttachment {
+    let reference: ImageReference
+    let resolvedIndex: Int?
+
+    @MainActor
+    init(reference: ImageReference, resolvedIndex: Int?, fontScale: CGFloat) {
+        self.reference = reference
+        self.resolvedIndex = resolvedIndex
+        super.init(data: nil, ofType: nil)
+        self.attachmentCell = ImageReferenceAttachmentCell(
+            reference: reference,
+            resolvedIndex: resolvedIndex,
+            fontScale: fontScale
+        )
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+}
+
 /// Multi-line composer matching `AgentFollowUpEditor` so `AppDelegate` responder and `hasMarkedText()` guards work natively.
 struct AlmaComposerEditor: NSViewRepresentable {
+    struct PendingImageReferenceInsertion: Equatable {
+        let token: Int
+        let attachment: ChatAttachment
+    }
+
     @Binding var text: String
     var attachments: Binding<[ChatAttachment]> = .constant([])
     var placeholder: String
     var focusToken: Int
     var undoResetToken: Int = 0
+    var pendingImageReferenceInsertion: PendingImageReferenceInsertion? = nil
     var minHeight: CGFloat = UI.s(42)
     var maxHeight: CGFloat = UI.s(144)
     var onIdealHeightChange: ((CGFloat) -> Void)? = nil
@@ -10529,6 +10758,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
     var onPasteAttachments: ((AgentAttachmentImageStore.ClipboardPasteOutcome, NSTextView) -> Bool)? = nil
     var onClickCitation: ((AssistantCitation) -> Void)? = nil
     var onClickThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    var onClickImageReference: ((ImageReference) -> Void)? = nil
     var onKeyCommand: ((UInt16) -> Bool)? = nil
 
     final class TextView: UndoIsolatedTextView {
@@ -10545,9 +10775,11 @@ struct AlmaComposerEditor: NSViewRepresentable {
         var onClearAttachmentsWithUndo: ((NSTextView) -> Void)?
         var onClickCitation: ((AssistantCitation) -> Void)?
         var onClickThreadReference: ((AssistantCitationCodec.ThreadLinkReference) -> Void)?
+        var onClickImageReference: ((ImageReference) -> Void)?
         var onKeyCommand: ((UInt16) -> Bool)?
 
         var emptyTextAttachmentsSelected = false
+        var suppressAutoInlineImageInsertion = false
         private var lastMeasuredWidth: CGFloat = -1
         private var lastMeasuredText: String?
         private var lastReportedHeight: CGFloat = -1
@@ -10568,6 +10800,8 @@ struct AlmaComposerEditor: NSViewRepresentable {
             storage.enumerateAttribute(.attachment, in: targetRange, options: []) { value, range, _ in
                 if let sessionAtt = value as? SessionReferenceTextAttachment {
                     output.append(SessionReferenceCodec.encodeToken(sessionAtt.reference))
+                } else if let imageAtt = value as? ImageReferenceTextAttachment {
+                    output.append(ImageReferenceCodec.encodeToken(imageAtt.reference))
                 } else if let citationAtt = value as? CitationReferenceTextAttachment {
                     output.append(citationAtt.citation.encodeMarkdownLink())
                 } else if let threadAtt = value as? ThreadContextReferenceTextAttachment {
@@ -10586,21 +10820,39 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
 
         func attributedString(fromSerialized serialized: String) -> NSAttributedString {
+            let currentAttachments = attachmentsProvider?() ?? []
             let segments = SessionReferenceCodec.parseSegments(from: serialized)
             let attr = NSMutableAttributedString()
             let baseAttrs = baseTypingAttributes()
             for segment in segments {
                 switch segment {
                 case .text(let chunk):
-                    for inlineSeg in AssistantCitationCodec.parseSegments(from: chunk) {
-                        switch inlineSeg {
-                        case .text(let plainChunk):
-                            attr.append(NSAttributedString(string: plainChunk, attributes: baseAttrs))
-                        case .citation(let citation):
-                            let att = CitationReferenceTextAttachment(citation: citation, fontScale: editorFontScale)
-                            attr.append(NSAttributedString(attachment: att))
-                        case .threadRef(let ref):
-                            let att = ThreadContextReferenceTextAttachment(reference: ref, fontScale: editorFontScale)
+                    for imageSeg in ImageReferenceCodec.parseSegments(from: chunk) {
+                        switch imageSeg {
+                        case .text(let subChunk):
+                            for inlineSeg in AssistantCitationCodec.parseSegments(from: subChunk) {
+                                switch inlineSeg {
+                                case .text(let plainChunk):
+                                    attr.append(NSAttributedString(string: plainChunk, attributes: baseAttrs))
+                                case .citation(let citation):
+                                    let att = CitationReferenceTextAttachment(citation: citation, fontScale: editorFontScale)
+                                    attr.append(NSAttributedString(attachment: att))
+                                case .threadRef(let ref):
+                                    let att = ThreadContextReferenceTextAttachment(reference: ref, fontScale: editorFontScale)
+                                    attr.append(NSAttributedString(attachment: att))
+                                }
+                            }
+                        case .image(let imgRef):
+                            let resolvedIdx = ImageReferenceCodec.displayIndex(
+                                for: imgRef.attachmentID,
+                                fallbackIndex: imgRef.index,
+                                in: currentAttachments
+                            )
+                            let att = ImageReferenceTextAttachment(
+                                reference: imgRef,
+                                resolvedIndex: resolvedIdx,
+                                fontScale: editorFontScale
+                            )
                             attr.append(NSAttributedString(attachment: att))
                         }
                     }
@@ -10610,6 +10862,91 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 }
             }
             return attr
+        }
+
+        func insertImageReferencesWithUndo(_ imageItems: [ChatAttachment], allAttachments: [ChatAttachment]) {
+            guard !imageItems.isEmpty else { return }
+            let range = selectedRange()
+            let baseAttrs = baseTypingAttributes()
+            let rawNS = (textStorage?.string ?? "") as NSString
+            let insertion = NSMutableAttributedString()
+
+            if range.location > 0, range.location <= rawNS.length {
+                let prevScalar = rawNS.character(at: range.location - 1)
+                if let scalar = UnicodeScalar(prevScalar), !CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                    insertion.append(NSAttributedString(string: " ", attributes: baseAttrs))
+                }
+            }
+
+            for (offset, att) in imageItems.enumerated() {
+                if offset > 0 {
+                    insertion.append(NSAttributedString(string: " ", attributes: baseAttrs))
+                }
+                let resolvedIdx = ImageReferenceCodec.displayIndex(for: att.id, in: allAttachments)
+                let ref = ImageReference(attachment: att, index: resolvedIdx)
+                let textAtt = ImageReferenceTextAttachment(
+                    reference: ref,
+                    resolvedIndex: resolvedIdx,
+                    fontScale: editorFontScale
+                )
+                insertion.append(NSAttributedString(attachment: textAtt))
+            }
+
+            let afterLoc = range.location + range.length
+            let needsTrailingSpace: Bool = {
+                if afterLoc >= rawNS.length {
+                    return true
+                }
+                let nextScalar = rawNS.character(at: afterLoc)
+                if let scalar = UnicodeScalar(nextScalar) {
+                    return !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                }
+                return true
+            }()
+            if needsTrailingSpace {
+                insertion.append(NSAttributedString(string: " ", attributes: baseAttrs))
+            }
+
+            insertAttributedWithUndo(insertion)
+        }
+
+        func refreshImageReferenceIndices(for attachments: [ChatAttachment]) {
+            guard let storage = textStorage, storage.length > 0 else { return }
+            var updates: [(range: NSRange, newAttachment: ImageReferenceTextAttachment)] = []
+            storage.enumerateAttribute(
+                .attachment,
+                in: NSRange(location: 0, length: storage.length),
+                options: []
+            ) { value, range, _ in
+                guard let imageAtt = value as? ImageReferenceTextAttachment else { return }
+                let nextIdx = ImageReferenceCodec.displayIndex(
+                    for: imageAtt.reference.attachmentID,
+                    fallbackIndex: imageAtt.reference.index,
+                    in: attachments
+                )
+                if imageAtt.resolvedIndex != nextIdx {
+                    var updatedRef = imageAtt.reference
+                    updatedRef.index = nextIdx
+                    let replacement = ImageReferenceTextAttachment(
+                        reference: updatedRef,
+                        resolvedIndex: nextIdx,
+                        fontScale: editorFontScale
+                    )
+                    updates.append((range: range, newAttachment: replacement))
+                }
+            }
+            guard !updates.isEmpty else { return }
+            storage.beginEditing()
+            for item in updates {
+                storage.addAttribute(.attachment, value: item.newAttachment, range: item.range)
+            }
+            storage.endEditing()
+            layoutManager?.invalidateLayout(
+                forCharacterRange: NSRange(location: 0, length: storage.length),
+                actualCharacterRange: nil
+            )
+            recomputeIdealHeight(force: true)
+            needsDisplay = true
         }
 
         func setProgrammaticSerializedText(_ newValue: String) {
@@ -10756,6 +11093,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
             }
             if let rawString = pasteboard.string(forType: .string),
                rawString.contains(SessionReferenceCodec.tokenPrefix)
+                || rawString.contains(ImageReferenceCodec.tokenPrefix)
                 || rawString.contains(AssistantCitation.schemePrefix)
                 || rawString.contains("t3-context://v1/thread/") {
                 insertAttributedWithUndo(attributedString(fromSerialized: rawString))
@@ -10769,8 +11107,12 @@ struct AlmaComposerEditor: NSViewRepresentable {
             let sel = selectedRange()
             guard sel.length > 0 else { return false }
             let serialized = serializedSessionText(in: sel)
-            let plain = AssistantCitationCodec.plainDisplayString(
-                from: SessionReferenceCodec.plainDisplayString(from: serialized)
+            let currentAttachments = attachmentsProvider?() ?? []
+            let plain = ImageReferenceCodec.plainDisplayString(
+                from: AssistantCitationCodec.plainDisplayString(
+                    from: SessionReferenceCodec.plainDisplayString(from: serialized)
+                ),
+                attachments: currentAttachments
             )
             guard serialized != plain else { return false }
 
@@ -10873,13 +11215,23 @@ struct AlmaComposerEditor: NSViewRepresentable {
             fallbackPlainText: (() -> Void)? = nil
         ) -> Bool {
             emptyTextAttachmentsSelected = false
+            let copiedPayload = AgentAttachmentImageStore.decodeUserMessagePayload(from: pasteboard)
             let outcome = AgentAttachmentImageStore.extractPasteboardAttachments(
                 from: pasteboard,
                 destinationDirectory: destinationDirectory
             )
             if !outcome.attachments.isEmpty {
+                suppressAutoInlineImageInsertion = (copiedPayload != nil)
+                defer { suppressAutoInlineImageInsertion = false }
                 return handleAttachmentOutcome(outcome) {
-                    if !self.tryPasteSessionReference(from: pasteboard) {
+                    if let copiedPayload, ImageReferenceCodec.containsImageReferences(in: copiedPayload.text) {
+                        let remapped = ImageReferenceCodec.remappingAttachmentIDs(
+                            in: copiedPayload.text,
+                            from: copiedPayload.attachments,
+                            to: outcome.attachments
+                        )
+                        self.insertAttributedWithUndo(self.attributedString(fromSerialized: remapped))
+                    } else if !self.tryPasteSessionReference(from: pasteboard) {
                         if let fallbackPlainText {
                             fallbackPlainText()
                         } else if let plain = pasteboard.string(forType: .string), !plain.isEmpty {
@@ -10961,6 +11313,10 @@ struct AlmaComposerEditor: NSViewRepresentable {
                             onClickThreadReference?(threadAtt.reference)
                             return
                         }
+                        if let imageAtt = storage.attribute(.attachment, at: charIdx, effectiveRange: nil) as? ImageReferenceTextAttachment {
+                            onClickImageReference?(imageAtt.reference)
+                            return
+                        }
                     }
                 }
             }
@@ -11025,6 +11381,8 @@ struct AlmaComposerEditor: NSViewRepresentable {
         var parent: AlmaComposerEditor
         var lastToken = Int.min
         var lastUndoResetToken = Int.min
+        var lastImageInsertToken = Int.min
+        var lastImageAttachmentIDs: [UUID] = []
 
         init(_ parent: AlmaComposerEditor) { self.parent = parent }
 
@@ -11095,6 +11453,20 @@ struct AlmaComposerEditor: NSViewRepresentable {
                 view.setProgrammaticSerializedText(text)
                 view.recomputeIdealHeight(force: true)
             }
+            let currentImageIDs = attachments.wrappedValue.filter { $0.kind == .image }.map(\.id)
+            if context.coordinator.lastImageAttachmentIDs != currentImageIDs {
+                context.coordinator.lastImageAttachmentIDs = currentImageIDs
+                view.refreshImageReferenceIndices(for: attachments.wrappedValue)
+            }
+        }
+        if let insertion = pendingImageReferenceInsertion,
+           context.coordinator.lastImageInsertToken != insertion.token {
+            context.coordinator.lastImageInsertToken = insertion.token
+            let allAttachments = attachments.wrappedValue
+            DispatchQueue.main.async {
+                view.window?.makeFirstResponder(view)
+                view.insertImageReferencesWithUndo([insertion.attachment], allAttachments: allAttachments)
+            }
         }
         if context.coordinator.lastToken != focusToken {
             context.coordinator.lastToken = focusToken
@@ -11132,6 +11504,7 @@ struct AlmaComposerEditor: NSViewRepresentable {
         }
         view.onClickCitation = onClickCitation
         view.onClickThreadReference = onClickThreadReference
+        view.onClickImageReference = onClickImageReference
         view.onKeyCommand = onKeyCommand
         view.recomputeIdealHeight(force: false)
     }

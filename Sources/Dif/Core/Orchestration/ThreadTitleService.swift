@@ -62,6 +62,15 @@ enum ThreadTitleService: Sendable {
 
     // MARK: - Prompt Construction
 
+    private static func cleanUserDisplayText(from rawMessage: String) -> String {
+        let userText = AgentPromptContextEnvelope.extract(from: rawMessage).userMessage
+        return ImageReferenceCodec.plainDisplayString(
+            from: AssistantCitationCodec.plainDisplayString(
+                from: SessionReferenceCodec.plainDisplayString(from: userText)
+            )
+        )
+    }
+
     /// Builds the initial or regeneration prompt enforcing t3code's concise 3-8 words / `< 40` char rules
     /// (unless overridden by `customInstructions`) and strict JSON output `{"title":"...","needsRefinement":false}`.
     static func buildPrompt(
@@ -73,11 +82,7 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = AssistantCitationCodec.plainDisplayString(
-            from: SessionReferenceCodec.plainDisplayString(
-                from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
-            )
-        )
+        let extractedUser = cleanUserDisplayText(from: userMessage)
         let cleanMessage = extractedUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMessage = cleanMessage.isEmpty ? userMessage.trimmingCharacters(in: .whitespacesAndNewlines) : cleanMessage
         let trimmedProject = nonEmpty(projectTitle)
@@ -195,11 +200,7 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = AssistantCitationCodec.plainDisplayString(
-            from: SessionReferenceCodec.plainDisplayString(
-                from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
-            )
-        )
+        let extractedUser = cleanUserDisplayText(from: userMessage)
         let cleanMessage = extractedUser.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMessage = cleanMessage.isEmpty ? userMessage.trimmingCharacters(in: .whitespacesAndNewlines) : cleanMessage
         let trimmedProject = nonEmpty(projectTitle)
@@ -264,11 +265,7 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         customInstructions: String? = nil
     ) -> String {
-        let extractedUser = AssistantCitationCodec.plainDisplayString(
-            from: SessionReferenceCodec.plainDisplayString(
-                from: AgentPromptContextEnvelope.extract(from: userMessage).userMessage
-            )
-        )
+        let extractedUser = cleanUserDisplayText(from: userMessage)
         let effectiveMessage = nonEmpty(extractedUser) ?? nonEmpty(userMessage) ?? ""
         let trimmedProject = nonEmpty(projectTitle)
         let trimmedInstructions = nonEmpty(customInstructions)
@@ -524,9 +521,7 @@ enum ThreadTitleService: Sendable {
 
     /// Best-effort local ASCII slug fallback extracted from English technical tokens when offline or timed out.
     static func heuristicWorktreeSlugFallback(from message: String) -> String? {
-        let extracted = SessionReferenceCodec.plainDisplayString(
-            from: AgentPromptContextEnvelope.extract(from: message).userMessage
-        )
+        let extracted = cleanUserDisplayText(from: message)
         var text = extracted
             .replacingOccurrences(of: #"```[\s\S]*?```"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"https?://\S+"#, with: " ", options: .regularExpression)
@@ -565,9 +560,7 @@ enum ThreadTitleService: Sendable {
 
     /// Generates a clean local fallback title only when AI generation fails/is offline and the user message is descriptive enough.
     static func heuristicFallbackTitle(from message: String, projectTitle: String?) -> String? {
-        let extracted = SessionReferenceCodec.plainDisplayString(
-            from: AgentPromptContextEnvelope.extract(from: message).userMessage
-        )
+        let extracted = cleanUserDisplayText(from: message)
         let trimmed = extracted.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
