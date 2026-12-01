@@ -1723,6 +1723,18 @@ final class ProviderAPIAndUXTests: XCTestCase {
         vm.syncActiveDraftContent()
         XCTAssertEqual(vm.visibleDraftThreads.count, 1)
         XCTAssertEqual(vm.visibleDraftThreads.first?.sidebarPreviewTitle, "修复模型别名显示")
+        XCTAssertEqual(vm.visibleDraftThreads.first?.headerPreviewTitle, "修复模型别名显示")
+
+        // Long draft text keeps full preview for tooltips/sidebar while headerPreviewTitle truncates with trailing ellipsis.
+        let longDraft = "这是一段非常长的草稿输入内容用于验证顶部栏只会截取前面一部分并追加省略号"
+        vm.draftText = longDraft
+        vm.syncActiveDraftContent()
+        XCTAssertEqual(vm.visibleDraftThreads.first?.sidebarPreviewTitle, longDraft)
+        XCTAssertEqual(
+            vm.visibleDraftThreads.first?.headerPreviewTitle,
+            String(longDraft.prefix(ThreadTitleService.defaultInputPrefixMaxChars)) + "…"
+        )
+        XCTAssertTrue((vm.visibleDraftThreads.first?.headerPreviewTitle.count ?? 0) <= ThreadTitleService.defaultInputPrefixMaxChars + 1)
         let grouped = SidebarView.draftsByProjectID(projects: [repoProject], drafts: vm.visibleDraftThreads)
         XCTAssertEqual(grouped[repoProject.id]?.map(\.id), [draftID])
 

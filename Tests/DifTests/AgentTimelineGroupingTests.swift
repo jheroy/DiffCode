@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import XCTest
 @testable import DifKit
 
@@ -1301,5 +1303,40 @@ final class AgentTimelineGroupingTests: XCTestCase {
         }
         XCTAssertEqual(secondPanelID, "active-tool-panel-\(tool4.id.uuidString)")
         XCTAssertEqual(secondEntries.map(\.callID), ["c4"])
+    }
+
+    @MainActor
+    func testThinkingBlockTrimsTrailingBlankLinesAndMatchesHeight() {
+        XCTAssertEqual(
+            AlmaThinkingBlockView.normalizedDisplayText("\n\nFirst paragraph.\n\nSecond paragraph.\n\n"),
+            "First paragraph.\n\nSecond paragraph."
+        )
+        XCTAssertEqual(
+            AlmaThinkingBlockView.normalizedDisplayText("Single thought   \n  \n"),
+            "Single thought"
+        )
+
+        let cleanHost = NSHostingView(
+            rootView: AlmaThinkingBlockView(
+                text: "Inspecting workspace layout.",
+                isStreaming: false,
+                durationSeconds: 1.0,
+                keepExpandedWhileActive: true
+            )
+            .frame(width: 360)
+        )
+        let trailingNewlineHost = NSHostingView(
+            rootView: AlmaThinkingBlockView(
+                text: "Inspecting workspace layout.\n\n",
+                isStreaming: false,
+                durationSeconds: 1.0,
+                keepExpandedWhileActive: true
+            )
+            .frame(width: 360)
+        )
+        cleanHost.layoutSubtreeIfNeeded()
+        trailingNewlineHost.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(cleanHost.fittingSize.height, trailingNewlineHost.fittingSize.height, accuracy: 0.5)
     }
 }

@@ -22,6 +22,7 @@ enum ThreadTitleService: Sendable {
     static let maxParsedTitleChars = 60
     static let maxHeuristicTitleChars = 40
     static let maxWorktreeSlugChars = 32
+    static let defaultInputPrefixMaxChars = 24
 
     private static let truncationMarker = "\n[Content truncated]\n"
 
@@ -417,11 +418,18 @@ enum ThreadTitleService: Sendable {
         return "agent-wt-\(token)"
     }
 
+    /// Truncates a single-line title preview to `maxChars` characters and appends `"…"` when shortened.
+    static func truncatedTitlePreview(_ raw: String, maxChars: Int = defaultInputPrefixMaxChars) -> String {
+        guard maxChars > 0, raw.count > maxChars else { return raw }
+        let prefix = String(raw.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (prefix.isEmpty ? String(raw.prefix(maxChars)) : prefix) + "…"
+    }
+
     /// Derives a default initial title directly from the leading characters of the user's input (or attachment name).
     static func inputPrefixFallbackTitle(
         from message: String,
         attachmentNames: [String] = [],
-        maxChars: Int = 24
+        maxChars: Int = defaultInputPrefixMaxChars
     ) -> String? {
         let extractedUser = AgentPromptContextEnvelope.extract(from: message).userMessage
         let source = nonEmpty(extractedUser) ?? nonEmpty(message)
@@ -430,17 +438,11 @@ enum ThreadTitleService: Sendable {
                 .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !collapsed.isEmpty, !AgentThreadRecord.isPlaceholderTitle(collapsed) {
-                if collapsed.count <= maxChars {
-                    return collapsed
-                }
-                return String(collapsed.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+                return truncatedTitlePreview(collapsed, maxChars: maxChars)
             }
         }
         if let firstFile = attachmentNames.compactMap(nonEmpty).first {
-            if firstFile.count <= maxChars {
-                return firstFile
-            }
-            return String(firstFile.prefix(maxChars)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+            return truncatedTitlePreview(firstFile, maxChars: maxChars)
         }
         return nil
     }

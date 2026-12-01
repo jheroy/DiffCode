@@ -502,6 +502,7 @@ struct AgentStandaloneWindowView: View {
                                         .font(.ui(size: 12, weight: viewModel.selectedThread == nil && viewModel.activeDraftID == draft.id ? .semibold : .medium))
                                         .foregroundStyle(Color.difText)
                                         .lineLimit(1)
+                                        .truncationMode(.tail)
                                     Spacer(minLength: 4)
                                 }
                                 .padding(.horizontal, 8)
@@ -1013,9 +1014,10 @@ struct AgentStandaloneWindowView: View {
                     .foregroundStyle(thread?.isSettled == true ? Color.difAdded : Color.difAccent)
             }
 
+            let isShowingDraftPreview = thread == nil && viewModel.activeDraft?.hasUserContent == true
             Text(
                 thread?.title
-                    ?? (viewModel.activeDraft?.hasUserContent == true ? viewModel.activeDraft?.sidebarPreviewTitle : nil)
+                    ?? (isShowingDraftPreview ? viewModel.activeDraft?.headerPreviewTitle : nil)
                     ?? (viewModel.activeDraft == nil && viewModel.hasClosedActiveSession
                         ? L("No Active Thread", "无打开会话")
                         : L("New Agent Thread", "新建 Agent 会话"))
@@ -1023,7 +1025,8 @@ struct AgentStandaloneWindowView: View {
                 .font(.ui(size: 13, weight: .semibold))
                 .foregroundStyle(Color.difText)
                 .lineLimit(1)
-                .truncationMode(.middle)
+                .truncationMode(isShowingDraftPreview ? .tail : .middle)
+                .frame(maxWidth: isShowingDraftPreview ? UI.s(240) : nil, alignment: .leading)
 
             if !changedFiles.isEmpty {
                 AgentChangedFilesPopoverButton(

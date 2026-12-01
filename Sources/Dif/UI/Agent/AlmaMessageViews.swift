@@ -2817,17 +2817,27 @@ struct AlmaThinkingBlockView: View {
         _expanded = State(initialValue: Settings.shared.agentToolDisclosureMode == .minimal)
     }
 
+    /// Trims leading/trailing whitespace and trailing blank lines emitted by reasoning streams
+    /// so the thinking container wraps tightly around the visible content.
+    static func normalizedDisplayText(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var displayText: String {
+        Self.normalizedDisplayText(text)
+    }
+
     /// Any subsequent tool call, thinking block, reply text, or turn completion immediately completes progressive reveal.
     private var shouldFinishImmediately: Bool {
         !turnIsActive || hasSubsequentOperation
     }
 
     private var effectiveRevealedCount: Int {
-        shouldFinishImmediately ? text.count : min(revealedCount, text.count)
+        shouldFinishImmediately ? displayText.count : min(revealedCount, displayText.count)
     }
 
     private var hasPendingReveal: Bool {
-        !shouldFinishImmediately && effectiveRevealedCount < text.count
+        !shouldFinishImmediately && effectiveRevealedCount < displayText.count
     }
 
     private var visuallyStreaming: Bool {
@@ -2839,10 +2849,11 @@ struct AlmaThinkingBlockView: View {
     }
 
     private var visibleText: String {
+        let source = displayText
         let count = effectiveRevealedCount
-        guard count < text.count else { return text }
+        guard count < source.count else { return source }
         guard count > 0 else { return "" }
-        return String(text.prefix(count))
+        return Self.normalizedDisplayText(String(source.prefix(count)))
     }
 
     private var headerTitle: String {
@@ -2857,7 +2868,7 @@ struct AlmaThinkingBlockView: View {
     }
 
     var body: some View {
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = displayText
 
         VStack(alignment: .leading, spacing: 6) {
             Button {
@@ -2912,7 +2923,7 @@ struct AlmaThinkingBlockView: View {
                 autoCollapseTask?.cancel()
                 revealTask?.cancel()
             }
-            .onChange(of: text) { _, newValue in
+            .onChange(of: displayText) { _, newValue in
                 if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || shouldFinishImmediately {
                     revealTask?.cancel()
                     revealTask = nil
@@ -2986,7 +2997,7 @@ struct AlmaThinkingBlockView: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
 
                             Color.clear
-                                .frame(height: 1)
+                                .frame(height: 0)
                                 .id("thinking-stream-bottom")
                         }
                         .padding(10)
@@ -3018,7 +3029,7 @@ struct AlmaThinkingBlockView: View {
     }
 
     private func initializeRevealState() {
-        let total = text.count
+        let total = displayText.count
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, !shouldFinishImmediately else {
             finishRevealImmediately()
             return
@@ -3042,7 +3053,7 @@ struct AlmaThinkingBlockView: View {
     private func finishRevealImmediately() {
         revealTask?.cancel()
         revealTask = nil
-        let total = text.count
+        let total = displayText.count
         revealedCount = total
         storeRevealProgress(total)
     }
@@ -3052,7 +3063,8 @@ struct AlmaThinkingBlockView: View {
             finishRevealImmediately()
             return
         }
-        guard revealedCount < text.count else {
+        let total = displayText.count
+        guard revealedCount < total else {
             storeRevealProgress(revealedCount)
             revealTask?.cancel()
             revealTask = nil
@@ -3060,16 +3072,19 @@ struct AlmaThinkingBlockView: View {
         }
         guard revealTask == nil else { return }
         revealTask = Task { @MainActor in
-            while !Task.isCancelled && !shouldFinishImmediately && revealedCount < text.count {
-                let remaining = text.count - revealedCount
+            while !Task.isCancelled && !shouldFinishImmediately {
+                let currentTotal = displayText.count
+                guard revealedCount < currentTotal else { break }
+                let remaining = currentTotal - revealedCount
                 let step = max(2, min(remaining, Int(ceil(Double(remaining) / 18.0))))
                 revealedCount += step
                 storeRevealProgress(revealedCount)
                 try? await Task.sleep(for: .milliseconds(16))
             }
-            if shouldFinishImmediately && revealedCount < text.count {
-                revealedCount = text.count
-                storeRevealProgress(revealedCount)
+            let finalTotal = displayText.count
+            if shouldFinishImmediately && revealedCount < finalTotal {
+                revealedCount = finalTotal
+                storeRevealProgress(finalTotal)
             }
             revealTask = nil
         }
