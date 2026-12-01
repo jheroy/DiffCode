@@ -2273,6 +2273,16 @@ private enum AgentBubbleTypography {
         max(0.35, CGFloat(Settings.shared.markdownFauxBoldStrength) * 0.11)
     }
 
+    static func bodyTextColor(isDark: Bool) -> Color {
+        MarkdownTypographyStyle.current().resolvedSwiftUIColor(
+            for: MarkdownInlineSpanStyle(),
+            blockRole: .body,
+            isHeading: false,
+            baseColor: .difText,
+            colorScheme: isDark ? .dark : .light
+        )
+    }
+
     static func needsFauxBold(for slot: MarkdownFontSlot, baseRequested: Font.Weight = .regular) -> Bool {
         let typography = MarkdownTypographyStyle.current()
         let style = Settings.shared.markdownSlotStyle(for: slot)
@@ -2325,12 +2335,13 @@ private struct AlmaUserBubbleCoreBody: View {
 
         if hasText {
             let userFauxBold = AgentBubbleTypography.needsFauxBold(for: .userBubble)
+            let userBodyColor = AgentBubbleTypography.bodyTextColor(isDark: isDark)
             userMessageTextView(trimmedText)
                 .font(AgentBubbleTypography.readingFont(for: .userBubble, size: CGFloat(Settings.shared.markdownFontSize)))
                 .lineSpacing(AgentBubbleTypography.readingLineSpacing)
-                .foregroundStyle(Color.difText)
+                .foregroundStyle(userBodyColor)
                 .shadow(
-                    color: userFauxBold ? Color.difText.opacity(0.85) : .clear,
+                    color: userFauxBold ? userBodyColor.opacity(0.85) : .clear,
                     radius: 0,
                     x: userFauxBold ? AgentBubbleTypography.fauxBoldShadowOffset : 0,
                     y: 0

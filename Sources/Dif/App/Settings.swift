@@ -13,6 +13,11 @@ final class Settings {
     static let markdownCodeLineSpacingRange: ClosedRange<Double> = 0...12
     nonisolated static let markdownSlotFontSizeRange: ClosedRange<Double> = 8...32
     nonisolated static let markdownFauxBoldStrengthRange: ClosedRange<Double> = 2...12
+    nonisolated static let markdownTextBrightnessRange: ClosedRange<Double> = 40...100
+    nonisolated static let defaultMarkdownBodyBrightness: Double = 76
+    nonisolated static let defaultMarkdownHeadingBrightness: Double = 86
+    nonisolated static let defaultMarkdownBoldBrightness: Double = 86
+    nonisolated static let defaultMarkdownEmphasisBrightness: Double = 80
     static let terminalFontRange: ClosedRange<Double> = 9...24
     static let stickyLinesRange: ClosedRange<Int> = 1...10
     /// The sidebar holds the project list and the file tree, so it may grow wider than a plain source list.
@@ -133,6 +138,11 @@ final class Settings {
     var markdownLineSpacing: Double
     var markdownCodeLineSpacing: Double
     var markdownFauxBoldStrength: Double
+    /// Independent grayscale/brightness percentages (40...100) for Markdown and chat reading text roles.
+    var markdownBodyBrightness: Double
+    var markdownHeadingBrightness: Double
+    var markdownBoldBrightness: Double
+    var markdownEmphasisBrightness: Double
     /// Per-block font family overrides keyed by `MarkdownFontSlot.rawValue`.
     var markdownFontOverrides: [String: String]
     /// Per-block typography overrides (family, size, weight, bold/italic/bold-italic) keyed by `MarkdownFontSlot.rawValue`.
@@ -653,6 +663,18 @@ final class Settings {
         markdownLineSpacing = min(Self.markdownLineSpacingRange.upperBound, max(Self.markdownLineSpacingRange.lowerBound, defaults.object(forKey: "markdownLineSpacing") as? Double ?? 3))
         markdownCodeLineSpacing = min(Self.markdownCodeLineSpacingRange.upperBound, max(Self.markdownCodeLineSpacingRange.lowerBound, defaults.object(forKey: "markdownCodeLineSpacing") as? Double ?? 2))
         markdownFauxBoldStrength = min(Self.markdownFauxBoldStrengthRange.upperBound, max(Self.markdownFauxBoldStrengthRange.lowerBound, defaults.object(forKey: "markdownFauxBoldStrength") as? Double ?? 5.5))
+        markdownBodyBrightness = Self.clampedMarkdownBrightness(
+            defaults.object(forKey: "markdownBodyBrightness") as? Double ?? Self.defaultMarkdownBodyBrightness
+        )
+        markdownHeadingBrightness = Self.clampedMarkdownBrightness(
+            defaults.object(forKey: "markdownHeadingBrightness") as? Double ?? Self.defaultMarkdownHeadingBrightness
+        )
+        markdownBoldBrightness = Self.clampedMarkdownBrightness(
+            defaults.object(forKey: "markdownBoldBrightness") as? Double ?? Self.defaultMarkdownBoldBrightness
+        )
+        markdownEmphasisBrightness = Self.clampedMarkdownBrightness(
+            defaults.object(forKey: "markdownEmphasisBrightness") as? Double ?? Self.defaultMarkdownEmphasisBrightness
+        )
         let rawFontOverrides = defaults.dictionary(forKey: "markdownFontOverrides") as? [String: String] ?? [:]
         var normalizedOverrides = rawFontOverrides.filter { MarkdownFontSlot(rawValue: $0.key) != nil && !$0.value.isEmpty }
         var decodedSlotStyles: [String: MarkdownSlotStyle] = [:]
@@ -808,6 +830,10 @@ final class Settings {
         defaults.set(markdownLineSpacing, forKey: "markdownLineSpacing")
         defaults.set(markdownCodeLineSpacing, forKey: "markdownCodeLineSpacing")
         defaults.set(markdownFauxBoldStrength, forKey: "markdownFauxBoldStrength")
+        defaults.set(markdownBodyBrightness, forKey: "markdownBodyBrightness")
+        defaults.set(markdownHeadingBrightness, forKey: "markdownHeadingBrightness")
+        defaults.set(markdownBoldBrightness, forKey: "markdownBoldBrightness")
+        defaults.set(markdownEmphasisBrightness, forKey: "markdownEmphasisBrightness")
         defaults.set(markdownFontOverrides, forKey: "markdownFontOverrides")
         if let encodedSlotStyles = try? JSONEncoder().encode(markdownSlotStyles) {
             defaults.set(encodedSlotStyles, forKey: "markdownSlotStyles")
@@ -1030,6 +1056,137 @@ final class Settings {
         markdownFontOverrides.removeAll()
         markdownSlotStyles.removeAll()
         save()
+    }
+
+    nonisolated static func clampedMarkdownBrightness(_ value: Double) -> Double {
+        let rounded = value.rounded()
+        return min(markdownTextBrightnessRange.upperBound, max(markdownTextBrightnessRange.lowerBound, rounded))
+    }
+
+    nonisolated static func defaultMarkdownBrightness(for role: MarkdownTextToneRole) -> Double {
+        switch role {
+        case .body: return defaultMarkdownBodyBrightness
+        case .heading: return defaultMarkdownHeadingBrightness
+        case .bold: return defaultMarkdownBoldBrightness
+        case .emphasis: return defaultMarkdownEmphasisBrightness
+        }
+    }
+
+    func markdownBrightness(for role: MarkdownTextToneRole) -> Double {
+        switch role {
+        case .body: return markdownBodyBrightness
+        case .heading: return markdownHeadingBrightness
+        case .bold: return markdownBoldBrightness
+        case .emphasis: return markdownEmphasisBrightness
+        }
+    }
+
+    func setMarkdownBrightness(_ value: Double, for role: MarkdownTextToneRole) {
+        let clamped = Self.clampedMarkdownBrightness(value)
+        guard clamped != markdownBrightness(for: role) else { return }
+        switch role {
+        case .body: markdownBodyBrightness = clamped
+        case .heading: markdownHeadingBrightness = clamped
+        case .bold: markdownBoldBrightness = clamped
+        case .emphasis: markdownEmphasisBrightness = clamped
+        }
+        save()
+    }
+
+    func applyMarkdownBrightnessPreset(_ preset: MarkdownTextBrightnessPreset) {
+        markdownBodyBrightness = preset.brightness(for: .body)
+        markdownHeadingBrightness = preset.brightness(for: .heading)
+        markdownBoldBrightness = preset.brightness(for: .bold)
+        markdownEmphasisBrightness = preset.brightness(for: .emphasis)
+        save()
+    }
+
+    func resetMarkdownTextBrightness(for role: MarkdownTextToneRole? = nil) {
+        if let role {
+            setMarkdownBrightness(Self.defaultMarkdownBrightness(for: role), for: role)
+        } else {
+            applyMarkdownBrightnessPreset(.balanced)
+        }
+    }
+
+    var hasCustomMarkdownTextBrightness: Bool {
+        MarkdownTextToneRole.allCases.contains {
+            abs(markdownBrightness(for: $0) - Self.defaultMarkdownBrightness(for: $0)) > 0.01
+        }
+    }
+
+    var activeMarkdownBrightnessPreset: MarkdownTextBrightnessPreset? {
+        MarkdownTextBrightnessPreset.allCases.first { preset in
+            MarkdownTextToneRole.allCases.allSatisfy { role in
+                abs(markdownBrightness(for: role) - preset.brightness(for: role)) < 0.01
+            }
+        }
+    }
+}
+
+/// Semantic text categories that support independent grayscale/brightness tuning in Markdown & chat reading views.
+enum MarkdownTextToneRole: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {
+    case body
+    case heading
+    case bold
+    case emphasis
+
+    var id: String { rawValue }
+
+    @MainActor var title: String {
+        switch self {
+        case .body: return L("Normal text", "普通内容")
+        case .heading: return L("Headings", "标题")
+        case .bold: return L("Bold", "加粗")
+        case .emphasis: return L("Emphasis & quotes", "重点")
+        }
+    }
+
+    @MainActor var helpText: String {
+        switch self {
+        case .body:
+            return L("Paragraphs, lists, table cells, inline code, and user message body text", "段落、列表、表格正文、行内代码与用户气泡正文")
+        case .heading:
+            return L("Markdown headings (#–######) and table headers", "Markdown 各级标题 (#–######) 与表格标题")
+        case .bold:
+            return L("Bold and bold-italic spans (**bold**, <b>, <strong>)", "加粗与粗斜体内容（**粗体**、<b>、<strong>）")
+        case .emphasis:
+            return L("Italics (*em*), blockquotes (>), highlights (<mark>), underlines (<u>), and <kbd>", "斜体 (*强调*)、引用块 (>)、高亮 (<mark>)、下划线 (<u>) 与按键标记")
+        }
+    }
+}
+
+/// Quick reading contrast/grayscale presets for Markdown & conversation text.
+enum MarkdownTextBrightnessPreset: String, CaseIterable, Hashable, Sendable, Identifiable {
+    case soft
+    case balanced
+    case crisp
+
+    var id: String { rawValue }
+
+    @MainActor var title: String {
+        switch self {
+        case .soft: return L("Soft Night", "护眼柔和")
+        case .balanced: return L("Balanced", "均衡默认")
+        case .crisp: return L("High Contrast", "高对比度")
+        }
+    }
+
+    func brightness(for role: MarkdownTextToneRole) -> Double {
+        switch (self, role) {
+        case (.soft, .body): return 68
+        case (.soft, .heading): return 80
+        case (.soft, .bold): return 80
+        case (.soft, .emphasis): return 72
+        case (.balanced, .body): return Settings.defaultMarkdownBodyBrightness
+        case (.balanced, .heading): return Settings.defaultMarkdownHeadingBrightness
+        case (.balanced, .bold): return Settings.defaultMarkdownBoldBrightness
+        case (.balanced, .emphasis): return Settings.defaultMarkdownEmphasisBrightness
+        case (.crisp, .body): return 88
+        case (.crisp, .heading): return 94
+        case (.crisp, .bold): return 94
+        case (.crisp, .emphasis): return 88
+        }
     }
 }
 

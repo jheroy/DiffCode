@@ -1287,4 +1287,120 @@ final class MarkdownRendererTests: XCTestCase {
             9...9
         )
     }
+
+    @MainActor
+    func testMarkdownTextBrightnessSeparatesBodyHeadingBoldAndEmphasisColors() {
+        let style = MarkdownTypographyStyle(
+            bodyFontFamily: "PingFang SC",
+            headingFontFamily: "Georgia",
+            codeFontFamily: "Menlo",
+            baseFontSize: 13,
+            bodyWeight: .regular,
+            boldWeight: .bold,
+            lineSpacing: 3,
+            codeLineSpacing: 2,
+            slotOverrides: [:],
+            scaleWithUI: false,
+            uiScale: 1.0,
+            fauxBoldStrength: 5.5,
+            bodyBrightness: 60,
+            headingBrightness: 95,
+            boldBrightness: 85,
+            emphasisBrightness: 72
+        )
+
+        func srgbLuminance(_ color: NSColor?) -> Double? {
+            guard let srgb = color?.usingColorSpace(.sRGB) else { return nil }
+            return 0.2126 * Double(srgb.redComponent) + 0.7152 * Double(srgb.greenComponent) + 0.0722 * Double(srgb.blueComponent)
+        }
+
+        let paragraphAttr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "plain **bold** *italic* <mark>marked</mark> <u>under</u> `code` [link](https://example.com)",
+            rawFallbackText: "fallback",
+            fontSize: 13,
+            weight: .regular,
+            color: .difText,
+            role: .body,
+            typography: style,
+            colorScheme: .dark
+        )
+        let nsParagraph = paragraphAttr.string as NSString
+        let plainColor = paragraphAttr.attribute(.foregroundColor, at: nsParagraph.range(of: "plain").location, effectiveRange: nil) as? NSColor
+        let boldColor = paragraphAttr.attribute(.foregroundColor, at: nsParagraph.range(of: "bold").location, effectiveRange: nil) as? NSColor
+        let italicColor = paragraphAttr.attribute(.foregroundColor, at: nsParagraph.range(of: "italic").location, effectiveRange: nil) as? NSColor
+        let markedColor = paragraphAttr.attribute(.foregroundColor, at: nsParagraph.range(of: "marked").location, effectiveRange: nil) as? NSColor
+        let underColor = paragraphAttr.attribute(.foregroundColor, at: nsParagraph.range(of: "under").location, effectiveRange: nil) as? NSColor
+        let codeColor = paragraphAttr.attribute(.foregroundColor, at: nsParagraph.range(of: "code").location, effectiveRange: nil) as? NSColor
+        let linkColor = paragraphAttr.attribute(.foregroundColor, at: nsParagraph.range(of: "link").location, effectiveRange: nil) as? NSColor
+
+        let headingAttr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "**Section Title**",
+            rawFallbackText: "Section Title",
+            fontSize: 18,
+            weight: .bold,
+            color: .difText,
+            isHeading: true,
+            role: .heading(level: 1),
+            typography: style,
+            colorScheme: .dark
+        )
+        let headingColor = headingAttr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+
+        let quoteAttr = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: "quoted line",
+            rawFallbackText: "quoted line",
+            fontSize: 13,
+            weight: .regular,
+            color: .difText,
+            role: .blockquote,
+            typography: style,
+            colorScheme: .dark
+        )
+        let quoteColor = quoteAttr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+
+        guard let plainLuma = srgbLuminance(plainColor),
+              let codeLuma = srgbLuminance(codeColor),
+              let emphasisLuma = srgbLuminance(italicColor),
+              let markedLuma = srgbLuminance(markedColor),
+              let underLuma = srgbLuminance(underColor),
+              let quoteLuma = srgbLuminance(quoteColor),
+              let boldLuma = srgbLuminance(boldColor),
+              let headingLuma = srgbLuminance(headingColor) else {
+            return XCTFail("Expected concrete sRGB colors for all roles")
+        }
+
+        // Body & inline code follow bodyBrightness (60)
+        XCTAssertEqual(plainLuma, codeLuma, accuracy: 0.001)
+        // Italic, highlight, underline, and blockquote follow emphasisBrightness (72)
+        XCTAssertEqual(emphasisLuma, markedLuma, accuracy: 0.001)
+        XCTAssertEqual(emphasisLuma, underLuma, accuracy: 0.001)
+        XCTAssertEqual(emphasisLuma, quoteLuma, accuracy: 0.001)
+        // Dark mode luminance strictly follows 60 < 72 < 85 < 95
+        XCTAssertLessThan(plainLuma, emphasisLuma)
+        XCTAssertLessThan(emphasisLuma, boldLuma)
+        XCTAssertLessThan(boldLuma, headingLuma)
+        // Links preserve accent color
+        XCTAssertEqual(linkColor?.hexString, Palette.accent.resolvedAppearanceColor(isDark: true).hexString)
+
+        // Light mode stays dark & crisp: higher brightness yields darker ink (lower luminance).
+        let lightPlain = style.resolvedNSColor(for: MarkdownInlineSpanStyle(), blockRole: .body, isHeading: false, baseColor: .difText, colorScheme: .light)
+        let lightHeading = style.resolvedNSColor(for: MarkdownInlineSpanStyle(), blockRole: .heading(level: 1), isHeading: true, baseColor: .difText, colorScheme: .light)
+        guard let lightPlainLuma = srgbLuminance(lightPlain),
+              let lightHeadingLuma = srgbLuminance(lightHeading) else {
+            return XCTFail("Expected sRGB light colors")
+        }
+        XCTAssertGreaterThan(lightPlainLuma, lightHeadingLuma)
+        XCTAssertLessThan(lightPlainLuma, 0.35)
+    }
+}
+
+private extension NSColor {
+    func resolvedAppearanceColor(isDark: Bool) -> NSColor {
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        var resolved = self
+        appearance?.performAsCurrentDrawingAppearance {
+            resolved = self.usingColorSpace(.sRGB) ?? self
+        }
+        return resolved
+    }
 }

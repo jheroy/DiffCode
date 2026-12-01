@@ -2077,6 +2077,22 @@ final class AppStore {
         settings.resetAllMarkdownFontOverrides()
     }
 
+    func setMarkdownTextBrightness(_ value: Double, for role: MarkdownTextToneRole) {
+        settings.setMarkdownBrightness(value, for: role)
+    }
+
+    func changeMarkdownTextBrightness(by delta: Double, for role: MarkdownTextToneRole) {
+        setMarkdownTextBrightness(settings.markdownBrightness(for: role) + delta, for: role)
+    }
+
+    func applyMarkdownTextBrightnessPreset(_ preset: MarkdownTextBrightnessPreset) {
+        settings.applyMarkdownBrightnessPreset(preset)
+    }
+
+    func resetMarkdownTextBrightness(for role: MarkdownTextToneRole? = nil) {
+        settings.resetMarkdownTextBrightness(for: role)
+    }
+
     func changeTerminalFontSize(by delta: Double) {
         let range = Settings.terminalFontRange
         let size = min(range.upperBound, max(range.lowerBound, settings.terminalFontSize + delta))

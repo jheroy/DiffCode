@@ -2546,7 +2546,7 @@ struct SettingsView: View {
                 markdown: L(
                     """
                     # Heading 1 · ## Heading 2 · ### Heading 3
-                    Body text with **bold**, *italic*, ***bold italic***, <light>light</light>, <u>underline</u>, ~~strike~~, [link](https://example.com), and `inlineCode`.
+                    Body text with **bold**, *italic*, ***bold italic***, <mark>highlight</mark>, <light>light</light>, <u>underline</u>, ~~strike~~, [link](https://example.com), and `inlineCode`.
 
                     > Blockquote text with *emphasis* and multi-line breathing room.
 
@@ -2562,7 +2562,7 @@ struct SettingsView: View {
                     # 一级标题预览
                     ## 二级标题预览
                     ### 三级标题预览
-                    正文排版：**粗体**、*斜体*、***粗斜体***、<light>细体</light>、<u>下划线</u>、~~删除线~~、[文件链接](https://example.com) 与 `行内代码`。
+                    正文排版：**粗体**、*斜体*、***粗斜体***、<mark>重点高亮</mark>、<light>细体</light>、<u>下划线</u>、~~删除线~~、[文件链接](https://example.com) 与 `行内代码`。
 
                     > 引用文本示例：支持单独设置引用字体、斜体与行间距效果。
 
@@ -2581,6 +2581,8 @@ struct SettingsView: View {
             .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difChip.opacity(0.45)))
             .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 1))
         }
+
+        markdownTextBrightnessSection(settings: settings)
 
         VStack(alignment: .leading, spacing: 12) {
             sectionHeader(L("Base Reading & Line Spacing", "基础阅读与行间距"))
@@ -2937,6 +2939,126 @@ struct SettingsView: View {
             IconButton(symbol: "plus", help: increaseHelp ?? L("Increase spacing", "增大行距")) { onStep(0.5) }
                 .disabled(value >= range.upperBound)
         }
+    }
+
+    @ViewBuilder
+    private func markdownTextBrightnessSection(settings: Settings) -> some View {
+        let isDark = colorScheme == .dark
+        let activePreset = settings.activeMarkdownBrightnessPreset
+        let hasCustom = settings.hasCustomMarkdownTextBrightness
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                sectionHeader(L("Text Grayscale & Brightness", "正文色彩灰度"))
+                Spacer(minLength: 8)
+                Button {
+                    store.resetMarkdownTextBrightness()
+                } label: {
+                    Text(L("Reset Grayscale", "恢复默认灰度"))
+                        .font(.ui(size: 11.5, weight: .medium))
+                        .foregroundStyle(hasCustom ? Color.difAccent : Color.difText3)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difChip))
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .disabled(!hasCustom)
+                .difHelp(L("Restore balanced default grayscale levels for all text roles", "恢复普通内容、标题、加粗与重点的默认灰度设置"))
+            }
+
+            row(L("Contrast preset", "灰度预设")) {
+                HStack(spacing: 5) {
+                    ForEach(MarkdownTextBrightnessPreset.allCases) { preset in
+                        let selected = activePreset == preset
+                        Button {
+                            store.applyMarkdownTextBrightnessPreset(preset)
+                        } label: {
+                            Text(preset.title)
+                                .font(.ui(size: 11, weight: selected ? .semibold : .medium))
+                                .foregroundStyle(selected ? Color.difAccent : Color.difText2)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(selected ? Color.difAccent.opacity(0.16) : Color.difChip.opacity(0.65))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(selected ? Color.difAccent.opacity(0.55) : Color.difHairline, lineWidth: 0.75)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            ForEach(MarkdownTextToneRole.allCases) { role in
+                markdownBrightnessRow(role: role, settings: settings, isDark: isDark)
+            }
+
+            Text(L(
+                "Lower percentages soften glaring white text in dark mode; light mode adapts contrast automatically.",
+                "深色模式下调低百分比可柔和正文灰度、减少刺眼白字；浅色模式会自动适配对应对比度。"
+            ))
+            .font(.ui(size: 11))
+            .foregroundStyle(Color.difText3)
+        }
+        .padding(.top, 4)
+    }
+
+    private func markdownBrightnessRow(role: MarkdownTextToneRole, settings: Settings, isDark: Bool) -> some View {
+        let value = settings.markdownBrightness(for: role)
+        let defaultValue = Settings.defaultMarkdownBrightness(for: role)
+        let isCustom = abs(value - defaultValue) > 0.01
+        let swatchColor = Color(MarkdownTypographyStyle.nsColor(forBrightness: value, isDark: isDark))
+        let range = Settings.markdownTextBrightnessRange
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(swatchColor)
+                    .frame(width: UI.s(10), height: UI.s(10))
+                    .overlay(Circle().strokeBorder(Color.difHairline, lineWidth: 0.75))
+                Text(role.title)
+                    .font(.ui(size: 13))
+                    .foregroundStyle(Color.difText2)
+            }
+            Spacer(minLength: 8)
+            if isCustom {
+                Button {
+                    store.resetMarkdownTextBrightness(for: role)
+                } label: {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.ui(size: 10))
+                        .foregroundStyle(Color.difText3)
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Reset \(role.title) to default", "恢复「\(role.title)」默认灰度"))
+            }
+            Slider(
+                value: Binding(
+                    get: { value },
+                    set: { store.setMarkdownTextBrightness($0, for: role) }
+                ),
+                in: range,
+                step: 1
+            )
+            .frame(width: UI.s(120))
+            IconButton(symbol: "minus", help: L("Soften \(role.title)", "降低「\(role.title)」亮度")) {
+                store.changeMarkdownTextBrightness(by: -2, for: role)
+            }
+            .disabled(value <= range.lowerBound)
+            Text("\(Int(value.rounded()))%")
+                .font(.ui(size: 12, design: .rounded))
+                .foregroundStyle(isCustom ? Color.difText : Color.difText2)
+                .frame(width: UI.s(40), alignment: .center)
+            IconButton(symbol: "plus", help: L("Brighten \(role.title)", "提高「\(role.title)」亮度")) {
+                store.changeMarkdownTextBrightness(by: 2, for: role)
+            }
+            .disabled(value >= range.upperBound)
+        }
+        .difHelp(role.helpText)
     }
 
     @ViewBuilder

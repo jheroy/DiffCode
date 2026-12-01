@@ -1218,6 +1218,10 @@ struct MarkdownTypographyStyle: Equatable, Hashable, Sendable {
     var scaleWithUI: Bool
     var uiScale: CGFloat
     var fauxBoldStrength: CGFloat = 5.5
+    var bodyBrightness: Double = Settings.defaultMarkdownBodyBrightness
+    var headingBrightness: Double = Settings.defaultMarkdownHeadingBrightness
+    var boldBrightness: Double = Settings.defaultMarkdownBoldBrightness
+    var emphasisBrightness: Double = Settings.defaultMarkdownEmphasisBrightness
 
     var uiScaleFactor: CGFloat {
         scaleWithUI ? uiScale : 1.0
@@ -1282,8 +1286,109 @@ struct MarkdownTypographyStyle: Equatable, Hashable, Sendable {
             slotStyles: styles,
             scaleWithUI: fontSizeOverride != nil,
             uiScale: UI.scale,
-            fauxBoldStrength: CGFloat(settings.markdownFauxBoldStrength)
+            fauxBoldStrength: CGFloat(settings.markdownFauxBoldStrength),
+            bodyBrightness: settings.markdownBodyBrightness,
+            headingBrightness: settings.markdownHeadingBrightness,
+            boldBrightness: settings.markdownBoldBrightness,
+            emphasisBrightness: settings.markdownEmphasisBrightness
         )
+    }
+
+    nonisolated func brightness(for role: MarkdownTextToneRole) -> Double {
+        switch role {
+        case .body: return bodyBrightness
+        case .heading: return headingBrightness
+        case .bold: return boldBrightness
+        case .emphasis: return emphasisBrightness
+        }
+    }
+
+    nonisolated func resolvedToneRole(
+        for spanStyle: MarkdownInlineSpanStyle,
+        blockRole: MarkdownTextRole,
+        isHeading: Bool
+    ) -> MarkdownTextToneRole {
+        let effectiveIsHeading: Bool
+        if case .heading = blockRole {
+            effectiveIsHeading = true
+        } else {
+            effectiveIsHeading = isHeading
+        }
+        if effectiveIsHeading || blockRole == .tableHeader {
+            if spanStyle.isHighlight || spanStyle.isUnderline || spanStyle.isKbd {
+                return .emphasis
+            }
+            return .heading
+        }
+        if spanStyle.isHighlight || spanStyle.isUnderline || spanStyle.isKbd {
+            return .emphasis
+        }
+        if spanStyle.isBold {
+            return .bold
+        }
+        if spanStyle.isItalic || blockRole == .blockquote {
+            return .emphasis
+        }
+        return .body
+    }
+
+    nonisolated static func nsColor(forBrightness brightness: Double, isDark: Bool, alpha: CGFloat = 1) -> NSColor {
+        let clamped = Settings.clampedMarkdownBrightness(brightness)
+        let level = clamped / 100.0
+        let gray: CGFloat
+        if isDark {
+            // Map 40%...100% to comfortable dark-mode slate gray (0.40...0.96).
+            gray = CGFloat(0.40 + (level - 0.40) / 0.60 * 0.56)
+        } else {
+            // Map 40%...100% in light mode to readable dark slate (0.42 down to 0.08).
+            gray = CGFloat(0.42 - (level - 0.40) / 0.60 * 0.34)
+        }
+        let r = min(1, max(0, gray - 0.012))
+        let g = min(1, max(0, gray - 0.003))
+        let b = min(1, max(0, gray + 0.015))
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
+    }
+
+    func resolvedNSColor(
+        for spanStyle: MarkdownInlineSpanStyle,
+        blockRole: MarkdownTextRole,
+        isHeading: Bool,
+        baseColor: Color,
+        colorScheme: ColorScheme?
+    ) -> NSColor {
+        if spanStyle.link != nil {
+            return Palette.accent
+        }
+        let isMuted = (baseColor == .difText2)
+        if baseColor != .difText && baseColor != .primary && !isMuted {
+            return NSColor(baseColor)
+        }
+        let toneRole = resolvedToneRole(for: spanStyle, blockRole: blockRole, isHeading: isHeading)
+        let value = brightness(for: toneRole)
+        let alpha: CGFloat = isMuted ? 0.72 : 1.0
+        if let colorScheme {
+            return Self.nsColor(forBrightness: value, isDark: colorScheme == .dark, alpha: alpha)
+        }
+        return NSColor.dynamic(
+            light: Self.nsColor(forBrightness: value, isDark: false, alpha: alpha),
+            dark: Self.nsColor(forBrightness: value, isDark: true, alpha: alpha)
+        )
+    }
+
+    func resolvedSwiftUIColor(
+        for spanStyle: MarkdownInlineSpanStyle,
+        blockRole: MarkdownTextRole,
+        isHeading: Bool,
+        baseColor: Color,
+        colorScheme: ColorScheme?
+    ) -> Color {
+        Color(resolvedNSColor(
+            for: spanStyle,
+            blockRole: blockRole,
+            isHeading: isHeading,
+            baseColor: baseColor,
+            colorScheme: colorScheme
+        ))
     }
 
     func boostedBoldWeight(from baseWeight: CodeFontWeight) -> CodeFontWeight {
@@ -4194,6 +4299,13 @@ struct AlmaInlineMarkdownText: View {
                 isHeading: isHeading
             )
             fallback[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = Font(presentation.font)
+            fallback[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = typography.resolvedSwiftUIColor(
+                for: MarkdownInlineSpanStyle(),
+                blockRole: role,
+                isHeading: isHeading,
+                baseColor: color,
+                colorScheme: colorScheme
+            )
             if presentation.needsFauxBold {
                 fallback[AttributeScopes.AppKitAttributes.StrokeWidthAttribute.self] = Double(typography.fauxBoldStrokeWidthPercent)
             }
@@ -4214,6 +4326,14 @@ struct AlmaInlineMarkdownText: View {
             if let link = run.style.link {
                 segment[AttributeScopes.FoundationAttributes.LinkAttribute.self] = link
                 segment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(Palette.accent)
+            } else {
+                segment[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = typography.resolvedSwiftUIColor(
+                    for: run.style,
+                    blockRole: role,
+                    isHeading: isHeading,
+                    baseColor: color,
+                    colorScheme: colorScheme
+                )
             }
             if run.style.isUnderline {
                 segment[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = .single
@@ -5616,7 +5736,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 textAlignment: parent.textAlignment,
                 isHeading: parent.isHeading,
                 role: signature.role,
-                typography: signature.typography
+                typography: signature.typography,
+                colorScheme: signature.colorScheme
             )
             cachedSignature = signature
             cachedAttributed = built
@@ -5650,7 +5771,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             textAlignment: TextAlignment = .leading,
             isHeading: Bool = false,
             role: MarkdownTextRole? = nil,
-            typography: MarkdownTypographyStyle? = nil
+            typography: MarkdownTypographyStyle? = nil,
+            colorScheme: ColorScheme? = nil
         ) -> NSAttributedString {
             let resolvedTypography = typography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
             let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
@@ -5675,7 +5797,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             case .trailing: .right
             }
 
-            let baseNSColor = NSColor(color)
+            let baseNSColor = resolvedTypography.resolvedNSColor(
+                for: MarkdownInlineSpanStyle(),
+                blockRole: resolvedRole,
+                isHeading: isHeading,
+                baseColor: color,
+                colorScheme: colorScheme
+            )
 
             let runs = MarkdownInlineRichParser.parse(linkedMarkdown)
             guard !runs.isEmpty else {
@@ -5704,7 +5832,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                     isHeading: isHeading
                 )
                 let runFont = presentation.font as NSFont
-                let runColor = run.style.link != nil ? Palette.accent : baseNSColor
+                let runColor = resolvedTypography.resolvedNSColor(
+                    for: run.style,
+                    blockRole: resolvedRole,
+                    isHeading: isHeading,
+                    baseColor: color,
+                    colorScheme: colorScheme
+                )
                 var attrs: [NSAttributedString.Key: Any] = [
                     .font: runFont,
                     .foregroundColor: runColor,
@@ -5938,7 +6072,8 @@ enum MarkdownAttributedMeasurer {
                 textAlignment: textAlignment,
                 isHeading: isHeading,
                 role: resolvedRole,
-                typography: resolvedTypography
+                typography: resolvedTypography,
+                colorScheme: colorScheme
             )
             MarkdownAttributedRenderCache.shared.set(built, for: sig)
             attr = built

@@ -470,4 +470,55 @@ final class FontTests: XCTestCase {
             )
         )
     }
+
+    @MainActor
+    func testMarkdownTextBrightnessPersistenceAndPresets() {
+        let suiteName = "FontTests.MarkdownTextBrightness.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let fresh = Settings(defaults: defaults)
+        XCTAssertEqual(fresh.markdownBodyBrightness, Settings.defaultMarkdownBodyBrightness)
+        XCTAssertEqual(fresh.markdownHeadingBrightness, Settings.defaultMarkdownHeadingBrightness)
+        XCTAssertEqual(fresh.markdownBoldBrightness, Settings.defaultMarkdownBoldBrightness)
+        XCTAssertEqual(fresh.markdownEmphasisBrightness, Settings.defaultMarkdownEmphasisBrightness)
+        XCTAssertEqual(fresh.activeMarkdownBrightnessPreset, .balanced)
+        XCTAssertFalse(fresh.hasCustomMarkdownTextBrightness)
+
+        // Values are clamped to 40...100 and persisted cleanly.
+        fresh.setMarkdownBrightness(25, for: .body)
+        fresh.setMarkdownBrightness(92, for: .heading)
+        fresh.setMarkdownBrightness(120, for: .bold)
+        fresh.setMarkdownBrightness(70, for: .emphasis)
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.markdownBodyBrightness, 40)
+        XCTAssertEqual(reloaded.markdownHeadingBrightness, 92)
+        XCTAssertEqual(reloaded.markdownBoldBrightness, 100)
+        XCTAssertEqual(reloaded.markdownEmphasisBrightness, 70)
+        XCTAssertNil(reloaded.activeMarkdownBrightnessPreset)
+        XCTAssertTrue(reloaded.hasCustomMarkdownTextBrightness)
+
+        let style = MarkdownTypographyStyle.current(fontSizeOverride: nil, settings: reloaded)
+        XCTAssertEqual(style.bodyBrightness, 40)
+        XCTAssertEqual(style.headingBrightness, 92)
+        XCTAssertEqual(style.boldBrightness, 100)
+        XCTAssertEqual(style.emphasisBrightness, 70)
+
+        reloaded.applyMarkdownBrightnessPreset(.soft)
+        XCTAssertEqual(reloaded.activeMarkdownBrightnessPreset, .soft)
+        XCTAssertEqual(reloaded.markdownBodyBrightness, 68)
+        XCTAssertEqual(reloaded.markdownHeadingBrightness, 80)
+
+        reloaded.resetMarkdownTextBrightness(for: .body)
+        XCTAssertEqual(reloaded.markdownBodyBrightness, Settings.defaultMarkdownBodyBrightness)
+        XCTAssertEqual(reloaded.markdownHeadingBrightness, 80)
+
+        reloaded.resetMarkdownTextBrightness()
+        XCTAssertEqual(reloaded.activeMarkdownBrightnessPreset, .balanced)
+        XCTAssertFalse(reloaded.hasCustomMarkdownTextBrightness)
+    }
 }
