@@ -38,6 +38,7 @@ struct ViewerPanel: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var quickAskDraftTarget: ViewerSelectionOverlay?
     @State private var quickAskQuestion = ""
+    @State private var markdownSelectionClearToken = 0
 
     var body: some View {
         let viewer = store.viewer
@@ -71,7 +72,6 @@ struct ViewerPanel: View {
                 }
                 if !AppEnvironment.isAppStore,
                    store.mergeSession == nil,
-                   !viewer.isShowingRenderedMarkdown,
                    (viewer.selectionOverlay != nil || quickAskDraftTarget != nil) {
                     SelectionQuickAskOverlay(
                         selection: viewer.selectionOverlay,
@@ -91,7 +91,10 @@ struct ViewerPanel: View {
                             quickAskDraftTarget = nil
                         },
                         onQuoteToCurrentThread: { target in
-                            store.quoteViewerSelectionIntoCurrentThread(overlay: target)
+                            store.quoteViewerSelectionIntoCurrentThread(
+                                overlay: target,
+                                targetProject: project
+                            )
                             quickAskQuestion = ""
                             quickAskDraftTarget = nil
                         }
@@ -126,6 +129,18 @@ struct ViewerPanel: View {
             quickAskDraftTarget = nil
             quickAskQuestion = ""
             viewer.selectionOverlay = nil
+            markdownSelectionClearToken &+= 1
+        }
+        .onChange(of: viewer.isShowingRenderedMarkdown) { _, _ in
+            quickAskDraftTarget = nil
+            quickAskQuestion = ""
+            viewer.selectionOverlay = nil
+            markdownSelectionClearToken &+= 1
+        }
+        .onChange(of: viewer.selectionOverlay) { _, newValue in
+            if newValue == nil {
+                markdownSelectionClearToken &+= 1
+            }
         }
         .onChange(of: store.settings.semanticDiffOptions) { _, _ in
             viewer.syncSemanticOptions()
@@ -164,8 +179,28 @@ struct ViewerPanel: View {
                         markdown: viewer.renderedMarkdownSource(for: doc),
                         repoRootPath: viewer.request?.root.path,
                         note: doc.note,
+                        clearSelectionToken: markdownSelectionClearToken,
                         onOpenURL: { url in
                             handleMarkdownPreviewURL(url, request: viewer.request)
+                        },
+                        onSelectionChange: { selection in
+                            if viewer.selectionOverlay != selection {
+                                viewer.selectionOverlay = selection
+                            }
+                        },
+                        onAskSelection: { target in
+                            viewer.selectionOverlay = nil
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                quickAskDraftTarget = target
+                            }
+                        },
+                        onQuoteSelection: { target in
+                            store.quoteViewerSelectionIntoCurrentThread(
+                                overlay: target,
+                                targetProject: project
+                            )
+                            quickAskQuestion = ""
+                            quickAskDraftTarget = nil
                         }
                     )
                 } else if let note = doc.note {
@@ -863,7 +898,23 @@ private struct MarkdownFilePreviewView: View {
     let repoRootPath: String?
     var fontSize: CGFloat? = nil
     let note: String?
+    var clearSelectionToken: Int = 0
     let onOpenURL: (URL) -> OpenURLAction.Result
+    var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
+    var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
+    var onQuoteSelection: (ViewerSelectionOverlay) -> Void = { _ in }
+
+    @State private var anchorHostView: NSView? = nil
+
+    private func makeOverlay(text: String, anchorRect: CGRect) -> ViewerSelectionOverlay {
+        let range = MarkdownDocumentSourceLocator.lineRange(forSelectedText: text, in: markdown)
+        return ViewerSelectionOverlay(
+            text: text,
+            lineRange: range,
+            pane: .right,
+            anchorRect: anchorRect
+        )
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -895,10 +946,27 @@ private struct MarkdownFilePreviewView: View {
                             repoRootPath: repoRootPath,
                             fontSize: fontSize,
                             isStreaming: false,
-                            useLazyLayout: true,
-                            onOpenURL: onOpenURL
+                            useLazyLayout: markdown.count > 120_000,
+                            showsBuiltInSelectionPill: false,
+                            enableMultiBlockSelection: true,
+                            externalSelectionClearToken: clearSelectionToken,
+                            onOpenURL: onOpenURL,
+                            onExternalSelectionChanged: { update in
+                                if let update {
+                                    onSelectionChange(makeOverlay(text: update.text, anchorRect: update.anchorRect))
+                                } else {
+                                    onSelectionChange(nil)
+                                }
+                            },
+                            onViewerAskSelection: { text, rect in
+                                onAskSelection(makeOverlay(text: text, anchorRect: rect))
+                            },
+                            onViewerQuoteSelection: { text, rect in
+                                onQuoteSelection(makeOverlay(text: text, anchorRect: rect))
+                            }
                         )
                         .environment(\.almaMarkdownMaxWidth, contentWidth)
+                        .environment(\.almaMarkdownExternalAnchorView, anchorHostView)
                     }
                 }
                 .frame(maxWidth: 920, alignment: .leading)
@@ -907,6 +975,10 @@ private struct MarkdownFilePreviewView: View {
                 .frame(maxWidth: .infinity, alignment: .center)
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .background(
+                AlmaMarkdownAnchorCoordinateBridge(anchorView: $anchorHostView)
+                    .allowsHitTesting(false)
+            )
             .task(id: PrewarmKey(markdown: markdown, repoRootPath: repoRootPath, width: Int(contentWidth))) {
                 let source = markdown
                 let root = repoRootPath
@@ -1620,6 +1692,7 @@ private struct SelectionQuickAskOverlay: View {
             .help(L("Insert selection into current Agent thread", "插入到当前会话输入框"))
         }
         .glassCapsule()
+        .background(AlmaExternalSelectionPillHostBridge().allowsHitTesting(false))
         .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
     }
 
@@ -1758,9 +1831,13 @@ private struct SelectionQuickAskOverlay: View {
         }
         .padding(11)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.difElevated)
-                .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color.difElevated)
+                    .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+                AlmaExternalSelectionPillHostBridge()
+                    .allowsHitTesting(false)
+            }
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)

@@ -331,6 +331,125 @@ final class SideChatAndCitationTests: XCTestCase {
         XCTAssertEqual(driver.startedResumeAtIDs.last ?? nil, "asst-uuid-1")
     }
 
+    // MARK: - 5. Viewer Selection Citation Project Isolation
+
+    @MainActor
+    func testQuoteViewerSelectionDoesNotLeakIntoAnotherProjectsDraft() async throws {
+        let store = AppStore.shared
+        let prevProjects = store.projects
+        let prevSelectedID = store.selectedProjectID
+        let prevReq = store.viewer.request
+        let prevDoc = store.viewer.document
+        let prevOverlay = store.viewer.selectionOverlay
+        let prevAgentVisible = store.agentPaneVisible
+        let prevDrafts = store.agentWorkspace.draftThreads
+        let prevPendingDraft = store.agentWorkspace.pendingDraft
+        let prevActiveDraftID = store.agentWorkspace.activeDraftID
+        let prevSelectedThreadID = store.agentWorkspace.selectedThreadID
+        let prevDraftText = store.agentWorkspace.draftText
+        let prevHasClosed = store.agentWorkspace.hasClosedActiveSession
+        let prevRenderMarkdown = store.settings.renderMarkdownPreview
+        let prevPaneVisibleSetting = store.settings.agentPaneVisible
+
+        defer {
+            store.viewer.loadTask?.cancel()
+            store.viewer.request = prevReq
+            store.viewer.document = prevDoc
+            store.viewer.selectionOverlay = prevOverlay
+            store.projects = prevProjects
+            store.selectedProjectID = prevSelectedID
+            store.agentPaneVisible = prevAgentVisible
+            store.agentWorkspace.draftThreads = prevDrafts
+            store.agentWorkspace.pendingDraft = prevPendingDraft
+            store.agentWorkspace.activeDraftID = prevActiveDraftID
+            store.agentWorkspace.selectedThreadID = prevSelectedThreadID
+            store.agentWorkspace.draftText = prevDraftText
+            store.agentWorkspace.hasClosedActiveSession = prevHasClosed
+            store.settings.renderMarkdownPreview = prevRenderMarkdown
+            store.settings.agentPaneVisible = prevPaneVisibleSetting
+            store.settings.save()
+        }
+
+        let myDiffCodeDir = tempRoot.appendingPathComponent("MyDiffCode", isDirectory: true)
+        let titanDir = tempRoot.appendingPathComponent("titan", isDirectory: true)
+        try FileManager.default.createDirectory(at: myDiffCodeDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: titanDir, withIntermediateDirectories: true)
+        try "# Titan Docs\n\nTitan selection text\n".write(
+            to: titanDir.appendingPathComponent("README.md"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let myDiffCode = Project(url: myDiffCodeDir)
+        let titan = Project(url: titanDir)
+        store.projects = [myDiffCode, titan]
+        store.selectedProjectID = titan.id
+
+        // Simulate an active draft belonging to MyDiffCode.
+        let now = Date()
+        let existingDraft = AgentDraftThread(
+            id: UUID(),
+            projectID: myDiffCode.id,
+            repoRootPath: myDiffCode.url.path,
+            worktreePath: myDiffCode.url.path,
+            createNewWorktree: false,
+            draftText: "MyDiffCode existing draft",
+            pendingAttachments: [],
+            modelSelection: store.agentWorkspace.selectedModelSelection,
+            runtimeMode: store.agentWorkspace.selectedRuntimeMode,
+            interactionMode: store.agentWorkspace.selectedInteractionMode,
+            createdAt: now,
+            updatedAt: now
+        )
+        store.agentWorkspace.draftThreads = [existingDraft]
+        store.agentWorkspace.pendingDraft = nil
+        store.agentWorkspace.selectedThreadID = nil
+        store.agentWorkspace.activeDraftID = existingDraft.id
+        store.agentWorkspace.draftText = existingDraft.draftText
+        store.agentWorkspace.hasClosedActiveSession = false
+
+        // Simulate viewing README.md in titan.
+        store.viewer.request = DiffRequest(
+            root: titan.url,
+            path: "README.md",
+            source: .file
+        )
+
+        let overlay = ViewerSelectionOverlay(
+            text: "Titan selection text",
+            lineRange: 3...3,
+            pane: .right,
+            anchorRect: CGRect(x: 20, y: 40, width: 120, height: 20)
+        )
+        store.quoteViewerSelectionIntoCurrentThread(overlay: overlay, targetProject: titan)
+
+        // MyDiffCode's draft must remain completely untouched.
+        let preservedMyDiffCodeDraft = try XCTUnwrap(store.agentWorkspace.draftThreads.first { $0.id == existingDraft.id })
+        XCTAssertEqual(preservedMyDiffCodeDraft.draftText, "MyDiffCode existing draft")
+        XCTAssertFalse(preservedMyDiffCodeDraft.draftText.contains("Titan selection text"))
+
+        // A new draft bound to titan must be active and contain the quoted selection.
+        let activeTitanDraft = try XCTUnwrap(store.agentWorkspace.activeDraft)
+        XCTAssertNotEqual(activeTitanDraft.id, existingDraft.id)
+        XCTAssertEqual(activeTitanDraft.projectID, titan.id)
+        XCTAssertEqual(activeTitanDraft.repoRootPath, titan.url.path)
+        XCTAssertTrue(store.agentWorkspace.draftText.contains("@README.md (L3)"))
+        XCTAssertTrue(store.agentWorkspace.draftText.contains("Titan selection text"))
+        XCTAssertNil(store.viewer.selectionOverlay)
+
+        // Quoting a second snippet while titan's draft is active appends into titan's same draft.
+        let secondOverlay = ViewerSelectionOverlay(
+            text: "Second titan snippet",
+            lineRange: 5...6,
+            pane: .right,
+            anchorRect: CGRect(x: 20, y: 80, width: 120, height: 20)
+        )
+        store.quoteViewerSelectionIntoCurrentThread(overlay: secondOverlay, targetProject: titan)
+        XCTAssertEqual(store.agentWorkspace.activeDraft?.id, activeTitanDraft.id)
+        XCTAssertTrue(store.agentWorkspace.draftText.contains("Titan selection text"))
+        XCTAssertTrue(store.agentWorkspace.draftText.contains("Second titan snippet"))
+    }
+
     // MARK: - Helpers
 
     private func makeEngine(driver: CapabilityMockDriver) -> OrchestrationEngine {
