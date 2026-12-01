@@ -102,6 +102,12 @@ struct AgentDraftThread: Identifiable, Codable, Equatable, Hashable, Sendable {
         }
         return L("New Agent Thread", "新建 Agent 会话")
     }
+
+    /// Compact prefix-truncated draft title with trailing ellipsis for top header bars.
+    var headerPreviewTitle: String {
+        guard hasUserContent else { return sidebarPreviewTitle }
+        return ThreadTitleService.truncatedTitlePreview(sidebarPreviewTitle)
+    }
 }
 
 // MARK: - View Model
@@ -3312,7 +3318,7 @@ struct AgentThreadSwitcherMenu: View {
                 Section(L("Drafts", "草稿")) {
                     ForEach(drafts) { draft in
                         AlignedMenuChoiceRow(
-                            title: draft.sidebarPreviewTitle,
+                            title: draft.headerPreviewTitle,
                             isSelected: currentThread == nil && viewModel.activeDraftID == draft.id
                         ) {
                             viewModel.onSelectDraft?(draft.id)
@@ -3411,9 +3417,10 @@ struct AgentThreadSwitcherMenu: View {
                         .foregroundStyle(currentThread?.isSettled == true ? Color.difAdded : Color.difAccent)
                 }
 
+                let isShowingDraftPreview = currentThread == nil && viewModel.activeDraft?.hasUserContent == true
                 Text(
                     currentThread?.title
-                        ?? (viewModel.activeDraft?.hasUserContent == true ? viewModel.activeDraft?.sidebarPreviewTitle : nil)
+                        ?? (isShowingDraftPreview ? viewModel.activeDraft?.headerPreviewTitle : nil)
                         ?? (viewModel.activeDraft == nil && viewModel.hasClosedActiveSession
                             ? L("No Active Thread", "无打开会话")
                             : L("New Agent Thread", "新建 Agent 会话"))
@@ -3421,7 +3428,7 @@ struct AgentThreadSwitcherMenu: View {
                     .font(.ui(size: 12, weight: .semibold))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
-                    .truncationMode(.middle)
+                    .truncationMode(isShowingDraftPreview ? .tail : .middle)
                     .frame(maxWidth: UI.s(210), alignment: .leading)
 
                 Image(systemName: "chevron.down")
