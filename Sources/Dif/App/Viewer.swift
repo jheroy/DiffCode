@@ -325,6 +325,10 @@ final class ViewerModel: CodeCanvasDelegate {
     @ObservationIgnored var activeMarkdownScrollProvider: (() -> (documentKey: String, state: MarkdownPreviewScrollState)?)?
     /// Canonical document key matching the currently loaded `document` (updated in `apply`, never stale during async loads).
     var loadedMarkdownDocumentKey: String? = nil
+    /// Repo root path matching the currently loaded `document` so cross-project loads never re-evaluate old Markdown with the new repo root.
+    var loadedMarkdownRepoRootPath: String? = nil
+    /// Live AppKit host pool (managed by `ViewerPanel`) preserving recent rendered Markdown `NSHostingView`s across file/project switches.
+    @ObservationIgnored var markdownPreviewHostPool: AnyObject? = nil
 
     // Editing the file on screen (see ViewerEditing.swift). Observed only where the header shows it.
     /// The text on screen has changes that are not in the file yet.
@@ -520,12 +524,22 @@ final class ViewerModel: CodeCanvasDelegate {
             return
         }
         pendingCanvasSync = nil
+        if pending.doc.right.spans.isEmpty,
+           !pending.doc.right.lines.isEmpty,
+           pending.doc.language.family != .plain {
+            let colours = Highlighter.highlightTracking(pending.doc.right.lines, language: pending.doc.language)
+            pending.doc.right.spans = colours.spans
+            pending.doc.right.states = colours.states
+        }
         syncDocumentToCanvas(
             pending.doc,
             preserveScroll: pending.preserveScroll,
             caret: pending.caret,
             previousFocus: pending.previousFocus
         )
+        if annotating {
+            loadAnnotations()
+        }
     }
 
     private func syncDocumentToCanvas(
@@ -1028,6 +1042,7 @@ final class ViewerModel: CodeCanvasDelegate {
         request = nil
         pendingCanvasSync = nil
         loadedMarkdownDocumentKey = nil
+        loadedMarkdownRepoRootPath = nil
         endEditing()
         document = nil
         cachedRenderedMarkdown = nil
@@ -1074,8 +1089,15 @@ final class ViewerModel: CodeCanvasDelegate {
         let stamp = baseStamp
         let groupFilter = highlightedGroupHunks
         loadedGroupHunks = groupFilter
+        let skipSyntaxHighlight = request.isDirectFile
+            && self.isMarkdownRendered
+            && LanguageSpec.detect(path: request.path).family == .markdown
         loadTask = Task { @MainActor [weak self] in
-            let doc = await DiffLoader.load(request, includedGroupHunks: groupFilter)
+            let doc = await DiffLoader.load(
+                request,
+                includedGroupHunks: groupFilter,
+                skipSyntaxHighlight: skipSyntaxHighlight
+            )
             guard let self, !Task.isCancelled, self.request == request, self.loadedGroupHunks == groupFilter else { return }
             if request.isDirectFile,
                self.isMarkdownRendered,
@@ -1083,10 +1105,20 @@ final class ViewerModel: CodeCanvasDelegate {
                doc.isPlainFile,
                doc.language.family == .markdown {
                 let source = self.renderedMarkdownSource(for: doc)
-                await Task.detached(priority: .userInitiated) {
-                    _ = MarkdownBlockCache.shared.blocks(for: source)
-                }.value
-                guard !Task.isCancelled, self.request == request, self.loadedGroupHunks == groupFilter else { return }
+                if !MarkdownBlockCache.shared.isCached(source) {
+                    let repoRoot = request.root.path
+                    let mermaidStyle = MarkdownTypographyStyle.current(fontSizeOverride: 13.5).mermaidTextStyle
+                    await Task.detached(priority: .userInitiated) {
+                        MarkdownBlockCache.shared.prewarmInitial(
+                            markdown: source,
+                            maxBlocks: 28,
+                            repoRootPath: repoRoot,
+                            mermaidAvailableWidth: 860,
+                            mermaidTextStyle: mermaidStyle
+                        )
+                    }.value
+                    guard !Task.isCancelled, self.request == request, self.loadedGroupHunks == groupFilter else { return }
+                }
             }
             self.signature = Self.signature(for: request, base: stamp)
             self.loadedStamp = stamp
@@ -1132,6 +1164,7 @@ final class ViewerModel: CodeCanvasDelegate {
         clearSymbolOccurrenceState()
         document = doc
         loadedMarkdownDocumentKey = request.map(Self.markdownDocumentKey(for:))
+        loadedMarkdownRepoRootPath = request?.root.path
         activeLineDiffLocation = preservedLineDiffLocation
         isLoading = false
         hunkCount = doc.hunks.count
@@ -1149,7 +1182,7 @@ final class ViewerModel: CodeCanvasDelegate {
         syncLSPForCurrentDocument()
         refreshConflicts()
         annotationHover = nil
-        if annotating { loadAnnotations() }
+        if annotating && !isShowingRenderedMarkdown { loadAnnotations() }
         if case .spreadsheet(let workbook, let fileURL) = doc.content {
             if findVisible { findVisible = false }
             let key = excelSessionKey(for: fileURL)

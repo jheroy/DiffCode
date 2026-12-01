@@ -173,27 +173,57 @@ enum MarkdownDocumentParser {
         }
     }
 
-    /// Classifies each line of a unified diff / patch snippet.
-    static func classifyDiffLines(_ code: String) -> [MarkdownDiffLine] {
-        let normalized = code
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        return normalized.split(separator: "\n", omittingEmptySubsequences: false).map { raw in
-            let line = String(raw)
-            let kind: MarkdownDiffLineKind
-            if line.hasPrefix("diff --git ") || line.hasPrefix("index ") || line.hasPrefix("+++ ") || line.hasPrefix("--- ") {
-                kind = .fileHeader
-            } else if line.hasPrefix("@@") {
-                kind = .hunkHeader
-            } else if line.hasPrefix("+") {
-                kind = .added
-            } else if line.hasPrefix("-") {
-                kind = .removed
-            } else {
-                kind = .context
+    private final class DiffLineClassificationCache: @unchecked Sendable {
+        static let shared = DiffLineClassificationCache()
+        private let lock = NSLock()
+        private var entries: [String: [MarkdownDiffLine]] = [:]
+        private let maxEntries = 512
+
+        func lines(for code: String) -> [MarkdownDiffLine] {
+            lock.lock()
+            if let hit = entries[code] {
+                lock.unlock()
+                return hit
             }
-            return MarkdownDiffLine(kind: kind, text: line)
+            lock.unlock()
+
+            let normalized = code
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            let result = normalized.split(separator: "\n", omittingEmptySubsequences: false).map { raw in
+                let line = String(raw)
+                let kind: MarkdownDiffLineKind
+                if line.hasPrefix("diff --git ") || line.hasPrefix("index ") || line.hasPrefix("+++ ") || line.hasPrefix("--- ") {
+                    kind = .fileHeader
+                } else if line.hasPrefix("@@") {
+                    kind = .hunkHeader
+                } else if line.hasPrefix("+") {
+                    kind = .added
+                } else if line.hasPrefix("-") {
+                    kind = .removed
+                } else {
+                    kind = .context
+                }
+                return MarkdownDiffLine(kind: kind, text: line)
+            }
+
+            lock.lock()
+            if entries[code] == nil {
+                if entries.count >= maxEntries {
+                    for k in Array(entries.keys.prefix(entries.count / 2)) {
+                        entries.removeValue(forKey: k)
+                    }
+                }
+                entries[code] = result
+            }
+            lock.unlock()
+            return result
         }
+    }
+
+    /// Classifies each line of a unified diff / patch snippet (cached across re-mounts).
+    static func classifyDiffLines(_ code: String) -> [MarkdownDiffLine] {
+        DiffLineClassificationCache.shared.lines(for: code)
     }
 
     private final class LinkRewriteCache: @unchecked Sendable {
@@ -228,7 +258,9 @@ enum MarkdownDocumentParser {
                 let exists = FileManager.default.fileExists(atPath: path)
                 lock.lock()
                 if fileExistsCache.count >= maxFileExistsEntries {
-                    fileExistsCache.removeAll(keepingCapacity: true)
+                    for k in Array(fileExistsCache.keys.prefix(fileExistsCache.count / 2)) {
+                        fileExistsCache.removeValue(forKey: k)
+                    }
                 }
                 fileExistsCache[path] = (exists, now)
                 lock.unlock()
@@ -238,7 +270,9 @@ enum MarkdownDocumentParser {
             lock.lock()
             if inlineLinkCache[cacheKey] == nil {
                 if inlineLinkCache.count >= maxInlineLinkEntries {
-                    inlineLinkCache.removeAll(keepingCapacity: true)
+                    for k in Array(inlineLinkCache.keys.prefix(inlineLinkCache.count / 2)) {
+                        inlineLinkCache.removeValue(forKey: k)
+                    }
                 }
                 inlineLinkCache[cacheKey] = rewritten
             }
@@ -1043,6 +1077,26 @@ final class MarkdownBlockCache: @unchecked Sendable {
         }
     }
 
+    /// Parses all blocks of `markdown` and prewarms only the first `maxBlocks` (above-the-fold content) off-main-thread
+    /// so opening a large Markdown document mounts instantaneously while the remainder warms in the background.
+    func prewarmInitial(
+        markdown: String,
+        maxBlocks: Int = 28,
+        repoRootPath: String?,
+        mermaidAvailableWidth: CGFloat? = nil,
+        mermaidTextStyle: MermaidTextStyle = .default
+    ) {
+        guard !markdown.isEmpty else { return }
+        let parsedBlocks = blocks(for: markdown)
+        let slice = parsedBlocks.count > maxBlocks ? Array(parsedBlocks.prefix(maxBlocks)) : parsedBlocks
+        prewarmNestedBlocks(
+            slice,
+            repoRootPath: repoRootPath,
+            mermaidAvailableWidth: mermaidAvailableWidth,
+            mermaidTextStyle: mermaidTextStyle
+        )
+    }
+
     private func prewarmNestedBlocks(
         _ blocks: [MarkdownBlock],
         repoRootPath: String?,
@@ -1157,7 +1211,9 @@ private final class MarkdownAttributedRenderCache {
 
     func set(_ value: NSAttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
         if entries.count >= maxEntries, entries[key] == nil {
-            entries.removeAll(keepingCapacity: true)
+            for k in Array(entries.keys.prefix(entries.count / 2)) {
+                entries.removeValue(forKey: k)
+            }
         }
         entries[key] = value
     }
@@ -1176,7 +1232,9 @@ private final class MarkdownSwiftUIAttributedCache {
 
     func set(_ value: AttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
         if entries.count >= maxEntries, entries[key] == nil {
-            entries.removeAll(keepingCapacity: true)
+            for k in Array(entries.keys.prefix(entries.count / 2)) {
+                entries.removeValue(forKey: k)
+            }
         }
         entries[key] = value
     }
@@ -1913,7 +1971,9 @@ enum MarkdownInlineRichParser {
         func set(_ runs: [MarkdownInlineStyledRun], for key: String) {
             lock.lock()
             if entries.count >= maxEntries, entries[key] == nil {
-                entries.removeAll(keepingCapacity: true)
+                for k in Array(entries.keys.prefix(entries.count / 2)) {
+                    entries.removeValue(forKey: k)
+                }
             }
             entries[key] = runs
             lock.unlock()
@@ -3100,6 +3160,56 @@ struct AlmaMarkdownView: View, Equatable {
         )
     }
 
+    @MainActor
+    private final class FlattenedLazyRowsCache {
+        static let shared = FlattenedLazyRowsCache()
+        struct Key: Hashable {
+            let markdown: String
+            let blockSpacingHalfPt: Int
+            let listSpacingHalfPt: Int
+        }
+        private var entries: [Key: [LazyDisplayRow]] = [:]
+        private let maxEntries = 128
+
+        func rows(for markdown: String, blocks: [MarkdownBlock], blockSpacing: CGFloat, listItemSpacing: CGFloat) -> [LazyDisplayRow] {
+            let key = Key(
+                markdown: markdown,
+                blockSpacingHalfPt: Int((blockSpacing * 2).rounded()),
+                listSpacingHalfPt: Int((listItemSpacing * 2).rounded())
+            )
+            if let hit = entries[key] {
+                return hit
+            }
+            let built = AlmaMarkdownView.flattenedLazyRows(
+                from: blocks,
+                blockSpacing: blockSpacing,
+                listItemSpacing: listItemSpacing
+            )
+            if entries.count >= maxEntries {
+                for k in Array(entries.keys.prefix(entries.count / 2)) {
+                    entries.removeValue(forKey: k)
+                }
+            }
+            entries[key] = built
+            return built
+        }
+    }
+
+    @MainActor
+    private static func cachedFlattenedLazyRows(
+        for markdown: String,
+        blocks: [MarkdownBlock],
+        blockSpacing: CGFloat,
+        listItemSpacing: CGFloat
+    ) -> [LazyDisplayRow] {
+        FlattenedLazyRowsCache.shared.rows(
+            for: markdown,
+            blocks: blocks,
+            blockSpacing: blockSpacing,
+            listItemSpacing: listItemSpacing
+        )
+    }
+
     private static func flattenedLazyRows(
         from blocks: [MarkdownBlock],
         blockSpacing: CGFloat,
@@ -3151,8 +3261,9 @@ struct AlmaMarkdownView: View, Equatable {
 
         Group {
             if useLazyLayout && !isStreaming && tailBlocks.isEmpty {
-                let lazyRows = Self.flattenedLazyRows(
-                    from: prefixBlocks,
+                let lazyRows = Self.cachedFlattenedLazyRows(
+                    for: markdown,
+                    blocks: prefixBlocks,
                     blockSpacing: typography.blockSpacing,
                     listItemSpacing: typography.listItemSpacing
                 )
@@ -4089,7 +4200,9 @@ private final class MarkdownCodeNSAttributedCache {
 
     func set(_ value: NSAttributedString, for key: Key) {
         if entries.count >= maxEntries, entries[key] == nil {
-            entries.removeAll(keepingCapacity: true)
+            for k in Array(entries.keys.prefix(entries.count / 2)) {
+                entries.removeValue(forKey: k)
+            }
         }
         entries[key] = value
     }
@@ -5730,6 +5843,10 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             removeEventMonitor()
             return event
         }
+        if let host = documentHostView, host.isHiddenOrHasHiddenAncestor {
+            clearSelection()
+            return event
+        }
 
         switch event.type {
         case .leftMouseDown, .rightMouseDown:
@@ -7058,7 +7175,9 @@ enum MarkdownAttributedMeasurer {
         let measurement = Measurement(size: size, firstBaseline: baseline)
         if let cacheKey {
             if cache.count >= maxCacheEntries, cache[cacheKey] == nil {
-                cache.removeAll(keepingCapacity: true)
+                for k in Array(cache.keys.prefix(cache.count / 2)) {
+                    cache.removeValue(forKey: k)
+                }
             }
             cache[cacheKey] = measurement
         }
@@ -7649,8 +7768,15 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         context: Context
     ) -> CGSize? {
         let naturalSize: CGSize
+        let sizeCacheKey = MarkdownPrestyledSizeCache.Key(
+            contentKey: contentKey,
+            textLength: attributedString.length
+        )
         if nsView.lastAppliedPrestyledKey == contentKey, let cached = nsView.cachedPrestyledNaturalSize {
             naturalSize = cached
+        } else if let globalHit = MarkdownPrestyledSizeCache.shared.get(sizeCacheKey) {
+            naturalSize = globalHit
+            nsView.cachedPrestyledNaturalSize = globalHit
         } else {
             guard let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager else {
                 return nil
@@ -7663,11 +7789,38 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
             let used = layoutManager.usedRect(for: textContainer)
             naturalSize = CGSize(width: ceil(used.width), height: ceil(used.height))
             nsView.cachedPrestyledNaturalSize = naturalSize
+            MarkdownPrestyledSizeCache.shared.set(naturalSize, for: sizeCacheKey)
         }
         let naturalWidth = naturalSize.width + horizontalPadding * 2
         let width = max(1, max(minWidth, max(proposal.width ?? 0, naturalWidth)))
         let height = max(1, naturalSize.height + verticalPadding * 2)
         return CGSize(width: width, height: height)
+    }
+}
+
+@MainActor
+private final class MarkdownPrestyledSizeCache {
+    static let shared = MarkdownPrestyledSizeCache()
+
+    struct Key: Hashable {
+        let contentKey: Int
+        let textLength: Int
+    }
+
+    private var entries: [Key: CGSize] = [:]
+    private let maxEntries = 4096
+
+    func get(_ key: Key) -> CGSize? {
+        entries[key]
+    }
+
+    func set(_ value: CGSize, for key: Key) {
+        if entries.count >= maxEntries, entries[key] == nil {
+            for k in Array(entries.keys.prefix(entries.count / 2)) {
+                entries.removeValue(forKey: k)
+            }
+        }
+        entries[key] = value
     }
 }
 

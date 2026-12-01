@@ -2154,6 +2154,92 @@ enum AgentPromptContextEnvelope {
     }
 }
 
+/// O(1) Copy-on-Write storage identity fast path for value-type arrays.
+/// Returns `true` only when both arrays have the same count and back onto the exact same heap buffer
+/// (or are both empty), avoiding megabyte-scale deep `Equatable` walks on unchanged snapshots.
+@inline(__always)
+func arraysShareIdenticalStorage<T>(_ lhs: [T], _ rhs: [T]) -> Bool {
+    guard lhs.count == rhs.count else { return false }
+    if lhs.isEmpty { return true }
+    return lhs.withUnsafeBufferPointer { lb in
+        rhs.withUnsafeBufferPointer { rb in
+            lb.baseAddress == rb.baseAddress
+        }
+    }
+}
+
+/// Fast `AgentTurnRecord` equality check with O(1) COW storage short-circuiting on `items` / `changedFiles`.
+func turnsEqualFast(_ lhs: AgentTurnRecord, _ rhs: AgentTurnRecord) -> Bool {
+    guard lhs.id == rhs.id,
+          lhs.status == rhs.status,
+          lhs.items.count == rhs.items.count,
+          lhs.changedFiles.count == rhs.changedFiles.count,
+          lhs.userMessage.utf8.count == rhs.userMessage.utf8.count,
+          lhs.assistantMarkdown.utf8.count == rhs.assistantMarkdown.utf8.count,
+          lhs.thinkingText.utf8.count == rhs.thinkingText.utf8.count,
+          lhs.finishedAt == rhs.finishedAt,
+          lhs.startedAt == rhs.startedAt,
+          lhs.checkpointID == rhs.checkpointID else {
+        return false
+    }
+    if arraysShareIdenticalStorage(lhs.items, rhs.items),
+       arraysShareIdenticalStorage(lhs.changedFiles, rhs.changedFiles),
+       arraysShareIdenticalStorage(lhs.attachments, rhs.attachments),
+       lhs.userMessage == rhs.userMessage,
+       lhs.fullPrompt == rhs.fullPrompt,
+       lhs.assistantMarkdown == rhs.assistantMarkdown,
+       lhs.thinkingText == rhs.thinkingText,
+       lhs.thinkingDurationSeconds == rhs.thinkingDurationSeconds,
+       lhs.interactionMode == rhs.interactionMode,
+       lhs.runtimeMode == rhs.runtimeMode,
+       lhs.modelSelection == rhs.modelSelection,
+       lhs.providerSessionID == rhs.providerSessionID,
+       lhs.handover == rhs.handover,
+       lhs.trace == rhs.trace,
+       lhs.taskSteps == rhs.taskSteps {
+        return true
+    }
+    return lhs == rhs
+}
+
+/// Fast `AgentThreadRecord` equality check with O(1) COW storage short-circuiting on `turns`.
+func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> Bool {
+    switch (lhs, rhs) {
+    case (nil, nil):
+        return true
+    case let (l?, r?):
+        guard l.id == r.id,
+              l.updatedAt == r.updatedAt,
+              l.isRunning == r.isRunning,
+              l.hasUnread == r.hasUnread,
+              l.isPinned == r.isPinned,
+              l.isArchived == r.isArchived,
+              l.settledOverride == r.settledOverride,
+              l.latestTurnStatus == r.latestTurnStatus,
+              l.turns.count == r.turns.count,
+              l.title == r.title else {
+            return false
+        }
+        if arraysShareIdenticalStorage(l.turns, r.turns),
+           l.queuedMessages == r.queuedMessages,
+           l.questionDraftsByRequestID == r.questionDraftsByRequestID,
+           l.swarmBoardState == r.swarmBoardState,
+           l.modelSelection == r.modelSelection,
+           l.interactionMode == r.interactionMode,
+           l.runtimeMode == r.runtimeMode,
+           l.worktreePath == r.worktreePath,
+           l.repoRootPath == r.repoRootPath,
+           l.projectID == r.projectID,
+           l.personaID == r.personaID,
+           l.providerSessionID == r.providerSessionID {
+            return true
+        }
+        return l == r
+    default:
+        return false
+    }
+}
+
 /// Persistent thread aggregate combining provider session state, turns, queue, and DiffCode project/worktree links.
 struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: UUID
@@ -2240,10 +2326,33 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         private var order: [UUID] = []
         private let maxEntries = 256
 
+        private static func turnsMatchForSubagents(_ lhs: [AgentTurnRecord], _ rhs: [AgentTurnRecord]) -> Bool {
+            if arraysShareIdenticalStorage(lhs, rhs) { return true }
+            guard lhs.count == rhs.count else { return false }
+            for idx in lhs.indices {
+                let l = lhs[idx]
+                let r = rhs[idx]
+                guard l.id == r.id, l.items.count == r.items.count else { return false }
+                if arraysShareIdenticalStorage(l.items, r.items) { continue }
+                for iIdx in l.items.indices {
+                    let li = l.items[iIdx]
+                    let ri = r.items[iIdx]
+                    guard li.id == ri.id else { return false }
+                    if case .subagent = li.kind {
+                        if li.kind != ri.kind { return false }
+                    } else if case .subagent = ri.kind {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
         func get(threadID: UUID, turns: [AgentTurnRecord]) -> [SubagentEntry]? {
             lock.lock()
             defer { lock.unlock() }
-            guard let cached = entriesByThreadID[threadID], cached.turns == turns else {
+            guard let cached = entriesByThreadID[threadID],
+                  Self.turnsMatchForSubagents(cached.turns, turns) else {
                 return nil
             }
             return cached.entries

@@ -1743,6 +1743,34 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertEqual(viewer.consumeMarkdownPreviewRestoreTarget(forKey: keyA)?.offsetY, 3120)
         XCTAssertNil(viewer.pendingWorktreeRestore)
     }
+
+    @MainActor
+    func testMarkdownPreviewHostPoolHitEvictionAndContentInvalidation() {
+        let viewer = ViewerModel()
+        let pool = MarkdownPreviewHostPool.pool(for: viewer)
+        for i in 0..<5 {
+            let key = "/tmp/doc-\(i).md"
+            let entry = MarkdownPreviewHostPool.Entry(
+                documentKey: key,
+                markdown: "# Doc \(i)",
+                repoRootPath: "/tmp",
+                note: nil,
+                colorScheme: .dark,
+                callbackBox: MarkdownPreviewCallbackBox(),
+                clearRelay: MarkdownPreviewSelectionClearRelay(),
+                scrollProviderBox: MarkdownPreviewScrollProviderBox(),
+                hostingView: NSHostingView(rootView: AnyView(EmptyView()))
+            )
+            pool.store(entry)
+        }
+        // Capacity capped at 4: oldest (/tmp/doc-0.md) evicted, newer docs hit.
+        XCTAssertEqual(pool.cachedCount, MarkdownPreviewHostPool.maxCachedDocuments)
+        XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/doc-0.md", markdown: "# Doc 0", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+        XCTAssertNotNil(pool.matchingEntry(documentKey: "/tmp/doc-4.md", markdown: "# Doc 4", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+        // Editing content or switching colorScheme invalidates the pooled entry.
+        XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/doc-4.md", markdown: "# Doc 4 edited", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+        XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/doc-3.md", markdown: "# Doc 3", repoRootPath: "/tmp", note: nil, colorScheme: .light))
+    }
 }
 
 private extension NSColor {

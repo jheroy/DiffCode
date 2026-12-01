@@ -66,6 +66,58 @@ struct ViewerPanel: View {
                 )
                 .opacity(viewer.isShowingRenderedMarkdown ? 0 : 1)
                 .allowsHitTesting(!viewer.isShowingRenderedMarkdown)
+
+                // Always mounted so pooled rendered Markdown `NSHostingView`s stay inside the window
+                // and flip via `isHidden` (~0.4ms) across file/project switches without rebuilding `LazyVStack`.
+                let activeMarkdownDoc: (key: String, source: String, repoRoot: String?, note: String?)? = {
+                    let _ = viewer.diffRevision
+                    guard viewer.isShowingRenderedMarkdown, let doc = viewer.document else { return nil }
+                    let key = viewer.loadedMarkdownDocumentKey
+                        ?? viewer.request.map(ViewerModel.markdownDocumentKey(for:))
+                        ?? ""
+                    guard !key.isEmpty else { return nil }
+                    return (
+                        key: key,
+                        source: viewer.renderedMarkdownSource(for: doc),
+                        repoRoot: viewer.loadedMarkdownRepoRootPath ?? viewer.request?.root.path,
+                        note: doc.note
+                    )
+                }()
+                CachedMarkdownPreviewHost(
+                    viewer: viewer,
+                    isActive: activeMarkdownDoc != nil,
+                    documentKey: activeMarkdownDoc?.key ?? "",
+                    markdown: activeMarkdownDoc?.source ?? "",
+                    repoRootPath: activeMarkdownDoc?.repoRoot,
+                    note: activeMarkdownDoc?.note,
+                    clearSelectionToken: markdownSelectionClearToken,
+                    colorScheme: colorScheme,
+                    onOpenURL: { url in
+                        handleMarkdownPreviewURL(url, request: viewer.request)
+                    },
+                    onSelectionChange: { selection in
+                        if viewer.selectionOverlay != selection {
+                            viewer.selectionOverlay = selection
+                        }
+                    },
+                    onAskSelection: { target in
+                        viewer.selectionOverlay = nil
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            quickAskDraftTarget = target
+                        }
+                    },
+                    onQuoteSelection: { target in
+                        store.quoteViewerSelectionIntoCurrentThread(
+                            overlay: target,
+                            targetProject: project
+                        )
+                        quickAskQuestion = ""
+                        quickAskDraftTarget = nil
+                    }
+                )
+                .opacity(activeMarkdownDoc != nil ? 1 : 0)
+                .allowsHitTesting(activeMarkdownDoc != nil)
+
                 overlay(viewer)
                 if !viewer.isShowingRenderedMarkdown, let hover = viewer.annotationHover {
                     AnnotationCard(hover: hover, lineHeight: (store.settings.fontSize * 1.5).rounded())
@@ -149,42 +201,7 @@ struct ViewerPanel: View {
             case .message(let title, let detail):
                 EmptyListState(symbol: "doc.questionmark", title: title, detail: detail)
             case .text:
-                let _ = viewer.diffRevision
-                if viewer.isShowingRenderedMarkdown {
-                    let previewDocKey = viewer.loadedMarkdownDocumentKey
-                        ?? viewer.request.map(ViewerModel.markdownDocumentKey(for:))
-                        ?? ""
-                    MarkdownFilePreviewView(
-                        viewer: viewer,
-                        documentKey: previewDocKey,
-                        markdown: viewer.renderedMarkdownSource(for: doc),
-                        repoRootPath: viewer.request?.root.path,
-                        note: doc.note,
-                        clearSelectionToken: markdownSelectionClearToken,
-                        onOpenURL: { url in
-                            handleMarkdownPreviewURL(url, request: viewer.request)
-                        },
-                        onSelectionChange: { selection in
-                            if viewer.selectionOverlay != selection {
-                                viewer.selectionOverlay = selection
-                            }
-                        },
-                        onAskSelection: { target in
-                            viewer.selectionOverlay = nil
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                quickAskDraftTarget = target
-                            }
-                        },
-                        onQuoteSelection: { target in
-                            store.quoteViewerSelectionIntoCurrentThread(
-                                overlay: target,
-                                targetProject: project
-                            )
-                            quickAskQuestion = ""
-                            quickAskDraftTarget = nil
-                        }
-                    )
-                } else if let note = doc.note {
+                if !viewer.isShowingRenderedMarkdown, let note = doc.note {
                     VStack {
                         Text(note)
                             .font(.ui(size: 11.5, weight: .medium))
@@ -922,6 +939,329 @@ private struct ViewerSelectionOverlayHost: View {
     }
 }
 
+/// Reference box allowing a pooled Markdown preview host to keep its live `NSScrollView` scroll provider reachable across detach/re-attach.
+@MainActor
+final class MarkdownPreviewScrollProviderBox {
+    var capture: (() -> (documentKey: String, state: ViewerModel.MarkdownPreviewScrollState)?)?
+}
+
+/// Observable token relay so a pooled `NSHostingView` can clear text selections without being torn down.
+@Observable
+@MainActor
+final class MarkdownPreviewSelectionClearRelay {
+    var clearToken: Int = 0
+}
+
+/// Mutable callback box updated on every `updateNSView` so pooled `NSHostingView`s never hold stale closures.
+@MainActor
+final class MarkdownPreviewCallbackBox {
+    var onOpenURL: (URL) -> OpenURLAction.Result = { _ in .systemAction }
+    var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
+    var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
+    var onQuoteSelection: (ViewerSelectionOverlay) -> Void = { _ in }
+}
+
+/// 4-slot LRU pool keeping recently viewed rendered Markdown `NSHostingView`s alive in memory across
+/// file and project switches so returning to a large scrolled Markdown file is instantaneous (<2ms).
+@MainActor
+final class MarkdownPreviewHostPool {
+    static let maxCachedDocuments = 4
+    static let maxPoolableBytes = 2_000_000
+
+    final class Entry {
+        let documentKey: String
+        let markdown: String
+        let repoRootPath: String?
+        let note: String?
+        let colorScheme: ColorScheme
+        let callbackBox: MarkdownPreviewCallbackBox
+        let clearRelay: MarkdownPreviewSelectionClearRelay
+        let scrollProviderBox: MarkdownPreviewScrollProviderBox
+        let hostingView: NSHostingView<AnyView>
+
+        init(
+            documentKey: String,
+            markdown: String,
+            repoRootPath: String?,
+            note: String?,
+            colorScheme: ColorScheme,
+            callbackBox: MarkdownPreviewCallbackBox,
+            clearRelay: MarkdownPreviewSelectionClearRelay,
+            scrollProviderBox: MarkdownPreviewScrollProviderBox,
+            hostingView: NSHostingView<AnyView>
+        ) {
+            self.documentKey = documentKey
+            self.markdown = markdown
+            self.repoRootPath = repoRootPath
+            self.note = note
+            self.colorScheme = colorScheme
+            self.callbackBox = callbackBox
+            self.clearRelay = clearRelay
+            self.scrollProviderBox = scrollProviderBox
+            self.hostingView = hostingView
+        }
+
+        func matches(markdown: String, repoRootPath: String?, note: String?, colorScheme: ColorScheme) -> Bool {
+            self.colorScheme == colorScheme
+                && self.repoRootPath == repoRootPath
+                && self.note == note
+                && self.markdown.utf8.count == markdown.utf8.count
+                && self.markdown == markdown
+        }
+    }
+
+    private var entriesByKey: [String: Entry] = [:]
+    private var lruOrder: [String] = []
+
+    var cachedCount: Int { entriesByKey.count }
+
+    static func pool(for viewer: ViewerModel) -> MarkdownPreviewHostPool {
+        if let existing = viewer.markdownPreviewHostPool as? MarkdownPreviewHostPool {
+            return existing
+        }
+        let created = MarkdownPreviewHostPool()
+        viewer.markdownPreviewHostPool = created
+        return created
+    }
+
+    func matchingEntry(
+        documentKey: String,
+        markdown: String,
+        repoRootPath: String?,
+        note: String?,
+        colorScheme: ColorScheme
+    ) -> Entry? {
+        guard !documentKey.isEmpty, let existing = entriesByKey[documentKey] else { return nil }
+        guard existing.matches(markdown: markdown, repoRootPath: repoRootPath, note: note, colorScheme: colorScheme) else {
+            removeEntry(forKey: documentKey)
+            return nil
+        }
+        touch(documentKey)
+        return existing
+    }
+
+    func store(_ entry: Entry) {
+        guard !entry.documentKey.isEmpty, entry.markdown.utf8.count <= Self.maxPoolableBytes else { return }
+        if let replaced = entriesByKey[entry.documentKey], replaced !== entry {
+            replaced.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+        }
+        entriesByKey[entry.documentKey] = entry
+        touch(entry.documentKey)
+        while lruOrder.count > Self.maxCachedDocuments {
+            let oldest = lruOrder.removeFirst()
+            if oldest != entry.documentKey, let evicted = entriesByKey.removeValue(forKey: oldest) {
+                evicted.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+            }
+        }
+    }
+
+    func removeEntry(forKey key: String) {
+        if let removed = entriesByKey.removeValue(forKey: key) {
+            removed.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+        }
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+        }
+    }
+
+    private func touch(_ key: String) {
+        if let idx = lruOrder.firstIndex(of: key) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(key)
+    }
+}
+
+/// AppKit container that keeps pooled `MarkdownFilePreviewView` instances mounted inside the window and switches
+/// them via `isHidden` (~0.4ms) so returning to a large scrolled Markdown file never rebuilds `LazyVStack`.
+private struct CachedMarkdownPreviewHost: NSViewRepresentable {
+    let viewer: ViewerModel
+    let isActive: Bool
+    let documentKey: String
+    let markdown: String
+    let repoRootPath: String?
+    let note: String?
+    let clearSelectionToken: Int
+    let colorScheme: ColorScheme
+    let onOpenURL: (URL) -> OpenURLAction.Result
+    let onSelectionChange: (ViewerSelectionOverlay?) -> Void
+    let onAskSelection: (ViewerSelectionOverlay) -> Void
+    let onQuoteSelection: (ViewerSelectionOverlay) -> Void
+
+    @MainActor
+    final class Coordinator {
+        weak var viewer: ViewerModel?
+        var activeEntry: MarkdownPreviewHostPool.Entry?
+        var lastClearSelectionToken: Int = 0
+    }
+
+    final class ContainerView: NSView {
+        override var isFlipped: Bool { true }
+        override func layout() {
+            super.layout()
+            for sub in subviews where !sub.isHidden && sub.frame != bounds {
+                sub.frame = bounds
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ContainerView {
+        let container = ContainerView(frame: .zero)
+        container.autoresizesSubviews = true
+        context.coordinator.viewer = viewer
+        context.coordinator.lastClearSelectionToken = clearSelectionToken
+        syncHostedPreview(in: container, coordinator: context.coordinator)
+        return container
+    }
+
+    func updateNSView(_ nsView: ContainerView, context: Context) {
+        context.coordinator.viewer = viewer
+        syncHostedPreview(in: nsView, coordinator: context.coordinator)
+        if context.coordinator.lastClearSelectionToken != clearSelectionToken {
+            context.coordinator.lastClearSelectionToken = clearSelectionToken
+            context.coordinator.activeEntry?.clearRelay.clearToken += 1
+        }
+    }
+
+    static func dismantleNSView(_ nsView: ContainerView, coordinator: Coordinator) {
+        if let active = coordinator.activeEntry {
+            if let captured = active.scrollProviderBox.capture?() {
+                coordinator.viewer?.recordMarkdownPreviewScroll(captured.state, forKey: captured.documentKey)
+            }
+            active.clearRelay.clearToken += 1
+            active.hostingView.isHidden = true
+            if coordinator.viewer?.loadedMarkdownDocumentKey == active.documentKey {
+                coordinator.viewer?.activeMarkdownScrollProvider = nil
+            }
+        }
+        coordinator.activeEntry = nil
+    }
+
+    @MainActor
+    private func hideOutgoing(_ outgoing: MarkdownPreviewHostPool.Entry) {
+        if let captured = outgoing.scrollProviderBox.capture?() {
+            viewer.recordMarkdownPreviewScroll(captured.state, forKey: captured.documentKey)
+        }
+        outgoing.clearRelay.clearToken += 1
+        outgoing.hostingView.isHidden = true
+    }
+
+    @MainActor
+    private func syncHostedPreview(in container: ContainerView, coordinator: Coordinator) {
+        let pool = MarkdownPreviewHostPool.pool(for: viewer)
+
+        guard isActive, !documentKey.isEmpty else {
+            if let outgoing = coordinator.activeEntry {
+                hideOutgoing(outgoing)
+                if viewer.loadedMarkdownDocumentKey == outgoing.documentKey {
+                    viewer.activeMarkdownScrollProvider = nil
+                }
+                coordinator.activeEntry = nil
+            }
+            return
+        }
+
+        if let current = coordinator.activeEntry,
+           current.documentKey == documentKey,
+           current.matches(markdown: markdown, repoRootPath: repoRootPath, note: note, colorScheme: colorScheme) {
+            updateCallbacks(on: current.callbackBox)
+            if let capture = current.scrollProviderBox.capture {
+                viewer.activeMarkdownScrollProvider = capture
+            }
+            reveal(current.hostingView, in: container)
+            return
+        }
+
+        if let outgoing = coordinator.activeEntry {
+            hideOutgoing(outgoing)
+        }
+
+        if let cached = pool.matchingEntry(
+            documentKey: documentKey,
+            markdown: markdown,
+            repoRootPath: repoRootPath,
+            note: note,
+            colorScheme: colorScheme
+        ) {
+            updateCallbacks(on: cached.callbackBox)
+            // Live NSScrollView already rests at the exact previous position; consume any pending worktree restore flag.
+            _ = viewer.consumeMarkdownPreviewRestoreTarget(forKey: documentKey)
+            if let capture = cached.scrollProviderBox.capture {
+                viewer.activeMarkdownScrollProvider = capture
+            }
+            reveal(cached.hostingView, in: container)
+            coordinator.activeEntry = cached
+            return
+        }
+
+        let callbackBox = MarkdownPreviewCallbackBox()
+        updateCallbacks(on: callbackBox)
+        let clearRelay = MarkdownPreviewSelectionClearRelay()
+        let scrollProviderBox = MarkdownPreviewScrollProviderBox()
+
+        let rootView = AnyView(
+            MarkdownFilePreviewView(
+                viewer: viewer,
+                documentKey: documentKey,
+                markdown: markdown,
+                repoRootPath: repoRootPath,
+                note: note,
+                clearSelectionToken: clearSelectionToken,
+                clearRelay: clearRelay,
+                scrollProviderBox: scrollProviderBox,
+                onOpenURL: { url in callbackBox.onOpenURL(url) },
+                onSelectionChange: { sel in callbackBox.onSelectionChange(sel) },
+                onAskSelection: { target in callbackBox.onAskSelection(target) },
+                onQuoteSelection: { target in callbackBox.onQuoteSelection(target) }
+            )
+            .environment(\.colorScheme, colorScheme)
+        )
+        let hostingView = NSHostingView(rootView: rootView)
+        let entry = MarkdownPreviewHostPool.Entry(
+            documentKey: documentKey,
+            markdown: markdown,
+            repoRootPath: repoRootPath,
+            note: note,
+            colorScheme: colorScheme,
+            callbackBox: callbackBox,
+            clearRelay: clearRelay,
+            scrollProviderBox: scrollProviderBox,
+            hostingView: hostingView
+        )
+        pool.store(entry)
+        reveal(hostingView, in: container)
+        coordinator.activeEntry = entry
+    }
+
+    @MainActor
+    private func updateCallbacks(on box: MarkdownPreviewCallbackBox) {
+        box.onOpenURL = onOpenURL
+        box.onSelectionChange = onSelectionChange
+        box.onAskSelection = onAskSelection
+        box.onQuoteSelection = onQuoteSelection
+    }
+
+    @MainActor
+    private func reveal(_ hostingView: NSView, in container: NSView) {
+        if hostingView.superview !== container {
+            hostingView.removeFromSuperviewWithoutNeedingDisplay()
+            hostingView.frame = container.bounds
+            hostingView.autoresizingMask = [.width, .height]
+            hostingView.isHidden = false
+            container.addSubview(hostingView)
+        } else {
+            if hostingView.frame != container.bounds {
+                hostingView.frame = container.bounds
+            }
+            if hostingView.isHidden {
+                hostingView.isHidden = false
+            }
+        }
+    }
+}
+
 /// AppKit `NSScrollView` bridge that synchronously captures and flicker-free restores scroll positions
 /// for `MarkdownFilePreviewView` (compatible with both eager `VStack` and large `LazyVStack` previews).
 private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
@@ -929,12 +1269,14 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
     let documentKey: String
     let anchorRegistry: AlmaMarkdownRowAnchorRegistry
     let scrollProxy: ScrollViewProxy
+    var scrollProviderBox: MarkdownPreviewScrollProviderBox? = nil
 
     @MainActor
     final class Coordinator {
         weak var viewer: ViewerModel?
         weak var scrollView: NSScrollView?
         weak var anchorRegistry: AlmaMarkdownRowAnchorRegistry?
+        weak var scrollProviderBox: MarkdownPreviewScrollProviderBox?
         var scrollProxy: ScrollViewProxy?
         var documentKey: String = ""
         var isRestoring = false
@@ -1070,12 +1412,14 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         }
 
         func registerProvider() {
-            viewer?.activeMarkdownScrollProvider = { [weak self] in
+            let provider: () -> (documentKey: String, state: ViewerModel.MarkdownPreviewScrollState)? = { [weak self] in
                 guard let self, !self.documentKey.isEmpty, let state = self.captureCurrentState() else {
                     return nil
                 }
                 return (self.documentKey, state)
             }
+            scrollProviderBox?.capture = provider
+            viewer?.activeMarkdownScrollProvider = provider
         }
 
         func handleUserScrollStart() {
@@ -1198,10 +1542,12 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
                     return
                 }
                 sv.layoutSubtreeIfNeeded()
-                sv.documentView?.layoutSubtreeIfNeeded()
-                _ = self.applyExactTarget(target, in: sv)
-
-                try? await Task.sleep(for: .milliseconds(32))
+                let settled = self.applyExactTarget(target, in: sv)
+                if settled {
+                    self.finishRestoration()
+                    return
+                }
+                await Task.yield()
                 guard !Task.isCancelled, !self.hasUserScrolledSinceAttach, let sv2 = self.scrollView else {
                     self.finishRestoration()
                     return
@@ -1266,6 +1612,7 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         let coord = context.coordinator
         coord.viewer = viewer
         coord.anchorRegistry = anchorRegistry
+        coord.scrollProviderBox = scrollProviderBox
         coord.scrollProxy = scrollProxy
         let view = ProbeView(frame: .zero)
         view.coordinator = coord
@@ -1277,6 +1624,7 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         let coord = context.coordinator
         coord.viewer = viewer
         coord.anchorRegistry = anchorRegistry
+        coord.scrollProviderBox = scrollProviderBox
         coord.scrollProxy = scrollProxy
         nsView.pendingKey = documentKey
         nsView.tryAttach()
@@ -1296,6 +1644,8 @@ private struct MarkdownFilePreviewView: View {
     var fontSize: CGFloat? = nil
     let note: String?
     var clearSelectionToken: Int = 0
+    var clearRelay: MarkdownPreviewSelectionClearRelay? = nil
+    var scrollProviderBox: MarkdownPreviewScrollProviderBox? = nil
     let onOpenURL: (URL) -> OpenURLAction.Result
     var onSelectionChange: (ViewerSelectionOverlay?) -> Void = { _ in }
     var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
@@ -1303,20 +1653,21 @@ private struct MarkdownFilePreviewView: View {
 
     @MainActor
     private final class LineRangeMemoBox {
-        var lastMarkdownCount: Int = -1
+        var lastMarkdownBytes: Int = -1
         var lastMarkdownPrefix: Substring = ""
         var lastSelectedText: String = ""
         var lastRange: ClosedRange<Int> = 1...1
 
         func resolve(selectedText: String, in markdown: String) -> ClosedRange<Int> {
             let prefix = markdown.prefix(64)
-            if lastMarkdownCount == markdown.count,
+            let bytes = markdown.utf8.count
+            if lastMarkdownBytes == bytes,
                lastMarkdownPrefix == prefix,
                lastSelectedText == selectedText {
                 return lastRange
             }
             let computed = MarkdownDocumentSourceLocator.lineRange(forSelectedText: selectedText, in: markdown)
-            lastMarkdownCount = markdown.count
+            lastMarkdownBytes = bytes
             lastMarkdownPrefix = prefix
             lastSelectedText = selectedText
             lastRange = computed
@@ -1356,7 +1707,7 @@ private struct MarkdownFilePreviewView: View {
                                 .overlay(Capsule().strokeBorder(Color.difHairline, lineWidth: 0.75))
                         }
 
-                        if markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        if !AlmaThreadTurnView.hasNonWhitespaceContent(markdown) {
                             EmptyListState(
                                 symbol: "doc.richtext",
                                 title: L("Empty Markdown File", "Markdown 文件内容为空"),
@@ -1372,7 +1723,7 @@ private struct MarkdownFilePreviewView: View {
                                 useLazyLayout: markdown.utf8.count > 2_000,
                                 showsBuiltInSelectionPill: false,
                                 enableMultiBlockSelection: true,
-                                externalSelectionClearToken: clearSelectionToken,
+                                externalSelectionClearToken: clearSelectionToken + (clearRelay?.clearToken ?? 0),
                                 onOpenURL: onOpenURL,
                                 onExternalSelectionChanged: { update in
                                     if let update {
@@ -1403,7 +1754,8 @@ private struct MarkdownFilePreviewView: View {
                             viewer: viewer,
                             documentKey: documentKey,
                             anchorRegistry: rowAnchorRegistry,
-                            scrollProxy: scrollProxy
+                            scrollProxy: scrollProxy,
+                            scrollProviderBox: scrollProviderBox
                         )
                         .allowsHitTesting(false)
                     )

@@ -1322,8 +1322,25 @@ final class AgentWorkspaceViewModel {
 
     func aggregatedChangedFiles(for thread: AgentThreadRecord?) -> [TurnChangedFile] {
         guard let thread, !thread.turns.isEmpty else { return [] }
-        if let cached = changedFilesCache[thread.id], cached.turns == thread.turns {
-            return cached.files
+        if let cached = changedFilesCache[thread.id] {
+            if arraysShareIdenticalStorage(cached.turns, thread.turns) {
+                return cached.files
+            }
+            if cached.turns.count == thread.turns.count {
+                var sameChangedFiles = true
+                for idx in thread.turns.indices {
+                    if cached.turns[idx].id != thread.turns[idx].id
+                        || (!arraysShareIdenticalStorage(cached.turns[idx].changedFiles, thread.turns[idx].changedFiles)
+                            && cached.turns[idx].changedFiles != thread.turns[idx].changedFiles) {
+                        sameChangedFiles = false
+                        break
+                    }
+                }
+                if sameChangedFiles {
+                    changedFilesCache[thread.id] = (thread.turns, cached.files)
+                    return cached.files
+                }
+            }
         }
         let merged = TurnChangedFile.mergeOrdered(thread.turns.flatMap(\.changedFiles))
         if changedFilesCache[thread.id] == nil {
@@ -2231,13 +2248,16 @@ struct AgentWorkspaceView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-            } else if let thread, !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
-                AgentParentSubagentsStrip(
-                    viewModel: viewModel,
-                    entries: thread.subagentEntries,
-                    parentThread: thread
-                )
-                Rectangle().fill(Color.difHairline).frame(height: 1)
+            } else if let thread {
+                let subagentEntries = thread.subagentEntries
+                if !subagentEntries.isEmpty || thread.swarmBoardState != nil {
+                    AgentParentSubagentsStrip(
+                        viewModel: viewModel,
+                        entries: subagentEntries,
+                        parentThread: thread
+                    )
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                }
             }
 
             ZStack(alignment: .bottom) {
@@ -4271,6 +4291,8 @@ private final class TimelineTurnFramesCache {
     var lastAutoScrollAt: Date = .distantPast
     var scrollThrottleTask: Task<Void, Never>?
     var postCompletionClampTask: Task<Void, Never>?
+    /// Threads already hydrated in this view session; stored outside `@State` so warm switches never force a 2nd body eval.
+    var warmHydratedThreadIDs: Set<UUID> = []
 }
 
 /// Pure step result for the timeline's damped spring chase integrator.
@@ -4737,7 +4759,7 @@ private final class TimelineDampedScroller {
     }
 
     private func handleLocalEvent(_ event: NSEvent) -> NSEvent {
-        guard let scrollView, let window = scrollView.window, event.window === window else {
+        guard let scrollView, !scrollView.isHiddenOrHasHiddenAncestor, let window = scrollView.window, event.window === window else {
             return event
         }
         if event.type == .scrollWheel {
@@ -5224,6 +5246,10 @@ struct AgentTimelineScrollView: View {
     var isSideChatTimeline: Bool = false
     var onAskSelectionOverride: ((String) -> Void)? = nil
     var onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)? = nil
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.agentMessageFlightCoordinator) private var sendFlightCoordinator
+    @State private var hostPool = AgentTimelineHostPool()
 
     static func formatSelectionQuote(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6068,8 +6094,387 @@ struct AgentTimelineScrollView: View {
             return jump
         }()
 
+        let sendScrollToken = isSideChatTimeline
+            ? viewModel.sideChatScrollToBottomOnSendToken
+            : viewModel.scrollToBottomOnSendToken
+        let isClosedEmpty = thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession
+        let isPendingNewWorktree = thread == nil && viewModel.activeDraft?.createNewWorktree == true
+        let scratchWorkingPath: String? = (thread == nil && viewModel.activeDraft?.projectID == nil && viewModel.activeDraft?.repoRootPath == nil)
+            ? viewModel.activeDraft?.worktreePath
+            : nil
+
+        if isSideChatTimeline {
+            AgentTimelineScrollBody(
+                viewModel: viewModel,
+                thread: thread,
+                containerWidth: containerWidth,
+                horizontalPadding: horizontalPadding,
+                verticalPadding: verticalPadding,
+                bottomOverlayInset: bottomOverlayInset,
+                emptyTitle: emptyTitle,
+                emptyDetail: emptyDetail,
+                ignoreChatWidthMax: ignoreChatWidthMax,
+                chatWidthMode: viewModel.effectiveChatWidthMode,
+                defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
+                toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
+                sendScrollToken: sendScrollToken,
+                matchingTimelineJump: matchingTimelineJump,
+                highlightedTurnID: scopedHighlightedTurnID,
+                recentSentTurnIDs: scopedRecentSentTurnIDs,
+                isClosedEmpty: isClosedEmpty,
+                isPendingNewWorktree: isPendingNewWorktree,
+                scratchWorkingPath: scratchWorkingPath,
+                onAskSelectionOverride: onAskSelectionOverride,
+                onCiteSelectionOverride: onCiteSelectionOverride
+            )
+            .equatable()
+        } else {
+            let hasPopulatedThread = (thread?.turns.isEmpty == false)
+            ZStack {
+                CachedAgentTimelineHost(
+                    pool: hostPool,
+                    viewModel: viewModel,
+                    thread: hasPopulatedThread ? thread : nil,
+                    containerWidth: containerWidth,
+                    horizontalPadding: horizontalPadding,
+                    verticalPadding: verticalPadding,
+                    bottomOverlayInset: bottomOverlayInset,
+                    emptyTitle: emptyTitle,
+                    emptyDetail: emptyDetail,
+                    ignoreChatWidthMax: ignoreChatWidthMax,
+                    chatWidthMode: viewModel.effectiveChatWidthMode,
+                    defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
+                    toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
+                    sendScrollToken: sendScrollToken,
+                    matchingTimelineJump: matchingTimelineJump,
+                    highlightedTurnID: scopedHighlightedTurnID,
+                    recentSentTurnIDs: scopedRecentSentTurnIDs,
+                    colorScheme: colorScheme,
+                    sendFlightCoordinator: sendFlightCoordinator,
+                    onAskSelectionOverride: onAskSelectionOverride,
+                    onCiteSelectionOverride: onCiteSelectionOverride
+                )
+                .opacity(hasPopulatedThread ? 1 : 0)
+                .allowsHitTesting(hasPopulatedThread)
+
+                if !hasPopulatedThread {
+                    AgentTimelineScrollBody(
+                        viewModel: viewModel,
+                        thread: nil,
+                        containerWidth: containerWidth,
+                        horizontalPadding: horizontalPadding,
+                        verticalPadding: verticalPadding,
+                        bottomOverlayInset: bottomOverlayInset,
+                        emptyTitle: emptyTitle,
+                        emptyDetail: emptyDetail,
+                        ignoreChatWidthMax: ignoreChatWidthMax,
+                        chatWidthMode: viewModel.effectiveChatWidthMode,
+                        defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
+                        toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
+                        sendScrollToken: sendScrollToken,
+                        matchingTimelineJump: nil,
+                        highlightedTurnID: nil,
+                        recentSentTurnIDs: [],
+                        isClosedEmpty: isClosedEmpty,
+                        isPendingNewWorktree: isPendingNewWorktree,
+                        scratchWorkingPath: scratchWorkingPath,
+                        onAskSelectionOverride: onAskSelectionOverride,
+                        onCiteSelectionOverride: onCiteSelectionOverride
+                    )
+                    .equatable()
+                }
+            }
+        }
+    }
+}
+
+/// 3-slot LRU pool keeping recently visited Agent timeline `NSHostingView`s mounted inside the window and
+/// switching via `isHidden` (~0.5ms) so returning to a long session never tears down or rebuilds hundreds of views.
+@MainActor
+final class AgentTimelineHostPool {
+    static let maxCachedThreads = 3
+
+    @Observable
+    @MainActor
+    final class SlotRelay {
+        var thread: AgentThreadRecord
+        var containerWidth: CGFloat?
+        var horizontalPadding: CGFloat?
+        var verticalPadding: CGFloat
+        var bottomOverlayInset: CGFloat
+        var emptyTitle: String
+        var emptyDetail: String
+        var ignoreChatWidthMax: Bool
+        var chatWidthMode: AgentChatWidthMode
+        var defaultRepoRootPath: String?
+        var toolDisclosureMode: Settings.AgentToolDisclosureMode
+        var sendScrollToken: Int
+        var matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
+        var highlightedTurnID: UUID?
+        var recentSentTurnIDs: Set<UUID>
+        var colorScheme: ColorScheme
+        var snapToBottomToken: Int = 0
+        var clearSelectionToken: Int = 0
+
+        init(
+            thread: AgentThreadRecord,
+            containerWidth: CGFloat?,
+            horizontalPadding: CGFloat?,
+            verticalPadding: CGFloat,
+            bottomOverlayInset: CGFloat,
+            emptyTitle: String,
+            emptyDetail: String,
+            ignoreChatWidthMax: Bool,
+            chatWidthMode: AgentChatWidthMode,
+            defaultRepoRootPath: String?,
+            toolDisclosureMode: Settings.AgentToolDisclosureMode,
+            sendScrollToken: Int,
+            matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?,
+            highlightedTurnID: UUID?,
+            recentSentTurnIDs: Set<UUID>,
+            colorScheme: ColorScheme
+        ) {
+            self.thread = thread
+            self.containerWidth = containerWidth
+            self.horizontalPadding = horizontalPadding
+            self.verticalPadding = verticalPadding
+            self.bottomOverlayInset = bottomOverlayInset
+            self.emptyTitle = emptyTitle
+            self.emptyDetail = emptyDetail
+            self.ignoreChatWidthMax = ignoreChatWidthMax
+            self.chatWidthMode = chatWidthMode
+            self.defaultRepoRootPath = defaultRepoRootPath
+            self.toolDisclosureMode = toolDisclosureMode
+            self.sendScrollToken = sendScrollToken
+            self.matchingTimelineJump = matchingTimelineJump
+            self.highlightedTurnID = highlightedTurnID
+            self.recentSentTurnIDs = recentSentTurnIDs
+            self.colorScheme = colorScheme
+        }
+    }
+
+    @MainActor
+    final class CallbackBox {
+        var onAskSelectionOverride: ((String) -> Void)?
+        var onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)?
+    }
+
+    final class Entry {
+        let threadID: UUID
+        let relay: SlotRelay
+        let callbackBox: CallbackBox
+        let hostingView: NSHostingView<AnyView>
+        var wasRunningOnHide = false
+
+        init(threadID: UUID, relay: SlotRelay, callbackBox: CallbackBox, hostingView: NSHostingView<AnyView>) {
+            self.threadID = threadID
+            self.relay = relay
+            self.callbackBox = callbackBox
+            self.hostingView = hostingView
+        }
+    }
+
+    private var entriesByThreadID: [UUID: Entry] = [:]
+    private var lruOrder: [UUID] = []
+
+    var cachedCount: Int { entriesByThreadID.count }
+
+    func entry(for threadID: UUID) -> Entry? {
+        guard let existing = entriesByThreadID[threadID] else { return nil }
+        touch(threadID)
+        return existing
+    }
+
+    func store(_ entry: Entry) {
+        if let replaced = entriesByThreadID[entry.threadID], replaced !== entry {
+            replaced.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+        }
+        entriesByThreadID[entry.threadID] = entry
+        touch(entry.threadID)
+        while lruOrder.count > Self.maxCachedThreads {
+            let oldest = lruOrder.removeFirst()
+            if oldest != entry.threadID, let evicted = entriesByThreadID.removeValue(forKey: oldest) {
+                evicted.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+            }
+        }
+    }
+
+    func removeEntry(for threadID: UUID) {
+        if let removed = entriesByThreadID.removeValue(forKey: threadID) {
+            removed.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+        }
+        if let idx = lruOrder.firstIndex(of: threadID) {
+            lruOrder.remove(at: idx)
+        }
+    }
+
+    func pruneMissingThreads(validIDs: Set<UUID>, keeping activeID: UUID?) {
+        let stale = entriesByThreadID.keys.filter { $0 != activeID && !validIDs.contains($0) }
+        for id in stale {
+            removeEntry(for: id)
+        }
+    }
+
+    private func touch(_ id: UUID) {
+        if let idx = lruOrder.firstIndex(of: id) {
+            lruOrder.remove(at: idx)
+        }
+        lruOrder.append(id)
+    }
+}
+
+private struct PooledAgentTimelineSlotView: View {
+    let viewModel: AgentWorkspaceViewModel
+    let relay: AgentTimelineHostPool.SlotRelay
+    let callbackBox: AgentTimelineHostPool.CallbackBox
+
+    var body: some View {
         AgentTimelineScrollBody(
             viewModel: viewModel,
+            thread: relay.thread,
+            containerWidth: relay.containerWidth,
+            horizontalPadding: relay.horizontalPadding,
+            verticalPadding: relay.verticalPadding,
+            bottomOverlayInset: relay.bottomOverlayInset,
+            emptyTitle: relay.emptyTitle,
+            emptyDetail: relay.emptyDetail,
+            ignoreChatWidthMax: relay.ignoreChatWidthMax,
+            chatWidthMode: relay.chatWidthMode,
+            defaultRepoRootPath: relay.defaultRepoRootPath,
+            toolDisclosureMode: relay.toolDisclosureMode,
+            sendScrollToken: relay.sendScrollToken,
+            matchingTimelineJump: relay.matchingTimelineJump,
+            highlightedTurnID: relay.highlightedTurnID,
+            recentSentTurnIDs: relay.recentSentTurnIDs,
+            isClosedEmpty: false,
+            isPendingNewWorktree: false,
+            scratchWorkingPath: nil,
+            externalSnapToBottomToken: relay.snapToBottomToken,
+            externalClearSelectionToken: relay.clearSelectionToken,
+            onAskSelectionOverride: callbackBox.onAskSelectionOverride,
+            onCiteSelectionOverride: callbackBox.onCiteSelectionOverride
+        )
+        .equatable()
+        .environment(\.colorScheme, relay.colorScheme)
+    }
+}
+
+private struct CachedAgentTimelineHost: NSViewRepresentable {
+    let pool: AgentTimelineHostPool
+    let viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord?
+    let containerWidth: CGFloat?
+    let horizontalPadding: CGFloat?
+    let verticalPadding: CGFloat
+    let bottomOverlayInset: CGFloat
+    let emptyTitle: String
+    let emptyDetail: String
+    let ignoreChatWidthMax: Bool
+    let chatWidthMode: AgentChatWidthMode
+    let defaultRepoRootPath: String?
+    let toolDisclosureMode: Settings.AgentToolDisclosureMode
+    let sendScrollToken: Int
+    let matchingTimelineJump: AgentWorkspaceViewModel.TimelineCitationJumpTarget?
+    let highlightedTurnID: UUID?
+    let recentSentTurnIDs: Set<UUID>
+    let colorScheme: ColorScheme
+    let sendFlightCoordinator: AgentMessageFlightCoordinator?
+    let onAskSelectionOverride: ((String) -> Void)?
+    let onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)?
+
+    @MainActor
+    final class Coordinator {
+        var activeEntry: AgentTimelineHostPool.Entry?
+    }
+
+    final class ContainerView: NSView {
+        override var isFlipped: Bool { true }
+        override func layout() {
+            super.layout()
+            for sub in subviews where !sub.isHidden && sub.frame != bounds {
+                sub.frame = bounds
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ContainerView {
+        let container = ContainerView(frame: .zero)
+        container.autoresizesSubviews = true
+        syncSlot(in: container, coordinator: context.coordinator)
+        return container
+    }
+
+    func updateNSView(_ nsView: ContainerView, context: Context) {
+        syncSlot(in: nsView, coordinator: context.coordinator)
+    }
+
+    static func dismantleNSView(_ nsView: ContainerView, coordinator: Coordinator) {
+        if let active = coordinator.activeEntry {
+            active.relay.clearSelectionToken &+= 1
+            active.hostingView.isHidden = true
+        }
+        coordinator.activeEntry = nil
+    }
+
+    @MainActor
+    private func syncSlot(in container: ContainerView, coordinator: Coordinator) {
+        // Prune threads that have been deleted from the workspace so their pooled views release immediately.
+        if pool.cachedCount > 0 {
+            let validIDs = Set(viewModel.threads.map(\.id))
+            pool.pruneMissingThreads(validIDs: validIDs, keeping: thread?.id)
+        }
+
+        guard let thread, !thread.turns.isEmpty else {
+            if let outgoing = coordinator.activeEntry {
+                outgoing.wasRunningOnHide = outgoing.relay.thread.isRunning
+                outgoing.relay.clearSelectionToken &+= 1
+                outgoing.hostingView.isHidden = true
+                coordinator.activeEntry = nil
+            }
+            return
+        }
+
+        // Same active thread: push only changed inputs to its relay (zero work when unchanged).
+        if let current = coordinator.activeEntry, current.threadID == thread.id {
+            syncRelay(
+                current.relay,
+                callbackBox: current.callbackBox,
+                thread: thread,
+                syncSendScrollToken: true,
+                forceSnapToBottom: false
+            )
+            reveal(current.hostingView, in: container)
+            return
+        }
+
+        // Hide outgoing thread slot while keeping its NSHostingView mounted in the window.
+        if let outgoing = coordinator.activeEntry {
+            outgoing.wasRunningOnHide = outgoing.relay.thread.isRunning
+            outgoing.relay.clearSelectionToken &+= 1
+            outgoing.hostingView.isHidden = true
+        }
+
+        // Pool HIT: re-show already-mounted slot via `isHidden = false` (~0.5ms)!
+        if let cached = pool.entry(for: thread.id) {
+            let shouldResetToBottom = (matchingTimelineJump == nil)
+                && (thread.isSettled || thread.isRunning || thread.isArchived || cached.wasRunningOnHide)
+            cached.wasRunningOnHide = false
+            syncRelay(
+                cached.relay,
+                callbackBox: cached.callbackBox,
+                thread: thread,
+                syncSendScrollToken: false,
+                forceSnapToBottom: shouldResetToBottom
+            )
+            reveal(cached.hostingView, in: container)
+            coordinator.activeEntry = cached
+            return
+        }
+
+        // Pool MISS: build fresh slot and add to 3-slot LRU pool.
+        let relay = AgentTimelineHostPool.SlotRelay(
             thread: thread,
             containerWidth: containerWidth,
             horizontalPadding: horizontalPadding,
@@ -6078,24 +6483,86 @@ struct AgentTimelineScrollView: View {
             emptyTitle: emptyTitle,
             emptyDetail: emptyDetail,
             ignoreChatWidthMax: ignoreChatWidthMax,
-            chatWidthMode: viewModel.effectiveChatWidthMode,
-            defaultRepoRootPath: viewModel.activeRepoOrWorktreeRoot,
-            toolDisclosureMode: Settings.shared.agentToolDisclosureMode,
-            sendScrollToken: isSideChatTimeline
-                ? viewModel.sideChatScrollToBottomOnSendToken
-                : viewModel.scrollToBottomOnSendToken,
+            chatWidthMode: chatWidthMode,
+            defaultRepoRootPath: defaultRepoRootPath,
+            toolDisclosureMode: toolDisclosureMode,
+            sendScrollToken: sendScrollToken,
             matchingTimelineJump: matchingTimelineJump,
-            highlightedTurnID: scopedHighlightedTurnID,
-            recentSentTurnIDs: scopedRecentSentTurnIDs,
-            isClosedEmpty: thread == nil && viewModel.activeDraft == nil && viewModel.hasClosedActiveSession,
-            isPendingNewWorktree: thread == nil && viewModel.activeDraft?.createNewWorktree == true,
-            scratchWorkingPath: (thread == nil && viewModel.activeDraft?.projectID == nil && viewModel.activeDraft?.repoRootPath == nil)
-                ? viewModel.activeDraft?.worktreePath
-                : nil,
-            onAskSelectionOverride: onAskSelectionOverride,
-            onCiteSelectionOverride: onCiteSelectionOverride
+            highlightedTurnID: highlightedTurnID,
+            recentSentTurnIDs: recentSentTurnIDs,
+            colorScheme: colorScheme
         )
-        .equatable()
+        let callbackBox = AgentTimelineHostPool.CallbackBox()
+        callbackBox.onAskSelectionOverride = onAskSelectionOverride
+        callbackBox.onCiteSelectionOverride = onCiteSelectionOverride
+
+        let rootView = AnyView(
+            PooledAgentTimelineSlotView(
+                viewModel: viewModel,
+                relay: relay,
+                callbackBox: callbackBox
+            )
+            .environment(\.agentMessageFlightCoordinator, sendFlightCoordinator)
+        )
+        let hostingView = NSHostingView(rootView: rootView)
+        let entry = AgentTimelineHostPool.Entry(
+            threadID: thread.id,
+            relay: relay,
+            callbackBox: callbackBox,
+            hostingView: hostingView
+        )
+        pool.store(entry)
+        reveal(hostingView, in: container)
+        coordinator.activeEntry = entry
+    }
+
+    @MainActor
+    private func syncRelay(
+        _ relay: AgentTimelineHostPool.SlotRelay,
+        callbackBox: AgentTimelineHostPool.CallbackBox,
+        thread: AgentThreadRecord,
+        syncSendScrollToken: Bool,
+        forceSnapToBottom: Bool
+    ) {
+        callbackBox.onAskSelectionOverride = onAskSelectionOverride
+        callbackBox.onCiteSelectionOverride = onCiteSelectionOverride
+        if !threadsEqualFast(relay.thread, thread) { relay.thread = thread }
+        if relay.containerWidth != containerWidth { relay.containerWidth = containerWidth }
+        if relay.horizontalPadding != horizontalPadding { relay.horizontalPadding = horizontalPadding }
+        if relay.verticalPadding != verticalPadding { relay.verticalPadding = verticalPadding }
+        if abs(relay.bottomOverlayInset - bottomOverlayInset) > 0.25 { relay.bottomOverlayInset = bottomOverlayInset }
+        if relay.ignoreChatWidthMax != ignoreChatWidthMax { relay.ignoreChatWidthMax = ignoreChatWidthMax }
+        if relay.chatWidthMode != chatWidthMode { relay.chatWidthMode = chatWidthMode }
+        if relay.defaultRepoRootPath != defaultRepoRootPath { relay.defaultRepoRootPath = defaultRepoRootPath }
+        if relay.toolDisclosureMode != toolDisclosureMode { relay.toolDisclosureMode = toolDisclosureMode }
+        if syncSendScrollToken && relay.sendScrollToken != sendScrollToken {
+            relay.sendScrollToken = sendScrollToken
+        }
+        if relay.matchingTimelineJump != matchingTimelineJump { relay.matchingTimelineJump = matchingTimelineJump }
+        if relay.highlightedTurnID != highlightedTurnID { relay.highlightedTurnID = highlightedTurnID }
+        if relay.recentSentTurnIDs != recentSentTurnIDs { relay.recentSentTurnIDs = recentSentTurnIDs }
+        if relay.colorScheme != colorScheme { relay.colorScheme = colorScheme }
+        if forceSnapToBottom {
+            relay.snapToBottomToken &+= 1
+        }
+    }
+
+    @MainActor
+    private func reveal(_ hostingView: NSView, in container: NSView) {
+        if hostingView.superview !== container {
+            hostingView.removeFromSuperviewWithoutNeedingDisplay()
+            hostingView.frame = container.bounds
+            hostingView.autoresizingMask = [.width, .height]
+            hostingView.isHidden = false
+            container.addSubview(hostingView)
+        } else {
+            if hostingView.frame != container.bounds {
+                hostingView.frame = container.bounds
+            }
+            if hostingView.isHidden {
+                hostingView.isHidden = false
+            }
+        }
     }
 }
 
@@ -6220,11 +6687,13 @@ private struct AgentTimelineScrollBody: View, Equatable {
     let isClosedEmpty: Bool
     let isPendingNewWorktree: Bool
     let scratchWorkingPath: String?
+    var externalSnapToBottomToken: Int = 0
+    var externalClearSelectionToken: Int = 0
     let onAskSelectionOverride: ((String) -> Void)?
     let onCiteSelectionOverride: ((UUID, String, String?, String?, String?) -> Void)?
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.thread == rhs.thread
+        threadsEqualFast(lhs.thread, rhs.thread)
             && lhs.containerWidth == rhs.containerWidth
             && lhs.horizontalPadding == rhs.horizontalPadding
             && lhs.verticalPadding == rhs.verticalPadding
@@ -6242,6 +6711,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
             && lhs.isClosedEmpty == rhs.isClosedEmpty
             && lhs.isPendingNewWorktree == rhs.isPendingNewWorktree
             && lhs.scratchWorkingPath == rhs.scratchWorkingPath
+            && lhs.externalSnapToBottomToken == rhs.externalSnapToBottomToken
+            && lhs.externalClearSelectionToken == rhs.externalClearSelectionToken
     }
 
     @State private var scrollChrome = TimelineScrollChromeState()
@@ -6379,6 +6850,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 let blockingWarmCount = initialPlacement == .bottom ? min(effectiveWindowCount, 2) : effectiveWindowCount
                 let isTailWarm = AgentTimelineScrollView.isTailWindowWarm(for: thread, windowCount: blockingWarmCount)
                 let isHydrated = (hydratedThreadID == thread.id)
+                    || framesCache.warmHydratedThreadIDs.contains(thread.id)
                     || isTailWarm
                     || !AgentTimelineScrollView.needsDeferredHydration(for: thread)
                 if !isHydrated {
@@ -6863,6 +7335,25 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             viewModel.flashHighlightedTurn(targetTurn.id)
                         }
                     }
+                    .onChange(of: externalClearSelectionToken) { _, _ in
+                        selectionPillHost.activeCoordinator?.clearSelection()
+                    }
+                    .onChange(of: externalSnapToBottomToken) { _, _ in
+                        framesCache.pinnedTurnID = nil
+                        if !scrollChrome.isNearBottom {
+                            scrollChrome.isNearBottom = true
+                        }
+                        scrollChrome.activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
+                        if dampedScroller.isAttached {
+                            dampedScroller.snapToBottom()
+                        } else {
+                            var tx = Transaction(animation: nil)
+                            tx.disablesAnimations = true
+                            withTransaction(tx) {
+                                proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
+                            }
+                        }
+                    }
                     .onChange(of: bottomOverlayInset) { oldInset, newInset in
                         guard abs(newInset - oldInset) > 0.5,
                               scrollChrome.isNearBottom,
@@ -6960,6 +7451,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 windowCount: blockingWindowCount
             )
             let alreadyHydrated = (hydratedThreadID == targetID)
+                || framesCache.warmHydratedThreadIDs.contains(targetID)
                 || isTailWarm
                 || !AgentTimelineScrollView.needsDeferredHydration(for: activeThread)
 
@@ -6969,7 +7461,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
             let mermaidStyle = MarkdownTypographyStyle.current().mermaidTextStyle
 
             if alreadyHydrated {
-                hydratedThreadID = targetID
+                // Record hydration in non-observed cache so warm switches don't trigger a 2nd SwiftUI body re-evaluation.
+                framesCache.warmHydratedThreadIDs.insert(targetID)
                 if targetWindowCount > blockingWindowCount {
                     Task.detached(priority: .utility) {
                         AgentTimelineScrollView.prewarmTimelineWindow(
@@ -7005,6 +7498,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 )
             }.value
             guard !Task.isCancelled else { return }
+            framesCache.warmHydratedThreadIDs.insert(targetID)
             hydratedThreadID = targetID
             if targetWindowCount > blockingWindowCount {
                 Task.detached(priority: .utility) {
@@ -7758,9 +8252,9 @@ struct MinimapTickLayout: Equatable, Sendable {
         ticks.reserveCapacity(turns.count * (1 + maxMicroTicksPerTurn))
 
         for (idx, turn) in turns.enumerated() {
-            let contentWeight = turn.userMessage.count
-                + turn.assistantMarkdown.count
-                + turn.thinkingText.count
+            let contentWeight = turn.userMessage.utf8.count
+                + turn.assistantMarkdown.utf8.count
+                + turn.thinkingText.utf8.count
                 + turn.items.count * 120
             let primaryWidth = min(16, 10 + CGFloat(min(contentWeight, 2400)) / 400.0)
             ticks.append(

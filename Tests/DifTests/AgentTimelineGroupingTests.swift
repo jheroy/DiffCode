@@ -1436,4 +1436,47 @@ final class AgentTimelineGroupingTests: XCTestCase {
         vm.clearTimelineScrollMemory(for: activeThread.id)
         XCTAssertNil(vm.timelineScrollMemoryByThreadID[activeThread.id])
     }
+
+    func testHistoricalProcessFoldFoldsIntermediateNarrationFollowedByTools() {
+        let items: [AgentTurnItem] = [
+            AgentTurnItem(kind: .thinking(text: "Step 1", isStreaming: false, durationSeconds: 1.0)),
+            AgentTurnItem(kind: .toolCall(id: "c1", title: "Read A", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "三路并行排查正在进行中，等结果返回后我就立刻针对真实长会话做耗时实测。\n\n第一路已经返回了，我继续等另外两路汇总结果再动手改代码。")),
+            AgentTurnItem(kind: .toolCall(id: "c2", title: "Read B", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .toolCall(id: "c3", title: "Read C", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(kind: .markdown(text: "### 最终总结\n\n所有问题都已经处理完成。"))
+        ]
+        let segments = AlmaTimelineSegment.group(items, isTurnActive: false, hasAssistantMarkdownFallback: false)
+        let fold = AlmaThreadTurnView.deriveHistoricalProcessFold(
+            in: segments,
+            isTurnActive: false,
+            hasFallbackAssistantMarkdown: false
+        )
+        XCTAssertNotNil(fold)
+        XCTAssertEqual(fold?.trailingSegments.count, 1)
+        XCTAssertEqual(fold?.toolCount, 3)
+    }
+
+    func testFastEqualityDetectsMutationsWhileShortCircuitingIdenticalStorage() {
+        let turnA = AgentTurnRecord(
+            userMessage: "hello",
+            items: [AgentTurnItem(kind: .markdown(text: "reply"))],
+            assistantMarkdown: "reply",
+            status: .completed
+        )
+        let turnCopy = turnA
+        var turnEdited = turnA
+        turnEdited.assistantMarkdown = "reply updated"
+
+        XCTAssertTrue(arraysShareIdenticalStorage(turnA.items, turnCopy.items))
+        XCTAssertTrue(turnsEqualFast(turnA, turnCopy))
+        XCTAssertFalse(turnsEqualFast(turnA, turnEdited))
+
+        let threadA = AgentThreadRecord(title: "T", turns: [turnA])
+        let threadCopy = threadA
+        var threadUnread = threadA
+        threadUnread.hasUnread = true
+        XCTAssertTrue(threadsEqualFast(threadA, threadCopy))
+        XCTAssertFalse(threadsEqualFast(threadA, threadUnread))
+    }
 }

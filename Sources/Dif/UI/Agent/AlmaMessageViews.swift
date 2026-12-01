@@ -1010,7 +1010,7 @@ private struct AlmaHoverGatedContent<Content: View>: View {
 
 struct AlmaThreadTurnView: View, Equatable {
     nonisolated static func == (lhs: AlmaThreadTurnView, rhs: AlmaThreadTurnView) -> Bool {
-        lhs.turn == rhs.turn
+        turnsEqualFast(lhs.turn, rhs.turn)
             && lhs.turnNumber == rhs.turnNumber
             && lhs.handover == rhs.handover
             && lhs.repoRootPath == rhs.repoRootPath
@@ -1084,7 +1084,7 @@ struct AlmaThreadTurnView: View, Equatable {
         }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if trimmed.utf8.count >= 540 || trimmed.count >= 180 || trimmed.contains("\n\n") {
+        if trimmed.utf8.count >= 1_500 || trimmed.count >= 500 {
             return true
         }
 
@@ -1092,7 +1092,7 @@ struct AlmaThreadTurnView: View, Equatable {
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        if lines.count >= 3 {
+        if lines.count >= 5 && trimmed.count >= 280 {
             return true
         }
 
@@ -1394,31 +1394,36 @@ struct AlmaThreadTurnView: View, Equatable {
                     )
                 }
 
-                ForEach(visibleBlocks) { block in
-                    let isNewCard = hasMountedInitialContent
-                        && turn.status.isActive
-                        && !block.underlyingItemIDs.contains(where: knownItemIDs.contains)
-                    AlmaStreamingCardReveal(
-                        animateInsertion: isNewCard,
-                        isActiveStreaming: turn.status.isActive
-                    ) {
-                        switch block {
-                        case .segment(let segment):
-                            segmentView(
-                                for: segment,
+                if visibleBlocks.count > 10 {
+                    let lazyBlocks = Array(visibleBlocks.dropLast(4))
+                    let eagerBlocks = Array(visibleBlocks.suffix(4))
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(lazyBlocks) { block in
+                            visibleBlockView(
+                                block,
+                                isTurnActive: isTurnActive,
                                 preReplyIDs: preReplyIDs,
                                 followedItemIDs: followedItemIDs
                             )
-                        case .activeToolPanel(_, let entries):
-                            AlmaActiveToolPanelView(
-                                entries: entries,
-                                repoRootPath: repoRootPath,
-                                keepExpandedIDs: preReplyIDs
-                            )
-                            .equatable()
                         }
                     }
-                    .transition(.opacity)
+                    ForEach(eagerBlocks) { block in
+                        visibleBlockView(
+                            block,
+                            isTurnActive: isTurnActive,
+                            preReplyIDs: preReplyIDs,
+                            followedItemIDs: followedItemIDs
+                        )
+                    }
+                } else {
+                    ForEach(visibleBlocks) { block in
+                        visibleBlockView(
+                            block,
+                            isTurnActive: isTurnActive,
+                            preReplyIDs: preReplyIDs,
+                            followedItemIDs: followedItemIDs
+                        )
+                    }
                 }
 
                 if fallbackMarkdownPresent {
@@ -1563,6 +1568,39 @@ struct AlmaThreadTurnView: View, Equatable {
     }
 
     @ViewBuilder
+    private func visibleBlockView(
+        _ block: AlmaTimelineSegment.VisibleBlock,
+        isTurnActive: Bool,
+        preReplyIDs: Set<UUID>,
+        followedItemIDs: Set<UUID>
+    ) -> some View {
+        let isNewCard = hasMountedInitialContent
+            && isTurnActive
+            && !block.underlyingItemIDs.contains(where: knownItemIDs.contains)
+        AlmaStreamingCardReveal(
+            animateInsertion: isNewCard,
+            isActiveStreaming: isTurnActive
+        ) {
+            switch block {
+            case .segment(let segment):
+                segmentView(
+                    for: segment,
+                    preReplyIDs: preReplyIDs,
+                    followedItemIDs: followedItemIDs
+                )
+            case .activeToolPanel(_, let entries):
+                AlmaActiveToolPanelView(
+                    entries: entries,
+                    repoRootPath: repoRootPath,
+                    keepExpandedIDs: preReplyIDs
+                )
+                .equatable()
+            }
+        }
+        .transition(.opacity)
+    }
+
+    @ViewBuilder
     private func segmentView(
         for segment: AlmaTimelineSegment,
         preReplyIDs: Set<UUID>,
@@ -1644,16 +1682,29 @@ struct AlmaThreadTurnView: View, Equatable {
                         .fill(Color.difHairline)
                         .frame(height: 0.75)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        ForEach(fold.foldedSegments) { segment in
-                            segmentView(
-                                for: segment,
-                                preReplyIDs: preReplyIDs,
-                                followedItemIDs: followedItemIDs
-                            )
+                    if fold.foldedSegments.count > 12 {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(fold.foldedSegments) { segment in
+                                segmentView(
+                                    for: segment,
+                                    preReplyIDs: preReplyIDs,
+                                    followedItemIDs: followedItemIDs
+                                )
+                            }
                         }
+                        .padding(8)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(fold.foldedSegments) { segment in
+                                segmentView(
+                                    for: segment,
+                                    preReplyIDs: preReplyIDs,
+                                    followedItemIDs: followedItemIDs
+                                )
+                            }
+                        }
+                        .padding(8)
                     }
-                    .padding(8)
                 }
             }
         }
@@ -3443,7 +3494,7 @@ private struct AlmaActiveToolRow: View, Equatable {
     }
 
     var body: some View {
-        let hasPayload = (shortenedInput != nil || shortenedOutput != nil)
+        let hasPayload = !(entry.displayInput?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 guard hasPayload || !entry.isReadFileTool else { return }
@@ -3675,7 +3726,7 @@ struct AlmaActiveOperationCard: View, Equatable {
     }
 
     var body: some View {
-        let hasPayload = (shortenedInput != nil || shortenedOutput != nil)
+        let hasPayload = !(entry.displayInput?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 guard hasPayload || !entry.isReadFileTool else { return }
@@ -4080,7 +4131,7 @@ private struct AlmaToolEntryRow: View, Equatable {
     }
 
     private var hasPayload: Bool {
-        shortenedInput != nil || shortenedOutput != nil
+        !(entry.displayInput?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
     }
 
     private var isFailedOutput: Bool {

@@ -1634,7 +1634,7 @@ extension AppStore {
             agentWorkspace.timelineVisibleWindowByThreadID.removeValue(forKey: normalized.id)
         }
         if let idx = agentWorkspace.threads.firstIndex(where: { $0.id == normalized.id }) {
-            if agentWorkspace.threads[idx] != normalized {
+            if !threadsEqualFast(agentWorkspace.threads[idx], normalized) {
                 agentWorkspace.threads[idx] = normalized
             }
         } else {

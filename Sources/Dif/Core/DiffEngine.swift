@@ -2060,9 +2060,17 @@ enum DiffLoader {
         try? FileManager.default.removeItem(at: scratch)
     }
 
-    static func load(_ request: DiffRequest, includedGroupHunks: GroupHunkFilter? = nil) async -> DiffDocument {
+    static func load(
+        _ request: DiffRequest,
+        includedGroupHunks: GroupHunkFilter? = nil,
+        skipSyntaxHighlight: Bool = false
+    ) async -> DiffDocument {
         let started = DispatchTime.now()
-        let doc = await build(request, includedGroupHunks: includedGroupHunks)
+        let doc = await build(
+            request,
+            includedGroupHunks: includedGroupHunks,
+            skipSyntaxHighlight: skipSyntaxHighlight
+        )
         doc.loadMilliseconds = Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1_000_000
         return doc
     }
@@ -2133,7 +2141,11 @@ enum DiffLoader {
         return try? Data(contentsOf: url, options: .mappedIfSafe)
     }
 
-    private static func build(_ request: DiffRequest, includedGroupHunks: GroupHunkFilter? = nil) async -> DiffDocument {
+    private static func build(
+        _ request: DiffRequest,
+        includedGroupHunks: GroupHunkFilter? = nil,
+        skipSyntaxHighlight: Bool = false
+    ) async -> DiffDocument {
         if Self.isSpreadsheetPath(request.path) {
             return await buildSpreadsheet(request)
         }
@@ -2165,12 +2177,18 @@ enum DiffLoader {
                 return .message(L("File too large to display", "文件过大，无法显示"), detail: data.count.byteSizeString)
             }
             if request.isExternalFile {
-                let buffer = await makeBuffer(data, language)
+                let buffer = await makeBuffer(data, language, skipSyntaxHighlight: skipSyntaxHighlight)
                 let doc = DiffDocument(left: .empty, right: buffer, hunks: [], language: language, isPlainFile: true)
                 doc.editing = EditInfo(readOnlyReason: L("Read-only", "只读"))
                 return doc
             }
-            let (buffer, editing) = await makeWorktreeSide(data, language, url: root.appendingPathComponent(request.path), base: nil)
+            let (buffer, editing) = await makeWorktreeSide(
+                data,
+                language,
+                url: root.appendingPathComponent(request.path),
+                base: nil,
+                skipSyntaxHighlight: skipSyntaxHighlight
+            )
             let doc = DiffDocument(left: .empty, right: buffer, hunks: [], language: language, isPlainFile: true)
             doc.editing = editing
             return doc
@@ -2680,7 +2698,13 @@ enum DiffLoader {
 
     /// The working tree side of a document: decoded so that it can be written back where that is possible,
     /// and highlighted keeping the lexer states that editing needs. Otherwise read as any other side, with the reason.
-    private static func makeWorktreeSide(_ data: Data, _ language: LanguageSpec, url: URL, base: Data?) async -> (TextBuffer, EditInfo?) {
+    private static func makeWorktreeSide(
+        _ data: Data,
+        _ language: LanguageSpec,
+        url: URL,
+        base: Data?,
+        skipSyntaxHighlight: Bool = false
+    ) async -> (TextBuffer, EditInfo?) {
         var info = EditInfo()
         let type = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
         if type == .typeSymbolicLink {
@@ -2699,21 +2723,23 @@ enum DiffLoader {
                 info.fingerprint = TextCodec.fingerprint(data)
                 info.base = base
                 let buffer = TextBuffer(lines: text.lines)
-                let colours = Highlighter.highlightTracking(text.lines, language: language)
-                buffer.spans = colours.spans
-                buffer.states = colours.states
+                if !skipSyntaxHighlight {
+                    let colours = Highlighter.highlightTracking(text.lines, language: language)
+                    buffer.spans = colours.spans
+                    buffer.states = colours.states
+                }
                 return (buffer, info)
             }
         } else {
             info.readOnlyReason = L("Its encoding cannot be written back exactly · read-only", "编码无法原样写回 · 只读")
         }
-        return (await makeBuffer(data, language), info)
+        return (await makeBuffer(data, language, skipSyntaxHighlight: skipSyntaxHighlight), info)
     }
 
-    private static func makeBuffer(_ data: Data?, _ language: LanguageSpec) async -> TextBuffer {
+    private static func makeBuffer(_ data: Data?, _ language: LanguageSpec, skipSyntaxHighlight: Bool = false) async -> TextBuffer {
         guard let data else { return .empty }
         let buffer = TextBuffer(lines: TextCodec.splitLines(TextCodec.decode(data)))
-        if data.count <= 4 * 1024 * 1024 {
+        if !skipSyntaxHighlight && data.count <= 4 * 1024 * 1024 {
             buffer.spans = Highlighter.highlight(buffer.lines, language: language)
         }
         return buffer
