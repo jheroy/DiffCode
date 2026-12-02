@@ -2457,7 +2457,8 @@ enum ACPTransport {
         boundVars: [String: [String]] = [:]
     ) -> Bool {
         let allowedGlobalFlags: Set<String> = [
-            "--no-pager", "-P", "--literal-pathspecs", "--glob-pathspecs",
+            "--no-pager", "-P", "-p", "--paginate", "--no-optional-locks",
+            "--literal-pathspecs", "--glob-pathspecs",
             "--noglob-pathspecs", "--icase-pathspecs",
         ]
         var idx = 0
@@ -2473,6 +2474,15 @@ enum ACPTransport {
                 idx += 1
             } else if allowedGlobalFlags.contains(tok) {
                 idx += 1
+            } else if tok == "--version" || tok == "-v" {
+                let tail = Array(args[(idx + 1)...])
+                return tail.isEmpty || tail == ["--build-options"]
+            } else if tok == "--help" || tok == "-h" {
+                let tail = Array(args[(idx + 1)...])
+                return isSafeGitHelpArgs(tail)
+            } else if tok == "--exec-path" || tok == "--html-path" || tok == "--man-path" || tok == "--info-path" {
+                // Exact flags without '=' print path info and exit; '--exec-path=...' remains rejected below.
+                return idx + 1 == args.count
             } else if tok.hasPrefix("-") {
                 return false
             } else {
@@ -2565,8 +2575,33 @@ enum ACPTransport {
             let readOnlyConfigFlags: Set<String> = ["--get", "--get-all", "--get-regexp", "--list", "-l"]
             return subArgs.contains { readOnlyConfigFlags.contains($0) }
 
+        case "version":
+            return subArgs.isEmpty || subArgs == ["--build-options"]
+
+        case "help":
+            return isSafeGitHelpArgs(subArgs)
+
         default:
             return false
+        }
+    }
+
+    private static func isSafeGitHelpArgs(_ args: [String]) -> Bool {
+        let allowedHelpFlags: Set<String> = [
+            "-a", "--all", "-g", "--guides", "-c", "--config", "-i", "--info", "-m", "--man",
+        ]
+        return args.allSatisfy { tok in
+            if allowedHelpFlags.contains(tok) {
+                return true
+            }
+            guard !tok.isEmpty, !tok.hasPrefix("-") else { return false }
+            return tok.unicodeScalars.allSatisfy { scalar in
+                (scalar >= "a" && scalar <= "z")
+                    || (scalar >= "A" && scalar <= "Z")
+                    || (scalar >= "0" && scalar <= "9")
+                    || scalar == "-"
+                    || scalar == "_"
+            }
         }
     }
 
