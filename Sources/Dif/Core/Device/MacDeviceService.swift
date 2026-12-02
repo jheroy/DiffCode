@@ -88,7 +88,94 @@ struct AXWindowSnapshot: Codable, Equatable, Hashable, Sendable {
 final class MacDeviceService {
     static let shared = MacDeviceService()
 
+    enum NotificationUserInfoKey {
+        static let threadID = "diffcode.threadID"
+        static let showInForeground = "diffcode.showInForeground"
+    }
+
+    enum PendingNotificationTap: Equatable, Sendable {
+        case app
+        case thread(UUID)
+
+        var threadID: UUID? {
+            switch self {
+            case .app: nil
+            case .thread(let id): id
+            }
+        }
+
+        init(threadID: UUID?) {
+            if let threadID {
+                self = .thread(threadID)
+            } else {
+                self = .app
+            }
+        }
+    }
+
+    /// One-shot transfer wrapper for legacy Objective-C `UNUserNotificationCenterDelegate` completion handlers
+    /// that lack `@Sendable` annotations; the boxed closure is moved once to `@MainActor` and never shared concurrently.
+    private final class SendableClosureBox<Value>: @unchecked Sendable {
+        let value: Value
+        init(_ value: Value) { self.value = value }
+    }
+
+    private final class UserNotificationDelegateProxy: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+        nonisolated func userNotificationCenter(
+            _ center: UNUserNotificationCenter,
+            willPresent notification: UNNotification,
+            withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+        ) {
+            let userInfo = notification.request.content.userInfo
+            let showInForeground = MacDeviceService.shouldShowInForeground(from: userInfo)
+            guard showInForeground else {
+                completionHandler([])
+                return
+            }
+            let threadID = MacDeviceService.notificationThreadID(from: userInfo)
+                ?? UUID(uuidString: notification.request.content.threadIdentifier)
+            let box = SendableClosureBox(completionHandler)
+            Task { @MainActor in
+                let isViewing = MacDeviceService.shared.isActivelyViewingThread(threadID)
+                let options = MacDeviceService.foregroundPresentationOptions(
+                    showInForeground: showInForeground,
+                    isViewingTargetThread: isViewing
+                )
+                box.value(options)
+            }
+        }
+
+        nonisolated func userNotificationCenter(
+            _ center: UNUserNotificationCenter,
+            didReceive response: UNNotificationResponse,
+            withCompletionHandler completionHandler: @escaping () -> Void
+        ) {
+            let actionIdentifier = response.actionIdentifier
+            guard MacDeviceService.shouldActivateOnNotificationAction(actionIdentifier) else {
+                completionHandler()
+                return
+            }
+            let content = response.notification.request.content
+            let threadID = MacDeviceService.notificationThreadID(from: content.userInfo)
+                ?? UUID(uuidString: content.threadIdentifier)
+            let box = SendableClosureBox(completionHandler)
+            Task { @MainActor in
+                MacDeviceService.shared.dispatchNotificationTap(threadID: threadID)
+                box.value()
+            }
+        }
+    }
+
     private var keepAwakeAssertions: [UUID: IOPMAssertionID] = [:]
+    private let notificationDelegateProxy = UserNotificationDelegateProxy()
+    private var notificationTapHandler: (@MainActor (UUID?) -> Void)?
+    private var notificationViewingThreadCheck: (@MainActor (UUID) -> Bool)?
+    private var pendingNotificationTap: PendingNotificationTap?
+    private var knownNotificationThreadIDs: Set<UUID> = []
+    private var hasQueriedHistoricalDeliveredNotifications = false
+    private var pendingDeliveredCleanupThreadIDs: Set<UUID> = []
+    private var deliveredCleanupTask: Task<Void, Never>?
+    var deliveredIdentifierRemoverOverrideForTesting: (@MainActor ([String]) -> Void)?
 
     private init() {}
 
@@ -435,6 +522,98 @@ final class MacDeviceService {
 
     // MARK: - Guarded Notifications & Dock Badge
 
+    /// Registers the `UNUserNotificationCenter` delegate early in app launch so foreground banners and notification taps work cleanly.
+    /// Safe no-op outside `.app` bundles or inside `XCTest` (callbacks are still stored for unit testing).
+    func installNotificationDelegate(
+        isViewingThread: @escaping @MainActor (UUID) -> Bool,
+        onTap: @escaping @MainActor (UUID?) -> Void
+    ) {
+        notificationViewingThreadCheck = isViewingThread
+        notificationTapHandler = onTap
+        if Self.canUseUserNotificationCenter {
+            UNUserNotificationCenter.current().delegate = notificationDelegateProxy
+        }
+        if let pending = pendingNotificationTap {
+            pendingNotificationTap = nil
+            onTap(pending.threadID)
+        }
+    }
+
+    /// Clears stored delegate callbacks and any pending tap state (used by tests to avoid cross-test singleton bleed).
+    func resetNotificationDelegateForTesting() {
+        notificationTapHandler = nil
+        notificationViewingThreadCheck = nil
+        pendingNotificationTap = nil
+        knownNotificationThreadIDs.removeAll()
+        hasQueriedHistoricalDeliveredNotifications = false
+        pendingDeliveredCleanupThreadIDs.removeAll()
+        deliveredCleanupTask?.cancel()
+        deliveredCleanupTask = nil
+        deliveredIdentifierRemoverOverrideForTesting = nil
+    }
+
+    nonisolated static func makeNotificationUserInfo(
+        threadID: UUID?,
+        showInForeground: Bool
+    ) -> [AnyHashable: Any] {
+        var userInfo: [AnyHashable: Any] = [:]
+        if let threadID {
+            userInfo[NotificationUserInfoKey.threadID] = threadID.uuidString
+        }
+        if showInForeground {
+            userInfo[NotificationUserInfoKey.showInForeground] = true
+        }
+        return userInfo
+    }
+
+    nonisolated static func notificationThreadID(from userInfo: [AnyHashable: Any]) -> UUID? {
+        guard let raw = userInfo[NotificationUserInfoKey.threadID] as? String else { return nil }
+        return UUID(uuidString: raw)
+    }
+
+    nonisolated static func matchesNotificationThread(
+        _ threadID: UUID,
+        userInfo: [AnyHashable: Any],
+        threadIdentifier: String
+    ) -> Bool {
+        if notificationThreadID(from: userInfo) == threadID {
+            return true
+        }
+        return UUID(uuidString: threadIdentifier) == threadID
+    }
+
+    nonisolated static func shouldShowInForeground(from userInfo: [AnyHashable: Any]) -> Bool {
+        guard let raw = userInfo[NotificationUserInfoKey.showInForeground] else { return false }
+        if let flag = raw as? Bool { return flag }
+        if let number = raw as? NSNumber { return number.boolValue }
+        return false
+    }
+
+    nonisolated static func shouldActivateOnNotificationAction(_ actionIdentifier: String) -> Bool {
+        actionIdentifier == UNNotificationDefaultActionIdentifier
+    }
+
+    nonisolated static func foregroundPresentationOptions(
+        showInForeground: Bool,
+        isViewingTargetThread: Bool
+    ) -> UNNotificationPresentationOptions {
+        guard showInForeground, !isViewingTargetThread else { return [] }
+        return [.banner, .list, .sound]
+    }
+
+    func isActivelyViewingThread(_ threadID: UUID?) -> Bool {
+        guard let threadID, let check = notificationViewingThreadCheck else { return false }
+        return check(threadID)
+    }
+
+    func dispatchNotificationTap(threadID: UUID?) {
+        if let handler = notificationTapHandler {
+            handler(threadID)
+        } else {
+            pendingNotificationTap = PendingNotificationTap(threadID: threadID)
+        }
+    }
+
     /// Requests notification authorization safely (no-op outside `.app` bundles or inside `XCTest`).
     func requestNotificationAuthorization() async -> Bool {
         guard Self.canUseUserNotificationCenter else { return false }
@@ -467,7 +646,13 @@ final class MacDeviceService {
 
     /// Posts a local macOS notification safely (no-op outside `.app` bundles or inside `XCTest`).
     /// Automatically requests authorization once if permission is still `.notDetermined`.
-    func postLocalNotification(title: String, body: String, identifier: String = UUID().uuidString) async {
+    func postLocalNotification(
+        title: String,
+        body: String,
+        identifier: String = UUID().uuidString,
+        threadID: UUID? = nil,
+        showInForeground: Bool = false
+    ) async {
         guard Self.canUseUserNotificationCenter else { return }
         switch await notificationAuthorizationState() {
         case .granted:
@@ -481,8 +666,99 @@ final class MacDeviceService {
         content.title = title
         content.body = body
         content.sound = .default
+        if let threadID {
+            content.threadIdentifier = threadID.uuidString
+            knownNotificationThreadIDs.insert(threadID)
+        }
+        let userInfo = Self.makeNotificationUserInfo(threadID: threadID, showInForeground: showInForeground)
+        if !userInfo.isEmpty {
+            content.userInfo = userInfo
+        }
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
+    }
+
+    /// Removes specific delivered notifications by identifier without querying Notification Center first.
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+        guard !identifiers.isEmpty else { return }
+        if let override = deliveredIdentifierRemoverOverrideForTesting {
+            override(identifiers)
+        }
+        guard Self.canUseUserNotificationCenter else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    /// Clears delivered notifications belonging to `threadID` from Notification Center (coalesced across rapid main-actor calls).
+    func removeDeliveredNotifications(forThreadID threadID: UUID, forceQuery: Bool = false) {
+        removeDeliveredNotifications(forThreadIDs: [threadID], forceQuery: forceQuery)
+    }
+
+    struct DeliveredNotificationDescriptor: Equatable, Sendable {
+        let identifier: String
+        let threadID: UUID?
+    }
+
+    nonisolated static func notificationThreadID(from content: UNNotificationContent) -> UUID? {
+        notificationThreadID(from: content.userInfo) ?? UUID(uuidString: content.threadIdentifier)
+    }
+
+    nonisolated static func partitionDeliveredNotifications(
+        _ descriptors: [DeliveredNotificationDescriptor],
+        removing targetIDs: Set<UUID>
+    ) -> (matchingIdentifiers: [String], remainingThreadIDs: Set<UUID>) {
+        var matchingIdentifiers: [String] = []
+        var remainingThreadIDs: Set<UUID> = []
+        for descriptor in descriptors {
+            if let id = descriptor.threadID {
+                if targetIDs.contains(id) {
+                    matchingIdentifiers.append(descriptor.identifier)
+                } else {
+                    remainingThreadIDs.insert(id)
+                }
+            }
+        }
+        return (matchingIdentifiers, remainingThreadIDs)
+    }
+
+    /// Clears delivered notifications belonging to any thread in `threadIDs` in a single coalesced Notification Center query.
+    func removeDeliveredNotifications(forThreadIDs threadIDs: Set<UUID>, forceQuery: Bool = false) {
+        guard !threadIDs.isEmpty, Self.canUseUserNotificationCenter else { return }
+        if !forceQuery,
+           hasQueriedHistoricalDeliveredNotifications,
+           threadIDs.isDisjoint(with: knownNotificationThreadIDs) {
+            return
+        }
+        pendingDeliveredCleanupThreadIDs.formUnion(threadIDs)
+        guard deliveredCleanupTask == nil else { return }
+        deliveredCleanupTask = Task { @MainActor [weak self] in
+            // Coalesce burst calls emitted within the same UI navigation turn into a single `deliveredNotifications()` XPC query.
+            await Task.yield()
+            guard let self, !Task.isCancelled else { return }
+            let targetIDs = self.pendingDeliveredCleanupThreadIDs
+            self.pendingDeliveredCleanupThreadIDs.removeAll()
+            self.deliveredCleanupTask = nil
+            guard !targetIDs.isEmpty else { return }
+            // Subtract BEFORE awaiting `deliveredNotifications()` so any concurrent `postLocalNotification`
+            // fired during the XPC suspension retains its newly inserted threadID in `knownNotificationThreadIDs`.
+            self.hasQueriedHistoricalDeliveredNotifications = true
+            self.knownNotificationThreadIDs.subtract(targetIDs)
+            let notifications = await UNUserNotificationCenter.current().deliveredNotifications()
+            let descriptors = notifications.map { notification in
+                DeliveredNotificationDescriptor(
+                    identifier: notification.request.identifier,
+                    threadID: Self.notificationThreadID(from: notification.request.content)
+                )
+            }
+            let partitioned = Self.partitionDeliveredNotifications(descriptors, removing: targetIDs)
+            if !partitioned.remainingThreadIDs.isEmpty {
+                self.knownNotificationThreadIDs.formUnion(partitioned.remainingThreadIDs)
+            }
+            if !partitioned.matchingIdentifiers.isEmpty {
+                UNUserNotificationCenter.current().removeDeliveredNotifications(
+                    withIdentifiers: partitioned.matchingIdentifiers
+                )
+            }
+        }
     }
 
     /// Updates the Dock tile badge label safely on `@MainActor`.

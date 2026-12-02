@@ -290,6 +290,7 @@ final class AgentWorkspaceViewModel {
         layoutMode == .rightPane ? .full : chatWidthMode
     }
     var activeSideChatThreadID: UUID? = nil
+    var isSideChatMinimizedToOrb: Bool = false
     var pendingSideChatDraft: PendingSideChatDraft? = nil
     var threadIDsWithUnsentInput: Set<UUID> = [] {
         didSet {
@@ -1555,6 +1556,7 @@ final class AgentWorkspaceViewModel {
 
     func closeSideChat() {
         activeSideChatThreadID = nil
+        isSideChatMinimizedToOrb = false
         pendingSideChatDraft = nil
         isSideChatComposerFocused = false
     }
@@ -12205,7 +12207,6 @@ struct AgentFloatingSideChatOverlay: View {
     let sideThread: AgentThreadRecord
     let containerSize: CGSize
 
-    @State private var isMinimizedToOrb = false
     @State private var hasUnseenCompletion = false
     @State private var customPanelOrigin: CGPoint?
     @State private var panelDragTranslation: CGSize = .zero
@@ -12223,7 +12224,7 @@ struct AgentFloatingSideChatOverlay: View {
         )
 
         ZStack(alignment: .topLeading) {
-            if isMinimizedToOrb {
+            if viewModel.isSideChatMinimizedToOrb {
                 let orbSize = AgentSideChatFloatingLayout.orbSize
                 let baseOrigin = AgentSideChatFloatingLayout.clampedOrigin(
                     customOrbOrigin ?? AgentSideChatFloatingLayout.defaultOrbOrigin(in: safeContainer),
@@ -12246,8 +12247,9 @@ struct AgentFloatingSideChatOverlay: View {
                     onExpand: {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
                             hasUnseenCompletion = false
-                            isMinimizedToOrb = false
+                            viewModel.isSideChatMinimizedToOrb = false
                         }
+                        viewModel.onMarkThreadRead?(sideThread.id)
                     }
                 )
                 .frame(width: orbSize.width, height: orbSize.height)
@@ -12296,7 +12298,7 @@ struct AgentFloatingSideChatOverlay: View {
                     status: orbStatus,
                     onMinimizeToOrb: {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
-                            isMinimizedToOrb = true
+                            viewModel.isSideChatMinimizedToOrb = true
                         }
                     },
                     onDragChanged: { translation in
@@ -12327,11 +12329,11 @@ struct AgentFloatingSideChatOverlay: View {
         .onChange(of: sideThread.id) { _, _ in
             hasUnseenCompletion = false
             withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) {
-                isMinimizedToOrb = false
+                viewModel.isSideChatMinimizedToOrb = false
             }
         }
         .onChange(of: orbStatus) { oldStatus, newStatus in
-            if oldStatus == .working && (newStatus == .completed || newStatus == .failed) && isMinimizedToOrb {
+            if oldStatus == .working && (newStatus == .completed || newStatus == .failed) && viewModel.isSideChatMinimizedToOrb {
                 hasUnseenCompletion = true
             }
         }

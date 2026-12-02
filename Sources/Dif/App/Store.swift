@@ -2897,6 +2897,7 @@ final class AppStore {
             }
         }
         unanswered?.onCancel()
+        clearDeliveredNotificationsForActiveAgentThreadIfVisible()
     }
 
     func showQuickOpen(_ scope: QuickOpenModel.Scope) {
