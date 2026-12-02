@@ -466,6 +466,7 @@ struct ConnectServiceBridge: Sendable {
     var listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])?
     var generateCommitMessage: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)?
     var onRepoMutated: (@Sendable (_ cwd: String) async -> Void)?
+    var shouldAutoFetch: @Sendable () async -> Bool
     var getTurnDiff: @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var getFullThreadDiff: @Sendable (_ threadID: UUID, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult
     var forceStopThread: @Sendable (_ threadID: UUID) async throws -> Void
@@ -492,6 +493,7 @@ struct ConnectServiceBridge: Sendable {
         listSkills: (@Sendable (_ cwd: String?) async -> [SkillDefinition])? = nil,
         generateCommitMessage: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)? = nil,
         onRepoMutated: (@Sendable (_ cwd: String) async -> Void)? = nil,
+        shouldAutoFetch: @escaping @Sendable () async -> Bool = { true },
         getTurnDiff: @escaping @Sendable (_ threadID: UUID, _ fromTurnCount: Int, _ toTurnCount: Int) async throws -> ConnectTurnDiffResult = { id, from, to in
             ConnectTurnDiffResult(threadId: id.uuidString.lowercased(), fromTurnCount: from, toTurnCount: to, diff: "")
         },
@@ -519,6 +521,7 @@ struct ConnectServiceBridge: Sendable {
         self.listSkills = listSkills
         self.generateCommitMessage = generateCommitMessage
         self.onRepoMutated = onRepoMutated
+        self.shouldAutoFetch = shouldAutoFetch
         self.getTurnDiff = getTurnDiff
         self.getFullThreadDiff = getFullThreadDiff
         self.forceStopThread = forceStopThread
@@ -579,7 +582,8 @@ actor EffectRPCRouter {
         self.bridge = bridge
         self.vcsService = ConnectVCSService(
             generateCommitMessageHook: bridge.generateCommitMessage,
-            onRepoMutated: bridge.onRepoMutated
+            onRepoMutated: bridge.onRepoMutated,
+            shouldAutoFetch: bridge.shouldAutoFetch
         )
     }
 

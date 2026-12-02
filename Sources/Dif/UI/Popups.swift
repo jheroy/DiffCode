@@ -2392,6 +2392,14 @@ struct SettingsView: View {
             settings.save()
             store.applyLSPIdleTimeout()
         }
+        .onChange(of: settings.autoFetchEnabled) { _, _ in
+            settings.save()
+            store.applyAutoFetchSettings()
+        }
+        .onChange(of: settings.autoFetchInterval) { _, _ in
+            settings.save()
+            store.applyAutoFetchSettings()
+        }
         .onChange(of: settings.vimMode) { _, enabled in
             settings.save()
             store.viewer.setVimMode(enabled)
@@ -3253,6 +3261,33 @@ struct SettingsView: View {
             .controlSize(.small)
             .labelsHidden()
         }
+        VStack(alignment: .leading, spacing: 8) {
+            sectionHeader(L("Remote & Auto-Fetch", "远程与自动获取"))
+            row(L("Auto-fetch remote commits", "自动 fetch 远程提交")) {
+                Toggle("", isOn: $settings.autoFetchEnabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+            }
+            if settings.autoFetchEnabled {
+                row(L("Check interval", "自动检查间隔")) {
+                    Picker("", selection: $settings.autoFetchInterval) {
+                        ForEach(Settings.AutoFetchInterval.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: UI.s(240))
+                }
+            }
+            Text(L(
+                "Silently fetches remote commits on launch, window focus, project switch, and periodically while visible. GitHub remotes (github.com) apply cooldown and rate-limit backoff; self-hosted GitLab and other non-GitHub remotes are not throttled.",
+                "在启动、窗口聚焦唤醒、切换项目以及界面可见时定期静默 fetch 远程提交。GitHub 远端（github.com）会自动应用冷却与限流退避保护，自部署 GitLab 等非 GitHub 远端不限流。"
+            ))
+            .font(.ui(size: 11.5))
+            .foregroundStyle(Color.difText3)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 4)
         if AppEnvironment.hasLSP {
             VStack(alignment: .leading, spacing: 8) {
                 sectionHeader(L("LSP Navigation", "LSP 跳转"))
