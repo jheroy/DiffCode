@@ -2188,11 +2188,17 @@ extension AgentTurnRecord {
                 )
             } else {
                 closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+                let fallbackTitle = AgentThreadRecord.resolvedSubagentFallbackTitle(
+                    title: payload.title,
+                    role: payload.role,
+                    prompt: payload.prompt,
+                    agentType: payload.agentType
+                ).title
                 items.append(AgentTurnItem(
                     createdAt: now,
                     kind: .subagent(
                         id: payload.subagentID,
-                        title: payload.title ?? payload.role ?? "Subagent",
+                        title: fallbackTitle,
                         role: payload.role,
                         agentType: payload.agentType,
                         modelID: payload.modelID,

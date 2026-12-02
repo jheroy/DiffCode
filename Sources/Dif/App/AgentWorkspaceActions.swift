@@ -87,6 +87,8 @@ final class AgentServicesCoordinator {
     var pendingOptimisticTurnsByThreadID: [UUID: AgentTurnRecord] = [:]
     var pendingWorktreeRenameThreadIDs: Set<UUID> = []
     var quotaIdleRefreshTask: Task<Void, Never>?
+    var orphanAttachmentCleanupTask: Task<Void, Never>?
+    var activeScheduledTaskThreadIDs: [UUID: UUID] = [:]
     var lastQuotaRefreshAt: Date = .distantPast
     var lastAgentTurnActivityAt: Date = Date()
     var workspaceSlashSyncTask: Task<Void, Never>?
@@ -180,6 +182,7 @@ extension AppStore {
             await self.configureScheduler(coordinator: coordinator)
             self.startQuotaIdleMonitor(coordinator: coordinator)
             await self.reloadAgentBootstrapState(coordinator: coordinator)
+            self.scheduleIdleOrphanAttachmentCleanup(coordinator: coordinator)
 
             if self.settings.connectAutoStart {
                 await self.startConnectServer(port: UInt16(self.settings.connectPort), coordinator: coordinator)
@@ -204,6 +207,9 @@ extension AppStore {
             _ = coordinator.deltaCoalescer.drain()
             coordinator.quotaIdleRefreshTask?.cancel()
             coordinator.quotaIdleRefreshTask = nil
+            coordinator.orphanAttachmentCleanupTask?.cancel()
+            coordinator.orphanAttachmentCleanupTask = nil
+            coordinator.activeScheduledTaskThreadIDs.removeAll()
             coordinator.workspaceSlashSyncTask?.cancel()
             coordinator.workspaceSlashSyncTask = nil
             for (_, entry) in coordinator.changedFilesAITasks {
@@ -1785,205 +1791,11 @@ extension AppStore {
 
     nonisolated static func applyDelta(_ delta: ProviderStreamDelta, to turn: inout AgentTurnRecord) {
         switch delta {
-        case .thinkingDelta(let chunk):
-            var trace = turn.trace ?? MessageTraceUsage()
-            if trace.firstTokenLatencyMs == nil {
-                trace.firstTokenLatencyMs = max(0, Int(Date().timeIntervalSince(turn.startedAt) * 1000))
-                turn.trace = trace
-            }
-            turn.thinkingText.append(chunk)
-            if let last = turn.items.indices.last,
-               case .thinking(let existing, true, _) = turn.items[last].kind {
-                turn.items[last].kind = .thinking(text: existing + chunk, isStreaming: true, durationSeconds: nil)
-            } else {
-                turn.items.append(AgentTurnItem(kind: .thinking(text: chunk, isStreaming: true, durationSeconds: nil)))
-            }
-        case .thinkingFinished(let duration):
-            for i in turn.items.indices.reversed() {
-                if case .thinking(let existing, true, _) = turn.items[i].kind {
-                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: duration)
-                    break
-                }
-            }
-        case .messageDelta(let chunk):
-            for i in turn.items.indices.reversed() {
-                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
-                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
-                    break
-                }
-            }
-            var trace = turn.trace ?? MessageTraceUsage()
-            if trace.firstTokenLatencyMs == nil {
-                trace.firstTokenLatencyMs = max(0, Int(Date().timeIntervalSince(turn.startedAt) * 1000))
-                turn.trace = trace
-            }
-            turn.assistantMarkdown.append(chunk)
-            if let last = turn.items.indices.last,
-               case .markdown(let existing) = turn.items[last].kind {
-                turn.items[last].kind = .markdown(text: existing + chunk)
-            } else {
-                turn.items.append(AgentTurnItem(kind: .markdown(text: chunk)))
-            }
-        case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
-            for i in turn.items.indices.reversed() {
-                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
-                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
-                    break
-                }
-            }
-            let resolved = title.isEmpty ? (kind ?? "Tool") : title
-            if let existingIdx = turn.items.lastIndex(where: {
-                if case .toolCall(let existing, _, _, _, _, _, _, _) = $0.kind { return existing == id }
-                return false
-            }), case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[existingIdx].kind {
-                turn.items[existingIdx].kind = .toolCall(
-                    id: id,
-                    title: resolved.isEmpty ? prevTitle : resolved,
-                    kind: kind ?? prevKind,
-                    input: input ?? prevInput,
-                    output: prevOutput,
-                    status: .inputStreaming,
-                    segmentKey: segmentKey ?? prevSegment,
-                    durationMs: prevDuration
-                )
-            } else {
-                turn.items.append(AgentTurnItem(kind: .toolCall(
-                    id: id,
-                    title: resolved,
-                    kind: kind,
-                    input: input,
-                    output: nil,
-                    status: .inputStreaming,
-                    segmentKey: segmentKey,
-                    durationMs: nil
-                )))
-            }
-        case .toolCallUpdated(let id, let title, let status, let input, let output):
-            for i in turn.items.indices.reversed() {
-                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
-                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
-                    break
-                }
-            }
-            if let i = turn.items.lastIndex(where: {
-                if case .toolCall(let existing, _, _, _, _, _, _, _) = $0.kind { return existing == id }
-                return false
-            }), case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let seg, let dur) = turn.items[i].kind {
-                var durationMs = dur
-                if durationMs == nil, status.isTerminal {
-                    durationMs = max(0, Int(Date().timeIntervalSince(turn.items[i].createdAt) * 1000))
-                }
-                let merged = CommandToolFormatter.mergeToolCallUpdate(
-                    previousTitle: prevTitle,
-                    previousKind: prevKind,
-                    previousInput: prevInput,
-                    incomingTitle: title,
-                    incomingInput: input
-                )
-                turn.items[i].kind = .toolCall(
-                    id: id,
-                    title: merged.title,
-                    kind: merged.kind,
-                    input: merged.input,
-                    output: output ?? prevOutput,
-                    status: status,
-                    segmentKey: seg,
-                    durationMs: durationMs
-                )
-            } else {
-                turn.items.append(AgentTurnItem(kind: .toolCall(
-                    id: id,
-                    title: (title?.isEmpty == false) ? title! : "Tool",
-                    kind: nil,
-                    input: input,
-                    output: output,
-                    status: status,
-                    segmentKey: nil,
-                    durationMs: nil
-                )))
-            }
-        case .usageUpdated(let usage):
-            let toolCallsCount = turn.items.reduce(0) { count, item in
-                if case .toolCall = item.kind { return count + 1 }
-                return count
-            }
-            turn.trace = (turn.trace ?? MessageTraceUsage()).merging(
-                usage,
-                fallbackToolCallsCount: toolCallsCount
-            )
-        case .taskStepsUpdated(let steps):
-            for i in turn.items.indices.reversed() {
-                if case .thinking(let existing, true, let dur) = turn.items[i].kind {
-                    turn.items[i].kind = .thinking(text: existing, isStreaming: false, durationSeconds: dur)
-                    break
-                }
-            }
-            turn.taskSteps = steps
-        case .slashCommandsUpdated, .swarmBoardUpdated:
-            break
-        case .statusNote(let note):
-            if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                turn.items.append(AgentTurnItem(kind: .statusNote(text: note, isError: false)))
-            }
-        case .subagentUpdated(let payload):
-            if let toolCallID = payload.parentToolCallID, !toolCallID.isEmpty {
-                turn.items.removeAll { item in
-                    if case .toolCall(let existingID, _, _, _, _, _, _, _) = item.kind {
-                        return existingID == toolCallID
-                    }
-                    return false
-                }
-            }
-            if let idx = turn.items.firstIndex(where: {
-                if case .subagent(let existingID, _, _, _, _, _, _, _, _, _, _, _, _) = $0.kind {
-                    return existingID == payload.subagentID
-                }
-                return false
-            }),
-               case .subagent(_, let prevTitle, let prevRole, let prevType, let prevModel, _, let prevPrompt, let prevResult, let prevError, let prevChildTID, let prevChildSID, let prevUsage, let prevDur) = turn.items[idx].kind {
-                let resolvedTitle = (payload.title?.isEmpty == false) ? payload.title! : prevTitle
-                turn.items[idx].kind = .subagent(
-                    id: payload.subagentID,
-                    title: resolvedTitle,
-                    role: payload.role ?? prevRole,
-                    agentType: payload.agentType ?? prevType,
-                    modelID: payload.modelID ?? prevModel,
-                    status: payload.status,
-                    prompt: payload.prompt ?? prevPrompt,
-                    resultText: payload.resultText ?? prevResult,
-                    errorMessage: payload.errorMessage ?? prevError,
-                    childThreadID: prevChildTID,
-                    childSessionID: payload.childSessionID ?? prevChildSID,
-                    usage: payload.usage ?? prevUsage,
-                    durationMs: payload.durationMs ?? prevDur
-                )
-            } else {
-                let fallbackTitle = AgentThreadRecord.resolvedSubagentFallbackTitle(
-                    title: payload.title,
-                    role: payload.role,
-                    prompt: payload.prompt,
-                    agentType: payload.agentType
-                ).title
-                turn.items.append(AgentTurnItem(kind: .subagent(
-                    id: payload.subagentID,
-                    title: fallbackTitle,
-                    role: payload.role,
-                    agentType: payload.agentType,
-                    modelID: payload.modelID,
-                    status: payload.status,
-                    prompt: payload.prompt,
-                    resultText: payload.resultText,
-                    errorMessage: payload.errorMessage,
-                    childThreadID: nil,
-                    childSessionID: payload.childSessionID,
-                    usage: payload.usage,
-                    durationMs: payload.durationMs
-                )))
-            }
-        case .turnFailed(let msg):
-            turn.items.append(AgentTurnItem(kind: .error(msg)))
+        case .sessionStarted, .turnCursor, .permissionRequested, .userInputRequested,
+             .turnCompleted, .slashCommandsUpdated, .swarmBoardUpdated, .subagentChildEvent:
+            return
         default:
-            break
+            _ = turn.apply(delta: delta)
         }
     }
 
@@ -5027,7 +4839,121 @@ extension AppStore {
             }
             return await self.executeScheduledTask(task, coordinator: coordinator)
         }
+        await SchedulerService.shared.setCancellationHandler { [weak coordinator] task in
+            guard let coordinator else { return }
+            let activeThreadID = await MainActor.run {
+                coordinator.activeScheduledTaskThreadIDs[task.id] ?? task.targetThreadID
+            }
+            if let threadID = activeThreadID {
+                _ = try? await coordinator.orchestration.execute(.interruptRun(threadID: threadID, clearQueue: false))
+            }
+        }
         await SchedulerService.shared.start()
+    }
+
+    private func scheduleIdleOrphanAttachmentCleanup(coordinator: AgentServicesCoordinator) {
+        guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        coordinator.orphanAttachmentCleanupTask?.cancel()
+        coordinator.orphanAttachmentCleanupTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let inMemoryPaths = self.agentWorkspace.collectReferencedAttachmentPaths()
+            let threadsDir = DiffCodeStoragePaths.appSupportDirectoryURL.appendingPathComponent("threads", isDirectory: true)
+            let draftFile = AgentDraftStorage.defaultFileURL
+            let attachmentsDir = AgentAttachmentImageStore.defaultStorageDirectory()
+            let diskPaths = await Self.scanPersistedAttachmentPathsOffMain(
+                threadsDirectory: threadsDir,
+                draftFileURL: draftFile,
+                attachmentsDirectory: attachmentsDir
+            )
+            guard !Task.isCancelled, let diskPaths else { return }
+            let allReferenced = inMemoryPaths.union(diskPaths)
+            _ = await AgentAttachmentImageStore.cleanupOrphanedAttachments(
+                in: attachmentsDir,
+                referencedPaths: allReferenced,
+                graceInterval: 24 * 60 * 60
+            )
+        }
+    }
+
+    /// Scans raw bytes of persisted thread and draft JSON files for references under `agent-attachments/`
+    /// without JSON-decoding lazy-loaded history records into memory. Returns `nil` if the threads directory
+    /// cannot be reliably enumerated so GC never deletes files on a transient I/O error.
+    nonisolated static func scanPersistedAttachmentPathsOffMain(
+        threadsDirectory: URL,
+        draftFileURL: URL,
+        attachmentsDirectory: URL
+    ) async -> Set<String>? {
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            var referenced = Set<String>()
+            let baseDirPath = attachmentsDirectory.standardizedFileURL.path
+            let markerPlain = Array("agent-attachments/".utf8)
+            let markerEscaped = Array("agent-attachments\\/".utf8)
+
+            func scanFile(_ fileURL: URL) -> Bool {
+                guard let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) else {
+                    return false
+                }
+                let bytes = Array(data)
+                let count = bytes.count
+                for marker in [markerPlain, markerEscaped] {
+                    let mCount = marker.count
+                    guard count > mCount else { continue }
+                    var i = 0
+                    while i <= count - mCount {
+                        if bytes[i] == marker[0] {
+                            var matched = true
+                            for j in 1..<mCount {
+                                if bytes[i + j] != marker[j] {
+                                    matched = false
+                                    break
+                                }
+                            }
+                            if matched {
+                                var end = i + mCount
+                                while end < count {
+                                    let b = bytes[end]
+                                    if b == 0x22 || b == 0x5C || b == 0x0A || b == 0x0D || b == 0x20 || b == 0x09 || b == 0x3C || b == 0x3E {
+                                        break
+                                    }
+                                    end += 1
+                                }
+                                if end > i + mCount,
+                                   let filename = String(bytes: bytes[(i + mCount)..<end], encoding: .utf8),
+                                   !filename.isEmpty,
+                                   !filename.contains(".."),
+                                   !filename.contains("/") {
+                                    referenced.insert(baseDirPath + "/" + filename)
+                                }
+                                i = end
+                                continue
+                            }
+                        }
+                        i += 1
+                    }
+                }
+                return true
+            }
+
+            if fm.fileExists(atPath: threadsDirectory.path) {
+                guard let urls = try? fm.contentsOfDirectory(
+                    at: threadsDirectory,
+                    includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    return nil
+                }
+                for url in urls where url.pathExtension == "json" && url.lastPathComponent != "index.json" {
+                    if Task.isCancelled { return nil }
+                    guard scanFile(url) else { return nil }
+                }
+            }
+            if fm.fileExists(atPath: draftFileURL.path) {
+                guard scanFile(draftFileURL) else { return nil }
+            }
+            return referenced
+        }.value
     }
 
     private func executeScheduledTask(
@@ -5094,6 +5020,11 @@ extension AppStore {
             targetThreadID = created.id
         }
 
+        coordinator.activeScheduledTaskThreadIDs[task.id] = targetThreadID
+        defer {
+            coordinator.activeScheduledTaskThreadIDs.removeValue(forKey: task.id)
+        }
+
         let stream = await coordinator.orchestration.eventStream(for: targetThreadID)
         do {
             _ = try await coordinator.orchestration.execute(
@@ -5136,6 +5067,10 @@ extension AppStore {
                     continue
                 }
             }
+        }
+        if Task.isCancelled {
+            _ = try? await coordinator.orchestration.execute(.interruptRun(threadID: targetThreadID, clearQueue: false))
+            return ScheduledTaskRunOutcome(succeeded: false, statusLabel: "cancelled", threadID: targetThreadID, errorMessage: "Cancelled")
         }
         return ScheduledTaskRunOutcome(succeeded: false, threadID: targetThreadID, errorMessage: "Stream ended unexpectedly")
     }

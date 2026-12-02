@@ -101,7 +101,7 @@ if [ -z "${SDKROOT:-}" ] && [ "$(xcode-select -p 2>/dev/null || true)" = "/Libra
     if [ -n "$DEFAULT_SDK" ] \
        && [ ! -e "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] \
        && grep -q 'type: "StateMacro"' "$DEFAULT_SDK/System/Library/Frameworks/SwiftUICore.framework/Versions/A/Modules/SwiftUICore.swiftmodule/arm64e-apple-macos.swiftinterface" 2>/dev/null; then
-        for candidate in /Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX15.*.sdk; do
+        for candidate in $(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk /Library/Developer/CommandLineTools/SDKs/MacOSX15.*.sdk 2>/dev/null | sort -Vr); do
             if [ -d "$candidate" ]; then
                 export SDKROOT="$candidate"
                 break
@@ -128,7 +128,12 @@ elif [ -n "${ARCH:-}" ]; then
     ARCH_ARGS=(--arch "$ARCH")
 fi
 
-swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product "$PRODUCT" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"}
+RELEASE_LINK_ARGS=()
+if [ "$CONFIG" = "release" ]; then
+    RELEASE_LINK_ARGS=(-Xlinker -exported_symbol -Xlinker _main)
+fi
+
+swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product "$PRODUCT" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} ${RELEASE_LINK_ARGS[@]+"${RELEASE_LINK_ARGS[@]}"}
 BIN_DIR="$(swift build ${BUILD_SYSTEM_ARGS[@]+"${BUILD_SYSTEM_ARGS[@]}"} -c "$CONFIG" --product "$PRODUCT" ${ARCH_ARGS[@]+"${ARCH_ARGS[@]}"} --show-bin-path)"
 
 REUSE_BUNDLE=0
@@ -160,10 +165,33 @@ elif [ "$REUSE_BUNDLE" = "0" ]; then
 fi
 SPARKLE_COPIED=0
 if [ "$EDITION" = direct ]; then
-    if [ "$REUSE_BUNDLE" = "0" ] || [ ! -d "$APP/Contents/Frameworks/Sparkle.framework" ]; then
+    if [ "$REUSE_BUNDLE" = "0" ] || [ ! -d "$APP/Contents/Frameworks/Sparkle.framework" ] || [ -d "$APP/Contents/Frameworks/Sparkle.framework/Versions/B/Headers" ]; then
         mkdir -p "$APP/Contents/Frameworks"
         rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
         ditto "$BIN_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+        SPARKLE_VER="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
+        if [ "${UNIVERSAL:-0}" != "1" ]; then
+            TARGET_ARCH="${ARCH:-$(uname -m)}"
+            for sp_bin in \
+                "$SPARKLE_VER/Sparkle" \
+                "$SPARKLE_VER/Autoupdate" \
+                "$SPARKLE_VER/Updater.app/Contents/MacOS/Updater" \
+                "$SPARKLE_VER/XPCServices/Downloader.xpc/Contents/MacOS/Downloader" \
+                "$SPARKLE_VER/XPCServices/Installer.xpc/Contents/MacOS/Installer"; do
+                if [ -f "$sp_bin" ] && lipo -archs "$sp_bin" 2>/dev/null | grep -qw "$TARGET_ARCH" && [ "$(lipo -archs "$sp_bin" | wc -w)" -gt 1 ]; then
+                    lipo -thin "$TARGET_ARCH" "$sp_bin" -output "${sp_bin}.thin"
+                    mv "${sp_bin}.thin" "$sp_bin"
+                fi
+            done
+        fi
+        # Remove build-time headers/modulemaps unused at runtime.
+        rm -rf "$SPARKLE_VER/Headers" "$SPARKLE_VER/PrivateHeaders" "$SPARKLE_VER/Modules"
+        rm -f "$APP/Contents/Frameworks/Sparkle.framework/Headers" \
+              "$APP/Contents/Frameworks/Sparkle.framework/PrivateHeaders" \
+              "$APP/Contents/Frameworks/Sparkle.framework/Modules"
+        # Keep only localizations used by DiffCode (English via Base.lproj + Chinese variants).
+        find "$SPARKLE_VER/Resources" -maxdepth 1 -name '*.lproj' \
+            ! -name 'Base.lproj' ! -name 'zh_CN.lproj' ! -name 'zh_TW.lproj' ! -name 'zh_HK.lproj' -exec rm -rf {} +
         SPARKLE_COPIED=1
     fi
 fi
@@ -189,12 +217,15 @@ if [ "$EDITION" = direct ]; then
 fi
 
 CACHED_ICON="$ROOT/.build/AppIcon.icns"
-if [ ! -s "$CACHED_ICON" ] || [ "$ROOT/Scripts/make-icon.swift" -nt "$CACHED_ICON" ]; then
+if [ ! -s "$CACHED_ICON" ] || [ "$ROOT/Scripts/make-icon.swift" -nt "$CACHED_ICON" ] || [ "$ROOT/Scripts/optimize-icns.py" -nt "$CACHED_ICON" ]; then
     mkdir -p "$ROOT/.build"
     ICONSET="$(mktemp -d)/AppIcon.iconset"
     swift "$ROOT/Scripts/make-icon.swift" "$ICONSET"
     iconutil -c icns "$ICONSET" -o "$CACHED_ICON"
     rm -rf "$(dirname "$ICONSET")"
+    if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/Scripts/optimize-icns.py" ]; then
+        python3 "$ROOT/Scripts/optimize-icns.py" "$CACHED_ICON"
+    fi
 fi
 if [ "$REUSE_BUNDLE" = "0" ] || [ ! -s "$APP/Contents/Resources/AppIcon.icns" ] || [ "$CACHED_ICON" -nt "$APP/Contents/Resources/AppIcon.icns" ]; then
     cp "$CACHED_ICON" "$APP/Contents/Resources/AppIcon.icns"

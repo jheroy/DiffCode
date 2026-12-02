@@ -6891,6 +6891,7 @@ private struct PooledAgentTimelineSlotView: View {
         )
         .equatable()
         .environment(\.colorScheme, relay.colorScheme)
+        .environment(\.almaAnimationsPaused, !relay.isSlotVisible)
     }
 }
 

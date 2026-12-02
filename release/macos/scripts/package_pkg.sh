@@ -157,6 +157,8 @@ pkgbuild \
   --version "$version" \
   --install-location "$PKG_INSTALL_LOCATION" \
   --component-plist "$component_plist" \
+  --compression latest \
+  --min-os-version 14.0 \
   "$unsigned_pkg_path"
 
 print_step "Inspecting unsigned package internals"
