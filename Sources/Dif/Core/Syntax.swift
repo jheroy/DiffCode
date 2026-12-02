@@ -385,6 +385,21 @@ extension LanguageSpec {
         ".zshrc": shell, ".bashrc": shell, ".bash_profile": shell, "BUILD": python, "WORKSPACE": python,
     ]
 
+    private static let byFenceAlias: [String: LanguageSpec] = [
+        "typescript": javascript, "javascript": javascript, "node": javascript,
+        "golang": go,
+        "python": python, "python3": python,
+        "rust": rust,
+        "shell": shell, "console": shell, "dockerfile": shell, "docker": shell, "makefile": shell, "make": shell,
+        "sqlite": sql, "postgres": sql, "postgresql": sql, "mysql": sql,
+        "kotlin": kotlin,
+        "c++": cFamily, "objc": cFamily, "objective-c": cFamily,
+        "csharp": csharp, "c#": csharp,
+        "ruby": ruby,
+        "dotenv": keyValue,
+        "protobuf": proto,
+    ]
+
     static func detect(path: String) -> LanguageSpec {
         let name = (path as NSString).lastPathComponent
         if let spec = byFileName[name] { return spec }
@@ -392,6 +407,19 @@ extension LanguageSpec {
         if let spec = byExtension[ext] { return spec }
         if name.hasPrefix(".env") { return keyValue }
         if name.hasPrefix("Dockerfile") { return shell }
+        return plain
+    }
+
+    static func detect(fenceTag tag: String?) -> LanguageSpec {
+        guard let raw = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return plain
+        }
+        let lower = raw.lowercased()
+            .split(whereSeparator: { $0 == " " || $0 == "{" || $0 == ":" })
+            .first
+            .map(String.init) ?? raw.lowercased()
+        if let spec = byFenceAlias[lower] { return spec }
+        if let spec = byExtension[lower] { return spec }
         return plain
     }
 }
@@ -403,11 +431,12 @@ enum Highlighter {
     static let maxLineBytes = 4000
 
     /// What the lexer carries from one line into the next: an open comment, string, fence, or Go block.
-    struct State: Equatable {
-        enum Mode: UInt8 { case normal, blockComment, string, markupComment, markupTag, markupString, cdata, fence }
+    struct State: Equatable, Sendable {
+        enum Mode: UInt8, Sendable { case normal, blockComment, string, markupComment, markupTag, markupString, cdata, fence }
         var mode: Mode = .normal
         var delimiter: UInt8 = 0
         var triple = false
+        var fenceLength: UInt8 = 0
         var goBlock: UInt8 = 0 // 0 = none, 1 = const (...), 2 = var (...)
         var goBraceDepth: UInt8 = 0
         var goFuncLiteralDepth: UInt8 = 0 // non-zero inside `{ ... }` of `map[...]func(...)` or `[]func(...)`
@@ -1590,20 +1619,69 @@ enum Highlighter {
         let n = buf.count
         var i = 0
         while i < n, isSpace(buf[i]) { i += 1 }
-        let isFence = i + 2 < n && (buf[i] == 96 || buf[i] == 126) && buf[i + 1] == buf[i] && buf[i + 2] == buf[i]
+        var fenceChar: UInt8 = 0
+        var fenceRunLen = 0
+        var fenceRunEnd = i
+        if i < n && (buf[i] == 96 || buf[i] == 126) {
+            fenceChar = buf[i]
+            while fenceRunEnd < n, buf[fenceRunEnd] == fenceChar { fenceRunEnd += 1 }
+            fenceRunLen = fenceRunEnd - i
+        }
         if state.mode == .fence {
             emit(&spans, 0, n, .string)
-            if isFence { state.mode = .normal }
+            let requiredDelimiter = state.delimiter == 0 ? fenceChar : state.delimiter
+            let requiredLen = max(3, Int(state.fenceLength))
+            if fenceRunLen >= requiredLen && fenceChar == requiredDelimiter {
+                var trailingOnlySpace = true
+                var k = fenceRunEnd
+                while k < n {
+                    if !isSpace(buf[k]) && buf[k] != 13 {
+                        trailingOnlySpace = false
+                        break
+                    }
+                    k += 1
+                }
+                if trailingOnlySpace {
+                    state.mode = .normal
+                    state.delimiter = 0
+                    state.fenceLength = 0
+                }
+            }
             return
         }
         state.mode = .normal
-        if isFence {
-            emit(&spans, 0, n, .string)
-            state.mode = .fence
-            return
+        state.delimiter = 0
+        state.fenceLength = 0
+        if fenceRunLen >= 3 {
+            var validOpeningFence = true
+            if fenceChar == 96 {
+                var k = fenceRunEnd
+                while k < n {
+                    if buf[k] == 96 {
+                        validOpeningFence = false
+                        break
+                    }
+                    k += 1
+                }
+            }
+            if validOpeningFence {
+                emit(&spans, 0, n, .string)
+                state.mode = .fence
+                state.delimiter = fenceChar
+                state.fenceLength = UInt8(min(fenceRunLen, Int(UInt8.max)))
+                return
+            }
         }
         if i >= n { return }
-        if buf[i] == 35 { emit(&spans, i, n, .keyword); return }           // # heading
+        if buf[i] == 35 {
+            var h = i
+            while h < n, buf[h] == 35, h - i < 7 { h += 1 }
+            let hashCount = h - i
+            if hashCount >= 1 && hashCount <= 6 && (h == n || isSpace(buf[h]) || buf[h] == 13) {
+                emit(&spans, i, n, .keyword)
+                return
+            }
+        }
         if buf[i] == 62 { emit(&spans, i, n, .comment); return }           // > quote
         if (buf[i] == 45 || buf[i] == 42 || buf[i] == 43), i + 1 < n, isSpace(buf[i + 1]) { // bullets
             emit(&spans, i, i + 1, .keyword)

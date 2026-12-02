@@ -83,6 +83,7 @@ struct ViewerPanel: View {
                         note: doc.note
                     )
                 }()
+                let previewTypography = MarkdownTypographyStyle.current(fontSizeOverride: nil, settings: store.settings)
                 CachedMarkdownPreviewHost(
                     viewer: viewer,
                     isActive: activeMarkdownDoc != nil,
@@ -92,6 +93,7 @@ struct ViewerPanel: View {
                     note: activeMarkdownDoc?.note,
                     clearSelectionToken: markdownSelectionClearToken,
                     colorScheme: colorScheme,
+                    typography: previewTypography,
                     onOpenURL: { url in
                         handleMarkdownPreviewURL(url, request: viewer.request)
                     },
@@ -967,13 +969,17 @@ final class MarkdownPreviewCallbackBox {
 final class MarkdownPreviewHostPool {
     static let maxCachedDocuments = 4
     static let maxPoolableBytes = 2_000_000
+    static let maxTotalPooledBytes = 1_500_000
+    static let largeHiddenDocumentThresholdBytes = 128_000
 
+    @MainActor
     final class Entry {
         let documentKey: String
         let markdown: String
         let repoRootPath: String?
         let note: String?
         let colorScheme: ColorScheme
+        let typography: MarkdownTypographyStyle
         let callbackBox: MarkdownPreviewCallbackBox
         let clearRelay: MarkdownPreviewSelectionClearRelay
         let scrollProviderBox: MarkdownPreviewScrollProviderBox
@@ -985,6 +991,7 @@ final class MarkdownPreviewHostPool {
             repoRootPath: String?,
             note: String?,
             colorScheme: ColorScheme,
+            typography: MarkdownTypographyStyle = .current(),
             callbackBox: MarkdownPreviewCallbackBox,
             clearRelay: MarkdownPreviewSelectionClearRelay,
             scrollProviderBox: MarkdownPreviewScrollProviderBox,
@@ -995,14 +1002,22 @@ final class MarkdownPreviewHostPool {
             self.repoRootPath = repoRootPath
             self.note = note
             self.colorScheme = colorScheme
+            self.typography = typography
             self.callbackBox = callbackBox
             self.clearRelay = clearRelay
             self.scrollProviderBox = scrollProviderBox
             self.hostingView = hostingView
         }
 
-        func matches(markdown: String, repoRootPath: String?, note: String?, colorScheme: ColorScheme) -> Bool {
+        func matches(
+            markdown: String,
+            repoRootPath: String?,
+            note: String?,
+            colorScheme: ColorScheme,
+            typography: MarkdownTypographyStyle = .current()
+        ) -> Bool {
             self.colorScheme == colorScheme
+                && self.typography == typography
                 && self.repoRootPath == repoRootPath
                 && self.note == note
                 && self.markdown.utf8.count == markdown.utf8.count
@@ -1012,8 +1027,10 @@ final class MarkdownPreviewHostPool {
 
     private var entriesByKey: [String: Entry] = [:]
     private var lruOrder: [String] = []
+    private var totalPooledBytes: Int = 0
 
     var cachedCount: Int { entriesByKey.count }
+    var cachedTotalBytes: Int { totalPooledBytes }
 
     static func pool(for viewer: ViewerModel) -> MarkdownPreviewHostPool {
         if let existing = viewer.markdownPreviewHostPool as? MarkdownPreviewHostPool {
@@ -1029,10 +1046,17 @@ final class MarkdownPreviewHostPool {
         markdown: String,
         repoRootPath: String?,
         note: String?,
-        colorScheme: ColorScheme
+        colorScheme: ColorScheme,
+        typography: MarkdownTypographyStyle = .current()
     ) -> Entry? {
         guard !documentKey.isEmpty, let existing = entriesByKey[documentKey] else { return nil }
-        guard existing.matches(markdown: markdown, repoRootPath: repoRootPath, note: note, colorScheme: colorScheme) else {
+        guard existing.matches(
+            markdown: markdown,
+            repoRootPath: repoRootPath,
+            note: note,
+            colorScheme: colorScheme,
+            typography: typography
+        ) else {
             removeEntry(forKey: documentKey)
             return nil
         }
@@ -1041,27 +1065,64 @@ final class MarkdownPreviewHostPool {
     }
 
     func store(_ entry: Entry) {
-        guard !entry.documentKey.isEmpty, entry.markdown.utf8.count <= Self.maxPoolableBytes else { return }
-        if let replaced = entriesByKey[entry.documentKey], replaced !== entry {
-            replaced.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+        let entryBytes = entry.markdown.utf8.count
+        guard !entry.documentKey.isEmpty, entryBytes <= Self.maxPoolableBytes else { return }
+        if let replaced = entriesByKey[entry.documentKey] {
+            totalPooledBytes = max(0, totalPooledBytes - replaced.markdown.utf8.count)
+            if replaced !== entry {
+                replaced.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+            }
         }
         entriesByKey[entry.documentKey] = entry
+        totalPooledBytes += entryBytes
         touch(entry.documentKey)
-        while lruOrder.count > Self.maxCachedDocuments {
-            let oldest = lruOrder.removeFirst()
-            if oldest != entry.documentKey, let evicted = entriesByKey.removeValue(forKey: oldest) {
+        while lruOrder.count > Self.maxCachedDocuments || (lruOrder.count > 1 && totalPooledBytes > Self.maxTotalPooledBytes) {
+            guard let oldestIndex = lruOrder.firstIndex(where: { $0 != entry.documentKey }) else { break }
+            let oldest = lruOrder.remove(at: oldestIndex)
+            if let evicted = entriesByKey.removeValue(forKey: oldest) {
+                totalPooledBytes = max(0, totalPooledBytes - evicted.markdown.utf8.count)
                 evicted.hostingView.removeFromSuperviewWithoutNeedingDisplay()
             }
         }
     }
 
+    func trimHiddenEntries(
+        excludingKey activeKey: String? = nil,
+        largeThresholdBytes: Int = largeHiddenDocumentThresholdBytes,
+        maxHiddenEntries: Int = 2
+    ) {
+        let largeHiddenKeys = lruOrder.filter { key in
+            guard key != activeKey, let entry = entriesByKey[key] else { return false }
+            return entry.markdown.utf8.count >= largeThresholdBytes
+        }
+        for key in largeHiddenKeys {
+            removeEntry(forKey: key)
+        }
+        let allowedHidden = max(0, maxHiddenEntries)
+        var hiddenKeys = lruOrder.filter { $0 != activeKey }
+        while hiddenKeys.count > allowedHidden {
+            let oldest = hiddenKeys.removeFirst()
+            removeEntry(forKey: oldest)
+        }
+    }
+
     func removeEntry(forKey key: String) {
         if let removed = entriesByKey.removeValue(forKey: key) {
+            totalPooledBytes = max(0, totalPooledBytes - removed.markdown.utf8.count)
             removed.hostingView.removeFromSuperviewWithoutNeedingDisplay()
         }
         if let idx = lruOrder.firstIndex(of: key) {
             lruOrder.remove(at: idx)
         }
+    }
+
+    func removeAll() {
+        for entry in entriesByKey.values {
+            entry.hostingView.removeFromSuperviewWithoutNeedingDisplay()
+        }
+        entriesByKey.removeAll()
+        lruOrder.removeAll()
+        totalPooledBytes = 0
     }
 
     private func touch(_ key: String) {
@@ -1083,6 +1144,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
     let note: String?
     let clearSelectionToken: Int
     let colorScheme: ColorScheme
+    let typography: MarkdownTypographyStyle
     let onOpenURL: (URL) -> OpenURLAction.Result
     let onSelectionChange: (ViewerSelectionOverlay?) -> Void
     let onAskSelection: (ViewerSelectionOverlay) -> Void
@@ -1132,9 +1194,17 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             }
             active.clearRelay.clearToken += 1
             active.hostingView.isHidden = true
+            active.hostingView.removeFromSuperviewWithoutNeedingDisplay()
             if coordinator.viewer?.loadedMarkdownDocumentKey == active.documentKey {
                 coordinator.viewer?.activeMarkdownScrollProvider = nil
             }
+        }
+        if let viewer = coordinator.viewer {
+            MarkdownPreviewHostPool.pool(for: viewer).trimHiddenEntries(
+                excludingKey: nil,
+                largeThresholdBytes: MarkdownPreviewHostPool.largeHiddenDocumentThresholdBytes,
+                maxHiddenEntries: 1
+            )
         }
         coordinator.activeEntry = nil
     }
@@ -1160,12 +1230,19 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
                 }
                 coordinator.activeEntry = nil
             }
+            pool.trimHiddenEntries(excludingKey: nil)
             return
         }
 
         if let current = coordinator.activeEntry,
            current.documentKey == documentKey,
-           current.matches(markdown: markdown, repoRootPath: repoRootPath, note: note, colorScheme: colorScheme) {
+           current.matches(
+               markdown: markdown,
+               repoRootPath: repoRootPath,
+               note: note,
+               colorScheme: colorScheme,
+               typography: typography
+           ) {
             updateCallbacks(on: current.callbackBox)
             if let capture = current.scrollProviderBox.capture {
                 viewer.activeMarkdownScrollProvider = capture
@@ -1183,7 +1260,8 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             markdown: markdown,
             repoRootPath: repoRootPath,
             note: note,
-            colorScheme: colorScheme
+            colorScheme: colorScheme,
+            typography: typography
         ) {
             updateCallbacks(on: cached.callbackBox)
             // Live NSScrollView already rests at the exact previous position; consume any pending worktree restore flag.
@@ -1217,6 +1295,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
                 onQuoteSelection: { target in callbackBox.onQuoteSelection(target) }
             )
             .environment(\.colorScheme, colorScheme)
+            .environment(\.almaMarkdownTypography, typography)
         )
         let hostingView = NSHostingView(rootView: rootView)
         let entry = MarkdownPreviewHostPool.Entry(
@@ -1225,6 +1304,7 @@ private struct CachedMarkdownPreviewHost: NSViewRepresentable {
             repoRootPath: repoRootPath,
             note: note,
             colorScheme: colorScheme,
+            typography: typography,
             callbackBox: callbackBox,
             clearRelay: clearRelay,
             scrollProviderBox: scrollProviderBox,
@@ -1282,12 +1362,21 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         var isRestoring = false
         var hasUserScrolledSinceAttach = false
         var pendingTarget: ViewerModel.MarkdownPreviewScrollState?
-        var boundsObserver: NSObjectProtocol?
-        var liveScrollStartObserver: NSObjectProtocol?
-        var liveScrollEndObserver: NSObjectProtocol?
-        var docFrameObserver: NSObjectProtocol?
-        var restoreTask: Task<Void, Never>?
-        var recordDebounceTask: Task<Void, Never>?
+        nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
+        nonisolated(unsafe) var liveScrollStartObserver: NSObjectProtocol?
+        nonisolated(unsafe) var liveScrollEndObserver: NSObjectProtocol?
+        nonisolated(unsafe) var docFrameObserver: NSObjectProtocol?
+        nonisolated(unsafe) var restoreTask: Task<Void, Never>?
+        nonisolated(unsafe) var recordDebounceTask: Task<Void, Never>?
+
+        deinit {
+            restoreTask?.cancel()
+            recordDebounceTask?.cancel()
+            if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = liveScrollStartObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = liveScrollEndObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = docFrameObserver { NotificationCenter.default.removeObserver(obs) }
+        }
 
         func detachObservers() {
             restoreTask?.cancel()
@@ -1635,8 +1724,33 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
     }
 }
 
+/// Collision-free memoization box for resolving selected text back to Markdown source line numbers.
+@MainActor
+final class MarkdownPreviewLineRangeMemoBox {
+    private var lastMarkdownUTF8Count: Int = -1
+    private var lastMarkdown: String = ""
+    private var lastSelectedText: String = ""
+    private var lastRange: ClosedRange<Int> = 1...1
+
+    func resolve(selectedText: String, in markdown: String) -> ClosedRange<Int> {
+        let bytes = markdown.utf8.count
+        if lastMarkdownUTF8Count == bytes,
+           lastSelectedText == selectedText,
+           lastMarkdown == markdown {
+            return lastRange
+        }
+        let computed = MarkdownDocumentSourceLocator.lineRange(forSelectedText: selectedText, in: markdown)
+        lastMarkdownUTF8Count = bytes
+        lastMarkdown = markdown
+        lastSelectedText = selectedText
+        lastRange = computed
+        return computed
+    }
+}
+
 /// Rendered Markdown preview overlay for directly opened `.md` / `.markdown` / `.mdx` files.
 private struct MarkdownFilePreviewView: View {
+    @Environment(\.almaMarkdownTypography) private var envTypography
     let viewer: ViewerModel
     let documentKey: String
     let markdown: String
@@ -1651,33 +1765,9 @@ private struct MarkdownFilePreviewView: View {
     var onAskSelection: (ViewerSelectionOverlay) -> Void = { _ in }
     var onQuoteSelection: (ViewerSelectionOverlay) -> Void = { _ in }
 
-    @MainActor
-    private final class LineRangeMemoBox {
-        var lastMarkdownBytes: Int = -1
-        var lastMarkdownPrefix: Substring = ""
-        var lastSelectedText: String = ""
-        var lastRange: ClosedRange<Int> = 1...1
-
-        func resolve(selectedText: String, in markdown: String) -> ClosedRange<Int> {
-            let prefix = markdown.prefix(64)
-            let bytes = markdown.utf8.count
-            if lastMarkdownBytes == bytes,
-               lastMarkdownPrefix == prefix,
-               lastSelectedText == selectedText {
-                return lastRange
-            }
-            let computed = MarkdownDocumentSourceLocator.lineRange(forSelectedText: selectedText, in: markdown)
-            lastMarkdownBytes = bytes
-            lastMarkdownPrefix = prefix
-            lastSelectedText = selectedText
-            lastRange = computed
-            return computed
-        }
-    }
-
     @State private var anchorBox = AlmaMarkdownAnchorBox()
     @State private var rowAnchorRegistry = AlmaMarkdownRowAnchorRegistry()
-    @State private var lineRangeMemo = LineRangeMemoBox()
+    @State private var lineRangeMemo = MarkdownPreviewLineRangeMemoBox()
 
     private func makeOverlay(text: String, anchorRect: CGRect) -> ViewerSelectionOverlay {
         let range = lineRangeMemo.resolve(selectedText: text, in: markdown)
@@ -1772,12 +1862,13 @@ private struct MarkdownFilePreviewView: View {
                 markdownPrefix: String(markdown.prefix(64)),
                 markdownSuffix: String(markdown.suffix(64)),
                 repoRootPath: repoRootPath,
-                widthBucket: Int(contentWidth / 64)
+                widthBucket: Int(contentWidth / 64),
+                mermaidStyle: (envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)).mermaidTextStyle
             )) {
                 let source = markdown
                 let root = repoRootPath
                 let width = contentWidth
-                let mermaidStyle = MarkdownTypographyStyle.current(fontSizeOverride: fontSize).mermaidTextStyle
+                let mermaidStyle = (envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)).mermaidTextStyle
                 await Task.detached(priority: .utility) {
                     MarkdownBlockCache.shared.prewarm(
                         markdowns: [source],
@@ -1797,6 +1888,7 @@ private struct MarkdownFilePreviewView: View {
         let markdownSuffix: String
         let repoRootPath: String?
         let widthBucket: Int
+        let mermaidStyle: MermaidTextStyle
     }
 }
 

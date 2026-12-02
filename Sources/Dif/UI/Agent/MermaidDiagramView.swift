@@ -1,6 +1,33 @@
 import AppKit
+import CoreText
 import Foundation
 import SwiftUI
+
+private enum MermaidSafetyLimits {
+    static let maxGraphNodes = 600
+    static let maxGraphEdges = 2400
+    static let maxSequenceElements = 600
+    static let maxPieSlices = 64
+    static let maxSubgraphDepth = 64
+    /// Keep rendered SwiftUI Canvas under 7200pt so 2x Retina stays safely below Metal's 16384px texture cap.
+    static let maxRenderCanvasPoints: CGFloat = 7200
+
+    static func maxSafeZoom(for contentSize: CGSize) -> CGFloat {
+        let maxDim = max(contentSize.width, contentSize.height)
+        guard maxDim.isFinite, maxDim > 1 else { return 2.5 }
+        return min(2.5, max(0.2, maxRenderCanvasPoints / maxDim))
+    }
+
+    static func clampedZoom(for contentSize: CGSize, requestedZoom: CGFloat) -> CGFloat {
+        let safeRequested = requestedZoom.isFinite ? max(0.2, requestedZoom) : 1.0
+        let maxDim = max(contentSize.width, contentSize.height)
+        guard maxDim.isFinite, maxDim > 1 else { return safeRequested }
+        if maxDim * safeRequested <= maxRenderCanvasPoints {
+            return safeRequested
+        }
+        return max(0.15, maxRenderCanvasPoints / maxDim)
+    }
+}
 
 // MARK: - Mermaid Diagram Models
 
@@ -229,22 +256,115 @@ struct MermaidTextStyle: Equatable, Hashable, Sendable {
 }
 
 private enum MermaidTypography {
-    static func nsFont(
+    private struct CTFontKey: Hashable, Sendable {
+        let family: String?
+        let sizeCentis: Int
+        let weight: CodeFontWeight
+        let italic: Bool
+        let isMonospaced: Bool
+    }
+
+    private static let ctFontCache = BoundedLRUCache<CTFontKey, CTFont>(
+        maxEntries: 128,
+        maxBytes: 256 * 1024,
+        registerForMemoryPressure: true,
+        clearOnMainActor: false
+    )
+
+    /// Pure CoreText font resolution — 100% thread-safe for background prewarming without touching AppKit `NSFontManager`.
+    static func ctFont(
         size: CGFloat,
         weight: Font.Weight = .regular,
         design: Font.Design = .default,
         family: String?,
         textStyle: MermaidTextStyle = .default
-    ) -> NSFont {
+    ) -> CTFont {
         let effective = textStyle.merged(fontFamily: family)
         let resolvedFamily = (design == .default) ? effective.fontFamily : nil
-        return SystemFonts.resolveNSFont(
+        let pointSize = max(6, effective.scaledPointSize(size))
+        let resolvedWeight = effective.resolvedWeight(requested: weight)
+        let isMono = (design == .monospaced)
+        let key = CTFontKey(
             family: resolvedFamily,
-            size: effective.scaledPointSize(size),
-            weight: effective.resolvedWeight(requested: weight),
+            sizeCentis: Int((pointSize * 100).rounded()),
+            weight: resolvedWeight,
             italic: effective.isItalic,
-            design: design
+            isMonospaced: isMono
         )
+        if let hit = ctFontCache.get(key) {
+            return hit
+        }
+
+        let ctWeight = ctWeightTrait(for: resolvedWeight)
+        var base: CTFont
+        if let familyName = resolvedFamily, !familyName.isEmpty {
+            var traits: [CFString: Any] = [kCTFontWeightTrait: ctWeight]
+            if effective.isItalic {
+                traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitItalic.rawValue
+            }
+            let desc = CTFontDescriptorCreateWithAttributes([
+                kCTFontFamilyNameAttribute: familyName as CFString,
+                kCTFontTraitsAttribute: traits as CFDictionary,
+            ] as CFDictionary)
+            base = CTFontCreateWithFontDescriptor(desc, pointSize, nil)
+        } else {
+            let uiType: CTFontUIFontType = isMono ? .userFixedPitch : .system
+            let sysBase = CTFontCreateUIFontForLanguage(uiType, pointSize, nil)
+                ?? CTFontCreateWithName("HelveticaNeue" as CFString, pointSize, nil)
+            var traits: [CFString: Any] = [kCTFontWeightTrait: ctWeight]
+            if effective.isItalic {
+                traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitItalic.rawValue
+            }
+            let desc = CTFontDescriptorCreateWithAttributes([
+                kCTFontTraitsAttribute: traits as CFDictionary,
+            ] as CFDictionary)
+            base = CTFontCreateCopyWithAttributes(sysBase, pointSize, nil, desc)
+        }
+
+        if effective.isItalic, !CTFontGetSymbolicTraits(base).contains(.traitItalic) {
+            if let nativeItalic = CTFontCreateCopyWithSymbolicTraits(base, pointSize, nil, .traitItalic, .traitItalic) {
+                base = nativeItalic
+            } else {
+                var slant = CGAffineTransform(a: 1, b: 0, c: 0.21255656, d: 1, tx: 0, ty: 0)
+                base = CTFontCreateCopyWithAttributes(base, pointSize, &slant, nil)
+            }
+        }
+
+        ctFontCache.set(base, for: key, cost: 1024)
+        return base
+    }
+
+    private static func ctWeightTrait(for weight: CodeFontWeight) -> CGFloat {
+        switch weight {
+        case .thin: return -0.6
+        case .extraLight: return -0.5
+        case .light: return -0.4
+        case .regular: return 0.0
+        case .medium: return 0.23
+        case .semiBold: return 0.3
+        case .bold: return 0.4
+        case .extraBold: return 0.56
+        case .black: return 0.62
+        }
+    }
+
+    /// Thread-safe CoreText single-line typographic width measurement.
+    static func measureLineWidth(_ text: String, font: CTFont) -> CGFloat {
+        guard !text.isEmpty else { return 0 }
+        let attrs = [kCTFontAttributeName: font] as CFDictionary
+        guard let attrStr = CFAttributedStringCreate(kCFAllocatorDefault, text as CFString, attrs) else {
+            return 0
+        }
+        let line = CTLineCreateWithAttributedString(attrStr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let width = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+        return width.isFinite ? max(0, width) : 0
+    }
+
+    static func lineHeight(for font: CTFont, extra: CGFloat = 2) -> CGFloat {
+        ceil(CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font) + extra)
     }
 
     static func font(
@@ -268,98 +388,59 @@ private enum MermaidTypography {
 
 private final class MermaidRenderCache: @unchecked Sendable {
     static let shared = MermaidRenderCache()
-    private let lock = NSLock()
 
-    private struct GraphKey: Hashable {
+    private struct GraphKey: Hashable, Sendable {
         let diagram: MermaidDiagram
         let textStyle: MermaidTextStyle
     }
 
-    private struct SequenceKey: Hashable {
+    private struct SequenceKey: Hashable, Sendable {
         let diagram: MermaidSequenceDiagram
         let textStyle: MermaidTextStyle
     }
 
-    private var parseEntries: [String: MermaidParseStatus] = [:]
-    private var parseOrder: [String] = []
-    private let maxParseEntries = 512
-
-    private var graphEntries: [GraphKey: GraphLayoutResult] = [:]
-    private var graphOrder: [GraphKey] = []
-    private let maxGraphEntries = 512
-
-    private var sequenceEntries: [SequenceKey: MermaidSequenceLayoutData] = [:]
-    private var sequenceOrder: [SequenceKey] = []
-    private let maxSequenceEntries = 256
+    private let parseCache = BoundedLRUCache<String, MermaidParseStatus>(
+        maxEntries: 256,
+        maxBytes: 4 * 1024 * 1024
+    )
+    private let graphCache = BoundedLRUCache<GraphKey, GraphLayoutResult>(
+        maxEntries: 192,
+        maxBytes: 8 * 1024 * 1024
+    )
+    private let sequenceCache = BoundedLRUCache<SequenceKey, MermaidSequenceLayoutData>(
+        maxEntries: 128,
+        maxBytes: 4 * 1024 * 1024
+    )
 
     func inspect(_ source: String, compute: () -> MermaidParseStatus) -> MermaidParseStatus {
-        lock.lock()
-        if let hit = parseEntries[source] {
-            lock.unlock()
+        if let hit = parseCache.get(source) {
             return hit
         }
-        lock.unlock()
-
         let parsed = compute()
-
-        lock.lock()
-        if parseEntries[source] == nil {
-            if parseOrder.count >= maxParseEntries {
-                let oldest = parseOrder.removeFirst()
-                parseEntries.removeValue(forKey: oldest)
-            }
-            parseOrder.append(source)
-            parseEntries[source] = parsed
-        }
-        lock.unlock()
+        let cost = max(256, source.utf8.count * 3)
+        parseCache.set(parsed, for: source, cost: cost)
         return parsed
     }
 
     func graphLayout(for diagram: MermaidDiagram, textStyle: MermaidTextStyle = .default, compute: () -> GraphLayoutResult) -> GraphLayoutResult {
         let key = GraphKey(diagram: diagram, textStyle: textStyle)
-        lock.lock()
-        if let hit = graphEntries[key] {
-            lock.unlock()
+        if let hit = graphCache.get(key) {
             return hit
         }
-        lock.unlock()
-
         let computed = compute()
-
-        lock.lock()
-        if graphEntries[key] == nil {
-            if graphOrder.count >= maxGraphEntries {
-                let oldest = graphOrder.removeFirst()
-                graphEntries.removeValue(forKey: oldest)
-            }
-            graphOrder.append(key)
-            graphEntries[key] = computed
-        }
-        lock.unlock()
+        let cost = max(1024, computed.nodes.count * 320 + computed.routedEdges.count * 256 + computed.subgraphs.count * 128)
+        graphCache.set(computed, for: key, cost: cost)
         return computed
     }
 
     func sequenceLayout(for diagram: MermaidSequenceDiagram, textStyle: MermaidTextStyle = .default, compute: () -> MermaidSequenceLayoutData) -> MermaidSequenceLayoutData {
         let key = SequenceKey(diagram: diagram, textStyle: textStyle)
-        lock.lock()
-        if let hit = sequenceEntries[key] {
-            lock.unlock()
+        if let hit = sequenceCache.get(key) {
             return hit
         }
-        lock.unlock()
-
         let computed = compute()
-
-        lock.lock()
-        if sequenceEntries[key] == nil {
-            if sequenceOrder.count >= maxSequenceEntries {
-                let oldest = sequenceOrder.removeFirst()
-                sequenceEntries.removeValue(forKey: oldest)
-            }
-            sequenceOrder.append(key)
-            sequenceEntries[key] = computed
-        }
-        lock.unlock()
+        let cost = max(1024, computed.rows.count * 192 + computed.blocks.count * 160 + computed.columnXs.count * 64)
+        sequenceCache.set(computed, for: key, cost: cost)
         return computed
     }
 }
@@ -685,9 +766,23 @@ enum MermaidDiagramParser {
         var edges: [MermaidFlowEdge] = []
         var subgraphs: [MutableSubgraph] = []
         var subgraphStack: [Int] = [] // indices into `subgraphs`
+        var usedSubgraphIDs: Set<String> = []
         var subgraphCounter = 0
 
-        func registerNode(_ parsed: MermaidFlowNode) {
+        func uniqueSubgraphID(from base: String, counter: Int) -> String {
+            if usedSubgraphIDs.insert(base).inserted {
+                return base
+            }
+            var suffix = counter
+            var candidate = "\(base)__\(suffix)"
+            while !usedSubgraphIDs.insert(candidate).inserted {
+                suffix += 1
+                candidate = "\(base)__\(suffix)"
+            }
+            return candidate
+        }
+
+        func registerNode(_ parsed: MermaidFlowNode) -> Bool {
             let currentSubgraphID = subgraphStack.last.map { subgraphs[$0].id }
             let stackIDs = subgraphStack.map { subgraphs[$0].id }
             let ownerID: String?
@@ -714,6 +809,7 @@ enum MermaidDiagramParser {
                 ownerID = existing.subgraphID
                 nodeMap[parsed.id] = existing
             } else {
+                guard nodeOrder.count < MermaidSafetyLimits.maxGraphNodes else { return false }
                 var inserted = parsed
                 if inserted.subgraphID == nil {
                     inserted.subgraphID = currentSubgraphID
@@ -733,6 +829,7 @@ enum MermaidDiagramParser {
                     if subgraphs[sgIdx].id == ownerID { break }
                 }
             }
+            return true
         }
 
         for line in lines {
@@ -749,8 +846,10 @@ enum MermaidDiagramParser {
             if lower.hasPrefix("subgraph ") || lower == "subgraph" {
                 let rest = String(trimmed.dropFirst(min(trimmed.count, 8))).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !rest.isEmpty else { return nil }
+                guard subgraphStack.count < MermaidSafetyLimits.maxSubgraphDepth else { return nil }
                 subgraphCounter += 1
-                let (sgID, sgTitle) = parseSubgraphHeader(rest, fallbackIndex: subgraphCounter)
+                let (rawID, sgTitle) = parseSubgraphHeader(rest, fallbackIndex: subgraphCounter)
+                let sgID = uniqueSubgraphID(from: rawID, counter: subgraphCounter)
                 let parentID = subgraphStack.last.map { subgraphs[$0].id }
                 let idx = subgraphs.count
                 subgraphs.append(MutableSubgraph(id: sgID, title: sgTitle, parentID: parentID))
@@ -768,7 +867,7 @@ enum MermaidDiagramParser {
             if let chain = parseFlowStatement(trimmed) {
                 for group in chain.groups {
                     for node in group {
-                        registerNode(node)
+                        guard registerNode(node) else { return nil }
                     }
                 }
                 for (index, op) in chain.operators.enumerated() {
@@ -776,6 +875,7 @@ enum MermaidDiagramParser {
                     let rightNodes = chain.groups[index + 1]
                     for fromNode in leftNodes {
                         for toNode in rightNodes {
+                            guard edges.count < MermaidSafetyLimits.maxGraphEdges else { return nil }
                             edges.append(MermaidFlowEdge(
                                 from: fromNode.id,
                                 to: toNode.id,
@@ -997,6 +1097,13 @@ enum MermaidDiagramParser {
         var inQuotes = false
         var escaped = false
         var depth = 1
+        var innerParen = 0
+        var innerBracket = 0
+        var innerBrace = 0
+        let symmetricDelimiter = (open == close)
+        let trackParen = !symmetricDelimiter && close.contains(")")
+        let trackBracket = !symmetricDelimiter && close.contains("]")
+        let trackBrace = !symmetricDelimiter && close.contains("}")
 
         while idx < line.endIndex {
             let ch = line[idx]
@@ -1016,26 +1123,53 @@ enum MermaidDiagramParser {
                 continue
             }
             if !inQuotes {
-                if close.count == 2 && line[idx...].hasPrefix(close) {
-                    depth -= 1
-                    if depth == 0 {
+                if symmetricDelimiter {
+                    if line[idx...].hasPrefix(close) {
                         let extracted = String(line[contentStart..<idx])
                         cursor = line.index(idx, offsetBy: close.count)
                         return extracted
                     }
-                } else if open.count == 2 && line[idx...].hasPrefix(open) {
-                    depth += 1
-                    idx = line.index(idx, offsetBy: open.count)
-                    continue
-                } else if close.count == 1 && ch == close.first {
-                    depth -= 1
-                    if depth == 0 {
-                        let extracted = String(line[contentStart..<idx])
-                        cursor = line.index(after: idx)
-                        return extracted
+                } else if close.count == 2 {
+                    let canCloseOuter = (!trackParen || innerParen == 0)
+                        && (!trackBracket || innerBracket == 0)
+                        && (!trackBrace || innerBrace == 0)
+                    if canCloseOuter && line[idx...].hasPrefix(close) {
+                        depth -= 1
+                        if depth == 0 {
+                            let extracted = String(line[contentStart..<idx])
+                            cursor = line.index(idx, offsetBy: close.count)
+                            return extracted
+                        }
+                        idx = line.index(idx, offsetBy: close.count)
+                        continue
+                    } else if open.count == 2 && line[idx...].hasPrefix(open) {
+                        depth += 1
+                        idx = line.index(idx, offsetBy: open.count)
+                        continue
+                    } else if trackParen && ch == "(" {
+                        innerParen += 1
+                    } else if trackParen && ch == ")" && innerParen > 0 {
+                        innerParen -= 1
+                    } else if trackBracket && ch == "[" {
+                        innerBracket += 1
+                    } else if trackBracket && ch == "]" && innerBracket > 0 {
+                        innerBracket -= 1
+                    } else if trackBrace && ch == "{" {
+                        innerBrace += 1
+                    } else if trackBrace && ch == "}" && innerBrace > 0 {
+                        innerBrace -= 1
                     }
-                } else if open.count == 1 && ch == open.first {
-                    depth += 1
+                } else {
+                    if ch == close.first {
+                        depth -= 1
+                        if depth == 0 {
+                            let extracted = String(line[contentStart..<idx])
+                            cursor = line.index(after: idx)
+                            return extracted
+                        }
+                    } else if ch == open.first {
+                        depth += 1
+                    }
                 }
             }
             idx = line.index(after: idx)
@@ -1177,12 +1311,16 @@ enum MermaidDiagramParser {
             return cleanID
         }
 
-        func appendElement(_ el: MermaidSequenceElement) {
+        var totalElements = 0
+        func appendElement(_ el: MermaidSequenceElement) -> Bool {
+            guard totalElements < MermaidSafetyLimits.maxSequenceElements else { return false }
+            totalElements += 1
             if !blockStack.isEmpty {
                 blockStack[blockStack.count - 1].currentElements.append(el)
             } else {
                 rootElements.append(el)
             }
+            return true
         }
 
         for line in lines {
@@ -1221,11 +1359,12 @@ enum MermaidDiagramParser {
                         label: finished.activeSectionLabel,
                         elements: finished.currentElements
                     ))
-                    appendElement(.block(kind: finished.kind, label: finished.label, sections: finished.sections))
+                    guard appendElement(.block(kind: finished.kind, label: finished.label, sections: finished.sections)) else { return nil }
                 }
                 continue
             }
             if let (blockKind, label) = parseSequenceBlockStart(trimmed) {
+                guard blockStack.count < MermaidSafetyLimits.maxSubgraphDepth else { return nil }
                 blockStack.append(MutableSequenceBlock(
                     kind: blockKind,
                     label: label,
@@ -1251,26 +1390,26 @@ enum MermaidDiagramParser {
             }
             if let note = parseSequenceNote(trimmed) {
                 let ids = note.participants.map { ensureParticipant($0) }
-                appendElement(.note(position: note.position, participants: ids, text: note.text))
+                guard appendElement(.note(position: note.position, participants: ids, text: note.text)) else { return nil }
                 continue
             }
             if let msg = parseSequenceMessage(trimmed) {
                 let fromID = ensureParticipant(msg.from)
                 let toID = ensureParticipant(msg.to)
-                appendElement(.message(
+                guard appendElement(.message(
                     from: fromID,
                     to: toID,
                     text: msg.text,
                     isDashed: msg.isDashed,
                     hasArrow: msg.hasArrow
-                ))
+                )) else { return nil }
                 continue
             }
         }
 
         // Wait for closing `end` when streaming inside alt/opt/loop blocks.
         guard blockStack.isEmpty else { return nil }
-        guard !participants.isEmpty && (!rootElements.isEmpty || participants.count >= 1 && !lines.isEmpty && hasExplicitParticipantsOrMessages(participants: participants, elements: rootElements)) else {
+        guard !participants.isEmpty && (!rootElements.isEmpty || !lines.isEmpty) else {
             return nil
         }
 
@@ -1280,13 +1419,6 @@ enum MermaidDiagramParser {
             participants: participants,
             elements: rootElements
         )
-    }
-
-    private static func hasExplicitParticipantsOrMessages(
-        participants: [MermaidSequenceParticipant],
-        elements: [MermaidSequenceElement]
-    ) -> Bool {
-        !elements.isEmpty || !participants.isEmpty
     }
 
     private static func cleanSequenceParticipantID(_ raw: String) -> String {
@@ -1407,8 +1539,32 @@ enum MermaidDiagramParser {
         var edges: [MermaidFlowEdge] = []
         var subgraphs: [MermaidFlowSubgraph] = []
         var compositeStack: [(id: String, title: String, nodeIDs: [String])] = []
+        var usedCompositeIDs: Set<String> = []
+        var compositeCounter = 0
 
-        func ensureStateNode(_ id: String, label: String? = nil, isStart: Bool = false, isEnd: Bool = false) {
+        func uniqueCompositeID(from base: String) -> String {
+            compositeCounter += 1
+            if usedCompositeIDs.insert(base).inserted {
+                return base
+            }
+            var suffix = compositeCounter
+            var candidate = "\(base)__\(suffix)"
+            while !usedCompositeIDs.insert(candidate).inserted {
+                suffix += 1
+                candidate = "\(base)__\(suffix)"
+            }
+            return candidate
+        }
+
+        func scopedTerminalID(isStart: Bool) -> String {
+            let base = isStart ? "__start__" : "__end__"
+            guard !compositeStack.isEmpty else { return base }
+            let scope = compositeStack.map(\.id).joined(separator: "::")
+            return "\(scope)::\(base)"
+        }
+
+        @discardableResult
+        func ensureStateNode(_ id: String, label: String? = nil, isStart: Bool = false, isEnd: Bool = false) -> Bool {
             let currentCompositeID = compositeStack.last?.id
             let stackIDs = compositeStack.map(\.id)
             let ownerID: String?
@@ -1427,6 +1583,7 @@ enum MermaidDiagramParser {
                 ownerID = existing.subgraphID
                 nodeMap[id] = existing
             } else {
+                guard nodeOrder.count < MermaidSafetyLimits.maxGraphNodes else { return false }
                 let shape: MermaidNodeShape = (isStart || isEnd) ? .circle : .rounded
                 ownerID = currentCompositeID
                 nodeMap[id] = MermaidFlowNode(
@@ -1447,6 +1604,7 @@ enum MermaidDiagramParser {
                     if compositeStack[idx].id == ownerID { break }
                 }
             }
+            return true
         }
 
         for line in lines {
@@ -1481,16 +1639,18 @@ enum MermaidDiagramParser {
             if lower.hasPrefix("state ") {
                 let rest = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if rest.hasSuffix("{") {
+                    guard compositeStack.count < MermaidSafetyLimits.maxSubgraphDepth else { return nil }
                     let head = String(rest.dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
-                    let (id, label) = parseStateAlias(head)
-                    compositeStack.append((id: id, title: label, nodeIDs: []))
+                    let (rawID, label) = parseStateAlias(head)
+                    let uniqueID = uniqueCompositeID(from: rawID)
+                    compositeStack.append((id: uniqueID, title: label, nodeIDs: []))
                     continue
                 }
                 if let asRange = rest.range(of: " as ", options: [.caseInsensitive]) {
                     let display = normalizeLabel(String(rest[..<asRange.lowerBound]))
                     let id = String(rest[asRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !id.isEmpty {
-                        ensureStateNode(id, label: display)
+                        guard ensureStateNode(id, label: display) else { return nil }
                     }
                     continue
                 }
@@ -1511,10 +1671,11 @@ enum MermaidDiagramParser {
                 }
 
                 guard !leftRaw.isEmpty, !rightRaw.isEmpty else { continue }
-                let fromID = leftRaw == "[*]" ? "__start__" : leftRaw
-                let toID = rightRaw == "[*]" ? "__end__" : rightRaw
-                ensureStateNode(fromID, label: leftRaw == "[*]" ? "" : nil, isStart: leftRaw == "[*]")
-                ensureStateNode(toID, label: rightRaw == "[*]" ? "" : nil, isEnd: rightRaw == "[*]")
+                let fromID = leftRaw == "[*]" ? scopedTerminalID(isStart: true) : leftRaw
+                let toID = rightRaw == "[*]" ? scopedTerminalID(isStart: false) : rightRaw
+                guard ensureStateNode(fromID, label: leftRaw == "[*]" ? "" : nil, isStart: leftRaw == "[*]"),
+                      ensureStateNode(toID, label: rightRaw == "[*]" ? "" : nil, isEnd: rightRaw == "[*]"),
+                      edges.count < MermaidSafetyLimits.maxGraphEdges else { return nil }
                 edges.append(MermaidFlowEdge(from: fromID, to: toID, label: edgeLabel, style: .solid, hasArrow: true))
                 continue
             }
@@ -1636,7 +1797,9 @@ enum MermaidDiagramParser {
         }
 
         guard activeClassID == nil else { return nil }
-        guard !classOrder.isEmpty else { return nil }
+        guard !classOrder.isEmpty,
+              classOrder.count <= MermaidSafetyLimits.maxGraphNodes,
+              relations.count <= MermaidSafetyLimits.maxGraphEdges else { return nil }
         return MermaidClassDiagram(classes: classOrder.compactMap { classMap[$0] }, relations: relations)
     }
 
@@ -1747,7 +1910,9 @@ enum MermaidDiagramParser {
         }
 
         guard activeEntity == nil else { return nil }
-        guard !entityOrder.isEmpty else { return nil }
+        guard !entityOrder.isEmpty,
+              entityOrder.count <= MermaidSafetyLimits.maxGraphNodes,
+              relations.count <= MermaidSafetyLimits.maxGraphEdges else { return nil }
         return MermaidERDiagram(entities: entityOrder.compactMap { entityMap[$0] }, relations: relations)
     }
 
@@ -1785,6 +1950,7 @@ enum MermaidDiagramParser {
         }
 
         var slices: [MermaidPieSlice] = []
+        var runningTotal: Double = 0
         for line in lines {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { continue }
@@ -1802,13 +1968,20 @@ enum MermaidDiagramParser {
                 let rawLabel = String(trimmed[..<colonIdx])
                 let rawVal = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let cleanLabel = normalizeLabel(rawLabel)
-                if !cleanLabel.isEmpty, let value = Double(rawVal), value > 0 {
+                if !cleanLabel.isEmpty,
+                   let value = Double(rawVal),
+                   value.isFinite,
+                   value > 0,
+                   slices.count < MermaidSafetyLimits.maxPieSlices {
+                    let nextTotal = runningTotal + value
+                    guard nextTotal.isFinite else { return nil }
+                    runningTotal = nextTotal
                     slices.append(MermaidPieSlice(label: cleanLabel, value: value))
                 }
             }
         }
 
-        guard !slices.isEmpty else { return nil }
+        guard !slices.isEmpty, runningTotal.isFinite, runningTotal > 0 else { return nil }
         return MermaidPieChart(title: title, showData: showData, slices: slices)
     }
 }
@@ -1819,6 +1992,9 @@ struct GraphBoxNode: Sendable {
     var id: String
     var title: String
     var subtitleLines: [String]
+    var wrappedTitleLines: [String] = []
+    var wrappedSubtitleLines: [String] = []
+    var compartmentHeaderHeight: CGFloat = 0
     var shape: MermaidNodeShape
     var isStartTerminal: Bool
     var isEndTerminal: Bool
@@ -1890,15 +2066,16 @@ enum MermaidGraphLayoutEngine {
                     size: CGSize(width: 24, height: 24)
                 )
             }
-            let size = measureSimpleNode(label: node.label, shape: node.shape, fontSize: fontSize, textStyle: effectiveStyle)
+            let measured = measureSimpleNode(label: node.label, shape: node.shape, fontSize: fontSize, textStyle: effectiveStyle)
             return GraphBoxNode(
                 id: node.id,
                 title: node.label,
                 subtitleLines: [],
+                wrappedTitleLines: measured.wrappedLines,
                 shape: node.shape,
                 isStartTerminal: false,
                 isEndTerminal: false,
-                size: size
+                size: measured.size
             )
         }
         let edges = flowchart.edges.map {
@@ -1914,15 +2091,18 @@ enum MermaidGraphLayoutEngine {
         let effectiveStyle = textStyle.merged(fontFamily: fontFamily)
         let nodes: [GraphBoxNode] = diagram.classes.map { cls in
             let headerTitle = cls.stereotype.map { "\($0)\n\(cls.displayName)" } ?? cls.displayName
-            let size = measureCompartmentNode(title: headerTitle, lines: cls.members, fontSize: fontSize, textStyle: effectiveStyle)
+            let measured = measureCompartmentNode(title: headerTitle, lines: cls.members, fontSize: fontSize, textStyle: effectiveStyle)
             return GraphBoxNode(
                 id: cls.id,
                 title: headerTitle,
                 subtitleLines: cls.members,
+                wrappedTitleLines: measured.wrappedTitleLines,
+                wrappedSubtitleLines: measured.wrappedSubtitleLines,
+                compartmentHeaderHeight: measured.headerHeight,
                 shape: .rect,
                 isStartTerminal: false,
                 isEndTerminal: false,
-                size: size
+                size: measured.size
             )
         }
         let edges = diagram.relations.map { rel in
@@ -1942,15 +2122,18 @@ enum MermaidGraphLayoutEngine {
                 }
                 return "\(attr.type) \(attr.name)"
             }
-            let size = measureCompartmentNode(title: entity.name, lines: attrLines, fontSize: fontSize, textStyle: effectiveStyle)
+            let measured = measureCompartmentNode(title: entity.name, lines: attrLines, fontSize: fontSize, textStyle: effectiveStyle)
             return GraphBoxNode(
                 id: entity.name,
                 title: entity.name,
                 subtitleLines: attrLines,
+                wrappedTitleLines: measured.wrappedTitleLines,
+                wrappedSubtitleLines: measured.wrappedSubtitleLines,
+                compartmentHeaderHeight: measured.headerHeight,
                 shape: .rect,
                 isStartTerminal: false,
                 isEndTerminal: false,
-                size: size
+                size: measured.size
             )
         }
         let edges = diagram.relations.map { rel in
@@ -1969,36 +2152,48 @@ enum MermaidGraphLayoutEngine {
 
     // MARK: - Measurement
 
-    private static func measureSimpleNode(label: String, shape: MermaidNodeShape, fontSize: CGFloat, textStyle: MermaidTextStyle) -> CGSize {
-        let font = MermaidTypography.nsFont(size: fontSize, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
+    private static func measureSimpleNode(
+        label: String,
+        shape: MermaidNodeShape,
+        fontSize: CGFloat,
+        textStyle: MermaidTextStyle
+    ) -> (size: CGSize, wrappedLines: [String]) {
+        let font = MermaidTypography.ctFont(size: fontSize, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
         let lines = wrapText(label, font: font, maxWidth: 168)
-        let lineHeight = ceil(font.ascender - font.descender + font.leading + 2)
+        let lineHeight = MermaidTypography.lineHeight(for: font, extra: 2)
         var maxLineWidth: CGFloat = 0
         for line in lines {
-            let w = (line as NSString).size(withAttributes: [.font: font]).width
-            maxLineWidth = max(maxLineWidth, w)
+            maxLineWidth = max(maxLineWidth, MermaidTypography.measureLineWidth(line, font: font))
         }
         let textW = max(28, ceil(maxLineWidth))
         let textH = max(lineHeight, CGFloat(lines.count) * lineHeight)
 
+        let size: CGSize
         switch shape {
         case .rect, .rounded:
-            return CGSize(width: max(68, textW + 26), height: max(34, textH + 16))
+            size = CGSize(width: max(68, textW + 26), height: max(34, textH + 16))
         case .stadium:
-            return CGSize(width: max(76, textW + 34), height: max(34, textH + 16))
+            size = CGSize(width: max(76, textW + 34), height: max(34, textH + 16))
         case .database:
-            return CGSize(width: max(78, textW + 28), height: max(46, textH + 26))
+            size = CGSize(width: max(78, textW + 28), height: max(46, textH + 26))
         case .diamond:
-            return CGSize(width: max(84, textW * 1.45 + 32), height: max(54, textH * 1.6 + 24))
+            size = CGSize(width: max(84, textW * 1.45 + 32), height: max(54, textH * 1.6 + 24))
         case .circle:
             let diameter = max(46, max(textW, textH) + 24)
-            return CGSize(width: diameter, height: diameter)
+            size = CGSize(width: diameter, height: diameter)
         }
+        return (size, lines)
     }
 
-    private static func measureCompartmentNode(title: String, lines: [String], fontSize: CGFloat, textStyle: MermaidTextStyle) -> CGSize {
-        let titleFont = MermaidTypography.nsFont(size: fontSize, weight: .semibold, family: textStyle.fontFamily, textStyle: textStyle)
-        let bodyFont = MermaidTypography.nsFont(
+    private static func measureCompartmentNode(
+        title: String,
+        lines: [String],
+        fontSize: CGFloat,
+        textStyle: MermaidTextStyle
+    ) -> (size: CGSize, wrappedTitleLines: [String], wrappedSubtitleLines: [String], headerHeight: CGFloat) {
+        let maxContentWidth: CGFloat = 320
+        let titleFont = MermaidTypography.ctFont(size: fontSize, weight: .semibold, family: textStyle.fontFamily, textStyle: textStyle)
+        let bodyFont = MermaidTypography.ctFont(
             size: max(10, fontSize - 1.5),
             weight: .regular,
             design: textStyle.fontFamily == nil ? .monospaced : .default,
@@ -2006,31 +2201,43 @@ enum MermaidGraphLayoutEngine {
             textStyle: textStyle
         )
         var maxW: CGFloat = 0
-        let titleLines = title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        for tl in titleLines {
-            maxW = max(maxW, (tl as NSString).size(withAttributes: [.font: titleFont]).width)
+        let wrappedTitleLines = wrapText(title, font: titleFont, maxWidth: maxContentWidth)
+        for tl in wrappedTitleLines {
+            maxW = max(maxW, MermaidTypography.measureLineWidth(tl, font: titleFont))
         }
+        var wrappedSubtitleLines: [String] = []
         for line in lines {
-            maxW = max(maxW, (line as NSString).size(withAttributes: [.font: bodyFont]).width)
+            let wrapped = wrapText(line, font: bodyFont, maxWidth: maxContentWidth)
+            wrappedSubtitleLines.append(contentsOf: wrapped)
+            for wl in wrapped {
+                maxW = max(maxW, MermaidTypography.measureLineWidth(wl, font: bodyFont))
+            }
         }
-        let titleH = CGFloat(max(1, titleLines.count)) * ceil(titleFont.ascender - titleFont.descender + 4) + 12
-        let bodyH = lines.isEmpty ? 0 : (CGFloat(lines.count) * ceil(bodyFont.ascender - bodyFont.descender + 4) + 12)
-        return CGSize(width: max(120, ceil(maxW) + 26), height: max(38, titleH + bodyH))
+        let titleLineH = MermaidTypography.lineHeight(for: titleFont, extra: 4)
+        let bodyLineH = MermaidTypography.lineHeight(for: bodyFont, extra: 4)
+        let titleH = CGFloat(max(1, wrappedTitleLines.count)) * titleLineH + 12
+        let bodyH = wrappedSubtitleLines.isEmpty ? 0 : (CGFloat(wrappedSubtitleLines.count) * bodyLineH + 12)
+        return (
+            size: CGSize(width: max(120, ceil(maxW) + 26), height: max(38, titleH + bodyH)),
+            wrappedTitleLines: wrappedTitleLines,
+            wrappedSubtitleLines: wrappedSubtitleLines,
+            headerHeight: titleH
+        )
     }
 
-    static func wrapText(_ text: String, font: NSFont, maxWidth: CGFloat) -> [String] {
+    static func wrapText(_ text: String, font: CTFont, maxWidth: CGFloat) -> [String] {
         let breakAfterChars: Set<Character> = [" ", "\t", "、", "，", "；", "：", "。", ",", ";", "/", "+", "-"]
         var result: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
-            if (line as NSString).size(withAttributes: [.font: font]).width <= maxWidth {
+            if MermaidTypography.measureLineWidth(line, font: font) <= maxWidth {
                 result.append(line)
                 continue
             }
             var current = ""
             for ch in line {
                 let candidate = current + String(ch)
-                if !current.isEmpty && (candidate as NSString).size(withAttributes: [.font: font]).width > maxWidth {
+                if !current.isEmpty && MermaidTypography.measureLineWidth(candidate, font: font) > maxWidth {
                     // Prefer breaking at the last whitespace/punctuation so ASCII identifiers stay intact.
                     if let splitIdx = current.lastIndex(where: { breakAfterChars.contains($0) }),
                        current.distance(from: current.startIndex, to: splitIdx) >= max(1, current.count / 3) {
@@ -2079,37 +2286,50 @@ enum MermaidGraphLayoutEngine {
         var state = Array(repeating: 0, count: nodes.count) // 0=unvisited, 1=visiting, 2=done
         var dagOutgoing: [Int: [Int]] = [:]
 
-        func dfs(_ u: Int) {
-            state[u] = 1
-            for v in outgoing[u] ?? [] {
-                if state[v] == 0 {
-                    dagOutgoing[u, default: []].append(v)
-                    incoming[v, default: []].append(u)
-                    dfs(v)
-                } else if state[v] == 2 {
-                    dagOutgoing[u, default: []].append(v)
-                    incoming[v, default: []].append(u)
+        // Iterative DFS to break cycles safely without risking call-stack overflow on deep chains.
+        var dfsStack: [(node: Int, nextEdgeIdx: Int)] = []
+        var topoPostOrder: [Int] = []
+        topoPostOrder.reserveCapacity(nodes.count)
+
+        for startNode in nodes.indices where state[startNode] == 0 {
+            state[startNode] = 1
+            dfsStack.append((startNode, 0))
+            while let top = dfsStack.last {
+                let u = top.node
+                let neighbors = outgoing[u] ?? []
+                if top.nextEdgeIdx < neighbors.count {
+                    dfsStack[dfsStack.count - 1].nextEdgeIdx += 1
+                    let v = neighbors[top.nextEdgeIdx]
+                    if state[v] == 0 {
+                        dagOutgoing[u, default: []].append(v)
+                        incoming[v, default: []].append(u)
+                        state[v] = 1
+                        dfsStack.append((v, 0))
+                    } else if state[v] == 2 {
+                        dagOutgoing[u, default: []].append(v)
+                        incoming[v, default: []].append(u)
+                    }
+                    // state[v] == 1 is a back-edge -> skip for ranking to keep DAG cycle-safe.
+                } else {
+                    state[u] = 2
+                    topoPostOrder.append(u)
+                    dfsStack.removeLast()
                 }
-                // state[v] == 1 is a back-edge -> skip for ranking to keep DAG cycle-safe.
             }
-            state[u] = 2
         }
 
-        for i in nodes.indices where state[i] == 0 {
-            dfs(i)
-        }
-
-        // Longest-path rank assignment on DAG.
-        var rankMemo = Array(repeating: -1, count: nodes.count)
-        func longestRank(_ u: Int) -> Int {
-            if rankMemo[u] >= 0 { return rankMemo[u] }
-            let preds = incoming[u] ?? []
-            let rank = preds.isEmpty ? 0 : (preds.map { longestRank($0) + 1 }.max() ?? 0)
-            rankMemo[u] = rank
-            return rank
+        // Iterative longest-path rank assignment on DAG (reversed post-order is valid topological order).
+        var rankMemo = Array(repeating: 0, count: nodes.count)
+        for u in topoPostOrder.reversed() {
+            let nextRank = rankMemo[u] + 1
+            for v in dagOutgoing[u] ?? [] {
+                if nextRank > rankMemo[v] {
+                    rankMemo[v] = nextRank
+                }
+            }
         }
         for i in nodes.indices {
-            nodes[i].layer = longestRank(i)
+            nodes[i].layer = rankMemo[i]
         }
 
         let maxLayer = nodes.map(\.layer).max() ?? 0
@@ -2213,7 +2433,8 @@ enum MermaidGraphLayoutEngine {
                 edges: edges,
                 subgraphs: [],
                 posOfLayer: posOfLayer,
-                direction: direction
+                direction: direction,
+                textStyle: textStyle
             )
         }
 
@@ -2222,12 +2443,28 @@ enum MermaidGraphLayoutEngine {
         var subgraphs = inputSubgraphs
         var sgIndexByID: [String: Int] = [:]
         for (idx, sg) in subgraphs.enumerated() {
-            sgIndexByID[sg.id] = idx
+            if sgIndexByID[sg.id] == nil {
+                sgIndexByID[sg.id] = idx
+            }
         }
         var parentOfSg: [Int?] = Array(repeating: nil, count: subgraphs.count)
         for idx in subgraphs.indices {
             if let pid = subgraphs[idx].parentID, let pIdx = sgIndexByID[pid], pIdx != idx {
-                parentOfSg[idx] = pIdx
+                // Verify assigning `pIdx` as parent does not introduce a cycle.
+                var cursor: Int? = pIdx
+                var createsCycle = false
+                var steps = 0
+                while let ancestor = cursor, steps <= subgraphs.count {
+                    if ancestor == idx {
+                        createsCycle = true
+                        break
+                    }
+                    cursor = parentOfSg[ancestor]
+                    steps += 1
+                }
+                if !createsCycle {
+                    parentOfSg[idx] = pIdx
+                }
             }
         }
         var depthOfSg = Array(repeating: 0, count: subgraphs.count)
@@ -2304,19 +2541,22 @@ enum MermaidGraphLayoutEngine {
         let sgPadTop: CGFloat = 28
         let sgPadBottom: CGFloat = 14
         let interSubgraphGap: CGFloat = 20
-        let sgTitleFont = MermaidTypography.nsFont(size: 10.5, weight: .semibold, family: textStyle.fontFamily, textStyle: textStyle)
+        let sgTitleFont = MermaidTypography.ctFont(size: 10.5, weight: .semibold, family: textStyle.fontFamily, textStyle: textStyle)
         let sgTitleMinWidths: [CGFloat] = subgraphs.map { sg in
-            let w = (sg.title as NSString).size(withAttributes: [.font: sgTitleFont]).width
+            let w = MermaidTypography.measureLineWidth(sg.title, font: sgTitleFont)
             return ceil(w) + 22
         }
 
         let primaryStartPad = direction.isHorizontal ? sgPadX : sgPadTop
         let primaryEndPad = direction.isHorizontal ? sgPadX : sgPadBottom
 
-        func maxEnterPad(at posIdx: Int, in sgIndices: [Int]) -> CGFloat {
+        func maxEnterPad(at posIdx: Int, in sgIndices: [Int], visited: inout Set<Int>, depth: Int = 0) -> CGFloat {
+            guard depth < MermaidSafetyLimits.maxSubgraphDepth else { return 0 }
             var best: CGFloat = 0
             for s in sgIndices where sgMinPos[s] != nil {
-                let childPad = maxEnterPad(at: posIdx, in: childrenOfSg[s])
+                guard visited.insert(s).inserted else { continue }
+                let childPad = maxEnterPad(at: posIdx, in: childrenOfSg[s], visited: &visited, depth: depth + 1)
+                visited.remove(s)
                 let ownPad = (sgMinPos[s] == posIdx) ? primaryStartPad : 0
                 if ownPad > 0 || childPad > 0 {
                     best = max(best, ownPad + childPad)
@@ -2325,10 +2565,13 @@ enum MermaidGraphLayoutEngine {
             return best
         }
 
-        func maxExitPad(at posIdx: Int, in sgIndices: [Int]) -> CGFloat {
+        func maxExitPad(at posIdx: Int, in sgIndices: [Int], visited: inout Set<Int>, depth: Int = 0) -> CGFloat {
+            guard depth < MermaidSafetyLimits.maxSubgraphDepth else { return 0 }
             var best: CGFloat = 0
             for s in sgIndices where sgMaxPos[s] != nil {
-                let childPad = maxExitPad(at: posIdx, in: childrenOfSg[s])
+                guard visited.insert(s).inserted else { continue }
+                let childPad = maxExitPad(at: posIdx, in: childrenOfSg[s], visited: &visited, depth: depth + 1)
+                visited.remove(s)
                 let ownPad = (sgMaxPos[s] == posIdx) ? primaryEndPad : 0
                 if ownPad > 0 || childPad > 0 {
                     best = max(best, ownPad + childPad)
@@ -2360,12 +2603,15 @@ enum MermaidGraphLayoutEngine {
         }
 
         if !orderedLayerIndices.isEmpty {
-            primaryStart[0] = outerPad + maxEnterPad(at: 0, in: rootSubgraphs)
+            var padVisited: Set<Int> = []
+            primaryStart[0] = outerPad + maxEnterPad(at: 0, in: rootSubgraphs, visited: &padVisited)
             placePrimaryNodes(for: 0)
 
             for posIdx in 1..<orderedLayerIndices.count {
-                let exitPad = maxExitPad(at: posIdx - 1, in: rootSubgraphs)
-                let enterPad = maxEnterPad(at: posIdx, in: rootSubgraphs)
+                padVisited.removeAll(keepingCapacity: true)
+                let exitPad = maxExitPad(at: posIdx - 1, in: rootSubgraphs, visited: &padVisited)
+                padVisited.removeAll(keepingCapacity: true)
+                let enterPad = maxEnterPad(at: posIdx, in: rootSubgraphs, visited: &padVisited)
 
                 // If any horizontal subgraph ends at `posIdx - 1` and its title exceeds its node span,
                 // reserve the rightward overhang so the subgraph box doesn't intrude into `posIdx`.
@@ -2421,10 +2667,22 @@ enum MermaidGraphLayoutEngine {
             direction.isHorizontal ? nodes[nIdx].size.height : nodes[nIdx].size.width
         }
 
-        func layoutCrossContainer(_ sgIdx: Int?) -> CrossContainerResult {
+        func layoutCrossContainer(_ sgIdx: Int?, visiting: inout Set<Int>, depth: Int = 0) -> CrossContainerResult {
+            guard depth <= MermaidSafetyLimits.maxSubgraphDepth else {
+                return CrossContainerResult(offsets: [:], innerSpan: 0, totalSpan: 0, innerOffset: 0)
+            }
+            if let sgIdx {
+                guard visiting.insert(sgIdx).inserted else {
+                    return CrossContainerResult(offsets: [:], innerSpan: 0, totalSpan: 0, innerOffset: 0)
+                }
+            }
+            defer {
+                if let sgIdx { visiting.remove(sgIdx) }
+            }
+
             let directNodes = sgIdx.map { directNodesOfSg[$0] } ?? rootDirectNodes
             let activeChildren = (sgIdx.map { childrenOfSg[$0] } ?? rootSubgraphs)
-                .filter { !allNodesOfSg[$0].isEmpty && sgMinPos[$0] != nil && sgMaxPos[$0] != nil }
+                .filter { !visiting.contains($0) && !allNodesOfSg[$0].isEmpty && sgMinPos[$0] != nil && sgMaxPos[$0] != nil }
 
             var offsets: [Int: CGFloat] = [:]
             let innerSpan: CGFloat
@@ -2457,7 +2715,7 @@ enum MermaidGraphLayoutEngine {
             } else {
                 var childResults: [Int: CrossContainerResult] = [:]
                 for child in activeChildren {
-                    childResults[child] = layoutCrossContainer(child)
+                    childResults[child] = layoutCrossContainer(child, visiting: &visiting, depth: depth + 1)
                 }
 
                 var entries: [(item: LaneItem, orderKey: Int, minPos: Int, maxPos: Int, crossSize: CGFloat)] = []
@@ -2534,7 +2792,8 @@ enum MermaidGraphLayoutEngine {
             }
         }
 
-        let rootCrossResult = layoutCrossContainer(nil)
+        var crossVisiting: Set<Int> = []
+        let rootCrossResult = layoutCrossContainer(nil, visiting: &crossVisiting)
         for nIdx in nodes.indices {
             let primary = nodePrimaryOrigin[nIdx]
             let cross = outerPad + (rootCrossResult.offsets[nIdx] ?? 0)
@@ -2674,169 +2933,103 @@ enum MermaidGraphLayoutEngine {
                 let maxP = max(fromPos, toPos)
                 let hasLabel = !(edge.label ?? "").isEmpty
 
-                if direction.isHorizontal {
-                    let forward = toFrame.midX >= fromFrame.midX
-                    let portSpread = hasParallel ? parallelOffset * min(14, min(fromFrame.height, toFrame.height) * 0.25) : 0
-                    var start = CGPoint(x: forward ? fromFrame.maxX : fromFrame.minX, y: fromFrame.midY + portSpread)
-                    let end = CGPoint(x: forward ? toFrame.minX : toFrame.maxX, y: toFrame.midY + portSpread)
+                // Unified axis-projected forward edge routing & obstacle detour for both horizontal (LR/RL) and vertical (TD/BT).
+                let isH = direction.isHorizontal
+                func pVal(_ pt: CGPoint) -> CGFloat { isH ? pt.x : pt.y }
+                func cVal(_ pt: CGPoint) -> CGFloat { isH ? pt.y : pt.x }
+                func pMin(_ r: CGRect) -> CGFloat { isH ? r.minX : r.minY }
+                func pMax(_ r: CGRect) -> CGFloat { isH ? r.maxX : r.maxY }
+                func pMid(_ r: CGRect) -> CGFloat { isH ? r.midX : r.midY }
+                func cMin(_ r: CGRect) -> CGFloat { isH ? r.minY : r.minX }
+                func cMax(_ r: CGRect) -> CGFloat { isH ? r.maxY : r.maxX }
+                func cMid(_ r: CGRect) -> CGFloat { isH ? r.midY : r.midX }
+                func cSpan(_ r: CGRect) -> CGFloat { isH ? r.height : r.width }
+                func makePt(_ p: CGFloat, _ c: CGFloat) -> CGPoint { isH ? CGPoint(x: p, y: c) : CGPoint(x: c, y: p) }
 
-                    // Check intermediate nodes when spanning >= 2 layers.
-                    let intermediateIndices: [Int] = (maxP - minP > 1)
-                        ? nodes.indices.filter { idx in
-                            guard idx != uIdx && idx != vIdx, let p = posOfLayer[nodes[idx].layer] else { return false }
-                            return p > minP && p < maxP
-                        }
-                        : []
-                    let blocking = intermediateIndices.filter {
-                        segmentIntersectsRect(start, end, nodes[$0].frame.insetBy(dx: -6, dy: -18))
+                let forward = pMid(toFrame) >= pMid(fromFrame)
+                let portCap: CGFloat = isH ? 14 : 16
+                let portSpread = hasParallel ? parallelOffset * min(portCap, min(cSpan(fromFrame), cSpan(toFrame)) * 0.25) : 0
+                var start = makePt(forward ? pMax(fromFrame) : pMin(fromFrame), cMid(fromFrame) + portSpread)
+                let end = makePt(forward ? pMin(toFrame) : pMax(toFrame), cMid(toFrame) + portSpread)
+
+                let intermediateIndices: [Int] = (maxP - minP > 1)
+                    ? nodes.indices.filter { idx in
+                        guard idx != uIdx && idx != vIdx, let p = posOfLayer[nodes[idx].layer] else { return false }
+                        return p > minP && p < maxP
                     }
+                    : []
+                let hitInset = isH ? CGSize(width: -6, height: -18) : CGSize(width: -18, height: -6)
+                let blocking = intermediateIndices.filter {
+                    segmentIntersectsRect(start, end, nodes[$0].frame.insetBy(dx: hitInset.width, dy: hitInset.height))
+                }
 
-                    if !blocking.isEmpty {
-                        var blockingUnion = nodes[blocking[0]].frame
-                        for idx in blocking.dropFirst() {
-                            blockingUnion = blockingUnion.union(nodes[idx].frame)
-                        }
-                        let clearance: CGFloat = hasLabel ? 36 : 24
-                        var topY = blockingUnion.minY - clearance
-                        var bottomY = blockingUnion.maxY + clearance
+                if !blocking.isEmpty {
+                    var blockingUnion = nodes[blocking[0]].frame
+                    for idx in blocking.dropFirst() {
+                        blockingUnion = blockingUnion.union(nodes[idx].frame)
+                    }
+                    let clearance: CGFloat = hasLabel ? (isH ? 36 : 40) : 24
+                    var negC = cMin(blockingUnion) - clearance
+                    var posC = cMax(blockingUnion) + clearance
 
-                        var changed = true
-                        while changed {
-                            changed = false
-                            for idx in intermediateIndices {
-                                let f = nodes[idx].frame
-                                if topY >= f.minY - 18 && topY <= f.maxY + 18 {
-                                    topY = f.minY - clearance
-                                    changed = true
-                                }
-                                if bottomY >= f.minY - 18 && bottomY <= f.maxY + 18 {
-                                    bottomY = f.maxY + clearance
-                                    changed = true
-                                }
+                    var changed = true
+                    var guardIter = 0
+                    while changed && guardIter < intermediateIndices.count + 4 {
+                        changed = false
+                        guardIter += 1
+                        for idx in intermediateIndices {
+                            let f = nodes[idx].frame
+                            if negC >= cMin(f) - 18 && negC <= cMax(f) + 18 {
+                                negC = cMin(f) - clearance
+                                changed = true
+                            }
+                            if posC >= cMin(f) - 18 && posC <= cMax(f) + 18 {
+                                posC = cMax(f) + clearance
+                                changed = true
                             }
                         }
-
-                        let topCost = abs(start.y - topY) + abs(end.y - topY)
-                        let bottomCost = abs(start.y - bottomY) + abs(end.y - bottomY)
-                        let chooseTop = (topCost < bottomCost) || (abs(topCost - bottomCost) < 1 && end.y <= start.y)
-                        let chosenY: CGFloat
-                        if chooseTop {
-                            chosenY = topY - CGFloat(leftTopDetourCounter) * 24
-                            leftTopDetourCounter += 1
-                        } else {
-                            chosenY = bottomY + CGFloat(rightBottomDetourCounter) * 24
-                            rightBottomDetourCounter += 1
-                        }
-
-                        let exitedSide = nodes[uIdx].shape == .diamond || abs(chosenY - fromFrame.midY) > fromFrame.height * 0.45
-                        if exitedSide {
-                            start = CGPoint(x: fromFrame.midX, y: chosenY < fromFrame.midY ? fromFrame.minY : fromFrame.maxY)
-                        }
-                        let apex = CGPoint(x: blockingUnion.midX, y: chosenY)
-                        let c1 = exitedSide
-                            ? CGPoint(x: start.x, y: chosenY)
-                            : CGPoint(x: start.x + (apex.x - start.x) * 0.25, y: start.y + (chosenY - start.y) * 0.7)
-                        let c2 = CGPoint(x: apex.x - (apex.x - start.x) * 0.45, y: chosenY)
-                        let c3 = CGPoint(x: apex.x + (end.x - apex.x) * 0.45, y: chosenY)
-                        let c4 = CGPoint(x: end.x - (end.x - apex.x) * 0.45, y: end.y)
-                        segments = [
-                            GraphCubicSegment(start: start, c1: c1, c2: c2, end: apex),
-                            GraphCubicSegment(start: apex, c1: c3, c2: c4, end: end)
-                        ]
-                        endPoint = end
-                        let t = CGPoint(x: end.x - c4.x, y: end.y - c4.y)
-                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - apex.x, y: end.y - apex.y)
-                    } else {
-                        let dx = (end.x - start.x) * 0.45
-                        let bowY = hasParallel ? parallelOffset * 46 : 0
-                        let c1 = CGPoint(x: start.x + dx, y: start.y + bowY)
-                        let c2 = CGPoint(x: end.x - dx, y: end.y + bowY)
-                        segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
-                        endPoint = end
-                        let t = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
-                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - start.x, y: end.y - start.y)
                     }
+
+                    let negCost = abs(cVal(start) - negC) + abs(cVal(end) - negC)
+                    let posCost = abs(cVal(start) - posC) + abs(cVal(end) - posC)
+                    let chooseNeg = (negCost < posCost) || (abs(negCost - posCost) < 1 && cVal(end) <= cVal(start))
+                    let detourStep: CGFloat = isH ? 24 : 26
+                    let chosenC: CGFloat
+                    if chooseNeg {
+                        chosenC = negC - CGFloat(leftTopDetourCounter) * detourStep
+                        leftTopDetourCounter += 1
+                    } else {
+                        chosenC = posC + CGFloat(rightBottomDetourCounter) * detourStep
+                        rightBottomDetourCounter += 1
+                    }
+
+                    let exitedSide = nodes[uIdx].shape == .diamond || abs(chosenC - cMid(fromFrame)) > cSpan(fromFrame) * 0.45
+                    if exitedSide {
+                        start = makePt(pMid(fromFrame), chosenC < cMid(fromFrame) ? cMin(fromFrame) : cMax(fromFrame))
+                    }
+                    let apex = makePt(pMid(blockingUnion), chosenC)
+                    let c1 = exitedSide
+                        ? makePt(pVal(start), chosenC)
+                        : makePt(pVal(start) + (pVal(apex) - pVal(start)) * 0.25, cVal(start) + (chosenC - cVal(start)) * 0.7)
+                    let c2 = makePt(pVal(apex) - (pVal(apex) - pVal(start)) * 0.45, chosenC)
+                    let c3 = makePt(pVal(apex) + (pVal(end) - pVal(apex)) * 0.45, chosenC)
+                    let c4 = makePt(pVal(end) - (pVal(end) - pVal(apex)) * 0.45, cVal(end))
+                    segments = [
+                        GraphCubicSegment(start: start, c1: c1, c2: c2, end: apex),
+                        GraphCubicSegment(start: apex, c1: c3, c2: c4, end: end)
+                    ]
+                    endPoint = end
+                    let t = CGPoint(x: end.x - c4.x, y: end.y - c4.y)
+                    endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - apex.x, y: end.y - apex.y)
                 } else {
-                    let downward = toFrame.midY >= fromFrame.midY
-                    let portSpread = hasParallel ? parallelOffset * min(16, min(fromFrame.width, toFrame.width) * 0.25) : 0
-                    var start = CGPoint(x: fromFrame.midX + portSpread, y: downward ? fromFrame.maxY : fromFrame.minY)
-                    let end = CGPoint(x: toFrame.midX + portSpread, y: downward ? toFrame.minY : toFrame.maxY)
-
-                    let intermediateIndices: [Int] = (maxP - minP > 1)
-                        ? nodes.indices.filter { idx in
-                            guard idx != uIdx && idx != vIdx, let p = posOfLayer[nodes[idx].layer] else { return false }
-                            return p > minP && p < maxP
-                        }
-                        : []
-                    let blocking = intermediateIndices.filter {
-                        segmentIntersectsRect(start, end, nodes[$0].frame.insetBy(dx: -18, dy: -6))
-                    }
-
-                    if !blocking.isEmpty {
-                        var blockingUnion = nodes[blocking[0]].frame
-                        for idx in blocking.dropFirst() {
-                            blockingUnion = blockingUnion.union(nodes[idx].frame)
-                        }
-                        let clearance: CGFloat = hasLabel ? 40 : 24
-                        var leftX = blockingUnion.minX - clearance
-                        var rightX = blockingUnion.maxX + clearance
-
-                        var changed = true
-                        while changed {
-                            changed = false
-                            for idx in intermediateIndices {
-                                let f = nodes[idx].frame
-                                if leftX >= f.minX - 18 && leftX <= f.maxX + 18 {
-                                    leftX = f.minX - clearance
-                                    changed = true
-                                }
-                                if rightX >= f.minX - 18 && rightX <= f.maxX + 18 {
-                                    rightX = f.maxX + clearance
-                                    changed = true
-                                }
-                            }
-                        }
-
-                        let leftCost = abs(start.x - leftX) + abs(end.x - leftX)
-                        let rightCost = abs(start.x - rightX) + abs(end.x - rightX)
-                        let chooseLeft = (leftCost < rightCost) || (abs(leftCost - rightCost) < 1 && end.x <= start.x)
-                        let chosenX: CGFloat
-                        if chooseLeft {
-                            chosenX = leftX - CGFloat(leftTopDetourCounter) * 26
-                            leftTopDetourCounter += 1
-                        } else {
-                            chosenX = rightX + CGFloat(rightBottomDetourCounter) * 26
-                            rightBottomDetourCounter += 1
-                        }
-
-                        let exitedSide = nodes[uIdx].shape == .diamond || abs(chosenX - fromFrame.midX) > fromFrame.width * 0.45
-                        if exitedSide {
-                            start = CGPoint(x: chosenX < fromFrame.midX ? fromFrame.minX : fromFrame.maxX, y: fromFrame.midY)
-                        }
-                        let apex = CGPoint(x: chosenX, y: blockingUnion.midY)
-                        let c1 = exitedSide
-                            ? CGPoint(x: chosenX, y: start.y)
-                            : CGPoint(x: start.x + (chosenX - start.x) * 0.7, y: start.y + (apex.y - start.y) * 0.25)
-                        let c2 = CGPoint(x: chosenX, y: apex.y - (apex.y - start.y) * 0.45)
-                        let c3 = CGPoint(x: chosenX, y: apex.y + (end.y - apex.y) * 0.45)
-                        let c4 = CGPoint(x: end.x, y: end.y - (end.y - apex.y) * 0.45)
-                        segments = [
-                            GraphCubicSegment(start: start, c1: c1, c2: c2, end: apex),
-                            GraphCubicSegment(start: apex, c1: c3, c2: c4, end: end)
-                        ]
-                        endPoint = end
-                        let t = CGPoint(x: end.x - c4.x, y: end.y - c4.y)
-                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - apex.x, y: end.y - apex.y)
-                    } else {
-                        let dy = (end.y - start.y) * 0.45
-                        let bowX = hasParallel ? parallelOffset * 52 : 0
-                        let c1 = CGPoint(x: start.x + bowX, y: start.y + dy)
-                        let c2 = CGPoint(x: end.x + bowX, y: end.y - dy)
-                        segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
-                        endPoint = end
-                        let t = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
-                        endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - start.x, y: end.y - start.y)
-                    }
+                    let dp = (pVal(end) - pVal(start)) * 0.45
+                    let bowC = hasParallel ? parallelOffset * (isH ? 46 : 52) : 0
+                    let c1 = makePt(pVal(start) + dp, cVal(start) + bowC)
+                    let c2 = makePt(pVal(end) - dp, cVal(end) + bowC)
+                    segments = [GraphCubicSegment(start: start, c1: c1, c2: c2, end: end)]
+                    endPoint = end
+                    let t = CGPoint(x: end.x - c2.x, y: end.y - c2.y)
+                    endTangent = hypot(t.x, t.y) > 0.01 ? t : CGPoint(x: end.x - start.x, y: end.y - start.y)
                 }
             }
 
@@ -2857,8 +3050,8 @@ enum MermaidGraphLayoutEngine {
         }
 
         // 3. Collision-aware edge label pill placement (avoiding all nodes and previously placed pills).
-        let pillFont = MermaidTypography.nsFont(size: 10, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
-        let pillLineHeight = ceil(pillFont.ascender - pillFont.descender + pillFont.leading + 2)
+        let pillFont = MermaidTypography.ctFont(size: 10, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
+        let pillLineHeight = MermaidTypography.lineHeight(for: pillFont, extra: 2)
         var placedPillRects: [CGRect] = []
         let nodeObstacles = nodes.map { $0.frame.insetBy(dx: -4, dy: -4) }
 
@@ -2868,7 +3061,7 @@ enum MermaidGraphLayoutEngine {
             let wrapped = lines.joined(separator: "\n")
             var maxLineW: CGFloat = 0
             for line in lines {
-                maxLineW = max(maxLineW, (line as NSString).size(withAttributes: [.font: pillFont]).width)
+                maxLineW = max(maxLineW, MermaidTypography.measureLineWidth(line, font: pillFont))
             }
             let pillSize = CGSize(
                 width: ceil(maxLineW) + 14,
@@ -3151,9 +3344,10 @@ struct MermaidDiagramView: View {
     ) -> CGSize {
         let style = textStyle.merged(fontFamily: fontFamily)
         if let graphLayout = graphLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style) {
+            let safeZoom = MermaidSafetyLimits.clampedZoom(for: graphLayout.canvasSize, requestedZoom: zoomScale)
             return CGSize(
-                width: ceil(graphLayout.canvasSize.width * zoomScale),
-                height: ceil(graphLayout.canvasSize.height * zoomScale)
+                width: ceil(graphLayout.canvasSize.width * safeZoom),
+                height: ceil(graphLayout.canvasSize.height * safeZoom)
             )
         }
         switch diagram {
@@ -3161,9 +3355,10 @@ struct MermaidDiagramView: View {
             let computed = MermaidRenderCache.shared.sequenceLayout(for: sequence, textStyle: style) {
                 MermaidSequenceCanvasView.computeLayout(for: sequence, fontFamily: style.fontFamily, textStyle: style)
             }
+            let safeZoom = MermaidSafetyLimits.clampedZoom(for: computed.size, requestedZoom: zoomScale)
             return CGSize(
-                width: ceil(computed.size.width * zoomScale),
-                height: ceil(computed.size.height * zoomScale)
+                width: ceil(computed.size.width * safeZoom),
+                height: ceil(computed.size.height * safeZoom)
             )
         case .pie(let pie):
             return MermaidPieCanvasView.preferredSize(for: pie, zoomScale: zoomScale, fontFamily: style.fontFamily, textStyle: style)
@@ -3212,14 +3407,15 @@ private struct MermaidGraphCanvasView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let effectiveZoom = MermaidSafetyLimits.clampedZoom(for: layout.canvasSize, requestedZoom: zoomScale)
         let scaledSize = CGSize(
-            width: ceil(layout.canvasSize.width * zoomScale),
-            height: ceil(layout.canvasSize.height * zoomScale)
+            width: ceil(layout.canvasSize.width * effectiveZoom),
+            height: ceil(layout.canvasSize.height * effectiveZoom)
         )
 
         Canvas { context, _ in
             _ = colorScheme
-            context.scaleBy(x: zoomScale, y: zoomScale)
+            context.scaleBy(x: effectiveZoom, y: effectiveZoom)
 
             // 1. Subgraph containers
             let subgraphTitleFont = MermaidTypography.font(size: 10.5, weight: .semibold, family: fontFamily, textStyle: textStyle)
@@ -3269,9 +3465,9 @@ private struct MermaidGraphCanvasView: View {
             }
 
             // 3. Edge Label Pills (drawn above lines, collision-resolved during layout)
-            let pillNSFont = MermaidTypography.nsFont(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle)
+            let pillCTFont = MermaidTypography.ctFont(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle)
             let pillFont = MermaidTypography.font(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle)
-            let pillLineHeight = ceil(pillNSFont.ascender - pillNSFont.descender + pillNSFont.leading + 2)
+            let pillLineHeight = MermaidTypography.lineHeight(for: pillCTFont, extra: 2)
             for routed in layout.routedEdges {
                 guard let label = routed.wrappedLabel ?? routed.label,
                       !label.isEmpty,
@@ -3381,48 +3577,53 @@ private struct MermaidGraphCanvasView: View {
             context.stroke(cap, with: .color(borderColor), lineWidth: 1.1)
         }
 
-        if node.subtitleLines.isEmpty {
-            let font = MermaidTypography.nsFont(size: 12, weight: .medium, family: fontFamily, textStyle: textStyle)
-            let maxW = node.shape == .diamond ? node.frame.width * 0.62 : node.frame.width - 14
-            let wrapped = MermaidGraphLayoutEngine.wrapText(node.title, font: font, maxWidth: max(28, maxW)).joined(separator: "\n")
+        if node.subtitleLines.isEmpty && node.compartmentHeaderHeight <= 0 {
+            let wrapped = (node.wrappedTitleLines.isEmpty ? [node.title] : node.wrappedTitleLines).joined(separator: "\n")
             let text = Text(wrapped)
                 .font(MermaidTypography.font(size: 12, weight: .medium, family: fontFamily, textStyle: textStyle))
                 .foregroundStyle(Color.difText)
             let centerY = node.shape == .database ? node.frame.midY + 4 : node.frame.midY
             context.draw(text, at: CGPoint(x: node.frame.midX, y: centerY), anchor: .center)
         } else {
-            // Class / ER compartment node
-            let titleLines = node.title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-            let headerHeight = CGFloat(max(1, titleLines.count)) * 16 + 10
+            // Class / ER compartment node using exact layout-computed header height and pre-wrapped lines.
+            let titleLines = node.wrappedTitleLines.isEmpty
+                ? node.title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                : node.wrappedTitleLines
+            let headerHeight = node.compartmentHeaderHeight > 0
+                ? min(node.frame.height, node.compartmentHeaderHeight)
+                : CGFloat(max(1, titleLines.count)) * 16 + 12
             let headerRect = CGRect(x: node.frame.minX, y: node.frame.minY, width: node.frame.width, height: headerHeight)
             let headerFill = Path(roundedRect: headerRect, cornerRadius: 4)
             context.fill(headerFill, with: .color(Color.difChip.opacity(0.65)))
 
-            let titleText = Text(node.title)
+            let titleText = Text(titleLines.joined(separator: "\n"))
                 .font(MermaidTypography.font(size: 11.5, weight: .semibold, family: fontFamily, textStyle: textStyle))
                 .foregroundStyle(Color.difText)
             context.draw(titleText, at: CGPoint(x: headerRect.midX, y: headerRect.midY), anchor: .center)
 
-            var sep = Path()
-            sep.move(to: CGPoint(x: node.frame.minX, y: headerRect.maxY))
-            sep.addLine(to: CGPoint(x: node.frame.maxX, y: headerRect.maxY))
-            context.stroke(sep, with: .color(Color.difHairline), lineWidth: 0.9)
+            let bodyLines = node.wrappedSubtitleLines.isEmpty ? node.subtitleLines : node.wrappedSubtitleLines
+            if !bodyLines.isEmpty {
+                var sep = Path()
+                sep.move(to: CGPoint(x: node.frame.minX, y: headerRect.maxY))
+                sep.addLine(to: CGPoint(x: node.frame.maxX, y: headerRect.maxY))
+                context.stroke(sep, with: .color(Color.difHairline), lineWidth: 0.9)
 
-            let bodyStr = node.subtitleLines.joined(separator: "\n")
-            let bodyText = Text(bodyStr)
-                .font(MermaidTypography.font(
-                    size: 10,
-                    weight: .regular,
-                    design: textStyle.merged(fontFamily: fontFamily).fontFamily == nil ? .monospaced : .default,
-                    family: fontFamily,
-                    textStyle: textStyle
-                ))
-                .foregroundStyle(Color.difText2)
-            context.draw(
-                bodyText,
-                at: CGPoint(x: node.frame.minX + 9, y: headerRect.maxY + 6),
-                anchor: .topLeading
-            )
+                let bodyStr = bodyLines.joined(separator: "\n")
+                let bodyText = Text(bodyStr)
+                    .font(MermaidTypography.font(
+                        size: 10,
+                        weight: .regular,
+                        design: textStyle.merged(fontFamily: fontFamily).fontFamily == nil ? .monospaced : .default,
+                        family: fontFamily,
+                        textStyle: textStyle
+                    ))
+                    .foregroundStyle(Color.difText2)
+                context.draw(
+                    bodyText,
+                    at: CGPoint(x: node.frame.minX + 9, y: headerRect.maxY + 6),
+                    anchor: .topLeading
+                )
+            }
         }
     }
 
@@ -3468,6 +3669,9 @@ private struct MermaidSequenceBlockFrame: Sendable {
 private struct MermaidSequenceLayoutData: Sendable {
     var columnXs: [CGFloat]
     var columnWidths: [CGFloat]
+    var wrappedParticipantTitles: [String]
+    var headerBoxHeight: CGFloat
+    var footerBoxHeight: CGFloat
     var headerTopY: CGFloat
     var headerBottomY: CGFloat
     var footerTopY: CGFloat
@@ -3492,14 +3696,15 @@ fileprivate struct MermaidSequenceCanvasView: View {
         let computed = MermaidRenderCache.shared.sequenceLayout(for: diagram, textStyle: style) {
             Self.computeLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style)
         }
+        let effectiveZoom = MermaidSafetyLimits.clampedZoom(for: computed.size, requestedZoom: zoomScale)
         let scaledSize = CGSize(
-            width: ceil(computed.size.width * zoomScale),
-            height: ceil(computed.size.height * zoomScale)
+            width: ceil(computed.size.width * effectiveZoom),
+            height: ceil(computed.size.height * effectiveZoom)
         )
 
         Canvas { context, _ in
             _ = colorScheme
-            context.scaleBy(x: zoomScale, y: zoomScale)
+            context.scaleBy(x: effectiveZoom, y: effectiveZoom)
 
             // 1. Optional diagram title
             if let title = diagram.title, !title.isEmpty {
@@ -3559,14 +3764,19 @@ fileprivate struct MermaidSequenceCanvasView: View {
             for (idx, participant) in diagram.participants.enumerated() {
                 let x = computed.columnXs[idx]
                 let w = computed.columnWidths[idx]
+                let wrappedTitle = idx < computed.wrappedParticipantTitles.count
+                    ? computed.wrappedParticipantTitles[idx]
+                    : (participant.isActor ? "◉ \(participant.alias)" : participant.alias)
                 drawParticipantBox(
                     participant,
-                    rect: CGRect(x: x - w * 0.5, y: computed.headerTopY, width: w, height: 34),
+                    title: wrappedTitle,
+                    rect: CGRect(x: x - w * 0.5, y: computed.headerTopY, width: w, height: computed.headerBoxHeight),
                     in: &context
                 )
                 drawParticipantBox(
                     participant,
-                    rect: CGRect(x: x - w * 0.5, y: computed.footerTopY, width: w, height: 30),
+                    title: wrappedTitle,
+                    rect: CGRect(x: x - w * 0.5, y: computed.footerTopY, width: w, height: computed.footerBoxHeight),
                     in: &context
                 )
             }
@@ -3662,15 +3872,19 @@ fileprivate struct MermaidSequenceCanvasView: View {
         .frame(width: scaledSize.width, height: scaledSize.height)
     }
 
-    private func drawParticipantBox(_ p: MermaidSequenceParticipant, rect: CGRect, in context: inout GraphicsContext) {
+    private func drawParticipantBox(_ p: MermaidSequenceParticipant, title: String, rect: CGRect, in context: inout GraphicsContext) {
         let path = Path(roundedRect: rect, cornerRadius: 6)
         context.fill(path, with: .color(Color.difPanel))
         context.stroke(path, with: .color(p.isActor ? Color.difAccent : Color.difHairline), lineWidth: 1.15)
-        let title = p.isActor ? "◉ \(p.alias)" : p.alias
-        let t = Text(title)
-            .font(MermaidTypography.font(size: 11.5, weight: .semibold, family: fontFamily, textStyle: textStyle))
-            .foregroundStyle(Color.difText)
-        context.draw(t, at: CGPoint(x: rect.midX, y: rect.midY), anchor: .center)
+        drawSequenceText(
+            title,
+            fontSize: 11.5,
+            weight: .semibold,
+            color: .difText,
+            at: CGPoint(x: rect.midX, y: rect.midY),
+            anchor: .center,
+            in: &context
+        )
     }
 
     private func drawSequenceText(
@@ -3690,8 +3904,8 @@ fileprivate struct MermaidSequenceCanvasView: View {
             context.draw(t, at: point, anchor: anchor)
             return
         }
-        let nsFont = MermaidTypography.nsFont(size: fontSize, weight: weight, family: fontFamily, textStyle: textStyle)
-        let lineHeight = ceil(nsFont.ascender - nsFont.descender + nsFont.leading + 2)
+        let ctFont = MermaidTypography.ctFont(size: fontSize, weight: weight, family: fontFamily, textStyle: textStyle)
+        let lineHeight = MermaidTypography.lineHeight(for: ctFont, extra: 2)
         let totalH = CGFloat(lines.count) * lineHeight
         for (idx, line) in lines.enumerated() {
             let y: CGFloat = if anchor == .bottom {
@@ -3720,39 +3934,50 @@ fileprivate struct MermaidSequenceCanvasView: View {
 
     private nonisolated static func measureText(
         _ text: String,
-        font: NSFont
+        font: CTFont
     ) -> (width: CGFloat, lineCount: Int, lineHeight: CGFloat) {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         var maxW: CGFloat = 0
         for line in lines {
-            let w = (String(line) as NSString).size(withAttributes: [.font: font]).width
+            let w = MermaidTypography.measureLineWidth(String(line), font: font)
             maxW = max(maxW, w)
         }
-        let lineHeight = ceil(font.ascender - font.descender + font.leading + 2)
+        let lineHeight = MermaidTypography.lineHeight(for: font, extra: 2)
         return (ceil(maxW), max(1, lines.count), lineHeight)
     }
 
     nonisolated static func computeLayout(for diagram: MermaidSequenceDiagram, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> LayoutData {
         let style = textStyle.merged(fontFamily: fontFamily)
         let pIndex = Dictionary(uniqueKeysWithValues: diagram.participants.enumerated().map { ($1.id, $0) })
-        let titleFont = MermaidTypography.nsFont(size: 11.5, weight: .semibold, family: style.fontFamily, textStyle: style)
-        let diagramTitleFont = MermaidTypography.nsFont(size: 12.5, weight: .semibold, family: style.fontFamily, textStyle: style)
-        let msgFont = MermaidTypography.nsFont(size: 11, weight: .medium, family: style.fontFamily, textStyle: style)
-        let selfMsgFont = MermaidTypography.nsFont(size: 10.5, weight: .medium, family: style.fontFamily, textStyle: style)
-        let noteFont = MermaidTypography.nsFont(size: 10.5, weight: .regular, family: style.fontFamily, textStyle: style)
-        let badgeFont = MermaidTypography.nsFont(size: 10, weight: .semibold, family: style.fontFamily, textStyle: style)
+        let titleFont = MermaidTypography.ctFont(size: 11.5, weight: .semibold, family: style.fontFamily, textStyle: style)
+        let diagramTitleFont = MermaidTypography.ctFont(size: 12.5, weight: .semibold, family: style.fontFamily, textStyle: style)
+        let msgFont = MermaidTypography.ctFont(size: 11, weight: .medium, family: style.fontFamily, textStyle: style)
+        let selfMsgFont = MermaidTypography.ctFont(size: 10.5, weight: .medium, family: style.fontFamily, textStyle: style)
+        let noteFont = MermaidTypography.ctFont(size: 10.5, weight: .regular, family: style.fontFamily, textStyle: style)
+        let badgeFont = MermaidTypography.ctFont(size: 10, weight: .semibold, family: style.fontFamily, textStyle: style)
 
-        let colWidths: [CGFloat] = diagram.participants.map { p in
-            let title = p.isActor ? "◉ \(p.alias)" : p.alias
-            let w = (title as NSString).size(withAttributes: [.font: titleFont]).width
-            return max(84, ceil(w) + 24)
+        var wrappedParticipantTitles: [String] = []
+        var colWidths: [CGFloat] = []
+        var maxParticipantLines = 1
+        let participantLineH = MermaidTypography.lineHeight(for: titleFont, extra: 2)
+        for p in diagram.participants {
+            let rawTitle = p.isActor ? "◉ \(p.alias)" : p.alias
+            let lines = MermaidGraphLayoutEngine.wrapText(rawTitle, font: titleFont, maxWidth: 220)
+            maxParticipantLines = max(maxParticipantLines, lines.count)
+            let wrapped = lines.joined(separator: "\n")
+            wrappedParticipantTitles.append(wrapped)
+            let w = measureText(wrapped, font: titleFont).width
+            colWidths.append(max(84, w + 24))
         }
+        let headerBoxHeight = max(34, CGFloat(maxParticipantLines) * participantLineH + 14)
+        let footerBoxHeight = max(30, CGFloat(maxParticipantLines) * participantLineH + 12)
 
         // Compute minimum gap between adjacent columns.
         // Pass 1: cross-column messages; Pass 2: self-messages and notes.
         let count = diagram.participants.count
         var gapAfter = Array(repeating: CGFloat(130), count: max(1, count))
         var preScanMsgNum = 0
+        var wrappedCrossByNumber: [Int: String] = [:]
         var selfMessages: [(index: Int, col: Int, label: String)] = []
         var noteEntries: [(position: MermaidNotePosition, indices: [Int], wrapped: String, width: CGFloat)] = []
 
@@ -3767,7 +3992,10 @@ fileprivate struct MermaidSequenceCanvasView: View {
                     if i != j {
                         let low = min(i, j)
                         let high = max(i, j)
-                        let textW = measureText(label, font: msgFont).width + 44
+                        let wrapped = MermaidGraphLayoutEngine.wrapText(label, font: msgFont, maxWidth: 360)
+                            .joined(separator: "\n")
+                        wrappedCrossByNumber[preScanMsgNum] = wrapped
+                        let textW = measureText(wrapped, font: msgFont).width + 44
                         let perSpan = ceil(textW / CGFloat(high - low))
                         for c in low..<high {
                             gapAfter[c] = max(gapAfter[c], perSpan)
@@ -3857,7 +4085,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
 
         let hasTitle = !(diagram.title ?? "").isEmpty
         let headerTopY: CGFloat = hasTitle ? 34 : 16
-        let headerBottomY = headerTopY + 34
+        let headerBottomY = headerTopY + headerBoxHeight
         var yCursor = headerBottomY + 18
         var msgNum = 0
         var noteCursor = 0
@@ -3885,7 +4113,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
                         spanMinX = min(spanMinX, colXs[fromIdx] - 48)
                         spanMaxX = max(spanMaxX, colXs[fromIdx] + 42 + measured.width + 16)
                     } else {
-                        resolvedText = diagram.autonumber ? "\(msgNum). \(text)" : text
+                        resolvedText = wrappedCrossByNumber[msgNum] ?? (diagram.autonumber ? "\(msgNum). \(text)" : text)
                         let measured = measureText(resolvedText, font: msgFont)
                         rowH = max(38, CGFloat(measured.lineCount) * measured.lineHeight + 22)
                         let midX = (colXs[fromIdx] + colXs[toIdx]) * 0.5
@@ -3979,11 +4207,14 @@ fileprivate struct MermaidSequenceCanvasView: View {
 
         _ = walk(diagram.elements, depth: 0)
         let footerTopY = yCursor + 10
-        let totalHeight = footerTopY + 46
+        let totalHeight = footerTopY + footerBoxHeight + 16
 
         return LayoutData(
             columnXs: colXs,
             columnWidths: colWidths,
+            wrappedParticipantTitles: wrappedParticipantTitles,
+            headerBoxHeight: headerBoxHeight,
+            footerBoxHeight: footerBoxHeight,
             headerTopY: headerTopY,
             headerBottomY: headerBottomY,
             footerTopY: footerTopY,
@@ -4022,32 +4253,33 @@ fileprivate struct MermaidPieCanvasView: View {
 
     nonisolated static func preferredSize(for chart: MermaidPieChart, zoomScale: CGFloat = 1.0, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> CGSize {
         let style = textStyle.merged(fontFamily: fontFamily)
-        let diameter = Metrics.radius * 2 * zoomScale
+        let safeScale = zoomScale.isFinite ? max(0.2, min(2.5, zoomScale)) : 1.0
+        let diameter = Metrics.radius * 2 * safeScale
         let canvasSide = diameter + Metrics.canvasPad
         let legendWidth = chart.slices.isEmpty
-            ? Metrics.legendMinWidth * zoomScale
-            : Metrics.legendMaxWidth * zoomScale
-        let hStackWidth = canvasSide + Metrics.hSpacing * zoomScale + legendWidth
+            ? Metrics.legendMinWidth * safeScale
+            : Metrics.legendMaxWidth * safeScale
+        let hStackWidth = canvasSide + Metrics.hSpacing * safeScale + legendWidth
 
         var titleWidth: CGFloat = 0
         var titleHeight: CGFloat = 0
         if let title = chart.title, !title.isEmpty {
-            let titleFont = MermaidTypography.nsFont(size: Metrics.titleFontSize * zoomScale, weight: .semibold, family: style.fontFamily, textStyle: style)
-            titleWidth = ceil((title as NSString).size(withAttributes: [.font: titleFont]).width)
-            titleHeight = ceil(titleFont.ascender - titleFont.descender + titleFont.leading + 2) + Metrics.vSpacing * zoomScale
+            let titleFont = MermaidTypography.ctFont(size: Metrics.titleFontSize * safeScale, weight: .semibold, family: style.fontFamily, textStyle: style)
+            titleWidth = ceil(MermaidTypography.measureLineWidth(title, font: titleFont))
+            titleHeight = MermaidTypography.lineHeight(for: titleFont, extra: 2) + Metrics.vSpacing * safeScale
         }
 
-        let rowFont = MermaidTypography.nsFont(size: Metrics.labelFontSize * zoomScale, weight: .medium, family: style.fontFamily, textStyle: style)
-        let rowHeight = max(Metrics.swatchSize * zoomScale, ceil(rowFont.ascender - rowFont.descender + rowFont.leading + 2))
+        let rowFont = MermaidTypography.ctFont(size: Metrics.labelFontSize * safeScale, weight: .medium, family: style.fontFamily, textStyle: style)
+        let rowHeight = max(Metrics.swatchSize * safeScale, MermaidTypography.lineHeight(for: rowFont, extra: 2))
         let legendHeight: CGFloat = chart.slices.isEmpty
             ? 0
-            : CGFloat(chart.slices.count) * rowHeight + CGFloat(max(0, chart.slices.count - 1)) * (Metrics.legendRowSpacing * zoomScale)
+            : CGFloat(chart.slices.count) * rowHeight + CGFloat(max(0, chart.slices.count - 1)) * (Metrics.legendRowSpacing * safeScale)
 
         let contentWidth = max(hStackWidth, titleWidth)
         let contentHeight = titleHeight + max(canvasSide, legendHeight)
         return CGSize(
-            width: ceil(contentWidth + Metrics.outerPadding * 2 * zoomScale),
-            height: ceil(contentHeight + Metrics.outerPadding * 2 * zoomScale)
+            width: min(MermaidSafetyLimits.maxRenderCanvasPoints, ceil(contentWidth + Metrics.outerPadding * 2 * safeScale)),
+            height: min(MermaidSafetyLimits.maxRenderCanvasPoints, ceil(contentHeight + Metrics.outerPadding * 2 * safeScale))
         )
     }
 
@@ -4063,26 +4295,31 @@ fileprivate struct MermaidPieCanvasView: View {
     ]
 
     var body: some View {
-        let total = chart.slices.reduce(0) { $0 + $1.value }
-        let radius: CGFloat = Metrics.radius * zoomScale
+        let validSlices = chart.slices.filter { $0.value.isFinite && $0.value > 0 }
+        let rawTotal = validSlices.reduce(0.0) { $0 + $1.value }
+        let total = (rawTotal.isFinite && rawTotal > 0) ? rawTotal : 0
+        let safeZoom = zoomScale.isFinite ? max(0.2, min(2.5, zoomScale)) : 1.0
+        let radius: CGFloat = Metrics.radius * safeZoom
         let diameter = radius * 2
-        let legendWidth: CGFloat = Metrics.legendMaxWidth * zoomScale
+        let legendWidth: CGFloat = Metrics.legendMaxWidth * safeZoom
 
-        VStack(alignment: .leading, spacing: Metrics.vSpacing * zoomScale) {
+        VStack(alignment: .leading, spacing: Metrics.vSpacing * safeZoom) {
             if let title = chart.title, !title.isEmpty {
                 Text(title)
-                    .font(MermaidTypography.font(size: Metrics.titleFontSize * zoomScale, weight: .semibold, family: fontFamily, textStyle: textStyle))
+                    .font(MermaidTypography.font(size: Metrics.titleFontSize * safeZoom, weight: .semibold, family: fontFamily, textStyle: textStyle))
                     .foregroundStyle(Color.difText)
             }
 
-            HStack(alignment: .center, spacing: Metrics.hSpacing * zoomScale) {
+            HStack(alignment: .center, spacing: Metrics.hSpacing * safeZoom) {
                 Canvas { context, size in
                     _ = colorScheme
+                    guard total > 0 else { return }
                     let center = CGPoint(x: size.width * 0.5, y: size.height * 0.5)
                     var startAngle = Angle.degrees(-90)
 
-                    for (index, slice) in chart.slices.enumerated() {
-                        let fraction = total > 0 ? slice.value / total : 0
+                    for (index, slice) in validSlices.enumerated() {
+                        let fraction = slice.value / total
+                        guard fraction.isFinite, fraction > 0 else { continue }
                         let sweep = Angle.degrees(fraction * 360)
                         let endAngle = startAngle + sweep
                         let color = Self.slicePalette[index % Self.slicePalette.count]
@@ -4099,23 +4336,23 @@ fileprivate struct MermaidPieCanvasView: View {
                 }
                 .frame(width: diameter + Metrics.canvasPad, height: diameter + Metrics.canvasPad)
 
-                VStack(alignment: .leading, spacing: Metrics.legendRowSpacing * zoomScale) {
-                    ForEach(Array(chart.slices.enumerated()), id: \.offset) { index, slice in
+                VStack(alignment: .leading, spacing: Metrics.legendRowSpacing * safeZoom) {
+                    ForEach(Array(validSlices.enumerated()), id: \.offset) { index, slice in
                         let pct = total > 0 ? (slice.value / total) * 100 : 0
-                        HStack(spacing: Metrics.legendItemSpacing * zoomScale) {
+                        HStack(spacing: Metrics.legendItemSpacing * safeZoom) {
                             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                                 .fill(Self.slicePalette[index % Self.slicePalette.count])
-                                .frame(width: Metrics.swatchSize * zoomScale, height: Metrics.swatchSize * zoomScale)
+                                .frame(width: Metrics.swatchSize * safeZoom, height: Metrics.swatchSize * safeZoom)
                             Text(slice.label)
-                                .font(MermaidTypography.font(size: Metrics.labelFontSize * zoomScale, weight: .medium, family: fontFamily, textStyle: textStyle))
+                                .font(MermaidTypography.font(size: Metrics.labelFontSize * safeZoom, weight: .medium, family: fontFamily, textStyle: textStyle))
                                 .foregroundStyle(Color.difText)
                                 .lineLimit(1)
                             Spacer(minLength: 6)
                             Text(chart.showData
-                                 ? String(format: "%.0f%% (%.4g)", pct, slice.value)
-                                 : String(format: "%.0f%%", pct))
+                                 ? String(format: "%.0f%% (%.4g)", pct.isFinite ? pct : 0, slice.value)
+                                 : String(format: "%.0f%%", pct.isFinite ? pct : 0))
                                 .font(MermaidTypography.font(
-                                    size: Metrics.valueFontSize * zoomScale,
+                                    size: Metrics.valueFontSize * safeZoom,
                                     design: textStyle.merged(fontFamily: fontFamily).fontFamily == nil ? .monospaced : .default,
                                     family: fontFamily,
                                     textStyle: textStyle
@@ -4124,10 +4361,10 @@ fileprivate struct MermaidPieCanvasView: View {
                         }
                     }
                 }
-                .frame(minWidth: Metrics.legendMinWidth * zoomScale, maxWidth: legendWidth)
+                .frame(minWidth: Metrics.legendMinWidth * safeZoom, maxWidth: legendWidth)
             }
         }
-        .padding(Metrics.outerPadding * zoomScale)
+        .padding(Metrics.outerPadding * safeZoom)
     }
 }
 
@@ -4174,14 +4411,18 @@ struct MermaidFullscreenPreviewSheet: View {
         let idealW = min(maxW, max(820, ceil(content.width * 1.15) + 80))
 
         let naturalWidth = max(1, content.width)
+        let naturalHeight = max(1, content.height)
         let availableWidth = max(320, idealW - 56)
+        let availableHeight = max(320, maxH - 124)
+        let fitScale = min(availableWidth / naturalWidth, availableHeight / naturalHeight)
+        let maxSafe = MermaidSafetyLimits.maxSafeZoom(for: content)
         let initialZoom: CGFloat
-        if naturalWidth * 1.15 <= availableWidth {
-            initialZoom = 1.15
-        } else if naturalWidth <= availableWidth {
-            initialZoom = 1.0
+        if fitScale >= 1.15 {
+            initialZoom = min(1.15, maxSafe)
+        } else if fitScale >= 1.0 {
+            initialZoom = min(1.0, maxSafe)
         } else {
-            initialZoom = max(0.65, min(1.0, availableWidth / naturalWidth))
+            initialZoom = min(maxSafe, max(0.35, min(1.0, fitScale)))
         }
 
         let idealH = min(maxH, max(480, ceil(content.height * initialZoom) + 124))
@@ -4193,12 +4434,20 @@ struct MermaidFullscreenPreviewSheet: View {
     }
 
     private func fitZoomToViewport() {
-        let naturalWidth = max(1, MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0, fontFamily: fontFamily, textStyle: textStyle).width)
-        let usableWidth = max(320, (viewportSize.width > 60 ? viewportSize.width : Self.preferredSheetSize(for: diagram, fontFamily: fontFamily, textStyle: textStyle).width) - 44)
-        zoom = max(0.35, min(2.0, usableWidth / naturalWidth))
+        let natural = MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0, fontFamily: fontFamily, textStyle: textStyle)
+        let naturalWidth = max(1, natural.width)
+        let naturalHeight = max(1, natural.height)
+        let fallbackSize = Self.preferredSheetSize(for: diagram, fontFamily: fontFamily, textStyle: textStyle)
+        let usableWidth = max(240, (viewportSize.width > 60 ? viewportSize.width : fallbackSize.width) - 44)
+        let usableHeight = max(240, (viewportSize.height > 60 ? viewportSize.height : (fallbackSize.height - 64)) - 44)
+        let fit = min(usableWidth / naturalWidth, usableHeight / naturalHeight)
+        let maxZoom = min(2.0, MermaidSafetyLimits.maxSafeZoom(for: natural))
+        zoom = max(0.25, min(maxZoom, fit))
     }
 
     var body: some View {
+        let naturalContentSize = MermaidDiagramView.preferredContentSize(for: diagram, zoomScale: 1.0, fontFamily: fontFamily, textStyle: textStyle)
+        let maxAllowedZoom = MermaidSafetyLimits.maxSafeZoom(for: naturalContentSize)
         let sheetSize = Self.preferredSheetSize(for: diagram, fontFamily: fontFamily, textStyle: textStyle)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -4216,7 +4465,7 @@ struct MermaidFullscreenPreviewSheet: View {
                 if !showSource {
                     HStack(spacing: 4) {
                         Button {
-                            zoom = max(0.35, (zoom - 0.15))
+                            zoom = max(0.25, (zoom - 0.15))
                         } label: {
                             Image(systemName: "minus.magnifyingglass")
                                 .font(.ui(size: 11, weight: .semibold))
@@ -4232,7 +4481,7 @@ struct MermaidFullscreenPreviewSheet: View {
                             .frame(minWidth: 40)
 
                         Button {
-                            zoom = min(2.5, (zoom + 0.15))
+                            zoom = min(maxAllowedZoom, (zoom + 0.15))
                         } label: {
                             Image(systemName: "plus.magnifyingglass")
                                 .font(.ui(size: 11, weight: .semibold))
@@ -4242,7 +4491,7 @@ struct MermaidFullscreenPreviewSheet: View {
                         .difHelp(L("Zoom in diagram", "放大图表"))
 
                         Button {
-                            zoom = 1.0
+                            zoom = min(1.0, maxAllowedZoom)
                         } label: {
                             Text("100%")
                                 .font(.code(10.5, weight: .medium))
@@ -4267,7 +4516,7 @@ struct MermaidFullscreenPreviewSheet: View {
                         }
                         .buttonStyle(.plain)
                         .fixedSize(horizontal: true, vertical: false)
-                        .difHelp(L("Fit diagram width to preview window", "按弹窗宽度自适应缩放"))
+                        .difHelp(L("Fit diagram to preview window", "按弹窗宽高自适应缩放"))
                     }
                     .foregroundStyle(Color.difText2)
                 }
@@ -4379,5 +4628,12 @@ struct MermaidFullscreenPreviewSheet: View {
             idealHeight: sheetSize.height,
             maxHeight: .infinity
         )
+        .onChange(of: diagram) { _, newDiagram in
+            showSource = false
+            zoom = Self.preferredLayout(for: newDiagram, fontFamily: fontFamily, textStyle: textStyle).initialZoom
+        }
+        .onChange(of: textStyle) { _, newStyle in
+            zoom = Self.preferredLayout(for: diagram, fontFamily: fontFamily, textStyle: newStyle).initialZoom
+        }
     }
 }

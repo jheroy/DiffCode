@@ -2,6 +2,281 @@ import AppKit
 import Foundation
 import SwiftUI
 
+// MARK: - Unified Bounded LRU Cache & Memory Pressure Registry
+
+protocol RenderCacheTrimmable: AnyObject, Sendable {
+    func trim(toByteFraction fraction: Double)
+}
+
+/// Coordinates memory-pressure trimming and theme-change eviction across all render/layout caches.
+final class RenderCacheRegistry: @unchecked Sendable {
+    static let shared = RenderCacheRegistry()
+
+    private struct Handler: @unchecked Sendable {
+        let clearOnMainActor: Bool
+        let appearanceSensitive: Bool
+        weak var target: (any RenderCacheTrimmable)?
+    }
+
+    private let lock = NSLock()
+    private var handlers: [Handler] = []
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var appearanceObserver: NSObjectProtocol?
+
+    private init() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = source.data
+            if event.contains(.critical) {
+                self.trimAll(toFraction: 0)
+            } else if event.contains(.warning) {
+                self.trimAll(toFraction: 0.25)
+            }
+        }
+        source.resume()
+        self.memoryPressureSource = source
+
+        appearanceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.trimAppearanceSensitive(toFraction: 0)
+        }
+    }
+
+    func register(
+        target: any RenderCacheTrimmable,
+        clearOnMainActor: Bool = false,
+        appearanceSensitive: Bool = false
+    ) {
+        lock.lock()
+        handlers.removeAll { $0.target == nil }
+        handlers.append(Handler(
+            clearOnMainActor: clearOnMainActor,
+            appearanceSensitive: appearanceSensitive,
+            target: target
+        ))
+        lock.unlock()
+    }
+
+    func trimAll(toFraction fraction: Double) {
+        lock.lock()
+        handlers.removeAll { $0.target == nil }
+        let snapshot = handlers
+        lock.unlock()
+        dispatchTrim(snapshot, toFraction: fraction)
+    }
+
+    func trimAppearanceSensitive(toFraction fraction: Double) {
+        lock.lock()
+        handlers.removeAll { $0.target == nil }
+        let snapshot = handlers.filter(\.appearanceSensitive)
+        lock.unlock()
+        dispatchTrim(snapshot, toFraction: fraction)
+    }
+
+    private func dispatchTrim(_ targets: [Handler], toFraction fraction: Double) {
+        let mainTargets = targets.filter(\.clearOnMainActor)
+        let backgroundTargets = targets.filter { !$0.clearOnMainActor }
+        for entry in backgroundTargets {
+            entry.target?.trim(toByteFraction: fraction)
+        }
+        if !mainTargets.isEmpty {
+            DispatchQueue.main.async {
+                for entry in mainTargets {
+                    entry.target?.trim(toByteFraction: fraction)
+                }
+            }
+        }
+    }
+}
+
+/// O(1) index-based doubly-linked-list LRU cache bounded by both entry count and estimated byte cost.
+final class BoundedLRUCache<Key: Hashable, Value>: RenderCacheTrimmable, @unchecked Sendable {
+    private struct Slot {
+        var key: Key?
+        var value: Value?
+        var cost: Int = 0
+        var prev: Int = -1
+        var next: Int = -1
+    }
+
+    private let lock = NSLock()
+    let maxEntries: Int
+    let maxBytes: Int
+
+    private var slots: [Slot] = []
+    private var freeIndices: [Int] = []
+    private var indexByKey: [Key: Int] = [:]
+    private var head: Int = -1
+    private var tail: Int = -1
+    private var _count: Int = 0
+    private var _totalBytes: Int = 0
+
+    init(
+        maxEntries: Int,
+        maxBytes: Int,
+        registerForMemoryPressure: Bool = true,
+        clearOnMainActor: Bool = false,
+        appearanceSensitive: Bool = false
+    ) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxBytes = max(1, maxBytes)
+        if registerForMemoryPressure {
+            RenderCacheRegistry.shared.register(
+                target: self,
+                clearOnMainActor: clearOnMainActor,
+                appearanceSensitive: appearanceSensitive
+            )
+        }
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _count
+    }
+
+    var totalBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _totalBytes
+    }
+
+    func get(_ key: Key) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = indexByKey[key] else { return nil }
+        moveToHead(idx)
+        return slots[idx].value
+    }
+
+    func set(_ value: Value, for key: Key, cost rawCost: Int = 64) {
+        let cost = max(1, rawCost)
+        guard cost <= maxBytes else {
+            remove(key)
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+
+        if let idx = indexByKey[key] {
+            _totalBytes = max(0, _totalBytes - slots[idx].cost) + cost
+            slots[idx].value = value
+            slots[idx].cost = cost
+            moveToHead(idx)
+            evictIfNeeded()
+            return
+        }
+
+        let idx: Int
+        if let reused = freeIndices.popLast() {
+            idx = reused
+            slots[idx] = Slot(key: key, value: value, cost: cost, prev: -1, next: head)
+        } else {
+            idx = slots.count
+            slots.append(Slot(key: key, value: value, cost: cost, prev: -1, next: head))
+        }
+        if head != -1 {
+            slots[head].prev = idx
+        } else {
+            tail = idx
+        }
+        head = idx
+        indexByKey[key] = idx
+        _count += 1
+        _totalBytes += cost
+        evictIfNeeded()
+    }
+
+    @discardableResult
+    func remove(_ key: Key) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let idx = indexByKey.removeValue(forKey: key) else { return nil }
+        let removed = slots[idx].value
+        unlinkAndFree(idx)
+        return removed
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        indexByKey.removeAll(keepingCapacity: false)
+        slots.removeAll(keepingCapacity: false)
+        freeIndices.removeAll(keepingCapacity: false)
+        head = -1
+        tail = -1
+        _count = 0
+        _totalBytes = 0
+    }
+
+    func trim(toByteFraction fraction: Double) {
+        if fraction <= 0 {
+            removeAll()
+            return
+        }
+        let clamped = min(1.0, fraction)
+        let targetBytes = Int(Double(maxBytes) * clamped)
+        let targetEntries = max(0, Int(Double(maxEntries) * clamped))
+        lock.lock()
+        defer { lock.unlock() }
+        while _count > targetEntries || _totalBytes > targetBytes {
+            guard tail != -1 else { break }
+            evictTail()
+        }
+    }
+
+    private func moveToHead(_ idx: Int) {
+        guard idx != head else { return }
+        let p = slots[idx].prev
+        let n = slots[idx].next
+        if p != -1 { slots[p].next = n }
+        if n != -1 { slots[n].prev = p } else { tail = p }
+        slots[idx].prev = -1
+        slots[idx].next = head
+        if head != -1 { slots[head].prev = idx }
+        head = idx
+        if tail == -1 { tail = idx }
+    }
+
+    private func unlinkAndFree(_ idx: Int) {
+        let p = slots[idx].prev
+        let n = slots[idx].next
+        if p != -1 { slots[p].next = n } else { head = n }
+        if n != -1 { slots[n].prev = p } else { tail = p }
+        _totalBytes = max(0, _totalBytes - slots[idx].cost)
+        _count = max(0, _count - 1)
+        slots[idx].key = nil
+        slots[idx].value = nil
+        slots[idx].cost = 0
+        slots[idx].prev = -1
+        slots[idx].next = -1
+        freeIndices.append(idx)
+    }
+
+    private func evictTail() {
+        let idx = tail
+        guard idx != -1 else { return }
+        if let key = slots[idx].key {
+            indexByKey.removeValue(forKey: key)
+        }
+        unlinkAndFree(idx)
+    }
+
+    private func evictIfNeeded() {
+        while _count > maxEntries || _totalBytes > maxBytes {
+            guard tail != -1 else { break }
+            evictTail()
+        }
+    }
+}
+
 // MARK: - AST & Parser
 
 /// Alignment of a GFM table column.
@@ -129,63 +404,20 @@ enum MarkdownDocumentParser {
 
     /// Maps a Markdown code fence language tag to DiffCode's `LanguageSpec`.
     static func languageSpec(forFenceLanguage tag: String?) -> LanguageSpec {
-        guard let raw = tag?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return .plain
-        }
-        let lower = raw.lowercased()
-            .split(whereSeparator: { $0 == " " || $0 == "{" || $0 == ":" })
-            .first
-            .map(String.init) ?? raw.lowercased()
-
-        switch lower {
-        case "swift": return LanguageSpec.detect(path: "file.swift")
-        case "ts", "typescript": return LanguageSpec.detect(path: "file.ts")
-        case "tsx": return LanguageSpec.detect(path: "file.tsx")
-        case "js", "javascript", "node": return LanguageSpec.detect(path: "file.js")
-        case "jsx": return LanguageSpec.detect(path: "file.jsx")
-        case "go", "golang": return LanguageSpec.detect(path: "file.go")
-        case "py", "python", "python3": return LanguageSpec.detect(path: "file.py")
-        case "rs", "rust": return LanguageSpec.detect(path: "file.rs")
-        case "sh", "bash", "zsh", "shell", "fish", "console": return LanguageSpec.detect(path: "file.sh")
-        case "json", "json5", "jsonc": return LanguageSpec.detect(path: "file.json")
-        case "yaml", "yml": return LanguageSpec.detect(path: "file.yaml")
-        case "sql", "sqlite", "postgres", "postgresql", "mysql": return LanguageSpec.detect(path: "file.sql")
-        case "md", "markdown", "mdx": return LanguageSpec.detect(path: "file.md")
-        case "kt", "kotlin", "kts": return LanguageSpec.detect(path: "file.kt")
-        case "java": return LanguageSpec.detect(path: "file.java")
-        case "c": return LanguageSpec.detect(path: "file.c")
-        case "cpp", "c++", "cxx", "cc", "hpp", "h": return LanguageSpec.detect(path: "file.cpp")
-        case "objc", "objective-c", "mm", "m": return LanguageSpec.detect(path: "file.m")
-        case "cs", "csharp", "c#": return LanguageSpec.detect(path: "file.cs")
-        case "rb", "ruby": return LanguageSpec.detect(path: "file.rb")
-        case "php": return LanguageSpec.detect(path: "file.php")
-        case "dart": return LanguageSpec.detect(path: "file.dart")
-        case "lua": return LanguageSpec.detect(path: "file.lua")
-        case "css", "scss", "less", "sass": return LanguageSpec.detect(path: "file.css")
-        case "html", "htm", "xml", "svg", "plist": return LanguageSpec.detect(path: "file.\(lower)")
-        case "toml", "ini", "env", "dotenv", "properties": return LanguageSpec.detect(path: "file.toml")
-        case "proto", "protobuf": return LanguageSpec.detect(path: "file.proto")
-        case "cmake": return LanguageSpec.detect(path: "file.cmake")
-        case "dockerfile", "docker": return LanguageSpec.detect(path: "Dockerfile")
-        case "makefile", "make": return LanguageSpec.detect(path: "Makefile")
-        case "groovy", "gradle": return LanguageSpec.detect(path: "file.groovy")
-        default: return LanguageSpec.detect(path: "file.\(lower)")
-        }
+        LanguageSpec.detect(fenceTag: tag)
     }
 
     private final class DiffLineClassificationCache: @unchecked Sendable {
         static let shared = DiffLineClassificationCache()
-        private let lock = NSLock()
-        private var entries: [String: [MarkdownDiffLine]] = [:]
-        private let maxEntries = 512
+        private let cache = BoundedLRUCache<String, [MarkdownDiffLine]>(
+            maxEntries: 256,
+            maxBytes: 2 * 1024 * 1024
+        )
 
         func lines(for code: String) -> [MarkdownDiffLine] {
-            lock.lock()
-            if let hit = entries[code] {
-                lock.unlock()
+            if let hit = cache.get(code) {
                 return hit
             }
-            lock.unlock()
 
             let normalized = code
                 .replacingOccurrences(of: "\r\n", with: "\n")
@@ -207,16 +439,7 @@ enum MarkdownDocumentParser {
                 return MarkdownDiffLine(kind: kind, text: line)
             }
 
-            lock.lock()
-            if entries[code] == nil {
-                if entries.count >= maxEntries {
-                    for k in Array(entries.keys.prefix(entries.count / 2)) {
-                        entries.removeValue(forKey: k)
-                    }
-                }
-                entries[code] = result
-            }
-            lock.unlock()
+            cache.set(result, for: code, cost: max(128, code.utf8.count * 2 + result.count * 40))
             return result
         }
     }
@@ -228,62 +451,133 @@ enum MarkdownDocumentParser {
 
     private final class LinkRewriteCache: @unchecked Sendable {
         static let shared = LinkRewriteCache()
-        private let lock = NSLock()
-        private var inlineLinkCache: [String: String] = [:]
-        private var fileExistsCache: [String: (exists: Bool, at: CFAbsoluteTime)] = [:]
-        private let maxInlineLinkEntries = 4096
-        private let maxFileExistsEntries = 8192
-        private let fileExistsTTL: CFAbsoluteTime = 30.0
+
+        private struct RewrittenEntry {
+            let text: String
+            let at: CFAbsoluteTime
+            let generation: UInt64
+        }
+
+        private struct FileExistsEntry {
+            let exists: Bool
+            let at: CFAbsoluteTime
+            let generation: UInt64
+        }
+
+        private let generationLock = NSLock()
+        private var _generation: UInt64 = 1
+        private let inlineLinkCache = BoundedLRUCache<String, RewrittenEntry>(
+            maxEntries: 2048,
+            maxBytes: 4 * 1024 * 1024
+        )
+        private let fileExistsCache = BoundedLRUCache<String, FileExistsEntry>(
+            maxEntries: 4096,
+            maxBytes: 512 * 1024
+        )
+        private let ttl: CFAbsoluteTime = 30.0
+
+        private var currentGeneration: UInt64 {
+            generationLock.lock()
+            let g = _generation
+            generationLock.unlock()
+            return g
+        }
+
+        func invalidate() {
+            generationLock.lock()
+            _generation &+= 1
+            generationLock.unlock()
+            inlineLinkCache.removeAll()
+            fileExistsCache.removeAll()
+        }
 
         func rewrite(in text: String, repoRootPath: String?) -> String {
             guard let repoRootPath, !repoRootPath.isEmpty else { return text }
-            let cacheKey = "\(repoRootPath)\0\(text)"
-
-            lock.lock()
-            if let hit = inlineLinkCache[cacheKey] {
-                lock.unlock()
-                return hit
-            }
-            lock.unlock()
+            guard text.contains(".") || text.contains("/") else { return text }
 
             let now = CFAbsoluteTimeGetCurrent()
+            let gen = currentGeneration
+            let cacheKey = "\(repoRootPath)\0\(text)"
+
+            if let hit = inlineLinkCache.get(cacheKey),
+               hit.generation == gen,
+               (now - hit.at) < ttl {
+                return hit.text
+            }
+
             let rewritten = MarkdownDocumentParser.rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
-                lock.lock()
-                if let cached = fileExistsCache[path], (now - cached.at) < fileExistsTTL {
-                    lock.unlock()
+                if let cached = fileExistsCache.get(path),
+                   cached.generation == gen,
+                   (now - cached.at) < ttl {
                     return cached.exists
                 }
-                lock.unlock()
-
                 let exists = FileManager.default.fileExists(atPath: path)
-                lock.lock()
-                if fileExistsCache.count >= maxFileExistsEntries {
-                    for k in Array(fileExistsCache.keys.prefix(fileExistsCache.count / 2)) {
-                        fileExistsCache.removeValue(forKey: k)
-                    }
-                }
-                fileExistsCache[path] = (exists, now)
-                lock.unlock()
+                fileExistsCache.set(
+                    FileExistsEntry(exists: exists, at: now, generation: gen),
+                    for: path,
+                    cost: max(64, path.utf8.count + 32)
+                )
                 return exists
             }
 
-            lock.lock()
-            if inlineLinkCache[cacheKey] == nil {
-                if inlineLinkCache.count >= maxInlineLinkEntries {
-                    for k in Array(inlineLinkCache.keys.prefix(inlineLinkCache.count / 2)) {
-                        inlineLinkCache.removeValue(forKey: k)
-                    }
-                }
-                inlineLinkCache[cacheKey] = rewritten
-            }
-            lock.unlock()
+            inlineLinkCache.set(
+                RewrittenEntry(text: rewritten, at: now, generation: gen),
+                for: cacheKey,
+                cost: max(128, cacheKey.utf8.count + rewritten.utf8.count)
+            )
             return rewritten
         }
+
+        /// Non-blocking main-thread lookup: never performs synchronous `stat()` / `FileManager.fileExists`.
+        /// Returns `(text, needsAsyncResolve)` so SwiftUI views can backfill asynchronously on cache miss.
+        func rewriteNonBlocking(in text: String, repoRootPath: String?) -> (text: String, needsAsyncResolve: Bool) {
+            guard let repoRootPath, !repoRootPath.isEmpty else { return (text, false) }
+            guard text.contains(".") || text.contains("/") else { return (text, false) }
+
+            let now = CFAbsoluteTimeGetCurrent()
+            let gen = currentGeneration
+            let cacheKey = "\(repoRootPath)\0\(text)"
+
+            if let hit = inlineLinkCache.get(cacheKey),
+               hit.generation == gen,
+               (now - hit.at) < ttl {
+                return (hit.text, false)
+            }
+
+            var hadCacheMiss = false
+            let bestEffort = MarkdownDocumentParser.rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
+                if let cached = fileExistsCache.get(path),
+                   cached.generation == gen,
+                   (now - cached.at) < ttl {
+                    return cached.exists
+                }
+                hadCacheMiss = true
+                return false
+            }
+
+            if !hadCacheMiss {
+                inlineLinkCache.set(
+                    RewrittenEntry(text: bestEffort, at: now, generation: gen),
+                    for: cacheKey,
+                    cost: max(128, cacheKey.utf8.count + bestEffort.utf8.count)
+                )
+            }
+            return (bestEffort, hadCacheMiss)
+        }
+    }
+
+    static func invalidateLinkRewriteCache() {
+        LinkRewriteCache.shared.invalidate()
     }
 
     /// Cached thread-safe fast-path around `rewriteRepoPathLinks` eliminating repeated regex scans and `stat()` syscalls during thread switches and background prewarming.
     static func rewriteRepoPathLinksCached(in text: String, repoRootPath: String?) -> String {
         LinkRewriteCache.shared.rewrite(in: text, repoRootPath: repoRootPath)
+    }
+
+    /// Main-thread-safe non-blocking lookup around `rewriteRepoPathLinks` that never touches the filesystem synchronously.
+    static func rewriteRepoPathLinksNonBlocking(in text: String, repoRootPath: String?) -> (text: String, needsAsyncResolve: Bool) {
+        LinkRewriteCache.shared.rewriteNonBlocking(in: text, repoRootPath: repoRootPath)
     }
 
     /// Rewrites inline-code and bare repo file path tokens (e.g. `` `Sources/Dif/App/Store.swift:404` `` or
@@ -300,6 +594,55 @@ enum MarkdownDocumentParser {
         // Then rewrite bare path tokens outside markdown links `[...](...)`, URLs, and inline code spans.
         result = rewriteBarePaths(in: result, repoRootPath: repoRootPath, fileExists: fileExists)
         return result
+    }
+
+    /// Shared exact-run-length backtick code-span scanner (CommonMark compliant: `` ` `` only closes on exact length 1, not `` `` ``).
+    static func advancePastCodeSpan(in text: String, from start: String.Index) -> String.Index {
+        var tickEnd = start
+        var tickCount = 0
+        while tickEnd < text.endIndex, text[tickEnd] == "`" {
+            tickCount += 1
+            tickEnd = text.index(after: tickEnd)
+        }
+        var search = tickEnd
+        while search < text.endIndex {
+            if text[search] == "`" {
+                var runEnd = search
+                var runCount = 0
+                while runEnd < text.endIndex, text[runEnd] == "`" {
+                    runCount += 1
+                    runEnd = text.index(after: runEnd)
+                }
+                if runCount == tickCount {
+                    return runEnd
+                }
+                search = runEnd
+            } else {
+                search = text.index(after: search)
+            }
+        }
+        return tickEnd
+    }
+
+    /// Shared balanced link-destination scanner starting at the opening `(` of `](...)`.
+    static func advancePastLinkDestination(in text: String, fromOpenParen openParen: String.Index) -> String.Index {
+        var urlCursor = text.index(after: openParen)
+        var depth = 1
+        var escaped = false
+        while urlCursor < text.endIndex, depth > 0 {
+            let uCh = text[urlCursor]
+            if escaped {
+                escaped = false
+            } else if uCh == "\\" {
+                escaped = true
+            } else if uCh == "(" {
+                depth += 1
+            } else if uCh == ")" {
+                depth -= 1
+            }
+            urlCursor = text.index(after: urlCursor)
+        }
+        return urlCursor
     }
 
     /// Converts unescaped `<br>` / `<br/>` / `<br />` HTML line breaks into `\n` outside inline code spans
@@ -326,20 +669,11 @@ enum MarkdownDocumentParser {
                 continue
             }
 
-            // Preserve inline code spans (`...` / ``...``) untouched.
+            // Preserve inline code spans (`...` / ``...``) untouched with exact backtick run matching.
             if ch == "`" {
-                var tickEnd = index
-                while tickEnd < text.endIndex, text[tickEnd] == "`" {
-                    tickEnd = text.index(after: tickEnd)
-                }
-                let fence = String(text[index..<tickEnd])
-                if let closeRange = text.range(of: fence, range: tickEnd..<text.endIndex) {
-                    output.append(contentsOf: text[index..<closeRange.upperBound])
-                    index = closeRange.upperBound
-                } else {
-                    output.append(contentsOf: fence)
-                    index = tickEnd
-                }
+                let end = advancePastCodeSpan(in: text, from: index)
+                output.append(contentsOf: text[index..<end])
+                index = end
                 continue
             }
 
@@ -348,22 +682,7 @@ enum MarkdownDocumentParser {
                case let afterBracket = text.index(after: index),
                afterBracket < text.endIndex,
                text[afterBracket] == "(" {
-                var cursor = text.index(after: afterBracket)
-                var depth = 1
-                var escapedInURL = false
-                while cursor < text.endIndex, depth > 0 {
-                    let uCh = text[cursor]
-                    if escapedInURL {
-                        escapedInURL = false
-                    } else if uCh == "\\" {
-                        escapedInURL = true
-                    } else if uCh == "(" {
-                        depth += 1
-                    } else if uCh == ")" {
-                        depth -= 1
-                    }
-                    cursor = text.index(after: cursor)
-                }
+                let cursor = advancePastLinkDestination(in: text, fromOpenParen: afterBracket)
                 output.append(contentsOf: text[index..<cursor])
                 index = cursor
                 continue
@@ -410,7 +729,9 @@ enum MarkdownDocumentParser {
 
     // MARK: - Block Parsing Internals
 
-    private static func parseLines(_ lines: [String]) -> [MarkdownBlock] {
+    private static let maxNestingDepth = 32
+
+    private static func parseLines(_ lines: [String], depth: Int = 0) -> [MarkdownBlock] {
         var blocks: [MarkdownBlock] = []
         var index = 0
 
@@ -480,7 +801,16 @@ enum MarkdownDocumentParser {
                         break
                     }
                 }
-                let innerBlocks = parseLines(quoteLines)
+                let innerBlocks: [MarkdownBlock]
+                if depth + 1 >= maxNestingDepth {
+                    let flatText = quoteLines
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                        .joined(separator: "\n")
+                    innerBlocks = flatText.isEmpty ? [] : [.paragraph(text: flatText)]
+                } else {
+                    innerBlocks = parseLines(quoteLines, depth: depth + 1)
+                }
                 blocks.append(.blockquote(blocks: innerBlocks))
                 continue
             }
@@ -582,7 +912,18 @@ enum MarkdownDocumentParser {
 
                     let joined = itemLines.joined(separator: "\n")
                     let (isTask, isChecked, cleanText) = extractTaskState(from: joined)
-                    let children = nestedLines.isEmpty ? [] : parseLines(nestedLines)
+                    let children: [MarkdownBlock]
+                    if nestedLines.isEmpty {
+                        children = []
+                    } else if depth + 1 >= maxNestingDepth {
+                        let flatText = nestedLines
+                            .map { $0.trimmingCharacters(in: .whitespaces) }
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n")
+                        children = flatText.isEmpty ? [] : [.paragraph(text: flatText)]
+                    } else {
+                        children = parseLines(nestedLines, depth: depth + 1)
+                    }
                     items.append(MarkdownListItem(text: cleanText, isTask: isTask, isChecked: isChecked, children: children))
 
                     if index < lines.count && lines[index].trimmingCharacters(in: .whitespaces).isEmpty {
@@ -1010,6 +1351,151 @@ enum MarkdownDocumentParser {
         }
         return (token, nil, nil)
     }
+    static func isBlockquoteOrListStart(_ line: String) -> Bool {
+        isBlockquoteLine(line) || parseListMarker(line) != nil
+    }
+
+    static func leadingIndentSpaces(_ line: String) -> Int {
+        leadingSpacesCount(line)
+    }
+
+    static func parseFenceMarkerInfo(in line: String) -> (char: Character, length: Int, info: String)? {
+        guard let marker = fenceMarker(in: line) else { return nil }
+        return (marker.char, marker.length, marker.info)
+    }
+}
+
+// MARK: - Incremental Streaming Block Parser Cursor
+
+/// O(new bytes) incremental Markdown streaming cursor that commits closed top-level blocks once
+/// without re-scanning committed prefixes or polluting the global `MarkdownBlockCache`.
+final class MarkdownStreamingParserCursor {
+    private var lastRawMarkdown: String = ""
+    private var committedUTF8Offset: Int = 0
+    private(set) var committedBlocks: [MarkdownBlock] = []
+    private(set) var tailBlocks: [MarkdownBlock] = []
+
+    func reset() {
+        lastRawMarkdown = ""
+        committedUTF8Offset = 0
+        committedBlocks.removeAll(keepingCapacity: false)
+        tailBlocks.removeAll(keepingCapacity: false)
+    }
+
+    func update(with markdown: String) -> (committed: [MarkdownBlock], tail: [MarkdownBlock]) {
+        if markdown == lastRawMarkdown {
+            return (committedBlocks, tailBlocks)
+        }
+        guard !markdown.isEmpty else {
+            reset()
+            return ([], [])
+        }
+        if !lastRawMarkdown.isEmpty && !markdown.hasPrefix(lastRawMarkdown) {
+            reset()
+        }
+
+        let utf8 = markdown.utf8
+        if committedUTF8Offset > utf8.count {
+            reset()
+        }
+
+        let tailStart = utf8.index(markdown.startIndex, offsetBy: committedUTF8Offset)
+        var lineStart = tailStart
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 0
+        var sawListOrQuote = false
+        var sawNonBlankInChunk = false
+        var pendingBlankCommitIndex: String.Index? = nil
+        var bestCommitIndex: String.Index? = nil
+
+        while lineStart < markdown.endIndex {
+            var lineEnd = lineStart
+            var hasNewline = false
+            while lineEnd < markdown.endIndex {
+                if markdown[lineEnd] == "\n" {
+                    hasNewline = true
+                    break
+                }
+                lineEnd = markdown.index(after: lineEnd)
+            }
+            let nextLineStart = hasNewline ? markdown.index(after: lineEnd) : markdown.endIndex
+            var rawLine = String(markdown[lineStart..<lineEnd])
+            if rawLine.hasSuffix("\r") {
+                rawLine.removeLast()
+            }
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+
+            if let marker = MarkdownDocumentParser.parseFenceMarkerInfo(in: rawLine) {
+                if !inFence {
+                    if let pending = pendingBlankCommitIndex {
+                        bestCommitIndex = pending
+                        pendingBlankCommitIndex = nil
+                        sawListOrQuote = false
+                        sawNonBlankInChunk = false
+                    } else if sawNonBlankInChunk && !sawListOrQuote && lineStart > tailStart {
+                        bestCommitIndex = lineStart
+                        sawNonBlankInChunk = false
+                    }
+                    inFence = true
+                    fenceChar = marker.char
+                    fenceLen = marker.length
+                    sawNonBlankInChunk = true
+                } else if marker.char == fenceChar && marker.length >= fenceLen && marker.info.isEmpty {
+                    inFence = false
+                    if hasNewline {
+                        bestCommitIndex = nextLineStart
+                        pendingBlankCommitIndex = nil
+                        sawListOrQuote = false
+                        sawNonBlankInChunk = false
+                    }
+                }
+            } else if !inFence {
+                if trimmed.isEmpty {
+                    if hasNewline && sawNonBlankInChunk && pendingBlankCommitIndex == nil {
+                        pendingBlankCommitIndex = nextLineStart
+                    }
+                } else {
+                    if let pending = pendingBlankCommitIndex {
+                        let continuesListOrQuote = sawListOrQuote && (
+                            MarkdownDocumentParser.leadingIndentSpaces(rawLine) > 0
+                                || MarkdownDocumentParser.isBlockquoteOrListStart(rawLine)
+                        )
+                        if !continuesListOrQuote {
+                            bestCommitIndex = pending
+                            sawListOrQuote = false
+                            sawNonBlankInChunk = false
+                        }
+                        pendingBlankCommitIndex = nil
+                    }
+                    sawNonBlankInChunk = true
+                    if MarkdownDocumentParser.isBlockquoteOrListStart(rawLine) {
+                        sawListOrQuote = true
+                    }
+                }
+            }
+
+            lineStart = nextLineStart
+        }
+
+        if let commitIdx = bestCommitIndex, commitIdx > tailStart {
+            let newlyCommittedText = String(markdown[tailStart..<commitIdx])
+            let newlyParsed = MarkdownDocumentParser.parse(newlyCommittedText)
+            committedBlocks.append(contentsOf: newlyParsed)
+            committedUTF8Offset = utf8.distance(from: markdown.startIndex, to: commitIdx)
+        }
+
+        let remainingStart = utf8.index(markdown.startIndex, offsetBy: committedUTF8Offset)
+        let remainingText = String(markdown[remainingStart...])
+        tailBlocks = remainingText.isEmpty ? [] : MarkdownDocumentParser.parse(remainingText)
+        lastRawMarkdown = markdown
+        return (committedBlocks, tailBlocks)
+    }
+
+    func finalizeIfMatching(_ markdown: String) -> [MarkdownBlock]? {
+        guard !markdown.isEmpty, markdown == lastRawMarkdown else { return nil }
+        return committedBlocks + tailBlocks
+    }
 }
 
 // MARK: - Memoized Block Cache
@@ -1017,40 +1503,28 @@ enum MarkdownDocumentParser {
 final class MarkdownBlockCache: @unchecked Sendable {
     static let shared = MarkdownBlockCache()
 
-    private let lock = NSLock()
-    private var entries: [String: [MarkdownBlock]] = [:]
-    private var order: [String] = []
-    private let maxEntries = 4096
+    private let cache = BoundedLRUCache<String, [MarkdownBlock]>(
+        maxEntries: 1024,
+        maxBytes: 8 * 1024 * 1024
+    )
 
     func isCached(_ text: String) -> Bool {
         guard !text.isEmpty else { return true }
-        lock.lock()
-        let hit = entries[text] != nil
-        lock.unlock()
-        return hit
+        return cache.get(text) != nil
+    }
+
+    func store(_ blocks: [MarkdownBlock], for text: String) {
+        guard !text.isEmpty else { return }
+        cache.set(blocks, for: text, cost: max(256, text.utf8.count * 2 + blocks.count * 128))
     }
 
     func blocks(for text: String) -> [MarkdownBlock] {
         guard !text.isEmpty else { return [] }
-        lock.lock()
-        if let hit = entries[text] {
-            lock.unlock()
+        if let hit = cache.get(text) {
             return hit
         }
-        lock.unlock()
-
         let parsed = MarkdownDocumentParser.parse(text)
-
-        lock.lock()
-        if entries[text] == nil {
-            entries[text] = parsed
-            order.append(text)
-            if order.count > maxEntries {
-                let oldest = order.removeFirst()
-                entries.removeValue(forKey: oldest)
-            }
-        }
-        lock.unlock()
+        cache.set(parsed, for: text, cost: max(256, text.utf8.count * 2 + parsed.count * 128))
         return parsed
     }
 
@@ -1153,38 +1627,25 @@ final class MarkdownBlockCache: @unchecked Sendable {
 final class MarkdownSyntaxSpanCache: @unchecked Sendable {
     static let shared = MarkdownSyntaxSpanCache()
 
-    private struct Key: Hashable {
+    private struct Key: Hashable, Sendable {
         let code: String
         let lang: String
     }
 
-    private let lock = NSLock()
-    private var entries: [Key: [[SyntaxSpan]]] = [:]
-    private var order: [Key] = []
-    private let maxEntries = 2048
+    private let cache = BoundedLRUCache<Key, [[SyntaxSpan]]>(
+        maxEntries: 1024,
+        maxBytes: 6 * 1024 * 1024
+    )
 
     func spans(for code: String, rawLang: String?, lines: [String], spec: LanguageSpec) -> [[SyntaxSpan]] {
         let normalizedLang = rawLang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         let key = Key(code: code, lang: normalizedLang)
-        lock.lock()
-        if let hit = entries[key] {
-            lock.unlock()
+        if let hit = cache.get(key) {
             return hit
         }
-        lock.unlock()
-
         let computed = Highlighter.highlight(lines, language: spec)
-
-        lock.lock()
-        if entries[key] == nil {
-            if order.count >= maxEntries {
-                let oldest = order.removeFirst()
-                entries.removeValue(forKey: oldest)
-            }
-            order.append(key)
-            entries[key] = computed
-        }
-        lock.unlock()
+        let spanCount = computed.reduce(0) { $0 + $1.count }
+        cache.set(computed, for: key, cost: max(256, code.utf8.count + spanCount * 12))
         return computed
     }
 
@@ -1202,20 +1663,20 @@ final class MarkdownSyntaxSpanCache: @unchecked Sendable {
 private final class MarkdownAttributedRenderCache {
     static let shared = MarkdownAttributedRenderCache()
 
-    private var entries: [AlmaSelectableMarkdownText.Coordinator.RenderSignature: NSAttributedString] = [:]
-    private let maxEntries = 4096
+    private let cache = BoundedLRUCache<AlmaSelectableMarkdownText.Coordinator.RenderSignature, NSAttributedString>(
+        maxEntries: 1024,
+        maxBytes: 12 * 1024 * 1024,
+        clearOnMainActor: true,
+        appearanceSensitive: true
+    )
 
     func get(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> NSAttributedString? {
-        entries[key]
+        cache.get(key)
     }
 
     func set(_ value: NSAttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
-        if entries.count >= maxEntries, entries[key] == nil {
-            for k in Array(entries.keys.prefix(entries.count / 2)) {
-                entries.removeValue(forKey: k)
-            }
-        }
-        entries[key] = value
+        let cost = max(256, key.linkedMarkdown.utf8.count + value.length * 16)
+        cache.set(value, for: key, cost: cost)
     }
 }
 
@@ -1223,20 +1684,20 @@ private final class MarkdownAttributedRenderCache {
 private final class MarkdownSwiftUIAttributedCache {
     static let shared = MarkdownSwiftUIAttributedCache()
 
-    private var entries: [AlmaSelectableMarkdownText.Coordinator.RenderSignature: AttributedString] = [:]
-    private let maxEntries = 4096
+    private let cache = BoundedLRUCache<AlmaSelectableMarkdownText.Coordinator.RenderSignature, AttributedString>(
+        maxEntries: 1024,
+        maxBytes: 8 * 1024 * 1024,
+        clearOnMainActor: true,
+        appearanceSensitive: true
+    )
 
     func get(_ key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) -> AttributedString? {
-        entries[key]
+        cache.get(key)
     }
 
     func set(_ value: AttributedString, for key: AlmaSelectableMarkdownText.Coordinator.RenderSignature) {
-        if entries.count >= maxEntries, entries[key] == nil {
-            for k in Array(entries.keys.prefix(entries.count / 2)) {
-                entries.removeValue(forKey: k)
-            }
-        }
-        entries[key] = value
+        let cost = max(256, key.linkedMarkdown.utf8.count * 3)
+        cache.set(value, for: key, cost: cost)
     }
 }
 
@@ -1957,26 +2418,17 @@ enum MarkdownInlineRichParser {
 
     private final class InlineParseCache: @unchecked Sendable {
         static let shared = InlineParseCache()
-        private let lock = NSLock()
-        private var entries: [String: [MarkdownInlineStyledRun]] = [:]
-        private let maxEntries = 8192
+        private let cache = BoundedLRUCache<String, [MarkdownInlineStyledRun]>(
+            maxEntries: 2048,
+            maxBytes: 6 * 1024 * 1024
+        )
 
         func get(_ key: String) -> [MarkdownInlineStyledRun]? {
-            lock.lock()
-            let hit = entries[key]
-            lock.unlock()
-            return hit
+            cache.get(key)
         }
 
         func set(_ runs: [MarkdownInlineStyledRun], for key: String) {
-            lock.lock()
-            if entries.count >= maxEntries, entries[key] == nil {
-                for k in Array(entries.keys.prefix(entries.count / 2)) {
-                    entries.removeValue(forKey: k)
-                }
-            }
-            entries[key] = runs
-            lock.unlock()
+            cache.set(runs, for: key, cost: max(128, key.utf8.count * 2 + runs.count * 48))
         }
     }
 
@@ -2061,18 +2513,9 @@ enum MarkdownInlineRichParser {
                 continue
             }
 
-            // Skip inline code spans (`...`).
+            // Skip inline code spans (`...`) with exact backtick run length matching.
             if ch == "`" {
-                var tickEnd = cursor
-                while tickEnd < text.endIndex, text[tickEnd] == "`" {
-                    tickEnd = text.index(after: tickEnd)
-                }
-                let fence = String(text[cursor..<tickEnd])
-                if let closeRange = text.range(of: fence, range: tickEnd..<text.endIndex) {
-                    cursor = closeRange.upperBound
-                } else {
-                    cursor = tickEnd
-                }
+                cursor = MarkdownDocumentParser.advancePastCodeSpan(in: text, from: cursor)
                 continue
             }
 
@@ -2081,23 +2524,7 @@ enum MarkdownInlineRichParser {
                case let afterBracket = text.index(after: cursor),
                afterBracket < text.endIndex,
                text[afterBracket] == "(" {
-                var urlCursor = text.index(after: afterBracket)
-                var depth = 1
-                var escapedInURL = false
-                while urlCursor < text.endIndex, depth > 0 {
-                    let uCh = text[urlCursor]
-                    if escapedInURL {
-                        escapedInURL = false
-                    } else if uCh == "\\" {
-                        escapedInURL = true
-                    } else if uCh == "(" {
-                        depth += 1
-                    } else if uCh == ")" {
-                        depth -= 1
-                    }
-                    urlCursor = text.index(after: urlCursor)
-                }
-                cursor = urlCursor
+                cursor = MarkdownDocumentParser.advancePastLinkDestination(in: text, fromOpenParen: afterBracket)
                 continue
             }
 
@@ -2160,6 +2587,41 @@ enum MarkdownInlineRichParser {
         let canOpen: Bool
         let canClose: Bool
         var linkScopeID: Int
+        var escapeAsLiteral: Bool = false
+    }
+
+    private static func isASCIIAlnum(_ ch: Character?) -> Bool {
+        guard let scalar = ch?.unicodeScalars.first, ch?.unicodeScalars.count == 1 else { return false }
+        let v = scalar.value
+        return (v >= 0x30 && v <= 0x39) || (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || v == 0x5F
+    }
+
+    private static func isASCIIDigit(_ ch: Character?) -> Bool {
+        guard let scalar = ch?.unicodeScalars.first, ch?.unicodeScalars.count == 1 else { return false }
+        return scalar.value >= 0x30 && scalar.value <= 0x39
+    }
+
+    /// Detects math/Python exponentiation like `x**2 + y**2` or `2**10` so `**` is kept literal
+    /// instead of falsely bolding `2 + y`, without interfering with `支持**100%**可用` or `Item**1**`.
+    private static func isLikelyExponentiationOperator(
+        in text: String,
+        runCount: Int,
+        runEnd: String.Index,
+        charBefore: Character?,
+        charAfter: Character?
+    ) -> Bool {
+        guard runCount == 2, isASCIIAlnum(charBefore), isASCIIDigit(charAfter) else {
+            return false
+        }
+        var scan = runEnd
+        while scan < text.endIndex, isASCIIDigit(text[scan]) {
+            scan = text.index(after: scan)
+        }
+        // If digits are immediately followed by a closing `**` (e.g. `Item**1**`), treat as bold emphasis.
+        if scan < text.endIndex, text[scan...].hasPrefix("**") {
+            return false
+        }
+        return true
     }
 
     private struct PairedEmphasisTag {
@@ -2198,7 +2660,7 @@ enum MarkdownInlineRichParser {
 
             // Skip inline code spans (`...`, ``...``, ...).
             if ch == "`" {
-                cursor = advancePastCodeSpan(in: text, from: cursor)
+                cursor = MarkdownDocumentParser.advancePastCodeSpan(in: text, from: cursor)
                 continue
             }
 
@@ -2233,7 +2695,7 @@ enum MarkdownInlineRichParser {
                         delimiters[idx].linkScopeID = scope
                     }
                 }
-                cursor = advancePastLinkDestination(in: text, fromOpenParen: afterBracket)
+                cursor = MarkdownDocumentParser.advancePastLinkDestination(in: text, fromOpenParen: afterBracket)
                 continue
             }
 
@@ -2252,15 +2714,23 @@ enum MarkdownInlineRichParser {
                 }
                 let charBefore = previousVisibleChar(in: text, before: cursor, sentinel: existingSentinel)
                 let charAfter = nextVisibleChar(in: text, from: runEnd, sentinel: existingSentinel)
+                let isExponentOp = isLikelyExponentiationOperator(
+                    in: text,
+                    runCount: count,
+                    runEnd: runEnd,
+                    charBefore: charBefore,
+                    charAfter: charAfter
+                )
                 let precededByWhitespace = charBefore?.isWhitespace ?? true
                 let followedByWhitespace = charAfter?.isWhitespace ?? true
                 delimiters.append(AsteriskDelimiterRun(
                     range: cursor..<runEnd,
                     originalCount: count,
                     remaining: count,
-                    canOpen: !followedByWhitespace,
-                    canClose: !precededByWhitespace,
-                    linkScopeID: 0
+                    canOpen: !isExponentOp && !followedByWhitespace,
+                    canClose: !isExponentOp && !precededByWhitespace,
+                    linkScopeID: 0,
+                    escapeAsLiteral: isExponentOp
                 ))
                 cursor = runEnd
                 continue
@@ -2331,11 +2801,12 @@ enum MarkdownInlineRichParser {
             }
         }
 
-        guard !pairedTags.isEmpty else {
+        let hasEscapedExponent = delimiters.contains(where: \.escapeAsLiteral)
+        guard !pairedTags.isEmpty || hasEscapedExponent else {
             return (text, existingDeltas, existingSentinel)
         }
 
-        let sentinel = existingSentinel ?? pickSentinel(avoiding: text)
+        let sentinel = pairedTags.isEmpty ? existingSentinel : (existingSentinel ?? pickSentinel(avoiding: text))
         var deltas = existingDeltas
         var openingByDelim: [Int: [PairedEmphasisTag]] = [:]
         var closingByDelim: [Int: [PairedEmphasisTag]] = [:]
@@ -2347,7 +2818,7 @@ enum MarkdownInlineRichParser {
         }
 
         var output = ""
-        output.reserveCapacity(text.count + pairedTags.count * 8)
+        output.reserveCapacity(text.count + pairedTags.count * 8 + (hasEscapedExponent ? 8 : 0))
         var last = text.startIndex
 
         for idx in delimiters.indices {
@@ -2365,58 +2836,37 @@ enum MarkdownInlineRichParser {
                 return !lhs.isBold && rhs.isBold
             }
 
-            if opens.isEmpty && closes.isEmpty {
+            if opens.isEmpty && closes.isEmpty && !delim.escapeAsLiteral {
                 continue
             }
 
             output.append(contentsOf: text[last..<delim.range.lowerBound])
-            for tag in closes {
-                output.append(sentinel)
-                output.append("C")
-                output.append(String(tag.pairID))
-                output.append(sentinel)
+            if let sentinel {
+                for tag in closes {
+                    output.append(sentinel)
+                    output.append("C")
+                    output.append(String(tag.pairID))
+                    output.append(sentinel)
+                }
             }
-            if delim.remaining > 0 {
+            if delim.escapeAsLiteral {
+                output.append(String(repeating: "\\*", count: delim.originalCount))
+            } else if delim.remaining > 0 {
                 output.append(String(repeating: "*", count: delim.remaining))
             }
-            for tag in opens {
-                output.append(sentinel)
-                output.append("O")
-                output.append(String(tag.pairID))
-                output.append(sentinel)
+            if let sentinel {
+                for tag in opens {
+                    output.append(sentinel)
+                    output.append("O")
+                    output.append(String(tag.pairID))
+                    output.append(sentinel)
+                }
             }
             last = delim.range.upperBound
         }
 
         output.append(contentsOf: text[last..<text.endIndex])
         return (output, deltas, sentinel)
-    }
-
-    private static func advancePastCodeSpan(in text: String, from start: String.Index) -> String.Index {
-        var tickEnd = start
-        var tickCount = 0
-        while tickEnd < text.endIndex, text[tickEnd] == "`" {
-            tickCount += 1
-            tickEnd = text.index(after: tickEnd)
-        }
-        var search = tickEnd
-        while search < text.endIndex {
-            if text[search] == "`" {
-                var runEnd = search
-                var runCount = 0
-                while runEnd < text.endIndex, text[runEnd] == "`" {
-                    runCount += 1
-                    runEnd = text.index(after: runEnd)
-                }
-                if runCount == tickCount {
-                    return runEnd
-                }
-                search = runEnd
-            } else {
-                search = text.index(after: search)
-            }
-        }
-        return tickEnd
     }
 
     private static func advancePastSentinelToken(
@@ -2454,26 +2904,6 @@ enum MarkdownInlineRichParser {
             cursor = text.index(after: cursor)
         }
         return nil
-    }
-
-    private static func advancePastLinkDestination(in text: String, fromOpenParen openParen: String.Index) -> String.Index {
-        var urlCursor = text.index(after: openParen)
-        var depth = 1
-        var escaped = false
-        while urlCursor < text.endIndex, depth > 0 {
-            let uCh = text[urlCursor]
-            if escaped {
-                escaped = false
-            } else if uCh == "\\" {
-                escaped = true
-            } else if uCh == "(" {
-                depth += 1
-            } else if uCh == ")" {
-                depth -= 1
-            }
-            urlCursor = text.index(after: urlCursor)
-        }
-        return urlCursor
     }
 
     private static func previousVisibleChar(
@@ -2619,40 +3049,73 @@ enum MarkdownInlineRichParser {
         }
     }
 
-    private static func extractAttribute(_ attrName: String, from rawAttrs: String) -> String? {
-        guard !rawAttrs.isEmpty else { return nil }
-        let lower = rawAttrs.lowercased()
-        let target = attrName.lowercased()
-        var searchStart = lower.startIndex
+    /// Extracts an HTML attribute value directly from `rawAttrs` using ASCII case-insensitive matching
+    /// without mixing indices across `lowercased()` (safe for Turkish `İ` and multi-scalar Unicode characters).
+    static func extractAttribute(_ attrName: String, from rawAttrs: String) -> String? {
+        guard !rawAttrs.isEmpty, !attrName.isEmpty else { return nil }
+        let targetBytes = Array(attrName.lowercased().utf8)
+        var cursor = rawAttrs.startIndex
 
-        while let eqRange = lower.range(of: target, range: searchStart..<lower.endIndex) {
-            let beforeOK = eqRange.lowerBound == lower.startIndex || lower[lower.index(before: eqRange.lowerBound)].isWhitespace
-            var after = eqRange.upperBound
-            while after < lower.endIndex, lower[after].isWhitespace {
-                after = lower.index(after: after)
+        while cursor < rawAttrs.endIndex {
+            // Skip leading whitespace.
+            while cursor < rawAttrs.endIndex, rawAttrs[cursor].isWhitespace {
+                cursor = rawAttrs.index(after: cursor)
             }
-            guard beforeOK, after < lower.endIndex, lower[after] == "=" else {
-                searchStart = eqRange.upperBound
+            guard cursor < rawAttrs.endIndex else { break }
+
+            // Read attribute name token up to whitespace or `=`.
+            let nameStart = cursor
+            while cursor < rawAttrs.endIndex, !rawAttrs[cursor].isWhitespace, rawAttrs[cursor] != "=" {
+                cursor = rawAttrs.index(after: cursor)
+            }
+            let nameEnd = cursor
+            let nameSlice = rawAttrs[nameStart..<nameEnd]
+
+            var isMatch = (nameSlice.utf8.count == targetBytes.count)
+            if isMatch {
+                var i = 0
+                for byte in nameSlice.utf8 {
+                    let lowerByte = (byte >= 65 && byte <= 90) ? (byte + 32) : byte
+                    if lowerByte != targetBytes[i] {
+                        isMatch = false
+                        break
+                    }
+                    i += 1
+                }
+            }
+
+            while cursor < rawAttrs.endIndex, rawAttrs[cursor].isWhitespace {
+                cursor = rawAttrs.index(after: cursor)
+            }
+            guard cursor < rawAttrs.endIndex, rawAttrs[cursor] == "=" else {
                 continue
             }
-            var valStart = rawAttrs.index(after: after)
-            while valStart < rawAttrs.endIndex, rawAttrs[valStart].isWhitespace {
-                valStart = rawAttrs.index(after: valStart)
+
+            // Consume `=` and whitespace before value.
+            cursor = rawAttrs.index(after: cursor)
+            while cursor < rawAttrs.endIndex, rawAttrs[cursor].isWhitespace {
+                cursor = rawAttrs.index(after: cursor)
             }
-            guard valStart < rawAttrs.endIndex else { return nil }
-            let firstChar = rawAttrs[valStart]
+            guard cursor < rawAttrs.endIndex else { return nil }
+
+            let firstChar = rawAttrs[cursor]
             if firstChar == "\"" || firstChar == "'" {
-                let contentStart = rawAttrs.index(after: valStart)
-                if let endQuote = rawAttrs[contentStart...].firstIndex(of: firstChar) {
+                let contentStart = rawAttrs.index(after: cursor)
+                guard let endQuote = rawAttrs[contentStart...].firstIndex(of: firstChar) else {
+                    return nil
+                }
+                cursor = rawAttrs.index(after: endQuote)
+                if isMatch {
                     return String(rawAttrs[contentStart..<endQuote])
                 }
-                return nil
             } else {
-                var valEnd = valStart
-                while valEnd < rawAttrs.endIndex, !rawAttrs[valEnd].isWhitespace {
-                    valEnd = rawAttrs.index(after: valEnd)
+                let valStart = cursor
+                while cursor < rawAttrs.endIndex, !rawAttrs[cursor].isWhitespace {
+                    cursor = rawAttrs.index(after: cursor)
                 }
-                return String(rawAttrs[valStart..<valEnd])
+                if isMatch {
+                    return String(rawAttrs[valStart..<cursor])
+                }
             }
         }
         return nil
@@ -2817,49 +3280,59 @@ enum MarkdownDocumentSourceLocator {
 
     private final class IndexCache: @unchecked Sendable {
         static let shared = IndexCache()
-        private let lock = NSLock()
-        private var cachedSource: String?
-        private var cachedSourceLines: [String] = []
-        private var cachedStrippedLines: [String]?
 
-        func sourceLines(for markdownSource: String) -> [String] {
-            lock.lock()
-            if cachedSource == markdownSource {
-                let lines = cachedSourceLines
-                lock.unlock()
-                return lines
+        private final class Entry: @unchecked Sendable {
+            let sourceLines: [String]
+            private let lock = NSLock()
+            private var _strippedLines: [String]?
+
+            init(sourceLines: [String]) {
+                self.sourceLines = sourceLines
             }
-            lock.unlock()
 
+            func strippedLines() -> [String] {
+                lock.lock()
+                if let hit = _strippedLines {
+                    lock.unlock()
+                    return hit
+                }
+                lock.unlock()
+
+                let stripped = sourceLines.map(MarkdownDocumentSourceLocator.stripInlineAndBlockSyntax)
+                lock.lock()
+                if _strippedLines == nil {
+                    _strippedLines = stripped
+                }
+                let result = _strippedLines ?? stripped
+                lock.unlock()
+                return result
+            }
+        }
+
+        private let cache = BoundedLRUCache<String, Entry>(
+            maxEntries: 8,
+            maxBytes: 4 * 1024 * 1024
+        )
+
+        private func entry(for markdownSource: String) -> Entry {
+            if let hit = cache.get(markdownSource) {
+                return hit
+            }
             let normalizedSource = markdownSource
                 .replacingOccurrences(of: "\r\n", with: "\n")
                 .replacingOccurrences(of: "\r", with: "\n")
             let lines = normalizedSource.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            let created = Entry(sourceLines: lines)
+            cache.set(created, for: markdownSource, cost: max(256, markdownSource.utf8.count * 3))
+            return created
+        }
 
-            lock.lock()
-            cachedSource = markdownSource
-            cachedSourceLines = lines
-            cachedStrippedLines = nil
-            lock.unlock()
-            return lines
+        func sourceLines(for markdownSource: String) -> [String] {
+            entry(for: markdownSource).sourceLines
         }
 
         func strippedLines(for markdownSource: String, sourceLines: [String]) -> [String] {
-            lock.lock()
-            if cachedSource == markdownSource, let hit = cachedStrippedLines {
-                lock.unlock()
-                return hit
-            }
-            lock.unlock()
-
-            let stripped = sourceLines.map(MarkdownDocumentSourceLocator.stripInlineAndBlockSyntax)
-
-            lock.lock()
-            if cachedSource == markdownSource {
-                cachedStrippedLines = stripped
-            }
-            lock.unlock()
-            return stripped
+            entry(for: markdownSource).strippedLines()
         }
     }
 
@@ -3113,19 +3586,21 @@ struct AlmaMarkdownView: View, Equatable {
     var showsBuiltInSelectionPill: Bool = true
     var enableMultiBlockSelection: Bool = false
     var externalSelectionClearToken: Int = 0
-    var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
-    var onAskSelection: ((String) -> Void)? = nil
-    var onCiteSelection: ((String, String?, String?, String?) -> Void)? = nil
-    var onSideChatSelection: ((String) -> Void)? = nil
-    var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)? = nil
-    var onViewerAskSelection: ((String, CGRect) -> Void)? = nil
-    var onViewerQuoteSelection: ((String, CGRect) -> Void)? = nil
+    nonisolated(unsafe) var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
+    nonisolated(unsafe) var onAskSelection: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onCiteSelection: ((String, String?, String?, String?) -> Void)? = nil
+    nonisolated(unsafe) var onSideChatSelection: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onExternalSelectionChanged: (((text: String, anchorRect: CGRect)?) -> Void)? = nil
+    nonisolated(unsafe) var onViewerAskSelection: ((String, CGRect) -> Void)? = nil
+    nonisolated(unsafe) var onViewerQuoteSelection: ((String, CGRect) -> Void)? = nil
     var rowAnchorRegistry: AlmaMarkdownRowAnchorRegistry? = nil
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
+    @State private var streamingCursor = MarkdownStreamingParserCursor()
     @Environment(\.almaMarkdownExternalAnchorView) private var externalAnchorView
     @Environment(\.almaMarkdownExternalAnchorBox) private var externalAnchorBox
     @Environment(\.almaSelectionPillHost) private var selectionPillHost
+    @Environment(\.almaMarkdownTypography) private var envTypography
 
     nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
         lhs.markdown == rhs.markdown
@@ -3136,6 +3611,14 @@ struct AlmaMarkdownView: View, Equatable {
             && lhs.showsBuiltInSelectionPill == rhs.showsBuiltInSelectionPill
             && lhs.enableMultiBlockSelection == rhs.enableMultiBlockSelection
             && lhs.externalSelectionClearToken == rhs.externalSelectionClearToken
+            && (lhs.onOpenURL != nil) == (rhs.onOpenURL != nil)
+            && (lhs.onAskSelection != nil) == (rhs.onAskSelection != nil)
+            && (lhs.onCiteSelection != nil) == (rhs.onCiteSelection != nil)
+            && (lhs.onSideChatSelection != nil) == (rhs.onSideChatSelection != nil)
+            && (lhs.onExternalSelectionChanged != nil) == (rhs.onExternalSelectionChanged != nil)
+            && (lhs.onViewerAskSelection != nil) == (rhs.onViewerAskSelection != nil)
+            && (lhs.onViewerQuoteSelection != nil) == (rhs.onViewerQuoteSelection != nil)
+            && (lhs.rowAnchorRegistry === rhs.rowAnchorRegistry)
     }
 
     private var selectionEnabled: Bool {
@@ -3168,8 +3651,11 @@ struct AlmaMarkdownView: View, Equatable {
             let blockSpacingHalfPt: Int
             let listSpacingHalfPt: Int
         }
-        private var entries: [Key: [LazyDisplayRow]] = [:]
-        private let maxEntries = 128
+        private let cache = BoundedLRUCache<Key, [LazyDisplayRow]>(
+            maxEntries: 64,
+            maxBytes: 4 * 1024 * 1024,
+            clearOnMainActor: true
+        )
 
         func rows(for markdown: String, blocks: [MarkdownBlock], blockSpacing: CGFloat, listItemSpacing: CGFloat) -> [LazyDisplayRow] {
             let key = Key(
@@ -3177,7 +3663,7 @@ struct AlmaMarkdownView: View, Equatable {
                 blockSpacingHalfPt: Int((blockSpacing * 2).rounded()),
                 listSpacingHalfPt: Int((listItemSpacing * 2).rounded())
             )
-            if let hit = entries[key] {
+            if let hit = cache.get(key) {
                 return hit
             }
             let built = AlmaMarkdownView.flattenedLazyRows(
@@ -3185,12 +3671,7 @@ struct AlmaMarkdownView: View, Equatable {
                 blockSpacing: blockSpacing,
                 listItemSpacing: listItemSpacing
             )
-            if entries.count >= maxEntries {
-                for k in Array(entries.keys.prefix(entries.count / 2)) {
-                    entries.removeValue(forKey: k)
-                }
-            }
-            entries[key] = built
+            cache.set(built, for: key, cost: max(256, markdown.utf8.count + built.count * 128))
             return built
         }
     }
@@ -3238,21 +3719,25 @@ struct AlmaMarkdownView: View, Equatable {
 
     var body: some View {
         let _ = syncSelectionCallbacks()
-        let typography = MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
+        let typography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
         let resolvedFontSize = typography.baseFontSize
-        let (prefixBlocks, tailBlocks): ([MarkdownBlock], [MarkdownBlock]) = {
+        let (allBlocks, committedPrefixCount): ([MarkdownBlock], Int) = {
             if isStreaming {
-                let split = MarkdownDocumentParser.splitStreamingDocument(markdown)
-                let prefix = split.completedPrefix.isEmpty
-                    ? []
-                    : MarkdownBlockCache.shared.blocks(for: split.completedPrefix)
-                let tail = split.activeTail.isEmpty
-                    ? []
-                    : MarkdownDocumentParser.parse(split.activeTail)
-                return (prefix, tail)
+                let updated = streamingCursor.update(with: markdown)
+                if updated.tail.isEmpty {
+                    return (updated.committed, updated.committed.count)
+                }
+                var combined = updated.committed
+                combined.append(contentsOf: updated.tail)
+                return (combined, updated.committed.count)
+            }
+            if !markdown.isEmpty, let finalized = streamingCursor.finalizeIfMatching(markdown) {
+                MarkdownBlockCache.shared.store(finalized, for: markdown)
+                streamingCursor.reset()
+                return (finalized, finalized.count)
             }
             let prefix = markdown.isEmpty ? [] : MarkdownBlockCache.shared.blocks(for: markdown)
-            return (prefix, [])
+            return (prefix, prefix.count)
         }()
 
         let canShowInlineSelectionPill = selectionPillHost == nil
@@ -3260,10 +3745,10 @@ struct AlmaMarkdownView: View, Equatable {
             && hasBuiltInPillActions
 
         Group {
-            if useLazyLayout && !isStreaming && tailBlocks.isEmpty {
+            if useLazyLayout && !isStreaming {
                 let lazyRows = Self.cachedFlattenedLazyRows(
                     for: markdown,
-                    blocks: prefixBlocks,
+                    blocks: allBlocks,
                     blockSpacing: typography.blockSpacing,
                     listItemSpacing: typography.listItemSpacing
                 )
@@ -3298,17 +3783,21 @@ struct AlmaMarkdownView: View, Equatable {
                     }
                 }
             } else {
+                // Single unified ForEach keeps identical block IDs as tail blocks finalize into committed blocks,
+                // preventing NSTextView teardown and flicker when streaming completes.
                 VStack(alignment: .leading, spacing: typography.blockSpacing) {
-                    ForEach(Array(prefixBlocks.enumerated()), id: \.offset) { blockIndex, block in
-                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
-                            .equatable()
-                            .modifier(OptionalRowAnchorModifier(index: blockIndex, registry: rowAnchorRegistry))
-                    }
-                    ForEach(Array(tailBlocks.enumerated()), id: \.offset) { index, block in
-                        MarkdownBlockView(block: block, repoRootPath: repoRootPath, fontSize: resolvedFontSize, typography: typography)
-                            .equatable()
-                            .id("tail-\(prefixBlocks.count + index)")
-                            .modifier(AlmaStreamingTailRevealModifier(isStreaming: isStreaming))
+                    ForEach(Array(allBlocks.enumerated()), id: \.offset) { blockIndex, block in
+                        let isTailBlock = isStreaming && blockIndex >= committedPrefixCount
+                        MarkdownBlockView(
+                            block: block,
+                            repoRootPath: repoRootPath,
+                            fontSize: resolvedFontSize,
+                            typography: typography,
+                            isStreamingBlock: isTailBlock
+                        )
+                        .equatable()
+                        .modifier(OptionalRowAnchorModifier(index: blockIndex, registry: rowAnchorRegistry))
+                        .modifier(AlmaStreamingTailRevealModifier(isStreaming: isTailBlock))
                     }
                 }
             }
@@ -3393,6 +3882,7 @@ private struct MarkdownBlockView: View, Equatable {
     let typography: MarkdownTypographyStyle
     var inBlockquote: Bool = false
     var listDepth: Int = 1
+    var isStreamingBlock: Bool = false
 
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
 
@@ -3403,6 +3893,7 @@ private struct MarkdownBlockView: View, Equatable {
             && lhs.typography == rhs.typography
             && lhs.inBlockquote == rhs.inBlockquote
             && lhs.listDepth == rhs.listDepth
+            && lhs.isStreamingBlock == rhs.isStreamingBlock
     }
 
     var body: some View {
@@ -3479,7 +3970,7 @@ private struct MarkdownBlockView: View, Equatable {
             )
 
         case .codeBlock(let lang, let code):
-            MarkdownCodeBlockView(lang: lang, code: code, fontSize: fontSize)
+            MarkdownCodeBlockView(lang: lang, code: code, fontSize: fontSize, isStreaming: isStreamingBlock)
 
         case .diffBlock(let code):
             MarkdownDiffBlockView(code: code, fontSize: fontSize)
@@ -3679,6 +4170,9 @@ struct MarkdownTableView: View {
                     .frame(height: 0.75)
             }
 
+            let headerSlotSize = activeTypography.resolvedSlotStyle(for: .tableHeader).fontSize.map { CGFloat($0) }
+            let bodySlotSize = activeTypography.resolvedSlotStyle(for: .tableBody).fontSize.map { CGFloat($0) }
+
             if isSnapshotRender {
                 let scaleFactor = activeTypography.uiScaleFactor
                 let snapshotTableWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
@@ -3686,14 +4180,18 @@ struct MarkdownTableView: View {
                         headers: headers,
                         rows: rows,
                         fontSize: fontSize,
-                        uiScaleFactor: scaleFactor
+                        uiScaleFactor: scaleFactor,
+                        headerFontSize: headerSlotSize,
+                        bodyFontSize: bodySlotSize
                     )
                 let snapshotColumnWidths = MarkdownTableColumnLayout.resolveSnapshotColumnWidths(
                     headers: headers,
                     rows: rows,
                     availableWidth: snapshotTableWidth,
                     fontSize: fontSize,
-                    uiScaleFactor: scaleFactor
+                    uiScaleFactor: scaleFactor,
+                    headerFontSize: headerSlotSize,
+                    bodyFontSize: bodySlotSize
                 )
                 MarkdownTableGridContent(
                     headers: headers,
@@ -3729,7 +4227,9 @@ struct MarkdownTableView: View {
                     rows: rows,
                     availableWidth: effectiveTableWidth,
                     fontSize: fontSize,
-                    uiScaleFactor: scaleFactor
+                    uiScaleFactor: scaleFactor,
+                    headerFontSize: headerSlotSize,
+                    bodyFontSize: bodySlotSize
                 )
                 Group {
                     if let resolvedColumnWidths {
@@ -3810,17 +4310,28 @@ enum MarkdownTableColumnLayout {
         let availableWidthHalfPt: Int
         let fontSizeCentis: Int
         let scaleCentis: Int
+        let headerFontSizeCentis: Int
+        let bodyFontSizeCentis: Int
     }
 
-    private static var cache: [CacheKey: [CGFloat]?] = [:]
-    private static let maxCacheEntries = 512
+    private struct CachedWidths {
+        let widths: [CGFloat]?
+    }
+
+    private static let cache = BoundedLRUCache<CacheKey, CachedWidths>(
+        maxEntries: 256,
+        maxBytes: 1024 * 1024,
+        clearOnMainActor: true
+    )
 
     static func resolveColumnWidths(
         headers: [String],
         rows: [[String]],
         availableWidth: CGFloat,
         fontSize: CGFloat,
-        uiScaleFactor: CGFloat? = nil
+        uiScaleFactor: CGFloat? = nil,
+        headerFontSize: CGFloat? = nil,
+        bodyFontSize: CGFloat? = nil
     ) -> [CGFloat]? {
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         guard colCount > 0, availableWidth > 1 else { return nil }
@@ -3830,10 +4341,12 @@ enum MarkdownTableColumnLayout {
             rows: rows,
             availableWidthHalfPt: Int((availableWidth * 2).rounded()),
             fontSizeCentis: Int((fontSize * 100).rounded()),
-            scaleCentis: Int(((uiScaleFactor ?? 1.0) * 100).rounded())
+            scaleCentis: Int(((uiScaleFactor ?? 1.0) * 100).rounded()),
+            headerFontSizeCentis: headerFontSize.map { Int(($0 * 100).rounded()) } ?? -1,
+            bodyFontSizeCentis: bodyFontSize.map { Int(($0 * 100).rounded()) } ?? -1
         )
-        if let hit = cache[key] {
-            return hit
+        if let hit = cache.get(key) {
+            return hit.widths
         }
 
         let computed = computeColumnWidths(
@@ -3842,12 +4355,12 @@ enum MarkdownTableColumnLayout {
             colCount: colCount,
             availableWidth: availableWidth,
             fontSize: fontSize,
-            uiScaleFactor: uiScaleFactor
+            uiScaleFactor: uiScaleFactor,
+            headerFontSize: headerFontSize,
+            bodyFontSize: bodyFontSize
         )
-        if cache.count >= maxCacheEntries {
-            cache.removeAll(keepingCapacity: true)
-        }
-        cache[key] = computed
+        let cellCount = headers.count + rows.reduce(0) { $0 + $1.count }
+        cache.set(CachedWidths(widths: computed), for: key, cost: max(128, cellCount * 32))
         return computed
     }
 
@@ -3857,7 +4370,9 @@ enum MarkdownTableColumnLayout {
         colCount: Int,
         availableWidth: CGFloat,
         fontSize: CGFloat,
-        uiScaleFactor: CGFloat?
+        uiScaleFactor: CGFloat?,
+        headerFontSize: CGFloat?,
+        bodyFontSize: CGFloat?
     ) -> [CGFloat]? {
 
         let minColumnFloor: CGFloat = colCount <= 4 ? 64 : 76
@@ -3866,11 +4381,13 @@ enum MarkdownTableColumnLayout {
         }
 
         var desiredWidths = Array(repeating: minColumnFloor, count: colCount)
-        let scaledFont = fontSize * 0.92 * (uiScaleFactor ?? 1.0)
+        let scale = uiScaleFactor ?? 1.0
+        let scaledHeaderFont = (headerFontSize ?? (fontSize * 0.92)) * scale
+        let scaledBodyFont = (bodyFontSize ?? (fontSize * 0.92)) * scale
         for col in 0..<colCount {
-            var maxWidth = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
+            var maxWidth = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledHeaderFont) : 0
             for row in rows where col < row.count {
-                maxWidth = max(maxWidth, estimatedCellWidth(row[col], fontSize: scaledFont))
+                maxWidth = max(maxWidth, estimatedCellWidth(row[col], fontSize: scaledBodyFont))
             }
             desiredWidths[col] = max(minColumnFloor, maxWidth + 24)
         }
@@ -3951,17 +4468,21 @@ enum MarkdownTableColumnLayout {
         rows: [[String]],
         fontSize: CGFloat,
         uiScaleFactor: CGFloat? = nil,
+        headerFontSize: CGFloat? = nil,
+        bodyFontSize: CGFloat? = nil,
         minWidth: CGFloat = 560,
         maxWidth: CGFloat = 860
     ) -> CGFloat {
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         guard colCount > 0 else { return minWidth }
-        let scaledFont = fontSize * 0.92 * (uiScaleFactor ?? 1.0)
+        let scale = uiScaleFactor ?? 1.0
+        let scaledHeaderFont = (headerFontSize ?? (fontSize * 0.92)) * scale
+        let scaledBodyFont = (bodyFontSize ?? (fontSize * 0.92)) * scale
         var totalDesired: CGFloat = 0
         for col in 0..<colCount {
-            var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
+            var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledHeaderFont) : 0
             for row in rows where col < row.count {
-                maxCell = max(maxCell, estimatedCellWidth(row[col], fontSize: scaledFont))
+                maxCell = max(maxCell, estimatedCellWidth(row[col], fontSize: scaledBodyFont))
             }
             totalDesired += max(72, maxCell + 26)
         }
@@ -3973,26 +4494,32 @@ enum MarkdownTableColumnLayout {
         rows: [[String]],
         availableWidth: CGFloat,
         fontSize: CGFloat,
-        uiScaleFactor: CGFloat? = nil
+        uiScaleFactor: CGFloat? = nil,
+        headerFontSize: CGFloat? = nil,
+        bodyFontSize: CGFloat? = nil
     ) -> [CGFloat] {
         if let resolved = resolveColumnWidths(
             headers: headers,
             rows: rows,
             availableWidth: availableWidth,
             fontSize: fontSize,
-            uiScaleFactor: uiScaleFactor
+            uiScaleFactor: uiScaleFactor,
+            headerFontSize: headerFontSize,
+            bodyFontSize: bodyFontSize
         ) {
             return resolved
         }
         let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 0))
-        let scaledFont = fontSize * 0.92 * (uiScaleFactor ?? 1.0)
+        let scale = uiScaleFactor ?? 1.0
+        let scaledHeaderFont = (headerFontSize ?? (fontSize * 0.92)) * scale
+        let scaledBodyFont = (bodyFontSize ?? (fontSize * 0.92)) * scale
         let minFloor = max(36, floor(availableWidth / CGFloat(colCount) * 0.65))
         var weights: [CGFloat] = []
         weights.reserveCapacity(colCount)
         for col in 0..<colCount {
-            var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledFont) : 0
+            var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledHeaderFont) : 0
             for row in rows where col < row.count {
-                maxCell = max(maxCell, estimatedCellWidth(row[col], fontSize: scaledFont))
+                maxCell = max(maxCell, estimatedCellWidth(row[col], fontSize: scaledBodyFont))
             }
             weights.append(max(minFloor, maxCell + 24))
         }
@@ -4153,31 +4680,27 @@ private final class MarkdownCodeHighlightCache {
         let isDark: Bool
     }
 
-    private var entries: [Key: AttributedString] = [:]
-    private var order: [Key] = []
-    private let maxEntries = 2048
+    private let cache = BoundedLRUCache<Key, AttributedString>(
+        maxEntries: 512,
+        maxBytes: 8 * 1024 * 1024,
+        clearOnMainActor: true,
+        appearanceSensitive: true
+    )
 
     func get(_ key: Key) -> AttributedString? {
-        entries[key]
+        cache.get(key)
     }
 
     func set(_ value: AttributedString, for key: Key) {
-        if entries[key] == nil {
-            if order.count >= maxEntries {
-                let oldest = order.removeFirst()
-                entries.removeValue(forKey: oldest)
-            }
-            order.append(key)
-        }
-        entries[key] = value
+        cache.set(value, for: key, cost: max(256, key.code.utf8.count * 4))
     }
 }
 
 @MainActor
-private final class MarkdownCodeNSAttributedCache {
+final class MarkdownCodeNSAttributedCache {
     static let shared = MarkdownCodeNSAttributedCache()
 
-    struct Key: Hashable {
+    struct Key: Hashable, Sendable {
         let kind: Int // 0 = code, 1 = diff
         let code: String
         let lang: String
@@ -4191,20 +4714,19 @@ private final class MarkdownCodeNSAttributedCache {
         let fauxBoldCentis: Int
     }
 
-    private var entries: [Key: NSAttributedString] = [:]
-    private let maxEntries = 1024
+    private let cache = BoundedLRUCache<Key, NSAttributedString>(
+        maxEntries: 512,
+        maxBytes: 12 * 1024 * 1024,
+        clearOnMainActor: true,
+        appearanceSensitive: true
+    )
 
     func get(_ key: Key) -> NSAttributedString? {
-        entries[key]
+        cache.get(key)
     }
 
     func set(_ value: NSAttributedString, for key: Key) {
-        if entries.count >= maxEntries, entries[key] == nil {
-            for k in Array(entries.keys.prefix(entries.count / 2)) {
-                entries.removeValue(forKey: k)
-            }
-        }
-        entries[key] = value
+        cache.set(value, for: key, cost: max(512, key.code.utf8.count + value.length * 16))
     }
 
     static func makeKey(
@@ -4231,10 +4753,207 @@ private final class MarkdownCodeNSAttributedCache {
     }
 }
 
+/// Incremental line-by-line lexer & attributed-line cache for actively streaming code blocks.
+/// Uses `Highlighter.highlightTracking` + `Highlighter.rehighlight` so appending tokens to a 150-line
+/// streaming code fence only re-lexes and re-styles the 1–2 newly modified lines instead of O(L²).
+@MainActor
+final class MarkdownIncrementalCodeHighlighter {
+    private var lastLang: String = ""
+    private var lastLines: [String] = []
+    private var lineSpans: [[SyntaxSpan]] = []
+    private var lineStates: [Highlighter.State] = []
+
+    private struct StyleKey: Equatable {
+        let isDark: Bool
+        let fontSizeCentis: Int
+        let codeFamily: String?
+        let codeSlot: MarkdownSlotStyle
+        let codeLineSpacingCentis: Int
+        let boldWeight: CodeFontWeight
+        let uiScaleCentis: Int
+        let fauxBoldCentis: Int
+    }
+
+    private var lastStyleKey: StyleKey?
+    private var cachedAttributedLines: [NSAttributedString] = []
+    private var lastCode: String = ""
+    private var lastFullAttributed: NSAttributedString?
+
+    func reset() {
+        lastLang = ""
+        lastLines.removeAll(keepingCapacity: false)
+        lineSpans.removeAll(keepingCapacity: false)
+        lineStates.removeAll(keepingCapacity: false)
+        lastStyleKey = nil
+        cachedAttributedLines.removeAll(keepingCapacity: false)
+        lastCode = ""
+        lastFullAttributed = nil
+    }
+
+    /// Incrementally updates lexical spans for `lines`, returning `(spans, recomputedRange)`.
+    @discardableResult
+    func updateSpans(lines: [String], normalizedLang: String, spec: LanguageSpec) -> (spans: [[SyntaxSpan]], recomputed: Range<Int>) {
+        guard spec.family != .plain, lines.count <= 450 else {
+            lastLang = normalizedLang
+            lastLines = lines
+            lineSpans = Array(repeating: [], count: lines.count)
+            lineStates = []
+            return (lineSpans, 0..<lines.count)
+        }
+
+        if lastLang == normalizedLang,
+           !lastLines.isEmpty,
+           lineSpans.count == lastLines.count,
+           lineStates.count == lastLines.count + 1 {
+            let sharedLimit = min(lastLines.count, lines.count)
+            var commonPrefix = 0
+            while commonPrefix < sharedLimit, lastLines[commonPrefix] == lines[commonPrefix] {
+                commonPrefix += 1
+            }
+            if commonPrefix == lines.count && lastLines.count == lines.count {
+                return (lineSpans, lines.count..<lines.count)
+            }
+            if commonPrefix > 0, commonPrefix < lines.count {
+                var nextSpans = Array(lineSpans.prefix(commonPrefix))
+                nextSpans.append(contentsOf: Array(repeating: [SyntaxSpan](), count: lines.count - commonPrefix))
+                var nextStates = Array(lineStates.prefix(commonPrefix + 1))
+                nextStates.append(contentsOf: Array(repeating: Highlighter.State(), count: lines.count - commonPrefix))
+                let range = Highlighter.rehighlight(
+                    lines,
+                    language: spec,
+                    from: commonPrefix,
+                    count: lines.count - commonPrefix,
+                    spans: &nextSpans,
+                    states: &nextStates
+                )
+                lastLines = lines
+                lineSpans = nextSpans
+                lineStates = nextStates
+                return (lineSpans, range)
+            }
+        }
+
+        let tracked = Highlighter.highlightTracking(lines, language: spec)
+        lastLang = normalizedLang
+        lastLines = lines
+        lineSpans = tracked.spans
+        lineStates = tracked.states
+        return (lineSpans, 0..<lines.count)
+    }
+
+    func attributedCode(
+        code: String,
+        normalizedLang: String,
+        spec: LanguageSpec,
+        isDark: Bool,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle
+    ) -> NSAttributedString {
+        let styleKey = StyleKey(
+            isDark: isDark,
+            fontSizeCentis: Int((fontSize * 100).rounded()),
+            codeFamily: typography.resolvedFamily(for: .code),
+            codeSlot: typography.resolvedSlotStyle(for: .code),
+            codeLineSpacingCentis: Int((typography.codeLineSpacing * 100).rounded()),
+            boldWeight: typography.boldWeight,
+            uiScaleCentis: Int((typography.uiScaleFactor * 100).rounded()),
+            fauxBoldCentis: Int((typography.fauxBoldStrength * 100).rounded())
+        )
+        if code == lastCode, normalizedLang == lastLang, styleKey == lastStyleKey, let cached = lastFullAttributed {
+            return cached
+        }
+
+        let theme: CanvasTheme = isDark ? .dark : .light
+        let nsFont = typography.nsCodeFont(pointSize: fontSize * 0.92)
+        let lineSpacing = max(0, typography.codeLineSpacing)
+        let halfSpacing = lineSpacing * 0.5
+        let baseLineHeight = MarkdownAttributedMeasurer.defaultLineHeight(for: nsFont)
+        let needsFauxBold = typography.codeBlockNeedsFauxBold
+        let baseTextColor = NSColor(cgColor: theme.text) ?? NSColor.labelColor
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 0
+        paragraph.minimumLineHeight = baseLineHeight + lineSpacing
+
+        var baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: nsFont,
+            .foregroundColor: baseTextColor,
+            .paragraphStyle: paragraph,
+        ]
+        if needsFauxBold {
+            baseAttrs[.strokeWidth] = NSNumber(value: Double(typography.fauxBoldStrokeWidthPercent))
+            baseAttrs[.strokeColor] = baseTextColor
+        }
+        if halfSpacing > 0.001 {
+            baseAttrs[.baselineOffset] = halfSpacing
+        }
+
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard spec.family != .plain, lines.count <= 450 else {
+            let plain = NSAttributedString(string: code, attributes: baseAttrs)
+            lastCode = code
+            lastStyleKey = styleKey
+            lastFullAttributed = plain
+            cachedAttributedLines.removeAll(keepingCapacity: false)
+            return plain
+        }
+
+        let styleChanged = (styleKey != lastStyleKey)
+        let (spans, recomputed) = updateSpans(lines: lines, normalizedLang: normalizedLang, spec: spec)
+        let dirtyRange: Range<Int>
+        if styleChanged || cachedAttributedLines.count < recomputed.lowerBound {
+            cachedAttributedLines = Array(repeating: NSAttributedString(), count: lines.count)
+            dirtyRange = 0..<lines.count
+        } else {
+            if cachedAttributedLines.count > lines.count {
+                cachedAttributedLines.removeLast(cachedAttributedLines.count - lines.count)
+            } else if cachedAttributedLines.count < lines.count {
+                cachedAttributedLines.append(contentsOf: Array(repeating: NSAttributedString(), count: lines.count - cachedAttributedLines.count))
+            }
+            dirtyRange = recomputed
+        }
+
+        for index in dirtyRange {
+            let line = lines[index]
+            let attrLine = NSMutableAttributedString(string: line, attributes: baseAttrs)
+            let utf16Count = (line as NSString).length
+            let lineTokenSpans = index < spans.count ? spans[index] : []
+            for span in lineTokenSpans {
+                let start = max(0, Int(span.start))
+                let end = min(utf16Count, start + max(0, Int(span.length)))
+                guard start < end else { continue }
+                let style = theme.style(for: span.kind, language: spec)
+                let color = NSColor(cgColor: style.color) ?? baseTextColor
+                let range = NSRange(location: start, length: end - start)
+                attrLine.addAttribute(.foregroundColor, value: color, range: range)
+                if needsFauxBold {
+                    attrLine.addAttribute(.strokeColor, value: color, range: range)
+                }
+            }
+            cachedAttributedLines[index] = attrLine
+        }
+
+        let output = NSMutableAttributedString()
+        let newlineAttr = NSAttributedString(string: "\n", attributes: baseAttrs)
+        for index in cachedAttributedLines.indices {
+            if index > 0 {
+                output.append(newlineAttr)
+            }
+            output.append(cachedAttributedLines[index])
+        }
+
+        lastCode = code
+        lastStyleKey = styleKey
+        lastFullAttributed = output
+        return output
+    }
+}
+
 private struct MarkdownCodeBlockView: View {
     let lang: String?
     let code: String
     let fontSize: CGFloat
+    var isStreaming: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
@@ -4246,6 +4965,7 @@ private struct MarkdownCodeBlockView: View {
     @State private var showMermaidSource = false
     @State private var showMermaidFullscreen = false
     @State private var mermaidViewportWidth: CGFloat = 0
+    @State private var incrementalHighlighter = MarkdownIncrementalCodeHighlighter()
 
     private var normalizedLang: String {
         lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -4498,7 +5218,8 @@ private struct MarkdownCodeBlockView: View {
                             selectionCoordinator: selectionCoordinator,
                             horizontalPadding: 10,
                             verticalPadding: 10,
-                            minWidth: effectiveAvailableWidth ?? 0
+                            minWidth: effectiveAvailableWidth ?? 0,
+                            allowSizeCache: !isStreaming
                         )
                     }
                     .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
@@ -4601,7 +5322,7 @@ private struct MarkdownCodeBlockView: View {
         return result
     }
 
-    private func highlightedNSAttributedCode(using activeTypography: MarkdownTypographyStyle) -> (NSAttributedString, Int) {
+    private func highlightedNSAttributedCode(using activeTypography: MarkdownTypographyStyle) -> (NSAttributedString, MarkdownCodeNSAttributedCache.Key) {
         let isDark = colorScheme == .dark
         let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
             kind: 0,
@@ -4611,9 +5332,21 @@ private struct MarkdownCodeBlockView: View {
             fontSize: fontSize,
             typography: activeTypography
         )
-        let keyHash = cacheKey.hashValue
+        if isStreaming {
+            let spec = MarkdownDocumentParser.languageSpec(forFenceLanguage: lang)
+            let incremental = incrementalHighlighter.attributedCode(
+                code: code,
+                normalizedLang: normalizedLang,
+                spec: spec,
+                isDark: isDark,
+                fontSize: fontSize,
+                typography: activeTypography
+            )
+            return (incremental, cacheKey)
+        }
+        incrementalHighlighter.reset()
         if let hit = MarkdownCodeNSAttributedCache.shared.get(cacheKey) {
-            return (hit, keyHash)
+            return (hit, cacheKey)
         }
 
         let theme: CanvasTheme = isDark ? .dark : .light
@@ -4646,7 +5379,7 @@ private struct MarkdownCodeBlockView: View {
         guard spec.family != .plain, lines.count <= 450 else {
             let plain = NSAttributedString(string: code, attributes: baseAttrs)
             MarkdownCodeNSAttributedCache.shared.set(plain, for: cacheKey)
-            return (plain, keyHash)
+            return (plain, cacheKey)
         }
 
         let lineSpans = MarkdownSyntaxSpanCache.shared.spans(for: code, rawLang: lang, lines: lines, spec: spec)
@@ -4676,7 +5409,7 @@ private struct MarkdownCodeBlockView: View {
             output.append(attrLine)
         }
         MarkdownCodeNSAttributedCache.shared.set(output, for: cacheKey)
-        return (output, keyHash)
+        return (output, cacheKey)
     }
 
     private func copyToPasteboard(_ value: String, kind: String = "text") {
@@ -4725,13 +5458,59 @@ private struct MarkdownCodeBlockView: View {
             """
         }
 
-        let fileURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("diffcode-preview-\(UUID().uuidString.prefix(8)).html")
+        let fm = FileManager.default
+        let previewDir = fm.temporaryDirectory.appendingPathComponent("diffcode-previews", isDirectory: true)
         do {
-            try htmlContent.write(to: fileURL, atomically: true, encoding: .utf8)
+            try fm.createDirectory(at: previewDir, withIntermediateDirectories: true)
+            let safeTag = normalizedLang.isEmpty ? "mermaid" : normalizedLang.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            let digest = Self.stableFNV1aHex(htmlContent)
+            let fileURL = previewDir.appendingPathComponent("preview-\(safeTag.isEmpty ? "code" : safeTag)-\(digest).html")
+            if !fm.fileExists(atPath: fileURL.path) {
+                try htmlContent.write(to: fileURL, atomically: true, encoding: .utf8)
+            } else {
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: fileURL.path)
+            }
+            Self.pruneOldPreviewFiles(in: previewDir, keeping: fileURL.lastPathComponent)
             NSWorkspace.shared.open(fileURL)
         } catch {
             // Silently ignore write failures in preview helper
+        }
+    }
+
+    private static func stableFNV1aHex(_ text: String) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return String(hash, radix: 16, uppercase: false)
+    }
+
+    private static func pruneOldPreviewFiles(in directory: URL, keeping currentFileName: String) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-24 * 3600)
+        var dated: [(url: URL, date: Date)] = []
+        for url in urls where url.pathExtension == "html" && url.lastPathComponent != currentFileName {
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: url)
+            } else {
+                dated.append((url, mtime))
+            }
+        }
+        let maxRetainedOthers = 15
+        if dated.count > maxRetainedOthers {
+            dated.sort { $0.date > $1.date }
+            for stale in dated.dropFirst(maxRetainedOthers) {
+                try? fm.removeItem(at: stale.url)
+            }
         }
     }
 }
@@ -4853,7 +5632,7 @@ private struct MarkdownDiffBlockView: View {
         .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
     }
 
-    private func diffNSAttributedString(lines: [MarkdownDiffLine]) -> (NSAttributedString, Int) {
+    private func diffNSAttributedString(lines: [MarkdownDiffLine]) -> (NSAttributedString, MarkdownCodeNSAttributedCache.Key) {
         let typography = activeTypography
         let cacheKey = MarkdownCodeNSAttributedCache.makeKey(
             kind: 1,
@@ -4863,9 +5642,8 @@ private struct MarkdownDiffBlockView: View {
             fontSize: fontSize,
             typography: typography
         )
-        let keyHash = cacheKey.hashValue
         if let hit = MarkdownCodeNSAttributedCache.shared.get(cacheKey) {
-            return (hit, keyHash)
+            return (hit, cacheKey)
         }
 
         let nsFont = typography.nsCodeFont(pointSize: fontSize * 0.91)
@@ -4898,7 +5676,7 @@ private struct MarkdownDiffBlockView: View {
             output.append(NSAttributedString(string: displayLine, attributes: attrs))
         }
         MarkdownCodeNSAttributedCache.shared.set(output, for: cacheKey)
-        return (output, keyHash)
+        return (output, cacheKey)
     }
 
     private func nsForeground(for kind: MarkdownDiffLineKind) -> NSColor {
@@ -4962,60 +5740,85 @@ struct AlmaInlineMarkdownText: View {
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
     @Environment(\.almaMarkdownTypography) private var envTypography
+    @State private var asyncResolvedLink: (key: String, text: String)? = nil
 
     var body: some View {
         let resolvedTypography = typography ?? envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
         let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
         let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: text)
-        let linked = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath)
+        let linkLookupKey = repoRootPath.map { "\($0)\0\(normalized)" } ?? ""
+        let linkResult: (text: String, needsAsyncResolve: Bool) = {
+            if isSnapshotRender {
+                return (MarkdownDocumentParser.rewriteRepoPathLinksCached(in: normalized, repoRootPath: repoRootPath), false)
+            }
+            if let asyncResolvedLink, asyncResolvedLink.key == linkLookupKey {
+                return (asyncResolvedLink.text, false)
+            }
+            return MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: normalized, repoRootPath: repoRootPath)
+        }()
+        let linked = linkResult.text
+        let asyncTaskKey = linkResult.needsAsyncResolve ? linkLookupKey : ""
         let horizontalAlignment: Alignment = switch textAlignment {
         case .leading: .leading
         case .center: .center
         case .trailing: .trailing
         }
-        if !isSnapshotRender && !useLightweightText {
-            let selectable = AlmaSelectableMarkdownText(
-                linkedMarkdown: linked,
-                rawFallbackText: text,
-                fontSize: fontSize,
-                weight: weight,
-                color: color,
-                textAlignment: textAlignment,
-                isHeading: isHeading,
-                role: resolvedRole,
-                typography: resolvedTypography,
-                selectionCoordinator: selectionCoordinator,
-                onOpenURL: { url in openURL(url) }
-            )
-            if needsFirstTextBaseline {
-                let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
-                let baseline = MarkdownAttributedMeasurer.firstBaseline(
+        Group {
+            if !isSnapshotRender && !useLightweightText {
+                let selectable = AlmaSelectableMarkdownText(
                     linkedMarkdown: linked,
                     rawFallbackText: text,
                     fontSize: fontSize,
                     weight: weight,
                     color: color,
-                    colorScheme: colorScheme,
-                    maxWidth: maxWidth,
                     textAlignment: textAlignment,
                     isHeading: isHeading,
                     role: resolvedRole,
-                    typography: resolvedTypography
+                    typography: resolvedTypography,
+                    selectionCoordinator: selectionCoordinator,
+                    onOpenURL: { url in openURL(url) }
                 )
-                selectable.alignmentGuide(.firstTextBaseline) { _ in baseline }
+                if needsFirstTextBaseline {
+                    let maxWidth = envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+                    let baseline = MarkdownAttributedMeasurer.firstBaseline(
+                        linkedMarkdown: linked,
+                        rawFallbackText: text,
+                        fontSize: fontSize,
+                        weight: weight,
+                        color: color,
+                        colorScheme: colorScheme,
+                        maxWidth: maxWidth,
+                        textAlignment: textAlignment,
+                        isHeading: isHeading,
+                        role: resolvedRole,
+                        typography: resolvedTypography
+                    )
+                    selectable.alignmentGuide(.firstTextBaseline) { _ in baseline }
+                } else {
+                    selectable
+                }
             } else {
-                selectable
+                let attr = cachedSwiftUIAttributedString(from: linked, role: resolvedRole, typography: resolvedTypography)
+                Text(attr)
+                    .foregroundStyle(color)
+                    .tint(Color.difAccent)
+                    .lineSpacing(resolvedTypography.lineSpacing)
+                    .multilineTextAlignment(textAlignment)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: horizontalAlignment)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-        } else {
-            let attr = cachedSwiftUIAttributedString(from: linked, role: resolvedRole, typography: resolvedTypography)
-            Text(attr)
-                .foregroundStyle(color)
-                .tint(Color.difAccent)
-                .lineSpacing(resolvedTypography.lineSpacing)
-                .multilineTextAlignment(textAlignment)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: horizontalAlignment)
-                .fixedSize(horizontal: false, vertical: true)
+        }
+        .task(id: asyncTaskKey) {
+            guard !asyncTaskKey.isEmpty, let root = repoRootPath else { return }
+            let source = normalized
+            let resolved = await Task.detached(priority: .utility) {
+                MarkdownDocumentParser.rewriteRepoPathLinksCached(in: source, repoRootPath: root)
+            }.value
+            guard !Task.isCancelled else { return }
+            if resolved != linked {
+                asyncResolvedLink = (asyncTaskKey, resolved)
+            }
         }
     }
 
@@ -5262,12 +6065,42 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     deinit {
-        if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
+        if let monitor = eventMonitor {
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(monitor)
+            } else {
+                nonisolated(unsafe) let captured = monitor
+                DispatchQueue.main.async {
+                    NSEvent.removeMonitor(captured)
+                }
+            }
         }
         if let clipBoundsObserver {
             NotificationCenter.default.removeObserver(clipBoundsObserver)
         }
+    }
+
+    /// Slices `ns` cleanly without ever splitting a UTF-16 surrogate pair (Emoji / CJK Extension B-F).
+    nonisolated static func safeUTF16Substring(in ns: NSString, range: NSRange) -> String {
+        guard range.location != NSNotFound, range.length > 0, ns.length > 0 else { return "" }
+        var start = max(0, min(ns.length, range.location))
+        var end = max(start, min(ns.length, range.location + range.length))
+        // If `start` lands on a trailing/low surrogate (0xDC00...0xDFFF), skip it so we don't emit a lone surrogate.
+        if start < end {
+            let firstUnit = ns.character(at: start)
+            if firstUnit >= 0xDC00 && firstUnit <= 0xDFFF {
+                start += 1
+            }
+        }
+        // If `end - 1` lands on a leading/high surrogate (0xD800...0xDBFF), trim it before the cut.
+        if end > start {
+            let lastUnit = ns.character(at: end - 1)
+            if lastUnit >= 0xD800 && lastUnit <= 0xDBFF {
+                end -= 1
+            }
+        }
+        guard end > start else { return "" }
+        return ns.substring(with: NSRange(location: start, length: end - start))
     }
 
     func updateSelection(text: String, localRect: CGRect, from textView: NSTextView) {
@@ -5295,13 +6128,13 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         if sel.location != NSNotFound, sel.location <= nsFull.length {
             let prefixStart = max(0, sel.location - 32)
             let prefixLen = max(0, sel.location - prefixStart)
-            let rawPrefix = nsFull.substring(with: NSRange(location: prefixStart, length: prefixLen))
+            let rawPrefix = Self.safeUTF16Substring(in: nsFull, range: NSRange(location: prefixStart, length: prefixLen))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             selectedPrefix = rawPrefix.isEmpty ? nil : rawPrefix
 
             let selEnd = min(nsFull.length, sel.location + sel.length)
             let suffixLen = min(32, max(0, nsFull.length - selEnd))
-            let rawSuffix = nsFull.substring(with: NSRange(location: selEnd, length: suffixLen))
+            let rawSuffix = Self.safeUTF16Substring(in: nsFull, range: NSRange(location: selEnd, length: suffixLen))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             selectedSuffix = rawSuffix.isEmpty ? nil : rawSuffix
         } else {
@@ -5494,10 +6327,19 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             return
         }
 
-        let startDocPt = host.convert(initialEvent.locationInWindow, from: nil)
+        func locationInTargetWindow(for event: NSEvent) -> NSPoint {
+            if event.window === window {
+                return event.locationInWindow
+            }
+            let screenPt = event.window?.convertPoint(toScreen: event.locationInWindow) ?? NSEvent.mouseLocation
+            return window.convertPoint(fromScreen: screenPt)
+        }
+
+        let initialWinPt = locationInTargetWindow(for: initialEvent)
+        let startDocPt = host.convert(initialWinPt, from: nil)
         let startCharIdx: Int = {
             guard let startTV else { return 0 }
-            let local = startTV.convert(initialEvent.locationInWindow, from: nil)
+            let local = startTV.convert(initialWinPt, from: nil)
             return startTV.characterIndexForInsertion(at: local)
         }()
         let startFrameInHost = startTV.map { host.convert($0.bounds, from: $0) } ?? .zero
@@ -5519,14 +6361,15 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
             switch event.type {
             case .leftMouseDragged:
-                self.autoScrollHostIfNeeded(host: host, event: event)
-                let curDocPt = host.convert(event.locationInWindow, from: nil)
+                let curWinPt = locationInTargetWindow(for: event)
+                self.autoScrollHostIfNeeded(host: host, locationInWindow: curWinPt)
+                let curDocPt = host.convert(curWinPt, from: nil)
 
                 if !multiBlockActive, let startTV {
                     let verticallyInsideStart = curDocPt.y >= startFrameInHost.minY - 3
                         && curDocPt.y <= startFrameInHost.maxY + 3
                     if verticallyInsideStart {
-                        let local = startTV.convert(event.locationInWindow, from: nil)
+                        let local = startTV.convert(curWinPt, from: nil)
                         let curIdx = startTV.characterIndexForInsertion(at: local)
                         let loc = min(startCharIdx, curIdx)
                         let len = abs(curIdx - startCharIdx)
@@ -5547,7 +6390,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 if !multiBlockActive, let startTV {
                     let range = startTV.selectedRange()
                     let ns = startTV.string as NSString
-                    let raw = (range.length > 0 && range.location + range.length <= ns.length)
+                    let raw = (range.location != NSNotFound && range.length > 0 && range.location + range.length <= ns.length)
                         ? ns.substring(with: range)
                         : ""
                     if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -5562,7 +6405,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                     let all = self.discoverSelectableTextViews(in: host)
                     let selected = all.filter { tv in
                         let r = tv.selectedRange()
-                        guard r.length > 0 else { return false }
+                        guard r.location != NSNotFound, r.length > 0 else { return false }
                         let ns = tv.string as NSString
                         guard r.location + r.length <= ns.length else { return false }
                         return !ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -5578,7 +6421,12 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                         }
                         if selected.count == 1, let only = selected.first {
                             let r = only.selectedRange()
-                            let raw = (only.string as NSString).substring(with: r)
+                            let ns = only.string as NSString
+                            guard r.location != NSNotFound, r.length > 0, r.location + r.length <= ns.length else {
+                                self.clearSelection()
+                                return
+                            }
+                            let raw = ns.substring(with: r)
                             let rect = only.boundingRectForSelectedRange(r)
                             self.updateSelection(text: raw, localRect: rect, from: only)
                         } else {
@@ -5701,24 +6549,39 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         return entries.map(\.view)
     }
 
-    private func autoScrollHostIfNeeded(host: NSView, event: NSEvent) {
-        guard let scrollView = host.enclosingScrollView else { return }
+    private func autoScrollHostIfNeeded(host: NSView, locationInWindow: NSPoint) {
+        guard let scrollView = host.enclosingScrollView,
+              let docView = scrollView.documentView else { return }
         let clipView = scrollView.contentView
-        let ptInClip = clipView.convert(event.locationInWindow, from: nil)
+        let ptInClip = clipView.convert(locationInWindow, from: nil)
         let bounds = clipView.bounds
         let edgeThreshold: CGFloat = 22
         var dy: CGFloat = 0
-        if ptInClip.y < bounds.minY + edgeThreshold {
-            dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
-        } else if ptInClip.y > bounds.maxY - edgeThreshold {
-            dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
+        if clipView.isFlipped {
+            // Flipped: top visual edge is minY (scroll up = -dy), bottom visual edge is maxY (scroll down = +dy).
+            if ptInClip.y < bounds.minY + edgeThreshold {
+                dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
+            } else if ptInClip.y > bounds.maxY - edgeThreshold {
+                dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
+            }
+        } else {
+            // Non-flipped (AppKit bottom-up): top visual edge is maxY (scroll up = +dy), bottom visual edge is minY (scroll down = -dy).
+            if ptInClip.y > bounds.maxY - edgeThreshold {
+                dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
+            } else if ptInClip.y < bounds.minY + edgeThreshold {
+                dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
+            }
         }
         guard abs(dy) > 0.5 else { return }
-        let docHeight = scrollView.documentView?.bounds.height ?? 0
-        let maxY = max(0, docHeight - bounds.height)
-        let targetY = min(maxY, max(0, bounds.origin.y + dy))
-        if abs(targetY - bounds.origin.y) > 0.5 {
-            clipView.scroll(to: NSPoint(x: bounds.origin.x, y: targetY))
+        let docHeight = docView.bounds.height
+        guard docHeight > bounds.height else { return }
+        let proposedRect = NSRect(
+            origin: NSPoint(x: bounds.origin.x, y: bounds.origin.y + dy),
+            size: bounds.size
+        )
+        let constrainedOrigin = clipView.constrainBoundsRect(proposedRect).origin
+        if abs(constrainedOrigin.y - bounds.origin.y) > 0.5 {
+            clipView.scroll(to: constrainedOrigin)
             scrollView.reflectScrolledClipView(clipView)
         }
     }
@@ -6162,9 +7025,11 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
                 let drawColor = (attrs[.underlineColor] as? NSColor)
                     ?? (attrs[.foregroundColor] as? NSColor)
                     ?? NSColor.labelColor
+                NSGraphicsContext.saveGraphicsState()
                 drawColor.setFill()
                 let bar = NSRect(x: origin.x + rect.minX, y: origin.y + underlineY, width: rect.width, height: thickness)
                 NSBezierPath(rect: bar).fill()
+                NSGraphicsContext.restoreGraphicsState()
             }
         }
     }
@@ -6235,11 +7100,20 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         var isUpdatingFromSwiftUI = false
         var lastAppliedSignature: Coordinator.RenderSignature?
         var lastAppliedEnvMaxWidth: CGFloat?
-        var lastAppliedPrestyledKey: Int?
+        var lastAppliedPrestyledKey: MarkdownCodeNSAttributedCache.Key?
         var cachedPrestyledNaturalSize: CGSize?
         var lastLaidOutWidth: CGFloat?
         var isUsingUnifiedSelectionAppearance = false
-        var prestyledLineBackgrounds: [NSColor?] = []
+        var prestyledLineBackgrounds: [NSColor?] = [] {
+            didSet {
+                if oldValue != prestyledLineBackgrounds {
+                    needsDisplay = true
+                }
+            }
+        }
+        private var cachedLineRanges: [NSRange] = []
+        private var cachedLineRangesTextLength: Int = -1
+        private var cachedLineRangesStringSnapshot: String = ""
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
         private var isPublishScheduled = false
 
@@ -6274,18 +7148,42 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             needsDisplay = true
         }
 
+        private func resolvedPrestyledLineRanges(for nsText: NSString) -> [NSRange] {
+            let currentStr = string
+            if cachedLineRangesTextLength == nsText.length,
+               cachedLineRangesStringSnapshot == currentStr {
+                return cachedLineRanges
+            }
+            var ranges: [NSRange] = []
+            ranges.reserveCapacity(min(prestyledLineBackgrounds.count, 512))
+            var charLocation = 0
+            while charLocation < nsText.length && ranges.count < prestyledLineBackgrounds.count {
+                let lineRange = nsText.lineRange(for: NSRange(location: charLocation, length: 0))
+                ranges.append(lineRange)
+                let nextLocation = lineRange.location + lineRange.length
+                if nextLocation <= charLocation { break }
+                charLocation = nextLocation
+            }
+            cachedLineRanges = ranges
+            cachedLineRangesTextLength = nsText.length
+            cachedLineRangesStringSnapshot = currentStr
+            return ranges
+        }
+
         override func drawBackground(in rect: NSRect) {
             super.drawBackground(in: rect)
             if let coordinator = selectionCoordinator,
                coordinator.isAnnotatingCitation,
                window?.firstResponder !== self {
                 let sel = selectedRange()
-                if sel.length > 0,
+                if sel.location != NSNotFound,
+                   sel.length > 0,
                    let layoutManager,
                    let textContainer,
                    sel.location + sel.length <= (string as NSString).length {
                     let glyphRange = layoutManager.glyphRange(forCharacterRange: sel, actualCharacterRange: nil)
                     if glyphRange.length > 0 {
+                        NSGraphicsContext.saveGraphicsState()
                         NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
                         layoutManager.enumerateEnclosingRects(
                             forGlyphRange: glyphRange,
@@ -6299,6 +7197,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                                 r.fill()
                             }
                         }
+                        NSGraphicsContext.restoreGraphicsState()
                     }
                 }
             }
@@ -6310,27 +7209,54 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             let nsText = string as NSString
             guard nsText.length > 0 else { return }
 
-            var lineIndex = 0
-            var charLocation = 0
-            while charLocation <= nsText.length && lineIndex < prestyledLineBackgrounds.count {
-                let lineRange = nsText.lineRange(for: NSRange(location: min(charLocation, max(0, nsText.length - 1)), length: 0))
-                if let bg = prestyledLineBackgrounds[lineIndex] {
-                    let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
-                    if glyphRange.length > 0 {
-                        var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-                        lineRect.origin.y += textContainerOrigin.y
-                        let band = NSRect(x: rect.minX, y: lineRect.minY, width: rect.width, height: lineRect.height)
-                        if band.intersects(rect) {
-                            bg.setFill()
-                            band.fill()
-                        }
+            var containerRect = rect
+            containerRect.origin.x -= textContainerOrigin.x
+            containerRect.origin.y -= textContainerOrigin.y
+            let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+            guard visibleGlyphRange.location != NSNotFound else { return }
+            let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+            guard visibleCharRange.location != NSNotFound else { return }
+            let visibleStart = visibleCharRange.location
+            let visibleEnd = visibleCharRange.location + visibleCharRange.length
+
+            let lineRanges = resolvedPrestyledLineRanges(for: nsText)
+            guard !lineRanges.isEmpty else { return }
+
+            // Binary-search first line whose end >= visibleStart.
+            var lo = 0
+            var hi = lineRanges.count - 1
+            var firstLine = lineRanges.count
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let r = lineRanges[mid]
+                if r.location + r.length > visibleStart {
+                    firstLine = mid
+                    hi = mid - 1
+                } else {
+                    lo = mid + 1
+                }
+            }
+            guard firstLine < lineRanges.count else { return }
+
+            NSGraphicsContext.saveGraphicsState()
+            defer { NSGraphicsContext.restoreGraphicsState() }
+            for lineIndex in firstLine..<min(lineRanges.count, prestyledLineBackgrounds.count) {
+                let lineRange = lineRanges[lineIndex]
+                if lineRange.location > visibleEnd {
+                    break
+                }
+                guard let bg = prestyledLineBackgrounds[lineIndex] else { continue }
+                let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                if glyphRange.length > 0 {
+                    var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                    lineRect.origin.y += textContainerOrigin.y
+                    if lineRect.minY > rect.maxY { break }
+                    let band = NSRect(x: rect.minX, y: lineRect.minY, width: rect.width, height: lineRect.height)
+                    if band.intersects(rect) {
+                        bg.setFill()
+                        band.fill()
                     }
                 }
-                let nextLocation = lineRange.location + lineRange.length
-                if nextLocation <= charLocation { break }
-                charLocation = nextLocation
-                lineIndex += 1
-                if charLocation == nsText.length { break }
             }
         }
 
@@ -6554,8 +7480,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 return
             }
             let range = selectedRange()
-            guard range.length > 0 else { return }
             let nsFull = string as NSString
+            guard range.location != NSNotFound, range.length > 0, range.location + range.length <= nsFull.length else { return }
             let selected = nsFull.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !selected.isEmpty else { return }
             if let coordinator = selectionCoordinator, coordinator.onCiteSelection != nil {
@@ -6579,8 +7505,9 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 return
             }
             let range = selectedRange()
-            guard range.length > 0 else { return }
-            let selected = (string as NSString).substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+            let nsFull = string as NSString
+            guard range.location != NSNotFound, range.length > 0, range.location + range.length <= nsFull.length else { return }
+            let selected = nsFull.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !selected.isEmpty else { return }
             selectionCoordinator?.clearSelection()
             selectionCoordinator?.onSideChatSelection?(selected)
@@ -6598,11 +7525,12 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                     return
                 }
                 let range = self.selectedRange()
-                guard range.length > 0 else {
+                let nsFull = self.string as NSString
+                guard range.location != NSNotFound, range.length > 0, range.location + range.length <= nsFull.length else {
                     self.selectionCoordinator?.clearIfActive(self)
                     return
                 }
-                let rawSelected = (self.string as NSString).substring(with: range)
+                let rawSelected = nsFull.substring(with: range)
                 guard !rawSelected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     self.selectionCoordinator?.clearIfActive(self)
                     return
@@ -6616,11 +7544,21 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             guard let layoutManager, let textContainer else {
                 return CGRect(x: 0, y: 0, width: max(1, bounds.width), height: 18)
             }
+            let nsLen = (string as NSString).length
+            let safeCharRange: NSRange
+            if charRange.location == NSNotFound || charRange.location > nsLen {
+                safeCharRange = NSRange(location: 0, length: 0)
+            } else {
+                safeCharRange = NSRange(
+                    location: charRange.location,
+                    length: min(max(0, charRange.length), nsLen - charRange.location)
+                )
+            }
             if bounds.width > 0, abs(textContainer.containerSize.width - bounds.width) > 0.5 {
                 textContainer.containerSize = NSSize(width: bounds.width, height: .greatestFiniteMagnitude)
             }
             layoutManager.ensureLayout(for: textContainer)
-            let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
+            let glyphRange = layoutManager.glyphRange(forCharacterRange: safeCharRange, actualCharacterRange: nil)
             if glyphRange.length > 0 {
                 layoutManager.ensureLayout(forGlyphRange: glyphRange)
             }
@@ -6921,10 +7859,18 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         if signatureChanged {
             let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
             nsView.isUpdatingFromSwiftUI = true
+            let samePlainText = (nsView.string == attr.string)
             let prevSelection = nsView.selectedRange()
             nsView.textStorage?.setAttributedString(attr)
-            if prevSelection.length > 0 && prevSelection.location + prevSelection.length <= attr.length {
+            if samePlainText,
+               prevSelection.location != NSNotFound,
+               prevSelection.length > 0,
+               prevSelection.location + prevSelection.length <= attr.length {
                 nsView.setSelectedRange(prevSelection)
+            } else {
+                nsView.applyUnifiedSelectionAppearance(false)
+                nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                nsView.selectionCoordinator?.clearIfActive(nsView)
             }
             nsView.lastAppliedSignature = sig
             nsView.lastLaidOutWidth = nil
@@ -6956,6 +7902,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nsView.needsLayout = true
             nsView.needsDisplay = true
         }
+    }
+
+    static func dismantleNSView(_ nsView: SelectableTextView, coordinator: Coordinator) {
+        nsView.selectionCoordinator?.clearIfActive(nsView)
+        nsView.selectionCoordinator = nil
+        nsView.delegate = nil
+        nsView.onOpenURL = nil
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableTextView, context: Context) -> CGSize? {
@@ -6997,8 +7950,12 @@ enum MarkdownAttributedMeasurer {
         let firstBaseline: CGFloat
     }
 
-    private static var cache: [CacheKey: Measurement] = [:]
-    private static let maxCacheEntries = 8192
+    private static let cache = BoundedLRUCache<CacheKey, Measurement>(
+        maxEntries: 2048,
+        maxBytes: 2 * 1024 * 1024,
+        clearOnMainActor: true,
+        appearanceSensitive: true
+    )
 
     private static let textStorage = NSTextStorage()
     private static let layoutManager: MarkdownBackgroundLayoutManager = {
@@ -7118,7 +8075,7 @@ enum MarkdownAttributedMeasurer {
                 maxMeasuredHalfPt: quantize(maxMeasuredWidth)
             )
         }
-        if let cacheKey, let cached = cache[cacheKey] {
+        if let cacheKey, let cached = cache.get(cacheKey) {
             return cached
         }
 
@@ -7174,12 +8131,7 @@ enum MarkdownAttributedMeasurer {
 
         let measurement = Measurement(size: size, firstBaseline: baseline)
         if let cacheKey {
-            if cache.count >= maxCacheEntries, cache[cacheKey] == nil {
-                for k in Array(cache.keys.prefix(cache.count / 2)) {
-                    cache.removeValue(forKey: k)
-                }
-            }
-            cache[cacheKey] = measurement
+            cache.set(measurement, for: cacheKey, cost: max(128, cacheKey.signature.linkedMarkdown.utf8.count + 128))
         }
         return measurement
     }
@@ -7680,12 +8632,13 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
 
 private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     let attributedString: NSAttributedString
-    let contentKey: Int
+    let contentKey: MarkdownCodeNSAttributedCache.Key
     let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
     var horizontalPadding: CGFloat = 10
     var verticalPadding: CGFloat = 10
     var minWidth: CGFloat = 0
     var lineBackgrounds: [NSColor?] = []
+    var allowSizeCache: Bool = true
     var onOpenURL: (URL) -> Void = { _ in }
 
     @MainActor
@@ -7748,10 +8701,18 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         nsView.prestyledLineBackgrounds = lineBackgrounds
         if nsView.lastAppliedPrestyledKey != contentKey {
             nsView.isUpdatingFromSwiftUI = true
+            let samePlainText = (nsView.string == attributedString.string)
             let prevSelection = nsView.selectedRange()
             nsView.textStorage?.setAttributedString(attributedString)
-            if prevSelection.length > 0 && prevSelection.location + prevSelection.length <= attributedString.length {
+            if samePlainText,
+               prevSelection.location != NSNotFound,
+               prevSelection.length > 0,
+               prevSelection.location + prevSelection.length <= attributedString.length {
                 nsView.setSelectedRange(prevSelection)
+            } else {
+                nsView.applyUnifiedSelectionAppearance(false)
+                nsView.setSelectedRange(NSRange(location: 0, length: 0))
+                nsView.selectionCoordinator?.clearIfActive(nsView)
             }
             nsView.lastAppliedPrestyledKey = contentKey
             nsView.cachedPrestyledNaturalSize = nil
@@ -7762,34 +8723,37 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         }
     }
 
+    static func dismantleNSView(_ nsView: AlmaSelectableMarkdownText.SelectableTextView, coordinator: Coordinator) {
+        nsView.selectionCoordinator?.clearIfActive(nsView)
+        nsView.selectionCoordinator = nil
+        nsView.delegate = nil
+        nsView.onOpenURL = nil
+    }
+
     func sizeThatFits(
         _ proposal: ProposedViewSize,
         nsView: AlmaSelectableMarkdownText.SelectableTextView,
         context: Context
     ) -> CGSize? {
         let naturalSize: CGSize
-        let sizeCacheKey = MarkdownPrestyledSizeCache.Key(
-            contentKey: contentKey,
-            textLength: attributedString.length
-        )
         if nsView.lastAppliedPrestyledKey == contentKey, let cached = nsView.cachedPrestyledNaturalSize {
             naturalSize = cached
-        } else if let globalHit = MarkdownPrestyledSizeCache.shared.get(sizeCacheKey) {
+        } else if allowSizeCache, let globalHit = MarkdownPrestyledSizeCache.shared.get(contentKey) {
             naturalSize = globalHit
-            nsView.cachedPrestyledNaturalSize = globalHit
-        } else {
-            guard let textContainer = nsView.textContainer, let layoutManager = nsView.layoutManager else {
-                return nil
+            if nsView.lastAppliedPrestyledKey == contentKey {
+                nsView.cachedPrestyledNaturalSize = globalHit
             }
-            textContainer.containerSize = NSSize(
-                width: CGFloat.greatestFiniteMagnitude,
-                height: CGFloat.greatestFiniteMagnitude
+        } else {
+            // Measure `self.attributedString` directly via off-view TextKit scratch storage so calling
+            // `sizeThatFits` before `updateNSView` never measures stale `nsView.textStorage` or pollutes the cache.
+            naturalSize = MarkdownPrestyledSizeCache.shared.measure(
+                attributedString,
+                for: contentKey,
+                cacheResult: allowSizeCache
             )
-            layoutManager.ensureLayout(for: textContainer)
-            let used = layoutManager.usedRect(for: textContainer)
-            naturalSize = CGSize(width: ceil(used.width), height: ceil(used.height))
-            nsView.cachedPrestyledNaturalSize = naturalSize
-            MarkdownPrestyledSizeCache.shared.set(naturalSize, for: sizeCacheKey)
+            if nsView.lastAppliedPrestyledKey == contentKey {
+                nsView.cachedPrestyledNaturalSize = naturalSize
+            }
         }
         let naturalWidth = naturalSize.width + horizontalPadding * 2
         let width = max(1, max(minWidth, max(proposal.width ?? 0, naturalWidth)))
@@ -7799,28 +8763,56 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
 }
 
 @MainActor
-private final class MarkdownPrestyledSizeCache {
+final class MarkdownPrestyledSizeCache {
     static let shared = MarkdownPrestyledSizeCache()
 
-    struct Key: Hashable {
-        let contentKey: Int
-        let textLength: Int
+    private let cache = BoundedLRUCache<MarkdownCodeNSAttributedCache.Key, CGSize>(
+        maxEntries: 1024,
+        maxBytes: 1024 * 1024,
+        clearOnMainActor: true
+    )
+
+    private let scratchStorage = NSTextStorage()
+    private let scratchLayoutManager = NSLayoutManager()
+    private let scratchTextContainer: NSTextContainer = {
+        let tc = NSTextContainer(size: NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude))
+        tc.lineFragmentPadding = 0
+        return tc
+    }()
+
+    private init() {
+        scratchStorage.addLayoutManager(scratchLayoutManager)
+        scratchLayoutManager.addTextContainer(scratchTextContainer)
     }
 
-    private var entries: [Key: CGSize] = [:]
-    private let maxEntries = 4096
-
-    func get(_ key: Key) -> CGSize? {
-        entries[key]
+    func get(_ key: MarkdownCodeNSAttributedCache.Key) -> CGSize? {
+        cache.get(key)
     }
 
-    func set(_ value: CGSize, for key: Key) {
-        if entries.count >= maxEntries, entries[key] == nil {
-            for k in Array(entries.keys.prefix(entries.count / 2)) {
-                entries.removeValue(forKey: k)
-            }
+    func set(_ value: CGSize, for key: MarkdownCodeNSAttributedCache.Key) {
+        cache.set(value, for: key, cost: max(128, key.code.utf8.count + 96))
+    }
+
+    func measure(
+        _ attributedString: NSAttributedString,
+        for key: MarkdownCodeNSAttributedCache.Key,
+        cacheResult: Bool = true
+    ) -> CGSize {
+        if cacheResult, let hit = cache.get(key) {
+            return hit
         }
-        entries[key] = value
+        scratchStorage.setAttributedString(attributedString)
+        scratchTextContainer.containerSize = NSSize(
+            width: CGFloat.greatestFiniteMagnitude,
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        scratchLayoutManager.ensureLayout(for: scratchTextContainer)
+        let used = scratchLayoutManager.usedRect(for: scratchTextContainer)
+        let size = CGSize(width: ceil(used.width), height: ceil(used.height))
+        if cacheResult {
+            set(size, for: key)
+        }
+        return size
     }
 }
 
@@ -7918,36 +8910,6 @@ struct AlmaMarkdownAnchorBoxBridge: NSViewRepresentable {
     func updateNSView(_ nsView: HostView, context: Context) {
         if box.view !== nsView {
             box.view = nsView
-        }
-    }
-}
-
-/// Provides a stable flipped `NSView` coordinate space for anchoring viewer selection popups.
-struct AlmaMarkdownAnchorCoordinateBridge: NSViewRepresentable {
-    @Binding var anchorView: NSView?
-
-    final class HostView: NSView {
-        override var isFlipped: Bool { true }
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-    }
-
-    func makeNSView(context: Context) -> HostView {
-        let view = HostView()
-        DispatchQueue.main.async {
-            if anchorView !== view {
-                anchorView = view
-            }
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: HostView, context: Context) {
-        if anchorView !== nsView {
-            DispatchQueue.main.async {
-                if anchorView !== nsView {
-                    anchorView = nsView
-                }
-            }
         }
     }
 }

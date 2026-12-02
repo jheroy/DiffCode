@@ -10,35 +10,25 @@ enum AlmaPathFormatter {
         try? NSRegularExpression(pattern: #"(?:(?:\.\./)+|(?<![A-Za-z0-9_:/])/)[^\s"'`,;)}\]<>]+"#)
     }()
 
-    private struct ShortenCacheKey: Hashable {
+    private struct ShortenCacheKey: Hashable, Sendable {
         let repoRootPath: String?
         let text: String
     }
 
     private final class ShortenCache: @unchecked Sendable {
         static let shared = ShortenCache()
-        private let lock = NSLock()
-        private var entries: [ShortenCacheKey: String] = [:]
-        private var order: [ShortenCacheKey] = []
-        private let maxEntries = 4096
+        private let cache = BoundedLRUCache<ShortenCacheKey, String>(
+            maxEntries: 2048,
+            maxBytes: 1_500_000
+        )
 
         func get(_ key: ShortenCacheKey) -> String? {
-            lock.lock()
-            defer { lock.unlock() }
-            return entries[key]
+            cache.get(key)
         }
 
         func set(_ value: String, for key: ShortenCacheKey) {
-            lock.lock()
-            defer { lock.unlock() }
-            if entries[key] == nil {
-                if order.count >= maxEntries {
-                    let oldest = order.removeFirst()
-                    entries.removeValue(forKey: oldest)
-                }
-                order.append(key)
-            }
-            entries[key] = value
+            let cost = key.text.utf8.count + value.utf8.count + (key.repoRootPath?.utf8.count ?? 0) + 64
+            cache.set(value, for: key, cost: cost)
         }
     }
 
@@ -247,6 +237,17 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
         /// Cached formatted presentation derived once at initialization instead of re-decoding JSON on every property read.
         let formattedCommand: FormattedCommandToolCall
 
+        private struct FormatCacheKey: Hashable, Sendable {
+            let title: String
+            let kind: String?
+            let input: String?
+        }
+
+        private static let formattedCommandCache = BoundedLRUCache<FormatCacheKey, FormattedCommandToolCall>(
+            maxEntries: 512,
+            maxBytes: 1_000_000
+        )
+
         init(
             itemID: UUID,
             callID: String,
@@ -269,7 +270,24 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             self.segmentKey = segmentKey
             self.durationMs = durationMs
             self.createdAt = createdAt
-            self.formattedCommand = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+            if status == .inputStreaming {
+                self.formattedCommand = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+            } else {
+                let key = FormatCacheKey(title: title, kind: kind, input: input)
+                if let cached = Self.formattedCommandCache.get(key) {
+                    self.formattedCommand = cached
+                } else {
+                    let formatted = CommandToolFormatter.format(rawTitle: title, rawKind: kind, inputText: input)
+                    let cost = title.utf8.count
+                        + (kind?.utf8.count ?? 0)
+                        + (input?.utf8.count ?? 0)
+                        + formatted.title.utf8.count
+                        + (formatted.input?.utf8.count ?? 0)
+                        + 128
+                    Self.formattedCommandCache.set(formatted, for: key, cost: cost)
+                    self.formattedCommand = formatted
+                }
+            }
         }
 
         static func == (lhs: ToolCallEntry, rhs: ToolCallEntry) -> Bool {
@@ -407,15 +425,54 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             || normalizedTitle == "question"
     }
 
-    private struct ItemFingerprint: Hashable {
+    struct ItemFingerprint: Hashable, Sendable {
         let id: UUID
         let kindTag: UInt8
         let primaryCount: Int
         let secondaryCount: Int
         let tertiaryCount: Int
-        let flagBits: Int
+        let quaternaryCount: Int
+        let hashA: UInt64
+        let hashB: UInt64
+        let hashC: UInt64
         let label: String
-        let sample: String
+        let usage: MessageTraceUsage?
+        let resolution: RuntimeRequestResolution?
+        let questions: [UserInputQuestion]
+
+        private static func fnv1a64(_ text: String?) -> UInt64 {
+            guard let text else { return 0 }
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 1_099_511_628_211
+            }
+            return hash
+        }
+
+        private static func fnv1a64Attachments(_ attachments: [ChatAttachment]) -> UInt64 {
+            guard !attachments.isEmpty else { return 0 }
+            var hash: UInt64 = 14_695_981_039_346_656_037
+            func mix(_ string: String) {
+                for byte in string.utf8 {
+                    hash ^= UInt64(byte)
+                    hash &*= 1_099_511_628_211
+                }
+                hash ^= 0xFF
+                hash &*= 1_099_511_628_211
+            }
+            for attachment in attachments {
+                mix(attachment.id.uuidString)
+                mix(attachment.kind.rawValue)
+                mix(attachment.name)
+                mix(attachment.mimeType ?? "")
+                mix(attachment.path ?? "")
+                mix(attachment.inlineText ?? "")
+                hash ^= UInt64(bitPattern: Int64(attachment.byteSize))
+                hash &*= 1_099_511_628_211
+            }
+            return hash
+        }
 
         init(_ item: AgentTurnItem) {
             self.id = item.id
@@ -423,72 +480,112 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
             case let .thinking(text, isStreaming, duration):
                 self.kindTag = 1
                 self.primaryCount = text.utf8.count
-                self.secondaryCount = Int((duration ?? -1) * 10)
-                self.tertiaryCount = 0
-                self.flagBits = isStreaming ? 1 : 0
+                self.secondaryCount = duration.map { Int(($0 * 1000).rounded()) } ?? Int.min
+                self.tertiaryCount = isStreaming ? 1 : 0
+                self.quaternaryCount = 0
+                self.hashA = Self.fnv1a64(text)
+                self.hashB = 0
+                self.hashC = 0
                 self.label = ""
-                self.sample = String(text.prefix(24))
+                self.usage = nil
+                self.resolution = nil
+                self.questions = []
             case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
                 self.kindTag = 2
                 self.primaryCount = input?.utf8.count ?? -1
                 self.secondaryCount = output?.utf8.count ?? -1
-                self.tertiaryCount = durationMs ?? -1
-                self.flagBits = status.hashValue
-                self.label = "\(callID)\0\(title)\0\(kind ?? "")\0\(segmentKey ?? "")"
-                self.sample = input.map { String($0.prefix(24)) } ?? ""
+                self.tertiaryCount = durationMs ?? Int.min
+                self.quaternaryCount = 0
+                self.hashA = Self.fnv1a64(input)
+                self.hashB = Self.fnv1a64(output)
+                self.hashC = 0
+                self.label = "\(callID)\0\(title)\0\(kind ?? "")\0\(segmentKey ?? "")\0\(status.rawValue)"
+                self.usage = nil
+                self.resolution = nil
+                self.questions = []
             case let .markdown(text):
                 self.kindTag = 3
                 self.primaryCount = text.utf8.count
                 self.secondaryCount = 0
                 self.tertiaryCount = 0
-                self.flagBits = 0
-                self.label = String(text.prefix(24))
-                self.sample = String(text.suffix(24))
+                self.quaternaryCount = 0
+                self.hashA = Self.fnv1a64(text)
+                self.hashB = 0
+                self.hashC = 0
+                self.label = ""
+                self.usage = nil
+                self.resolution = nil
+                self.questions = []
             case let .userSteerMessage(text, fullPrompt, attachments, timestamp):
                 self.kindTag = 4
                 self.primaryCount = text.utf8.count
                 self.secondaryCount = fullPrompt?.utf8.count ?? -1
                 self.tertiaryCount = attachments.count
-                self.flagBits = Int(timestamp.timeIntervalSinceReferenceDate)
-                self.label = String(text.prefix(24))
-                self.sample = ""
+                self.quaternaryCount = Int((timestamp.timeIntervalSinceReferenceDate * 1000).rounded())
+                self.hashA = Self.fnv1a64(text)
+                self.hashB = Self.fnv1a64(fullPrompt)
+                self.hashC = Self.fnv1a64Attachments(attachments)
+                self.label = ""
+                self.usage = nil
+                self.resolution = nil
+                self.questions = []
             case let .statusNote(text, isError):
                 self.kindTag = 5
                 self.primaryCount = text.utf8.count
-                self.secondaryCount = 0
+                self.secondaryCount = isError ? 1 : 0
                 self.tertiaryCount = 0
-                self.flagBits = isError ? 1 : 0
-                self.label = text
-                self.sample = ""
+                self.quaternaryCount = 0
+                self.hashA = Self.fnv1a64(text)
+                self.hashB = 0
+                self.hashC = 0
+                self.label = ""
+                self.usage = nil
+                self.resolution = nil
+                self.questions = []
             case let .runtimeRequest(requestID, title, detail, questions, resolution):
                 self.kindTag = 6
                 self.primaryCount = detail?.utf8.count ?? -1
                 self.secondaryCount = questions.count
                 self.tertiaryCount = resolution?.answers.count ?? -1
-                self.flagBits = resolution?.hashValue ?? 0
+                self.quaternaryCount = 0
+                self.hashA = Self.fnv1a64(detail)
+                self.hashB = 0
+                self.hashC = 0
                 self.label = "\(requestID)\0\(title)"
-                self.sample = ""
-            case let .subagent(subID, title, role, agentType, modelID, status, prompt, result, error, childTID, childSessionID, _, durationMs):
+                self.usage = nil
+                self.resolution = resolution
+                self.questions = questions
+            case let .subagent(subID, title, role, agentType, modelID, status, prompt, result, error, childTID, childSessionID, usage, durationMs):
                 self.kindTag = 7
                 self.primaryCount = prompt?.utf8.count ?? -1
                 self.secondaryCount = result?.utf8.count ?? -1
-                self.tertiaryCount = (error?.utf8.count ?? -1) ^ (durationMs ?? 0)
-                self.flagBits = status.hashValue ^ (childTID?.hashValue ?? 0) ^ (childSessionID?.hashValue ?? 0)
-                self.label = "\(subID)\0\(title)\0\(role ?? "")\0\(agentType ?? "")\0\(modelID ?? "")"
-                self.sample = result.map { String($0.suffix(24)) } ?? ""
+                self.tertiaryCount = error?.utf8.count ?? -1
+                self.quaternaryCount = durationMs ?? Int.min
+                self.hashA = Self.fnv1a64(prompt)
+                self.hashB = Self.fnv1a64(result)
+                self.hashC = Self.fnv1a64(error)
+                self.label = "\(subID)\0\(title)\0\(role ?? "")\0\(agentType ?? "")\0\(modelID ?? "")\0\(status.rawValue)\0\(childTID?.uuidString ?? "")\0\(childSessionID ?? "")"
+                self.usage = usage
+                self.resolution = nil
+                self.questions = []
             case let .error(text):
                 self.kindTag = 8
                 self.primaryCount = text.utf8.count
                 self.secondaryCount = 0
                 self.tertiaryCount = 0
-                self.flagBits = 0
-                self.label = text
-                self.sample = ""
+                self.quaternaryCount = 0
+                self.hashA = Self.fnv1a64(text)
+                self.hashB = 0
+                self.hashC = 0
+                self.label = ""
+                self.usage = nil
+                self.resolution = nil
+                self.questions = []
             }
         }
     }
 
-    private struct GroupCacheKey: Hashable {
+    private struct GroupCacheKey: Hashable, Sendable {
         let fingerprints: [ItemFingerprint]
         let hasAssistantMarkdownFallback: Bool
         let toolDisclosureMode: Settings.AgentToolDisclosureMode
@@ -496,23 +593,18 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
 
     private final class GroupCache: @unchecked Sendable {
         static let shared = GroupCache()
-        private let lock = NSLock()
-        private var entries: [GroupCacheKey: [AlmaTimelineSegment]] = [:]
-        private let maxEntries = 1024
+        private let cache = BoundedLRUCache<GroupCacheKey, [AlmaTimelineSegment]>(
+            maxEntries: 512,
+            maxBytes: 4_000_000
+        )
 
         func get(_ key: GroupCacheKey) -> [AlmaTimelineSegment]? {
-            lock.lock()
-            defer { lock.unlock() }
-            return entries[key]
+            cache.get(key)
         }
 
         func set(_ value: [AlmaTimelineSegment], for key: GroupCacheKey) {
-            lock.lock()
-            defer { lock.unlock() }
-            if entries.count >= maxEntries, entries[key] == nil {
-                entries.removeAll(keepingCapacity: true)
-            }
-            entries[key] = value
+            let cost = max(256, key.fingerprints.count * 128 + value.count * 256)
+            cache.set(value, for: key, cost: cost)
         }
     }
 
@@ -661,19 +753,9 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
                 }
 
             case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs):
-                let entry = ToolCallEntry(
-                    itemID: item.id,
-                    callID: callID,
-                    title: title,
-                    kind: kind,
-                    input: input,
-                    output: output,
-                    status: status,
-                    segmentKey: segmentKey,
-                    durationMs: durationMs,
-                    createdAt: item.createdAt
-                )
-                if entry.isWaitingApproval {
+                let isWaitingApproval = status == .permissionRequested || status == .approvalRequested
+                let isRunning = status == .inputStreaming || status == .inputAvailable
+                if isWaitingApproval {
                     let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     if pendingRequestIDs.contains(callID)
                         || (!normalizedTitle.isEmpty && pendingRequestTitles.contains(normalizedTitle))
@@ -683,7 +765,7 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
                     }
                     flushPendingSteps()
                     segments.append(.item(item))
-                } else if entry.isRunning {
+                } else if isRunning {
                     if hasPendingInteractiveQuestion && Self.isQuestionToolCall(title: title, kind: kind) {
                         // Suppress active raw-JSON `ask_question` tool box while the interactive selection UI is open.
                         continue
@@ -692,6 +774,18 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
                     flushPendingSteps()
                     segments.append(.item(item))
                 } else if canFoldStep {
+                    let entry = ToolCallEntry(
+                        itemID: item.id,
+                        callID: callID,
+                        title: title,
+                        kind: kind,
+                        input: input,
+                        output: output,
+                        status: status,
+                        segmentKey: segmentKey,
+                        durationMs: durationMs,
+                        createdAt: item.createdAt
+                    )
                     pendingSteps.append(.toolCall(entry))
                     pendingItems.append(item)
                 } else {
@@ -765,7 +859,8 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
 
         for segment in segments {
             if case .item(let item) = segment,
-               case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs) = item.kind {
+               case let .toolCall(callID, title, kind, input, output, status, segmentKey, durationMs) = item.kind,
+               status != .permissionRequested && status != .approvalRequested {
                 let entry = ToolCallEntry(
                     itemID: item.id,
                     callID: callID,
@@ -778,10 +873,8 @@ enum AlmaTimelineSegment: Identifiable, Sendable {
                     durationMs: durationMs,
                     createdAt: item.createdAt
                 )
-                if !entry.isWaitingApproval {
-                    pendingTools.append(entry)
-                    continue
-                }
+                pendingTools.append(entry)
+                continue
             }
             flushPendingTools()
             blocks.append(.segment(segment))
@@ -1022,6 +1115,23 @@ struct AlmaThreadTurnView: View, Equatable {
             && lhs.toolDisclosureMode == rhs.toolDisclosureMode
             && lhs.suppressInlineTraceFooter == rhs.suppressInlineTraceFooter
             && lhs.subagentLiveActivitiesByID == rhs.subagentLiveActivitiesByID
+            && (lhs.onOpenURL != nil) == (rhs.onOpenURL != nil)
+            && (lhs.onResolveRuntimeRequest != nil) == (rhs.onResolveRuntimeRequest != nil)
+            && (lhs.onUpdateQuestionDraft != nil) == (rhs.onUpdateQuestionDraft != nil)
+            && (lhs.onRollback != nil) == (rhs.onRollback != nil)
+            && (lhs.onOpenChangedFileDiff != nil) == (rhs.onOpenChangedFileDiff != nil)
+            && (lhs.onRewindConversation != nil) == (rhs.onRewindConversation != nil)
+            && (lhs.onConfirmRollbackFiles != nil) == (rhs.onConfirmRollbackFiles != nil)
+            && (lhs.onRequestRollbackFiles != nil) == (rhs.onRequestRollbackFiles != nil)
+            && (lhs.onAskSelectionInCurrentThread != nil) == (rhs.onAskSelectionInCurrentThread != nil)
+            && (lhs.onCiteSelectionInCurrentThread != nil) == (rhs.onCiteSelectionInCurrentThread != nil)
+            && (lhs.onOpenSelectionInSideChat != nil) == (rhs.onOpenSelectionInSideChat != nil)
+            && (lhs.onNavigateToCitation != nil) == (rhs.onNavigateToCitation != nil)
+            && (lhs.onOpenReferencedThread != nil) == (rhs.onOpenReferencedThread != nil)
+            && (lhs.onPreviewImage != nil) == (rhs.onPreviewImage != nil)
+            && (lhs.onOpenSubagent != nil) == (rhs.onOpenSubagent != nil)
+            && (lhs.onPreviewSubagentSession != nil) == (rhs.onPreviewSubagentSession != nil)
+            && (lhs.onPreviewSubagentResult != nil) == (rhs.onPreviewSubagentResult != nil)
     }
 
     let turn: AgentTurnRecord
@@ -1036,23 +1146,23 @@ struct AlmaThreadTurnView: View, Equatable {
     var toolDisclosureMode: Settings.AgentToolDisclosureMode = Settings.shared.agentToolDisclosureMode
     var suppressInlineTraceFooter: Bool = false
     var subagentLiveActivitiesByID: [String: AlmaSubagentLiveActivity] = [:]
-    var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
-    var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
-    var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
-    var onRollback: ((UUID, Bool) -> Void)? = nil
-    var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
-    var onRewindConversation: ((UUID) -> Void)? = nil
-    var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
-    var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
-    var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
-    var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
-    var onOpenSelectionInSideChat: ((String) -> Void)? = nil
-    var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
-    var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
-    var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
-    var onOpenSubagent: ((UUID?, String) -> Void)? = nil
-    var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
-    var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    nonisolated(unsafe) var onOpenURL: ((URL) -> OpenURLAction.Result)? = nil
+    nonisolated(unsafe) var onResolveRuntimeRequest: ((String, RuntimeRequestResolution) -> Void)? = nil
+    nonisolated(unsafe) var onUpdateQuestionDraft: ((String, RuntimeRequestDraft) -> Void)? = nil
+    nonisolated(unsafe) var onRollback: ((UUID, Bool) -> Void)? = nil
+    nonisolated(unsafe) var onOpenChangedFileDiff: ((TurnChangedFile) -> Void)? = nil
+    nonisolated(unsafe) var onRewindConversation: ((UUID) -> Void)? = nil
+    nonisolated(unsafe) var onConfirmRollbackFiles: ((UUID, [TurnChangedFile], Bool) -> Void)? = nil
+    nonisolated(unsafe) var onRequestRollbackFiles: ((AgentTurnRecord, Int, Bool) -> Void)? = nil
+    nonisolated(unsafe) var onAskSelectionInCurrentThread: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onCiteSelectionInCurrentThread: ((UUID, String, String?, String?, String?) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSelectionInSideChat: ((String) -> Void)? = nil
+    nonisolated(unsafe) var onNavigateToCitation: ((AssistantCitation) -> Void)? = nil
+    nonisolated(unsafe) var onOpenReferencedThread: ((AssistantCitationCodec.ThreadLinkReference) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewImage: (([ChatAttachment], UUID) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSubagent: ((UUID?, String) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var assistantHoverRelay = AlmaHoverRelay()
@@ -1243,15 +1353,6 @@ struct AlmaThreadTurnView: View, Equatable {
 
     private var hasFallbackAssistantMarkdown: Bool {
         !hasStructuredMarkdown && Self.hasNonWhitespaceContent(turn.assistantMarkdown)
-    }
-
-    private var segments: [AlmaTimelineSegment] {
-        AlmaTimelineSegment.group(
-            turn.items,
-            isTurnActive: turn.status.isActive,
-            hasAssistantMarkdownFallback: hasFallbackAssistantMarkdown,
-            toolDisclosureMode: toolDisclosureMode
-        )
     }
 
     private var trailingPreReplyItemIDs: Set<UUID> {
@@ -1751,11 +1852,12 @@ struct AlmaThreadTurnView: View, Equatable {
 
         case let .markdown(text):
             if Self.hasNonWhitespaceContent(text) {
+                let isMarkdownStreaming = turn.status.isActive && !hasSubsequentOperation
                 AlmaMarkdownView(
                     markdown: text,
                     repoRootPath: repoRootPath,
-                    isStreaming: turn.status.isActive,
-                    useLazyLayout: !turn.status.isActive && text.utf8.count > 1_800,
+                    isStreaming: isMarkdownStreaming,
+                    useLazyLayout: !isMarkdownStreaming && text.utf8.count > 1_800,
                     onOpenURL: onOpenURL,
                     onAskSelection: onAskSelectionInCurrentThread,
                     onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
@@ -2936,8 +3038,13 @@ struct AlmaActivityGroupView: View, Equatable {
                                     durationSeconds: duration ?? fallbackThinkingDuration
                                 )
                             case .toolCall(let entry):
-                                AlmaToolEntryRow(entry: entry, repoRootPath: repoRootPath)
-                                    .equatable()
+                                AlmaUnifiedToolCallView(
+                                    entry: entry,
+                                    repoRootPath: repoRootPath,
+                                    keepExpandedWhileActive: false,
+                                    style: .groupedWellRow
+                                )
+                                .equatable()
                             case let .permissionDecision(_, requestID, title, detail, questions, resolution):
                                 AlmaRuntimeRequestCard(
                                     requestID: requestID,
@@ -3040,12 +3147,18 @@ private func almaToolSymbol(kind: String?, title: String) -> String {
 @MainActor
 private final class AlmaThinkingRevealCache {
     static let shared = AlmaThinkingRevealCache()
-    var countsByID: [UUID: Int] = [:]
+    private let cache = BoundedLRUCache<UUID, Int>(
+        maxEntries: 400,
+        maxBytes: 64 * 1024,
+        clearOnMainActor: true
+    )
 
-    func trimIfNeeded() {
-        if countsByID.count > 400 {
-            countsByID.removeAll(keepingCapacity: true)
-        }
+    func get(_ id: UUID) -> Int? {
+        cache.get(id)
+    }
+
+    func set(_ count: Int, for id: UUID) {
+        cache.set(count, for: id, cost: 64)
     }
 }
 
@@ -3060,11 +3173,14 @@ struct AlmaThinkingBlockView: View {
     var turnIsActive: Bool = false
     var hasSubsequentOperation: Bool = false
 
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @Environment(\.scenePhase) private var scenePhase
     @State private var expanded: Bool
     @State private var userToggled = false
     @State private var autoCollapseTask: Task<Void, Never>?
     @State private var revealTask: Task<Void, Never>?
     @State private var revealedCount: Int = 0
+    @State private var isHostVisible: Bool = true
 
     @MainActor
     init(
@@ -3286,13 +3402,19 @@ struct AlmaThinkingBlockView: View {
                         }
                     }
                     .onChange(of: revealedCount) { _, _ in
-                        if visuallyStreaming {
-                            withAnimation(.easeOut(duration: 0.08)) {
+                        if visuallyStreaming && !animationsPaused && scenePhase != .background && isHostVisible {
+                            withAnimation(.easeOut(duration: 0.05)) {
                                 proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
                             }
                         }
                     }
                 }
+            }
+        }
+        .almaTrackAnimationVisibility(active: visuallyStreaming, isVisible: $isHostVisible)
+        .onChange(of: isHostVisible) { _, visible in
+            if visible && visuallyStreaming {
+                scheduleRevealIfNeeded()
             }
         }
     }
@@ -3303,7 +3425,7 @@ struct AlmaThinkingBlockView: View {
             finishRevealImmediately()
             return
         }
-        if let itemID, let cached = AlmaThinkingRevealCache.shared.countsByID[itemID] {
+        if let itemID, let cached = AlmaThinkingRevealCache.shared.get(itemID) {
             if !turnIsActive && !isStreaming && cached >= total {
                 revealedCount = total
             } else {
@@ -3339,16 +3461,21 @@ struct AlmaThinkingBlockView: View {
             revealTask = nil
             return
         }
+        guard !animationsPaused, scenePhase != .background, isHostVisible else { return }
         guard revealTask == nil else { return }
         revealTask = Task { @MainActor in
             while !Task.isCancelled && !shouldFinishImmediately {
+                if animationsPaused || scenePhase == .background || !isHostVisible {
+                    break
+                }
                 let currentTotal = displayText.count
                 guard revealedCount < currentTotal else { break }
                 let remaining = currentTotal - revealedCount
-                let step = max(2, min(remaining, Int(ceil(Double(remaining) / 18.0))))
+                // Throttled to ~18Hz (55ms) with proportional catch-up step to avoid 60Hz full SwiftUI Text re-layout.
+                let step = max(6, min(remaining, Int(ceil(Double(remaining) / 6.0))))
                 revealedCount += step
                 storeRevealProgress(revealedCount)
-                try? await Task.sleep(for: .milliseconds(16))
+                try? await Task.sleep(for: .milliseconds(55))
             }
             let finalTotal = displayText.count
             if shouldFinishImmediately && revealedCount < finalTotal {
@@ -3361,8 +3488,7 @@ struct AlmaThinkingBlockView: View {
 
     private func storeRevealProgress(_ count: Int) {
         guard let itemID else { return }
-        AlmaThinkingRevealCache.shared.trimIfNeeded()
-        AlmaThinkingRevealCache.shared.countsByID[itemID] = count
+        AlmaThinkingRevealCache.shared.set(count, for: itemID)
     }
 }
 
@@ -3393,11 +3519,11 @@ struct AlmaActiveToolPanelView: View, Equatable {
                         .frame(height: 0.5)
                         .padding(.horizontal, 10)
                 }
-                AlmaActiveToolRow(
+                AlmaUnifiedToolCallView(
                     entry: entry,
                     repoRootPath: repoRootPath,
                     keepExpandedWhileActive: keepExpandedIDs.contains(entry.itemID),
-                    isMultiRowPanel: isMultiRow
+                    style: .panelRow(isMultiRow: isMultiRow)
                 )
                 .equatable()
             }
@@ -3406,24 +3532,40 @@ struct AlmaActiveToolPanelView: View, Equatable {
     }
 }
 
-/// Lightweight collapsible formatted text row inside `AlmaActiveToolPanelView` (no nested glass/shadow).
-private struct AlmaActiveToolRow: View, Equatable {
+/// Unified collapsible tool-call view backing panel rows, standalone active operation cards, and grouped well rows.
+private struct AlmaUnifiedToolCallView: View, Equatable {
+    enum PresentationStyle: Equatable, Sendable {
+        case panelRow(isMultiRow: Bool)
+        case standaloneCard
+        case groupedWellRow
+
+        var isGroupedWell: Bool {
+            if case .groupedWellRow = self { return true }
+            return false
+        }
+
+        var isMultiRowPanel: Bool {
+            if case .panelRow(let isMultiRow) = self { return isMultiRow }
+            return false
+        }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     let entry: AlmaTimelineSegment.ToolCallEntry
     let repoRootPath: String?
     let keepExpandedWhileActive: Bool
-    let isMultiRowPanel: Bool
+    let style: PresentationStyle
 
     @State private var expanded: Bool
     @State private var showOutput: Bool
     @State private var userPinnedOpen = false
     @State private var userToggledOutput = false
 
-    nonisolated static func == (lhs: AlmaActiveToolRow, rhs: AlmaActiveToolRow) -> Bool {
+    nonisolated static func == (lhs: AlmaUnifiedToolCallView, rhs: AlmaUnifiedToolCallView) -> Bool {
         lhs.entry == rhs.entry
             && lhs.repoRootPath == rhs.repoRootPath
             && lhs.keepExpandedWhileActive == rhs.keepExpandedWhileActive
-            && lhs.isMultiRowPanel == rhs.isMultiRowPanel
+            && lhs.style == rhs.style
     }
 
     @MainActor
@@ -3431,18 +3573,18 @@ private struct AlmaActiveToolRow: View, Equatable {
         entry: AlmaTimelineSegment.ToolCallEntry,
         repoRootPath: String?,
         keepExpandedWhileActive: Bool,
-        isMultiRowPanel: Bool
+        style: PresentationStyle
     ) {
         self.entry = entry
         self.repoRootPath = repoRootPath
         self.keepExpandedWhileActive = keepExpandedWhileActive
-        self.isMultiRowPanel = isMultiRowPanel
+        self.style = style
         let mode = Settings.shared.agentToolDisclosureMode
         _expanded = State(initialValue: Self.defaultExpanded(
             for: entry,
             mode: mode,
             keepExpandedWhileActive: keepExpandedWhileActive,
-            isMultiRowPanel: isMultiRowPanel
+            style: style
         ))
         _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: mode))
     }
@@ -3451,28 +3593,48 @@ private struct AlmaActiveToolRow: View, Equatable {
         for entry: AlmaTimelineSegment.ToolCallEntry,
         mode: Settings.AgentToolDisclosureMode,
         keepExpandedWhileActive: Bool,
-        isMultiRowPanel: Bool
+        style: PresentationStyle
     ) -> Bool {
-        switch mode {
-        case .minimal:
-            return false
-        case .collapsed:
-            if entry.isReadFileTool { return false }
-            // In multi-row panels, keep only currently running tools auto-expanded so completed rows stay crisp 1-line entries.
-            return isMultiRowPanel ? entry.isRunning : (entry.isRunning || keepExpandedWhileActive)
-        case .expanded:
-            if entry.isReadFileTool { return entry.hasOutput }
-            return isMultiRowPanel ? (entry.isRunning || entry.hasOutput) : true
+        switch style {
+        case .panelRow(let isMultiRow):
+            switch mode {
+            case .minimal:
+                return false
+            case .collapsed:
+                if entry.isReadFileTool { return false }
+                return isMultiRow ? entry.isRunning : (entry.isRunning || keepExpandedWhileActive)
+            case .expanded:
+                if entry.isReadFileTool { return entry.hasOutput }
+                return isMultiRow ? (entry.isRunning || entry.hasOutput) : true
+            }
+        case .standaloneCard:
+            switch mode {
+            case .minimal:
+                return false
+            case .collapsed:
+                return entry.isReadFileTool ? false : true
+            case .expanded:
+                return entry.isReadFileTool ? entry.hasOutput : true
+            }
+        case .groupedWellRow:
+            return entry.initialDetailExpanded(disclosureMode: mode)
         }
     }
 
     private var shouldStayOpen: Bool {
         let mode = Settings.shared.agentToolDisclosureMode
         if mode == .minimal || entry.isReadFileTool { return false }
-        if isMultiRowPanel {
-            return entry.isRunning || (mode == .expanded && entry.hasOutput)
+        switch style {
+        case .panelRow(let isMultiRow):
+            if isMultiRow {
+                return entry.isRunning || (mode == .expanded && entry.hasOutput)
+            }
+            return entry.isRunning || keepExpandedWhileActive
+        case .standaloneCard:
+            return entry.isRunning || keepExpandedWhileActive
+        case .groupedWellRow:
+            return entry.isRunning
         }
-        return entry.isRunning || keepExpandedWhileActive
     }
 
     private var shortenedTitle: String {
@@ -3493,23 +3655,46 @@ private struct AlmaActiveToolRow: View, Equatable {
         entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
     }
 
+    private var iconTint: Color {
+        if isFailedOutput { return Color.difRemoved }
+        if style.isGroupedWell { return Color.difText2 }
+        return entry.isRunning ? Color.orange : Color.difAccent
+    }
+
     var body: some View {
         let hasPayload = !(entry.displayInput?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
-        return VStack(alignment: .leading, spacing: 0) {
+        let canToggle = style.isGroupedWell ? (hasPayload || entry.isRunning) : (hasPayload || !entry.isReadFileTool)
+        let showsChevron = style.isGroupedWell ? hasPayload : (hasPayload || !entry.isReadFileTool)
+        let tooltip: String? = {
+            guard showsChevron else { return nil }
+            if style.isGroupedWell {
+                return expanded
+                    ? L("Hide tool parameters and output", "收起工具入参与输出")
+                    : L("Show tool parameters and output", "查看工具入参与输出")
+            }
+            return expanded
+                ? L("Collapse tool details", "收起工具输入输出详情")
+                : L("Expand tool details", "展开查看工具输入输出详情")
+        }()
+
+        let coreContent = VStack(alignment: .leading, spacing: style.isGroupedWell ? 5 : 0) {
             Button {
-                guard hasPayload || !entry.isReadFileTool else { return }
+                guard canToggle else { return }
                 withAnimation(.almaDisclosureSpring) {
                     expanded.toggle()
                 }
                 userPinnedOpen = expanded
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: style.isGroupedWell ? 6 : 8) {
                     Image(systemName: almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle))
-                        .font(.ui(size: 11, weight: .semibold))
-                        .foregroundStyle(isFailedOutput ? Color.difRemoved : (entry.isRunning ? Color.orange : Color.difAccent))
+                        .font(.ui(size: style.isGroupedWell ? 10 : 11, weight: .semibold))
+                        .foregroundStyle(iconTint)
 
                     Text(shortenedTitle)
-                        .font(AgentBubbleTypography.toolOutputFont(size: 11.5 * UI.scale, weight: .medium))
+                        .font(AgentBubbleTypography.toolOutputFont(
+                            size: (style.isGroupedWell ? 11 : 11.5) * UI.scale,
+                            weight: .medium
+                        ))
                         .foregroundStyle(Color.difText)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -3523,69 +3708,72 @@ private struct AlmaActiveToolRow: View, Equatable {
                             .almaGlassChip(cornerRadius: 4)
                     }
 
-                    Spacer(minLength: 6)
+                    Spacer(minLength: style.isGroupedWell ? 4 : 6)
 
                     AlmaToolDurationView(
                         durationMs: entry.durationMs,
                         createdAt: entry.createdAt,
                         isRunning: entry.isRunning,
-                        fontSize: 10
+                        fontSize: style.isGroupedWell ? 9.5 : 10
                     )
 
                     AlmaToolStatusBadge(status: entry.status)
 
-                    if hasPayload || !entry.isReadFileTool {
-                        AlmaCollapsibleChevron(isExpanded: expanded)
+                    if showsChevron {
+                        if style.isGroupedWell {
+                            AlmaCollapsibleChevron(isExpanded: expanded, size: 8.5)
+                        } else {
+                            AlmaCollapsibleChevron(isExpanded: expanded)
+                        }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, isMultiRowPanel ? 6 : 7)
+                .padding(.horizontal, style.isGroupedWell ? 8 : 10)
+                .padding(.vertical, style.isGroupedWell ? 5 : (style.isMultiRowPanel ? 6 : 7))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .difHelp((hasPayload || !entry.isReadFileTool) ? (expanded ? L("Collapse tool details", "收起工具输入输出详情") : L("Expand tool details", "展开查看工具输入输出详情")) : nil)
+            .difHelp(tooltip)
 
             AlmaCollapsibleContent(isExpanded: expanded && hasPayload) {
                 VStack(alignment: .leading, spacing: 0) {
-                    Rectangle()
-                        .fill(Color.difHairline.opacity(0.5))
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 10)
+                    switch style {
+                    case .panelRow:
+                        Rectangle()
+                            .fill(Color.difHairline.opacity(0.5))
+                            .frame(height: 0.5)
+                            .padding(.horizontal, 10)
+                    case .standaloneCard:
+                        Rectangle()
+                            .fill(Color.difHairline)
+                            .frame(height: 0.75)
+                    case .groupedWellRow:
+                        EmptyView()
+                    }
 
                     ScrollViewReader { proxy in
                         ScrollView {
-                            AlmaToolPayloadSectionsView(
-                                input: shortenedInput,
-                                output: shortenedOutput,
-                                isCommandTool: entry.isCommandTool,
-                                isFailedOutput: isFailedOutput,
-                                wellCornerRadius: 6,
-                                showOutput: $showOutput,
-                                onUserToggleOutput: { userToggledOutput = true }
-                            )
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
+                            payloadView
                             Color.clear
                                 .frame(height: 1)
-                                .id("active-row-bottom")
+                                .id("tool-call-bottom")
                         }
                         .frame(maxHeight: 220)
                         .onAppear {
                             if entry.isRunning && showOutput {
-                                proxy.scrollTo("active-row-bottom", anchor: .bottom)
+                                proxy.scrollTo("tool-call-bottom", anchor: .bottom)
                             }
                         }
                         .onChange(of: entry.output) { _, _ in
                             if entry.isRunning && showOutput {
                                 withAnimation(.easeOut(duration: 0.08)) {
-                                    proxy.scrollTo("active-row-bottom", anchor: .bottom)
+                                    proxy.scrollTo("tool-call-bottom", anchor: .bottom)
                                 }
                             }
                         }
                         .onChange(of: entry.input) { _, _ in
-                            if entry.isRunning {
+                            if !style.isGroupedWell && entry.isRunning {
                                 withAnimation(.easeOut(duration: 0.08)) {
-                                    proxy.scrollTo("active-row-bottom", anchor: .bottom)
+                                    proxy.scrollTo("tool-call-bottom", anchor: .bottom)
                                 }
                             }
                         }
@@ -3593,70 +3781,163 @@ private struct AlmaActiveToolRow: View, Equatable {
                 }
             }
         }
-        .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
-        .onAppear {
-            let mode = Settings.shared.agentToolDisclosureMode
-            if !userPinnedOpen {
-                expanded = Self.defaultExpanded(
-                    for: entry,
-                    mode: mode,
-                    keepExpandedWhileActive: keepExpandedWhileActive,
-                    isMultiRowPanel: isMultiRowPanel
-                )
-            }
-            if !userToggledOutput {
-                showOutput = entry.initialOutputExpanded(disclosureMode: mode)
-            }
-        }
-        .onChange(of: shouldStayOpen) { _, keepOpen in
-            guard !entry.isReadFileTool, Settings.shared.agentToolDisclosureMode != .minimal else { return }
-            if keepOpen {
-                userPinnedOpen = false
-                withAnimation(.almaEaseOut(duration: 0.20)) {
-                    expanded = true
+
+        styledContainer(coreContent)
+            .onAppear {
+                let mode = Settings.shared.agentToolDisclosureMode
+                switch style {
+                case .panelRow:
+                    if !userPinnedOpen {
+                        expanded = Self.defaultExpanded(
+                            for: entry,
+                            mode: mode,
+                            keepExpandedWhileActive: keepExpandedWhileActive,
+                            style: style
+                        )
+                    }
+                case .standaloneCard:
+                    if mode == .minimal {
+                        if !userPinnedOpen { expanded = false }
+                    } else if entry.isReadFileTool {
+                        if !userPinnedOpen { expanded = (mode == .expanded) && entry.hasOutput }
+                    } else {
+                        expanded = shouldStayOpen
+                        if shouldStayOpen { userPinnedOpen = false }
+                    }
+                case .groupedWellRow:
+                    if !userPinnedOpen {
+                        expanded = entry.initialDetailExpanded(disclosureMode: mode)
+                    }
                 }
-            } else if !userPinnedOpen {
-                withAnimation(.almaEaseOut(duration: 0.20)) {
-                    expanded = false
-                }
-            }
-        }
-        .onChange(of: entry.hasOutput) { _, hasOutput in
-            guard entry.isReadFileTool, !userPinnedOpen else { return }
-            let target = (Settings.shared.agentToolDisclosureMode == .expanded) && hasOutput
-            if expanded != target {
-                withAnimation(.almaEaseOut(duration: 0.18)) {
-                    expanded = target
+                if !userToggledOutput {
+                    showOutput = entry.initialOutputExpanded(disclosureMode: mode)
                 }
             }
-        }
-        .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
-            if !userPinnedOpen {
-                let target = Self.defaultExpanded(
-                    for: entry,
-                    mode: newMode,
-                    keepExpandedWhileActive: keepExpandedWhileActive,
-                    isMultiRowPanel: isMultiRowPanel
-                )
+            .onChange(of: shouldStayOpen) { _, keepOpen in
+                guard !style.isGroupedWell else { return }
+                guard !entry.isReadFileTool, Settings.shared.agentToolDisclosureMode != .minimal else { return }
+                let duration: Double = (style == .standaloneCard) ? 0.22 : 0.20
+                if keepOpen {
+                    userPinnedOpen = false
+                    withAnimation(.almaEaseOut(duration: duration)) {
+                        expanded = true
+                    }
+                } else if !userPinnedOpen {
+                    withAnimation(.almaEaseOut(duration: duration)) {
+                        expanded = false
+                    }
+                }
+            }
+            .onChange(of: entry.isRunning) { _, running in
+                guard style.isGroupedWell else { return }
+                let mode = Settings.shared.agentToolDisclosureMode
+                if running && mode != .minimal {
+                    userPinnedOpen = false
+                    withAnimation(.almaEaseOut(duration: 0.22)) {
+                        expanded = true
+                    }
+                } else if !userPinnedOpen {
+                    let keepOpenForOutput = entry.initialDetailExpanded(disclosureMode: mode)
+                    withAnimation(.almaEaseOut(duration: 0.22)) {
+                        expanded = keepOpenForOutput
+                    }
+                }
+            }
+            .onChange(of: entry.hasOutput) { _, hasOutput in
+                guard !style.isGroupedWell, entry.isReadFileTool, !userPinnedOpen else { return }
+                let target = (Settings.shared.agentToolDisclosureMode == .expanded) && hasOutput
                 if expanded != target {
                     withAnimation(.almaEaseOut(duration: 0.18)) {
                         expanded = target
                     }
                 }
             }
-            guard entry.isCommandTool, !userToggledOutput else { return }
-            let targetOutput = (newMode == .expanded)
-            if showOutput != targetOutput {
-                withAnimation(.almaEaseOut(duration: 0.18)) {
-                    showOutput = targetOutput
+            .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
+                if !userPinnedOpen {
+                    let shouldUpdate: Bool
+                    let target: Bool
+                    switch style {
+                    case .panelRow:
+                        shouldUpdate = true
+                        target = Self.defaultExpanded(
+                            for: entry,
+                            mode: newMode,
+                            keepExpandedWhileActive: keepExpandedWhileActive,
+                            style: style
+                        )
+                    case .standaloneCard:
+                        shouldUpdate = true
+                        target = switch newMode {
+                        case .minimal: false
+                        case .collapsed, .expanded:
+                            entry.isReadFileTool
+                                ? (newMode == .expanded && entry.hasOutput)
+                                : (entry.isRunning || keepExpandedWhileActive)
+                        }
+                    case .groupedWellRow:
+                        shouldUpdate = (newMode == .minimal || !entry.isRunning || entry.isReadFileTool)
+                        target = entry.initialDetailExpanded(disclosureMode: newMode)
+                    }
+                    if shouldUpdate && expanded != target {
+                        withAnimation(.almaEaseOut(duration: 0.18)) {
+                            expanded = target
+                        }
+                    }
+                }
+                guard entry.isCommandTool, !userToggledOutput else { return }
+                let targetOutput = (newMode == .expanded)
+                if showOutput != targetOutput {
+                    withAnimation(.almaEaseOut(duration: 0.18)) {
+                        showOutput = targetOutput
+                    }
                 }
             }
+    }
+
+    @ViewBuilder
+    private var payloadView: some View {
+        let sections = AlmaToolPayloadSectionsView(
+            input: shortenedInput,
+            output: shortenedOutput,
+            isCommandTool: entry.isCommandTool,
+            isFailedOutput: isFailedOutput,
+            wellCornerRadius: style == .standaloneCard ? 7 : 6,
+            showOutput: $showOutput,
+            onUserToggleOutput: { userToggledOutput = true }
+        )
+        switch style {
+        case .panelRow:
+            sections
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+        case .standaloneCard:
+            sections
+                .padding(8)
+        case .groupedWellRow:
+            sections
+                .padding(.horizontal, 8)
+                .padding(.bottom, 6)
+        }
+    }
+
+    @ViewBuilder
+    private func styledContainer<Content: View>(_ content: Content) -> some View {
+        switch style {
+        case .panelRow:
+            content
+                .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
+        case .standaloneCard:
+            content
+                .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
+                .almaGlassPanel(.toolCall, cornerRadius: 10)
+        case .groupedWellRow:
+            content
+                .almaGlassWell(entry.status.almaWellRole, cornerRadius: 8)
         }
     }
 }
 
 struct AlmaActiveOperationCard: View, Equatable {
-    @Environment(\.colorScheme) private var colorScheme
     let entry: AlmaTimelineSegment.ToolCallEntry
     var repoRootPath: String? = nil
     var keepExpandedWhileActive: Bool = false
@@ -3667,229 +3948,14 @@ struct AlmaActiveOperationCard: View, Equatable {
             && lhs.keepExpandedWhileActive == rhs.keepExpandedWhileActive
     }
 
-    @State private var expanded: Bool
-    @State private var showOutput: Bool
-    @State private var userPinnedOpen = false
-    @State private var userToggledOutput = false
-
-    @MainActor
-    init(
-        entry: AlmaTimelineSegment.ToolCallEntry,
-        repoRootPath: String? = nil,
-        keepExpandedWhileActive: Bool = false
-    ) {
-        self.entry = entry
-        self.repoRootPath = repoRootPath
-        self.keepExpandedWhileActive = keepExpandedWhileActive
-        let mode = Settings.shared.agentToolDisclosureMode
-        _expanded = State(initialValue: Self.defaultExpandedState(for: entry, mode: mode))
-        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: mode))
-    }
-
-    private static func defaultExpandedState(
-        for entry: AlmaTimelineSegment.ToolCallEntry,
-        mode: Settings.AgentToolDisclosureMode
-    ) -> Bool {
-        switch mode {
-        case .minimal:
-            return false
-        case .collapsed:
-            return entry.isReadFileTool ? false : true
-        case .expanded:
-            return entry.isReadFileTool ? entry.hasOutput : true
-        }
-    }
-
-    private var shouldStayOpen: Bool {
-        if Settings.shared.agentToolDisclosureMode == .minimal || entry.isReadFileTool {
-            return false
-        }
-        return entry.isRunning || keepExpandedWhileActive
-    }
-
-    private var shortenedTitle: String {
-        AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
-    }
-
-    private var shortenedInput: String? {
-        guard let input = entry.displayInput, !input.isEmpty else { return nil }
-        return AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRootPath)
-    }
-
-    private var shortenedOutput: String? {
-        guard let output = entry.output, !output.isEmpty else { return nil }
-        return AlmaPathFormatter.shortenPaths(in: output, repoRootPath: repoRootPath)
-    }
-
-    private var isFailedOutput: Bool {
-        entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
-    }
-
     var body: some View {
-        let hasPayload = !(entry.displayInput?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
-        return VStack(alignment: .leading, spacing: 0) {
-            Button {
-                guard hasPayload || !entry.isReadFileTool else { return }
-                withAnimation(.almaDisclosureSpring) {
-                    expanded.toggle()
-                }
-                userPinnedOpen = expanded
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle))
-                        .font(.ui(size: 11, weight: .semibold))
-                        .foregroundStyle(isFailedOutput ? Color.difRemoved : (entry.isRunning ? Color.orange : Color.difAccent))
-
-                    Text(shortenedTitle)
-                        .font(AgentBubbleTypography.toolOutputFont(size: 11.5 * UI.scale, weight: .medium))
-                        .foregroundStyle(Color.difText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    if let kind = entry.displayKind, !kind.isEmpty {
-                        Text(kind)
-                            .font(.code(9.5))
-                            .foregroundStyle(Color.difText3)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .almaGlassChip(cornerRadius: 4)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    AlmaToolDurationView(
-                        durationMs: entry.durationMs,
-                        createdAt: entry.createdAt,
-                        isRunning: entry.isRunning,
-                        fontSize: 10
-                    )
-
-                    AlmaToolStatusBadge(status: entry.status)
-
-                    if hasPayload || !entry.isReadFileTool {
-                        AlmaCollapsibleChevron(isExpanded: expanded)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .difHelp((hasPayload || !entry.isReadFileTool) ? (expanded ? L("Collapse tool details", "收起工具输入输出详情") : L("Expand tool details", "展开查看工具输入输出详情")) : nil)
-
-            AlmaCollapsibleContent(isExpanded: expanded && hasPayload) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Rectangle()
-                        .fill(Color.difHairline)
-                        .frame(height: 0.75)
-
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            AlmaToolPayloadSectionsView(
-                                input: shortenedInput,
-                                output: shortenedOutput,
-                                isCommandTool: entry.isCommandTool,
-                                isFailedOutput: isFailedOutput,
-                                wellCornerRadius: 7,
-                                showOutput: $showOutput,
-                                onUserToggleOutput: { userToggledOutput = true }
-                            )
-                            .padding(8)
-                            Color.clear
-                                .frame(height: 1)
-                                .id("active-op-bottom")
-                        }
-                        .frame(maxHeight: 220)
-                        .onAppear {
-                            if entry.isRunning && showOutput {
-                                proxy.scrollTo("active-op-bottom", anchor: .bottom)
-                            }
-                        }
-                        .onChange(of: entry.output) { _, _ in
-                            if entry.isRunning && showOutput {
-                                withAnimation(.easeOut(duration: 0.08)) {
-                                    proxy.scrollTo("active-op-bottom", anchor: .bottom)
-                                }
-                            }
-                        }
-                        .onChange(of: entry.input) { _, _ in
-                            if entry.isRunning {
-                                withAnimation(.easeOut(duration: 0.08)) {
-                                    proxy.scrollTo("active-op-bottom", anchor: .bottom)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .background(entry.status.almaRowBackgroundTint(isDark: colorScheme == .dark))
-        .almaGlassPanel(.toolCall, cornerRadius: 10)
-        .onAppear {
-            let mode = Settings.shared.agentToolDisclosureMode
-            if mode == .minimal {
-                if !userPinnedOpen {
-                    expanded = false
-                }
-            } else if entry.isReadFileTool {
-                if !userPinnedOpen {
-                    expanded = (mode == .expanded) && entry.hasOutput
-                }
-            } else {
-                expanded = shouldStayOpen
-                if shouldStayOpen {
-                    userPinnedOpen = false
-                }
-            }
-            if !userToggledOutput {
-                showOutput = entry.initialOutputExpanded(disclosureMode: mode)
-            }
-        }
-        .onChange(of: entry.hasOutput) { _, hasOutput in
-            guard entry.isReadFileTool, !userPinnedOpen else { return }
-            let target = (Settings.shared.agentToolDisclosureMode == .expanded) && hasOutput
-            if expanded != target {
-                withAnimation(.almaEaseOut(duration: 0.18)) {
-                    expanded = target
-                }
-            }
-        }
-        .onChange(of: shouldStayOpen) { _, keepOpen in
-            guard !entry.isReadFileTool, Settings.shared.agentToolDisclosureMode != .minimal else { return }
-            if keepOpen {
-                userPinnedOpen = false
-                withAnimation(.almaEaseOut(duration: 0.22)) {
-                    expanded = true
-                }
-            } else if !userPinnedOpen {
-                withAnimation(.almaEaseOut(duration: 0.22)) {
-                    expanded = false
-                }
-            }
-        }
-        .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
-            if !userPinnedOpen {
-                let target: Bool = switch newMode {
-                case .minimal: false
-                case .collapsed, .expanded:
-                    entry.isReadFileTool
-                        ? (newMode == .expanded && entry.hasOutput)
-                        : (entry.isRunning || keepExpandedWhileActive)
-                }
-                if expanded != target {
-                    withAnimation(.almaEaseOut(duration: 0.18)) {
-                        expanded = target
-                    }
-                }
-            }
-            guard entry.isCommandTool, !userToggledOutput else { return }
-            let targetOutput = (newMode == .expanded)
-            if showOutput != targetOutput {
-                withAnimation(.almaEaseOut(duration: 0.18)) {
-                    showOutput = targetOutput
-                }
-            }
-        }
+        AlmaUnifiedToolCallView(
+            entry: entry,
+            repoRootPath: repoRootPath,
+            keepExpandedWhileActive: keepExpandedWhileActive,
+            style: .standaloneCard
+        )
+        .equatable()
     }
 }
 
@@ -4001,8 +4067,13 @@ struct AlmaToolGroupView: View, Equatable {
 
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(entries) { entry in
-                            AlmaToolEntryRow(entry: entry, repoRootPath: repoRootPath)
-                                .equatable()
+                            AlmaUnifiedToolCallView(
+                                entry: entry,
+                                repoRootPath: repoRootPath,
+                                keepExpandedWhileActive: false,
+                                style: .groupedWellRow
+                            )
+                            .equatable()
                         }
                     }
                     .padding(8)
@@ -4094,180 +4165,6 @@ struct AlmaToolPayloadSectionsView: View {
     }
 }
 
-private struct AlmaToolEntryRow: View, Equatable {
-    let entry: AlmaTimelineSegment.ToolCallEntry
-    let repoRootPath: String?
-
-    nonisolated static func == (lhs: AlmaToolEntryRow, rhs: AlmaToolEntryRow) -> Bool {
-        lhs.entry == rhs.entry && lhs.repoRootPath == rhs.repoRootPath
-    }
-
-    @State private var showDetail: Bool
-    @State private var showOutput: Bool
-    @State private var userPinnedOpen = false
-    @State private var userToggledOutput = false
-
-    @MainActor
-    init(entry: AlmaTimelineSegment.ToolCallEntry, repoRootPath: String?) {
-        self.entry = entry
-        self.repoRootPath = repoRootPath
-        let mode = Settings.shared.agentToolDisclosureMode
-        _showDetail = State(initialValue: entry.initialDetailExpanded(disclosureMode: mode))
-        _showOutput = State(initialValue: entry.initialOutputExpanded(disclosureMode: mode))
-    }
-
-    private var shortenedTitle: String {
-        AlmaPathFormatter.shortenPaths(in: entry.displayTitle, repoRootPath: repoRootPath)
-    }
-
-    private var shortenedInput: String? {
-        guard let input = entry.displayInput, !input.isEmpty else { return nil }
-        return AlmaPathFormatter.shortenPaths(in: input, repoRootPath: repoRootPath)
-    }
-
-    private var shortenedOutput: String? {
-        guard let output = entry.output, !output.isEmpty else { return nil }
-        return AlmaPathFormatter.shortenPaths(in: output, repoRootPath: repoRootPath)
-    }
-
-    private var hasPayload: Bool {
-        !(entry.displayInput?.isEmpty ?? true) || !(entry.output?.isEmpty ?? true)
-    }
-
-    private var isFailedOutput: Bool {
-        entry.status == .outputError || entry.status == .outputDenied || entry.status == .permissionDenied
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Button {
-                guard hasPayload || entry.isRunning else { return }
-                withAnimation(.almaDisclosureSpring) {
-                    showDetail.toggle()
-                }
-                userPinnedOpen = showDetail
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: almaToolSymbol(kind: entry.displayKind, title: entry.displayTitle))
-                        .font(.ui(size: 10, weight: .semibold))
-                        .foregroundStyle(isFailedOutput ? Color.difRemoved : Color.difText2)
-
-                    Text(shortenedTitle)
-                        .font(AgentBubbleTypography.toolOutputFont(size: 11 * UI.scale, weight: .medium))
-                        .foregroundStyle(Color.difText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    if let kind = entry.displayKind, !kind.isEmpty {
-                        Text(kind)
-                            .font(.code(9.5))
-                            .foregroundStyle(Color.difText3)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .almaGlassChip(cornerRadius: 4)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    AlmaToolDurationView(
-                        durationMs: entry.durationMs,
-                        createdAt: entry.createdAt,
-                        isRunning: entry.isRunning,
-                        fontSize: 9.5
-                    )
-
-                    AlmaToolStatusBadge(status: entry.status)
-
-                    if hasPayload {
-                        AlmaCollapsibleChevron(isExpanded: showDetail, size: 8.5)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .difHelp(hasPayload ? (showDetail ? L("Hide tool parameters and output", "收起工具入参与输出") : L("Show tool parameters and output", "查看工具入参与输出")) : nil)
-
-            AlmaCollapsibleContent(isExpanded: showDetail && hasPayload) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        AlmaToolPayloadSectionsView(
-                            input: shortenedInput,
-                            output: shortenedOutput,
-                            isCommandTool: entry.isCommandTool,
-                            isFailedOutput: isFailedOutput,
-                            wellCornerRadius: 6,
-                            showOutput: $showOutput,
-                            onUserToggleOutput: { userToggledOutput = true }
-                        )
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 6)
-                        Color.clear
-                            .frame(height: 1)
-                            .id("tool-row-bottom")
-                    }
-                    .frame(maxHeight: 220)
-                    .onAppear {
-                        if entry.isRunning && showOutput {
-                            proxy.scrollTo("tool-row-bottom", anchor: .bottom)
-                        }
-                    }
-                    .onChange(of: entry.output) { _, _ in
-                        if entry.isRunning && showOutput {
-                            withAnimation(.easeOut(duration: 0.08)) {
-                                proxy.scrollTo("tool-row-bottom", anchor: .bottom)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        .almaGlassWell(entry.status.almaWellRole, cornerRadius: 8)
-        .onAppear {
-            let mode = Settings.shared.agentToolDisclosureMode
-            if !userPinnedOpen {
-                showDetail = entry.initialDetailExpanded(disclosureMode: mode)
-            }
-            if !userToggledOutput {
-                showOutput = entry.initialOutputExpanded(disclosureMode: mode)
-            }
-        }
-        .onChange(of: entry.isRunning) { _, running in
-            let mode = Settings.shared.agentToolDisclosureMode
-            if running && mode != .minimal {
-                userPinnedOpen = false
-                withAnimation(.almaEaseOut(duration: 0.22)) {
-                    showDetail = true
-                }
-            } else if !userPinnedOpen {
-                let keepOpenForOutput = entry.initialDetailExpanded(disclosureMode: mode)
-                withAnimation(.almaEaseOut(duration: 0.22)) {
-                    showDetail = keepOpenForOutput
-                }
-            }
-        }
-        .onChange(of: Settings.shared.agentToolDisclosureMode) { _, newMode in
-            if entry.isCommandTool, !userToggledOutput {
-                let targetOutput = (newMode == .expanded)
-                if showOutput != targetOutput {
-                    withAnimation(.almaEaseOut(duration: 0.18)) {
-                        showOutput = targetOutput
-                    }
-                }
-            }
-            if !userPinnedOpen && (newMode == .minimal || !entry.isRunning || entry.isReadFileTool) {
-                let targetDetail = entry.initialDetailExpanded(disclosureMode: newMode)
-                if showDetail != targetDetail {
-                    withAnimation(.almaEaseOut(duration: 0.18)) {
-                        showDetail = targetDetail
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Displays either live elapsed seconds for long-running active tools (>= 1s) or final duration once completed.
 private struct AlmaToolDurationView: View {
     let durationMs: Int?
@@ -4275,16 +4172,31 @@ private struct AlmaToolDurationView: View {
     let isRunning: Bool
     var fontSize: CGFloat = 10
 
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isHostVisible: Bool = true
+
     var body: some View {
         if let ms = durationMs {
             durationLabel(ms: ms, isLive: false)
         } else if isRunning {
-            TimelineView(.periodic(from: createdAt, by: 1.0)) { context in
-                let elapsedMs = max(0, Int(context.date.timeIntervalSince(createdAt) * 1000))
-                if elapsedMs >= 1000 {
-                    durationLabel(ms: elapsedMs, isLive: true)
+            let isPaused = animationsPaused || scenePhase == .background || !isHostVisible
+            Group {
+                if isPaused {
+                    let elapsedMs = max(0, Int(Date().timeIntervalSince(createdAt) * 1000))
+                    if elapsedMs >= 1000 {
+                        durationLabel(ms: elapsedMs, isLive: true)
+                    }
+                } else {
+                    TimelineView(.periodic(from: createdAt, by: 1.0)) { context in
+                        let elapsedMs = max(0, Int(context.date.timeIntervalSince(createdAt) * 1000))
+                        if elapsedMs >= 1000 {
+                            durationLabel(ms: elapsedMs, isLive: true)
+                        }
+                    }
                 }
             }
+            .almaTrackAnimationVisibility(active: true, isVisible: $isHostVisible)
         }
     }
 
@@ -5301,23 +5213,38 @@ struct AlmaMessageTraceFooter: View {
 struct AlmaActiveElapsedTimerPill: View {
     let startedAt: Date
 
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isHostVisible: Bool = true
+
     var body: some View {
-        TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
-            let elapsed = max(0, Int(context.date.timeIntervalSince(startedAt)))
-            HStack(spacing: 3.5) {
-                Image(systemName: "timer")
-                    .font(.ui(size: 9, weight: .semibold))
-                    .foregroundStyle(Color.difText3)
-                Text(Self.formatElapsed(seconds: elapsed))
-                    .font(.code(9.5, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.difText2)
+        let isPaused = animationsPaused || scenePhase == .background || !isHostVisible
+        Group {
+            if isPaused {
+                pillContent(elapsed: max(0, Int(Date().timeIntervalSince(startedAt))))
+            } else {
+                TimelineView(.periodic(from: startedAt, by: 1.0)) { context in
+                    pillContent(elapsed: max(0, Int(context.date.timeIntervalSince(startedAt))))
+                }
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Color.difText3.opacity(0.10)))
-            .fixedSize()
         }
+        .almaTrackAnimationVisibility(active: true, isVisible: $isHostVisible)
+    }
+
+    private func pillContent(elapsed: Int) -> some View {
+        HStack(spacing: 3.5) {
+            Image(systemName: "timer")
+                .font(.ui(size: 9, weight: .semibold))
+                .foregroundStyle(Color.difText3)
+            Text(Self.formatElapsed(seconds: elapsed))
+                .font(.code(9.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(Color.difText2)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(Color.difText3.opacity(0.10)))
+        .fixedSize()
     }
 
     nonisolated static func formatElapsed(seconds: Int) -> String {
@@ -5905,13 +5832,14 @@ struct AlmaCollapsibleContent<Content: View>: View {
     }
 }
 
-/// Smoothly opens vertical space with a critically damped spring for both newly inserted cards
-/// and live streaming height growth so older content glides upward before new text appears.
+/// Smoothly opens vertical space for newly inserted cards during entrance without permanently locking
+/// vertical sizing (`fixedSize`) or height-springing against stick-to-bottom scroll during live streaming.
 struct AlmaStreamingCardReveal<Content: View>: View {
     let animateInsertion: Bool
     var isActiveStreaming: Bool = false
     @ViewBuilder let content: () -> Content
 
+    @State private var startedWithInsertion: Bool
     @State private var measuredHeight: CGFloat = 0
     @State private var displayedHeight: CGFloat = 0
     @State private var hasInitializedLayout = false
@@ -5930,6 +5858,7 @@ struct AlmaStreamingCardReveal<Content: View>: View {
         self.animateInsertion = animateInsertion
         self.isActiveStreaming = isActiveStreaming
         self.content = content
+        _startedWithInsertion = State(initialValue: animateInsertion)
         _isInsertionPending = State(initialValue: animateInsertion)
         _hasCompletedInsertion = State(initialValue: !animateInsertion)
         _revealOpacity = State(initialValue: animateInsertion ? 0 : 1)
@@ -5938,26 +5867,24 @@ struct AlmaStreamingCardReveal<Content: View>: View {
     }
 
     var body: some View {
-        // Historical cards already settled on initial mount don't animate insertion or streaming height growth:
-        // bypassing `.fixedSize` and `.onGeometryChange` avoids a post-mount double-layout pass and preserves
-        // `LazyVStack` virtualization inside large Markdown replies. Active turns stay on the animated branch
-        // even after completion (`hasInitializedLayout == true`) so their view identity never resets.
-        if !animateInsertion && !isActiveStreaming && !hasInitializedLayout && hasCompletedInsertion {
+        // Cards mounted without an entrance reveal stay permanently on the lightweight branch so
+        // `LazyVStack` virtualization and natural stick-to-bottom streaming work with zero extra layout passes.
+        // Cards that entered with an entrance reveal stay on a single structural branch (preserving view identity)
+        // and immediately release vertical `.fixedSize` and height constraints once the brief insertion finishes.
+        if !startedWithInsertion {
             content()
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            let shouldConstrainHeight = isInsertionPending
-                || !hasCompletedInsertion
-                || (isActiveStreaming && hasInitializedLayout)
-                || (hasInitializedLayout && abs(displayedHeight - measuredHeight) > 0.5)
-            let targetHeight: CGFloat? = shouldConstrainHeight ? max(0, displayedHeight) : nil
+            let needsHeightReveal = isInsertionPending || !hasCompletedInsertion
+            let targetHeight: CGFloat? = needsHeightReveal ? max(0, displayedHeight) : nil
 
             VStack(alignment: .leading, spacing: 0) {
                 content()
-                    .fixedSize(horizontal: false, vertical: true)
+                    .fixedSize(horizontal: false, vertical: needsHeightReveal)
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height
                     } action: { newHeight in
+                        guard isInsertionPending || !hasCompletedInsertion else { return }
                         guard newHeight > 0 else { return }
                         let delta = abs(measuredHeight - newHeight)
                         guard delta > 0.5 || !hasInitializedLayout else { return }
@@ -5969,12 +5896,7 @@ struct AlmaStreamingCardReveal<Content: View>: View {
                             }
                             return
                         }
-                        guard !isInsertionPending else { return }
-                        if isActiveStreaming && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                            withAnimation(.almaDisclosureSpring) {
-                                displayedHeight = newHeight
-                            }
-                        } else {
+                        if !isInsertionPending {
                             displayedHeight = newHeight
                         }
                     }
@@ -5985,9 +5907,9 @@ struct AlmaStreamingCardReveal<Content: View>: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: targetHeight, alignment: .top)
-            .clipped()
+            .clipShape(Rectangle().inset(by: needsHeightReveal ? 0 : -40))
             .onAppear {
-                guard animateInsertion, !hasTriggered else { return }
+                guard startedWithInsertion, !hasTriggered else { return }
                 hasTriggered = true
                 if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                     isInsertionPending = false
@@ -6012,14 +5934,13 @@ struct AlmaStreamingCardReveal<Content: View>: View {
                 }
             }
             .onChange(of: isActiveStreaming) { _, active in
-                if !active && hasInitializedLayout && !isInsertionPending {
-                    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                        displayedHeight = measuredHeight
-                    } else {
-                        withAnimation(.almaDisclosureSpring) {
-                            displayedHeight = measuredHeight
-                        }
-                    }
+                if !active && (isInsertionPending || !hasCompletedInsertion) {
+                    isInsertionPending = false
+                    displayedHeight = measuredHeight
+                    revealOpacity = 1
+                    revealScale = 1
+                    revealOffsetY = 0
+                    hasCompletedInsertion = true
                 }
             }
         }
@@ -6268,6 +6189,122 @@ enum AlmaDotMatrixLayout {
     }
 }
 
+private struct AlmaAnimationsPausedKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    /// Signals descendant dot-matrix indicators, shimmers, flow borders, and live elapsed timers to pause.
+    var almaAnimationsPaused: Bool {
+        get { self[AlmaAnimationsPausedKey.self] }
+        set { self[AlmaAnimationsPausedKey.self] = newValue }
+    }
+}
+
+/// Zero-size AppKit probe detecting ancestor `isHidden = true` (pooled inactive timeline hosts),
+/// window detachment, and window occlusion so hidden slots stop 30fps animations and 1Hz timers immediately.
+private struct AlmaHostVisibilityProbe: NSViewRepresentable {
+    let onVisibilityChange: (Bool) -> Void
+
+    final class SensorView: NSView {
+        var onVisibilityChange: ((Bool) -> Void)?
+        private var lastReportedVisible: Bool?
+        private var hasBeenAttachedToWindow = false
+        private nonisolated(unsafe) var occlusionObserver: NSObjectProtocol?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            installOcclusionObserver(for: window)
+            if window != nil {
+                hasBeenAttachedToWindow = true
+            }
+            reportVisibilityIfNeeded()
+        }
+
+        override func viewDidHide() {
+            super.viewDidHide()
+            reportVisibilityIfNeeded()
+        }
+
+        override func viewDidUnhide() {
+            super.viewDidUnhide()
+            reportVisibilityIfNeeded()
+        }
+
+        private func installOcclusionObserver(for targetWindow: NSWindow?) {
+            if let existing = occlusionObserver {
+                NotificationCenter.default.removeObserver(existing)
+                occlusionObserver = nil
+            }
+            guard let targetWindow else { return }
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: targetWindow,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.reportVisibilityIfNeeded()
+                }
+            }
+        }
+
+        func reportVisibilityIfNeeded() {
+            let visible: Bool
+            if let window {
+                visible = !isHiddenOrHasHiddenAncestor && window.occlusionState.contains(.visible)
+            } else if hasBeenAttachedToWindow {
+                visible = false
+            } else {
+                visible = !isHiddenOrHasHiddenAncestor
+            }
+            guard lastReportedVisible != visible else { return }
+            lastReportedVisible = visible
+            let callback = onVisibilityChange
+            DispatchQueue.main.async {
+                callback?(visible)
+            }
+        }
+
+        deinit {
+            if let existing = occlusionObserver {
+                NotificationCenter.default.removeObserver(existing)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> SensorView {
+        let view = SensorView(frame: .zero)
+        view.onVisibilityChange = onVisibilityChange
+        return view
+    }
+
+    func updateNSView(_ nsView: SensorView, context: Context) {
+        nsView.onVisibilityChange = onVisibilityChange
+        nsView.reportVisibilityIfNeeded()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func almaTrackAnimationVisibility(active: Bool, isVisible: Binding<Bool>) -> some View {
+        if active {
+            background(
+                AlmaHostVisibilityProbe { visible in
+                    if isVisible.wrappedValue != visible {
+                        isVisible.wrappedValue = visible
+                    }
+                }
+                .frame(width: 0, height: 0)
+                .allowsHitTesting(false)
+            )
+        } else {
+            self
+        }
+    }
+}
+
 /// Morphing multi-dot Alma indicator supporting circle orbit, thinking particle sphere, and triangle morph.
 struct AlmaWorkingDotGrid: View {
     var phase: AlmaDotIndicatorPhase = .circleOrbit
@@ -6275,9 +6312,12 @@ struct AlmaWorkingDotGrid: View {
     var tint: Color? = nil
 
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @Environment(\.scenePhase) private var scenePhase
     @State private var fromPhase: AlmaDotIndicatorPhase
     @State private var toPhase: AlmaDotIndicatorPhase
     @State private var phaseChangedAt: TimeInterval = 0
+    @State private var isHostVisible: Bool = true
 
     init(
         phase: AlmaDotIndicatorPhase = .circleOrbit,
@@ -6297,10 +6337,11 @@ struct AlmaWorkingDotGrid: View {
 
     var body: some View {
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
-        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-            let now = reduceMotion ? 0.35 : context.date.timeIntervalSinceReferenceDate
+        let isPaused = reduceMotion || animationsPaused || scenePhase == .background || !isHostVisible
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
+            let now = isPaused ? 0.35 : context.date.timeIntervalSinceReferenceDate
             let morphDuration = 0.38
-            let progress = reduceMotion
+            let progress = isPaused
                 ? 1.0
                 : min(1.0, max(0.0, (now - phaseChangedAt) / morphDuration))
             let samples = AlmaDotMatrixLayout.samples(
@@ -6331,6 +6372,7 @@ struct AlmaWorkingDotGrid: View {
             }
         }
         .frame(width: UI.s(size), height: UI.s(size))
+        .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
         .onChange(of: phase) { oldValue, newValue in
             guard oldValue != newValue else { return }
             fromPhase = toPhase
@@ -6349,10 +6391,18 @@ struct AlmaShimmerText: View {
     var inactiveColor: Color = .difText2
 
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @Environment(\.scenePhase) private var scenePhase
     @State private var shimmerPhase: CGFloat = -0.7
+    @State private var isHostVisible: Bool = true
 
     var body: some View {
-        let shouldAnimate = isActive && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && !isSnapshotRender
+        let shouldAnimate = isActive
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            && !isSnapshotRender
+            && !animationsPaused
+            && scenePhase != .background
+            && isHostVisible
         Text(text)
             .font(font)
             .foregroundStyle(isActive ? activeColor : inactiveColor)
@@ -6367,6 +6417,7 @@ struct AlmaShimmerText: View {
                     .mask(Text(text).font(font))
                 }
             }
+            .almaTrackAnimationVisibility(active: isActive, isVisible: $isHostVisible)
             .onAppear {
                 if shouldAnimate {
                     startShimmer()
@@ -6419,6 +6470,9 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaAnimationsPaused) private var animationsPaused
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var isHostVisible: Bool = true
 
     private var dark: Bool { colorScheme == .dark }
 
@@ -6426,6 +6480,7 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || isSnapshotRender
         let isFlowing = (state == .running || state == .waitingInput)
+        let isPaused = reduceMotion || animationsPaused || scenePhase == .background || !isHostVisible
 
         content
             .overlay {
@@ -6441,8 +6496,8 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                         : Color(NSColor(hex: dark ? 0x7A9EFF : 0x4F6EF7))
                     let speed: Double = state == .waitingInput ? 1.45 : 2.15
 
-                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
-                        let t = reduceMotion ? 0.8 : context.date.timeIntervalSinceReferenceDate
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
+                        let t = isPaused ? 0.8 : context.date.timeIntervalSinceReferenceDate
                         let angle = Angle.radians(t * speed)
 
                         let flowingGradient = AngularGradient(
@@ -6473,6 +6528,7 @@ private struct AlmaComposerFlowBorderModifier: ViewModifier {
                                 .allowsHitTesting(false)
                         }
                     }
+                    .almaTrackAnimationVisibility(active: !reduceMotion, isVisible: $isHostVisible)
                     .transition(.opacity)
                 }
             }

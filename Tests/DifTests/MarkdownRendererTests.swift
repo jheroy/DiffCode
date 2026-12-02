@@ -1770,6 +1770,261 @@ final class MarkdownRendererTests: XCTestCase {
         // Editing content or switching colorScheme invalidates the pooled entry.
         XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/doc-4.md", markdown: "# Doc 4 edited", repoRootPath: "/tmp", note: nil, colorScheme: .dark))
         XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/doc-3.md", markdown: "# Doc 3", repoRootPath: "/tmp", note: nil, colorScheme: .light))
+
+        // Typography changes (slot styles / font sizes) must invalidate pooled entries.
+        var customTypography = MarkdownTypographyStyle.current()
+        customTypography.baseFontSize += 2
+        XCTAssertNil(
+            pool.matchingEntry(
+                documentKey: "/tmp/doc-4.md",
+                markdown: "# Doc 4",
+                repoRootPath: "/tmp",
+                note: nil,
+                colorScheme: .dark,
+                typography: customTypography
+            )
+        )
+
+        // Large hidden documents are released when exiting preview via trimHiddenEntries.
+        let bigMarkdown = String(repeating: "Line of preview content.\n", count: 6_000)
+        let bigEntry = MarkdownPreviewHostPool.Entry(
+            documentKey: "/tmp/big.md",
+            markdown: bigMarkdown,
+            repoRootPath: "/tmp",
+            note: nil,
+            colorScheme: .dark,
+            callbackBox: MarkdownPreviewCallbackBox(),
+            clearRelay: MarkdownPreviewSelectionClearRelay(),
+            scrollProviderBox: MarkdownPreviewScrollProviderBox(),
+            hostingView: NSHostingView(rootView: AnyView(EmptyView()))
+        )
+        pool.store(bigEntry)
+        XCTAssertNotNil(pool.matchingEntry(documentKey: "/tmp/big.md", markdown: bigMarkdown, repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+        pool.trimHiddenEntries(excludingKey: nil)
+        XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/big.md", markdown: bigMarkdown, repoRootPath: "/tmp", note: nil, colorScheme: .dark))
+    }
+
+    func testExtractAttributeHandlesTurkishCapitalIWithDotWithoutCrash() {
+        let turkishAttrs = #"title="İSTANBUL İZMİR" SRC="https://example.com/img.png" alt='İçerik'"#
+        XCTAssertEqual(MarkdownInlineRichParser.extractAttribute("src", from: turkishAttrs), "https://example.com/img.png")
+        XCTAssertEqual(MarkdownInlineRichParser.extractAttribute("title", from: turkishAttrs), "İSTANBUL İZMİR")
+        XCTAssertEqual(MarkdownInlineRichParser.extractAttribute("alt", from: turkishAttrs), "İçerik")
+        XCTAssertNil(MarkdownInlineRichParser.extractAttribute("href", from: turkishAttrs))
+    }
+
+    func testDeeplyNestedBlockquotesAndListsDoNotStackOverflow() {
+        let deepQuote = String(repeating: "> ", count: 500) + "deeply nested quote text"
+        let quoteBlocks = MarkdownDocumentParser.parse(deepQuote)
+        XCTAssertFalse(quoteBlocks.isEmpty)
+
+        let deepList = (0..<500).map { i in
+            String(repeating: "  ", count: i) + "- item \(i)"
+        }.joined(separator: "\n")
+        let listBlocks = MarkdownDocumentParser.parse(deepList)
+        XCTAssertFalse(listBlocks.isEmpty)
+    }
+
+    func testBacktickRunMatchingExponentiationAndCJKBoldPreservation() {
+        // Double-backtick code span containing a single backtick and <br> must stay untouched.
+        let codeSpanWithBr = "Use ``a`b<br>c`` inline"
+        let runs = MarkdownInlineRichParser.parse(codeSpanWithBr)
+        XCTAssertTrue(runs.contains { $0.style.isCode && $0.text == "a`b<br>c" })
+
+        // Math/Python exponentiation x**2 + y**2 must NOT turn "2 + y" into bold.
+        let mathRuns = MarkdownInlineRichParser.parse("计算公式 x**2 + y**2 即可")
+        XCTAssertFalse(mathRuns.contains { $0.style.isBold })
+        XCTAssertEqual(mathRuns.map(\.text).joined(), "计算公式 x**2 + y**2 即可")
+
+        // CJK bold cases must remain bold.
+        let cjkRuns = MarkdownInlineRichParser.parse("系统支持**100%**可用且**关键（中文）**不变")
+        XCTAssertTrue(cjkRuns.contains { $0.style.isBold && $0.text == "100%" })
+        XCTAssertTrue(cjkRuns.contains { $0.style.isBold && $0.text == "关键（中文）" })
+    }
+
+    func testBoundedLRUCacheEnforcesEntryAndByteLimitsWithMRUPromotion() {
+        let cache = BoundedLRUCache<String, String>(
+            maxEntries: 3,
+            maxBytes: 100,
+            registerForMemoryPressure: false
+        )
+        cache.set("v1", for: "k1", cost: 30)
+        cache.set("v2", for: "k2", cost: 30)
+        cache.set("v3", for: "k3", cost: 30)
+        XCTAssertEqual(cache.count, 3)
+        XCTAssertEqual(cache.totalBytes, 90)
+
+        // Touch k1 so k2 becomes the oldest LRU entry.
+        XCTAssertEqual(cache.get("k1"), "v1")
+        cache.set("v4", for: "k4", cost: 30)
+        XCTAssertNil(cache.get("k2"))
+        XCTAssertEqual(cache.get("k1"), "v1")
+        XCTAssertEqual(cache.get("k3"), "v3")
+        XCTAssertEqual(cache.get("k4"), "v4")
+        XCTAssertLessThanOrEqual(cache.totalBytes, 100)
+
+        // Byte-limit eviction.
+        cache.set("big", for: "k5", cost: 75)
+        XCTAssertLessThanOrEqual(cache.totalBytes, 100)
+        XCTAssertEqual(cache.get("k5"), "big")
+
+        // Memory pressure trim.
+        cache.trim(toByteFraction: 0)
+        XCTAssertEqual(cache.count, 0)
+        XCTAssertEqual(cache.totalBytes, 0)
+    }
+
+    @MainActor
+    func testStreamingMarkdownCursorAndIncrementalCodeHighlighterMatchFullParse() {
+        let codeLines = (0..<150).map { i in
+            if i == 0 { return "struct Bench {" }
+            if i == 149 { return "}" }
+            return "    let value\(i): Int = \(i) // line \(i)"
+        }
+        let codeBody = codeLines.joined(separator: "\n")
+        let fullDoc = """
+        # Streaming Test
+
+        First paragraph with **bold** and `code`.
+
+        - bullet one
+        - bullet two
+
+        ```swift
+        \(codeBody)
+        ```
+
+        Final summary paragraph after code.
+        """
+
+        let cursor = MarkdownStreamingParserCursor()
+        var index = fullDoc.startIndex
+        while index < fullDoc.endIndex {
+            let next = fullDoc.index(index, offsetBy: 23, limitedBy: fullDoc.endIndex) ?? fullDoc.endIndex
+            _ = cursor.update(with: String(fullDoc[..<next]))
+            index = next
+        }
+        let streamedBlocks = cursor.finalizeIfMatching(fullDoc) ?? (cursor.committedBlocks + cursor.tailBlocks)
+        let fullBlocks = MarkdownDocumentParser.parse(fullDoc)
+        XCTAssertEqual(streamedBlocks, fullBlocks)
+
+        // Incremental syntax highlight over 150 lines must match full highlightTracking.
+        let spec = LanguageSpec.detect(fenceTag: "swift")
+        let incremental = MarkdownIncrementalCodeHighlighter()
+        for prefixLen in stride(from: 10, through: codeLines.count, by: 7) {
+            _ = incremental.updateSpans(lines: Array(codeLines.prefix(prefixLen)), normalizedLang: "swift", spec: spec)
+        }
+        let finalInc = incremental.updateSpans(lines: codeLines, normalizedLang: "swift", spec: spec)
+        let fullSpans = Highlighter.highlight(codeLines, language: spec)
+        XCTAssertEqual(finalInc.spans, fullSpans)
+    }
+
+    func testMermaidDuplicateSubgraphCyclesPieInfinityAndConcurrentPrewarm() async {
+        // Duplicate nested subgraph names must not cause infinite recursion.
+        let dupSubgraph = """
+        flowchart TD
+          subgraph A[Outer]
+            subgraph A[Inner]
+              n1[Start] --> n2[End]
+            end
+          end
+        """
+        XCTAssertNotNil(MermaidDiagramParser.parse(dupSubgraph))
+        MermaidDiagramParser.prewarm(source: dupSubgraph, availableWidth: 640)
+
+        // Duplicate nested composite state with scoped [*] must not cycle and isolates inner [*].
+        let dupState = """
+        stateDiagram-v2
+          [*] --> Outer
+          state Outer {
+            [*] --> Inner
+            state Outer {
+              [*] --> Leaf
+              Leaf --> [*]
+            }
+          }
+          Outer --> [*]
+        """
+        XCTAssertNotNil(MermaidDiagramParser.parse(dupState))
+        MermaidDiagramParser.prewarm(source: dupState, availableWidth: 640)
+
+        // Deep 500-node chain must lay out iteratively without stack overflow.
+        let chainEdges = (0..<499).map { "N\($0) --> N\($0 + 1)" }.joined(separator: "\n")
+        let chainSource = "flowchart TD\n" + chainEdges
+        MermaidDiagramParser.prewarm(source: chainSource, availableWidth: 800)
+
+        // Pie chart with inf/nan values filters invalid slices cleanly; overflowing totals are rejected cleanly without NaN.
+        let pieSource = """
+        pie title Stability
+          "BadInf" : inf
+          "BadNaN" : nan
+          "Valid" : 42
+        """
+        if case let .pie(pie)? = MermaidDiagramParser.parse(pieSource) {
+            XCTAssertEqual(pie.slices.count, 1)
+            XCTAssertTrue(pie.slices.allSatisfy { $0.value.isFinite && $0.value > 0 })
+            let total = pie.slices.reduce(0.0) { $0 + $1.value }
+            XCTAssertEqual(total, 42.0)
+        } else {
+            XCTFail("Expected valid pie diagram after filtering inf/nan slices")
+        }
+        let overflowPieSource = """
+        pie title Overflow
+          "HugeA" : 1e308
+          "HugeB" : 1e308
+        """
+        XCTAssertNil(MermaidDiagramParser.parse(overflowPieSource))
+
+        // Concurrent off-main-thread prewarming using pure CoreText must succeed without race/crash.
+        let samples = [dupSubgraph, dupState, "sequenceDiagram\n  Alice->>Bob: Hello\n  Bob-->>Alice: Hi", pieSource]
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 0..<8 {
+                let src = samples[idx % samples.count]
+                group.addTask {
+                    MermaidDiagramParser.prewarm(source: src, availableWidth: 520 + CGFloat(idx * 20))
+                }
+            }
+        }
+    }
+
+    func testSyntaxScanMarkdownRespectsFenceCharAndHashTag() {
+        let mdSpec = LanguageSpec.detect(fenceTag: "markdown")
+        let lines = [
+            "# Valid Heading",
+            "#hashtag should not be heading",
+            "```swift",
+            "~~~",
+            "let stillInsideFence = 1",
+            "```",
+            "after fence",
+        ]
+        let spans = Highlighter.highlight(lines, language: mdSpec)
+        XCTAssertTrue(spans[0].contains { $0.kind == .keyword })
+        XCTAssertFalse(spans[1].contains { $0.kind == .keyword })
+        // Line 3 (`~~~`) and line 4 (`let stillInsideFence = 1`) must remain inside the backtick fence (`.string`).
+        XCTAssertTrue(spans[3].contains { $0.kind == .string })
+        XCTAssertTrue(spans[4].contains { $0.kind == .string })
+    }
+
+    @MainActor
+    func testSelectionSurrogatePairSafetyAndPreviewLineRangeMemoCollisionResistance() {
+        let emojiText = "A😀B🚀C" as NSString
+        // Splitting right through the high/low surrogate boundary of 😀 (UTF-16 indices 1..2) must produce valid Unicode.
+        let prefix = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: emojiText, range: NSRange(location: 0, length: 2))
+        let suffix = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: emojiText, range: NSRange(location: 2, length: 4))
+        XCTAssertFalse(prefix.utf16.contains { (0xD800...0xDFFF).contains($0) && prefix.unicodeScalars.isEmpty })
+        XCTAssertEqual(String(prefix), prefix)
+        XCTAssertEqual(String(suffix), suffix)
+
+        // MarkdownPreviewLineRangeMemoBox must not collide when two same-length docs share prefix/suffix.
+        let memo = MarkdownPreviewLineRangeMemoBox()
+        let sharedHead = String(repeating: "head\n", count: 40)
+        let sharedTail = String(repeating: "tail\n", count: 40)
+        let doc1 = sharedHead + "TARGET_TOKEN\n" + String(repeating: "x\n", count: 10) + sharedTail
+        let doc2 = sharedHead + String(repeating: "x\n", count: 10) + "TARGET_TOKEN\n" + sharedTail
+        XCTAssertEqual(doc1.utf8.count, doc2.utf8.count)
+        let r1 = memo.resolve(selectedText: "TARGET_TOKEN", in: doc1)
+        let r2 = memo.resolve(selectedText: "TARGET_TOKEN", in: doc2)
+        XCTAssertNotEqual(r1, r2)
     }
 }
 

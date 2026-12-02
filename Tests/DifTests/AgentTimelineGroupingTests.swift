@@ -1479,4 +1479,140 @@ final class AgentTimelineGroupingTests: XCTestCase {
         XCTAssertTrue(threadsEqualFast(threadA, threadCopy))
         XCTAssertFalse(threadsEqualFast(threadA, threadUnread))
     }
+
+    func testItemFingerprintDetectsSubagentUsagePromptErrorAndEqualLengthContentEdits() {
+        let fixedID = UUID()
+        let usageA = MessageTraceUsage(inputTokens: 100, outputTokens: 20, toolCallsCount: 1, stepsCount: 1)
+        let usageB = MessageTraceUsage(inputTokens: 250, outputTokens: 80, toolCallsCount: 2, stepsCount: 2)
+
+        let subA = AgentTurnItem(
+            id: fixedID,
+            kind: .subagent(
+                id: "sub-1",
+                title: "Worker",
+                role: "verifier",
+                agentType: "codex",
+                modelID: "gpt-5",
+                status: .completed,
+                prompt: "check alpha",
+                resultText: String(repeating: "a", count: 30) + "OLD" + String(repeating: "z", count: 30),
+                errorMessage: nil,
+                childThreadID: nil,
+                childSessionID: nil,
+                usage: usageA,
+                durationMs: 1200
+            )
+        )
+        let subUsageChanged = AgentTurnItem(
+            id: fixedID,
+            kind: .subagent(
+                id: "sub-1",
+                title: "Worker",
+                role: "verifier",
+                agentType: "codex",
+                modelID: "gpt-5",
+                status: .completed,
+                prompt: "check alpha",
+                resultText: String(repeating: "a", count: 30) + "OLD" + String(repeating: "z", count: 30),
+                errorMessage: nil,
+                childThreadID: nil,
+                childSessionID: nil,
+                usage: usageB,
+                durationMs: 1200
+            )
+        )
+        let subMidResultChanged = AgentTurnItem(
+            id: fixedID,
+            kind: .subagent(
+                id: "sub-1",
+                title: "Worker",
+                role: "verifier",
+                agentType: "codex",
+                modelID: "gpt-5",
+                status: .completed,
+                prompt: "check alpha",
+                resultText: String(repeating: "a", count: 30) + "NEW" + String(repeating: "z", count: 30),
+                errorMessage: nil,
+                childThreadID: nil,
+                childSessionID: nil,
+                usage: usageA,
+                durationMs: 1200
+            )
+        )
+        XCTAssertNotEqual(AlmaTimelineSegment.ItemFingerprint(subA), AlmaTimelineSegment.ItemFingerprint(subUsageChanged))
+        XCTAssertNotEqual(AlmaTimelineSegment.ItemFingerprint(subA), AlmaTimelineSegment.ItemFingerprint(subMidResultChanged))
+
+        // GroupCache must return updated usage rather than stale cached subagent segment.
+        let groupedA = AlmaTimelineSegment.group([subA], isTurnActive: false)
+        let groupedB = AlmaTimelineSegment.group([subUsageChanged], isTurnActive: false)
+        if case let .subagentGroup(_, entriesA) = groupedA.first,
+           case let .subagentGroup(_, entriesB) = groupedB.first {
+            XCTAssertEqual(entriesA.first?.usage?.outputTokens, 20)
+            XCTAssertEqual(entriesB.first?.usage?.outputTokens, 80)
+        } else {
+            XCTFail("Expected subagentGroup segments")
+        }
+
+        // Equal-length toolCall output mutation must invalidate ItemFingerprint.
+        let toolA = AgentTurnItem(
+            id: fixedID,
+            kind: .toolCall(id: "c1", title: "bash", kind: "execute", input: "echo", output: "aaaa", status: .outputAvailable, segmentKey: nil, durationMs: 10)
+        )
+        let toolB = AgentTurnItem(
+            id: fixedID,
+            kind: .toolCall(id: "c1", title: "bash", kind: "execute", input: "echo", output: "bbbb", status: .outputAvailable, segmentKey: nil, durationMs: 10)
+        )
+        XCTAssertNotEqual(AlmaTimelineSegment.ItemFingerprint(toolA), AlmaTimelineSegment.ItemFingerprint(toolB))
+
+        // Equal-length mid-string markdown & thinking mutations must invalidate ItemFingerprint.
+        let prefix = String(repeating: "P", count: 30)
+        let suffix = String(repeating: "S", count: 30)
+        let mdA = AgentTurnItem(id: fixedID, kind: .markdown(text: prefix + "111" + suffix))
+        let mdB = AgentTurnItem(id: fixedID, kind: .markdown(text: prefix + "222" + suffix))
+        XCTAssertNotEqual(AlmaTimelineSegment.ItemFingerprint(mdA), AlmaTimelineSegment.ItemFingerprint(mdB))
+
+        let thA = AgentTurnItem(id: fixedID, kind: .thinking(text: prefix + "AAA" + suffix, isStreaming: false, durationSeconds: 1.0))
+        let thB = AgentTurnItem(id: fixedID, kind: .thinking(text: prefix + "BBB" + suffix, isStreaming: false, durationSeconds: 1.0))
+        XCTAssertNotEqual(AlmaTimelineSegment.ItemFingerprint(thA), AlmaTimelineSegment.ItemFingerprint(thB))
+
+        // RuntimeRequest detail & question edits must invalidate ItemFingerprint.
+        let reqA = AgentTurnItem(
+            id: fixedID,
+            kind: .runtimeRequest(
+                requestID: "r1",
+                title: "Confirm",
+                detail: "alpha",
+                questions: [UserInputQuestion(id: "q1", header: "H", question: "Old?", options: [.init(label: "Yes")])],
+                resolution: nil
+            )
+        )
+        let reqB = AgentTurnItem(
+            id: fixedID,
+            kind: .runtimeRequest(
+                requestID: "r1",
+                title: "Confirm",
+                detail: "omega",
+                questions: [UserInputQuestion(id: "q1", header: "H", question: "New?", options: [.init(label: "Yes")])],
+                resolution: nil
+            )
+        )
+        XCTAssertNotEqual(AlmaTimelineSegment.ItemFingerprint(reqA), AlmaTimelineSegment.ItemFingerprint(reqB))
+    }
+
+    @MainActor
+    func testAlmaThreadTurnViewEqualityDetectsRollbackCallbackChanges() {
+        let turn = AgentTurnRecord(userMessage: "hi", assistantMarkdown: "hello", status: .completed)
+        let viewWithoutRollback = AlmaThreadTurnView(turn: turn, turnNumber: 1)
+        var viewWithRollback = viewWithoutRollback
+        viewWithRollback.onRollback = { _, _ in }
+        XCTAssertNotEqual(viewWithoutRollback, viewWithRollback)
+
+        var viewWithConfirmRollback = viewWithoutRollback
+        viewWithConfirmRollback.onConfirmRollbackFiles = { _, _, _ in }
+        XCTAssertNotEqual(viewWithoutRollback, viewWithConfirmRollback)
+
+        var viewWithRewind = viewWithoutRollback
+        viewWithRewind.onRewindConversation = { _ in }
+        XCTAssertNotEqual(viewWithoutRollback, viewWithRewind)
+    }
 }
