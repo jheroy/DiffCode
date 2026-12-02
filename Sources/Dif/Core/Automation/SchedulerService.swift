@@ -109,7 +109,20 @@ struct CronExpression: Equatable, Hashable, Sendable {
             }
 
             if !month.contains(mon) {
-                guard let nextMonthStart = calendar.date(byAdding: .month, value: 1, to: startOfMonth(candidate, calendar: calendar)) else {
+                let nextMonthStart: Date? = {
+                    if let interval = calendar.dateInterval(of: .month, for: candidate), interval.end > candidate {
+                        return interval.end
+                    }
+                    let comps = calendar.dateComponents([.year, .month], from: candidate)
+                    if let start = calendar.date(from: comps),
+                       let added = calendar.date(byAdding: .month, value: 1, to: start),
+                       added > candidate
+                    {
+                        return added
+                    }
+                    return calendar.date(byAdding: .month, value: 1, to: candidate)
+                }()
+                guard let nextMonthStart, nextMonthStart > candidate else {
                     return nil
                 }
                 candidate = nextMonthStart
@@ -125,7 +138,17 @@ struct CronExpression: Equatable, Hashable, Sendable {
             }()
 
             if !dayMatches {
-                guard let nextDayStart = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: candidate)) else {
+                let nextDayStart: Date? = {
+                    if let interval = calendar.dateInterval(of: .day, for: candidate), interval.end > candidate {
+                        return interval.end
+                    }
+                    let start = calendar.startOfDay(for: candidate)
+                    if let added = calendar.date(byAdding: .day, value: 1, to: start), added > candidate {
+                        return added
+                    }
+                    return calendar.date(byAdding: .day, value: 1, to: candidate)
+                }()
+                guard let nextDayStart, nextDayStart > candidate else {
                     return nil
                 }
                 candidate = nextDayStart
@@ -133,7 +156,16 @@ struct CronExpression: Equatable, Hashable, Sendable {
             }
 
             if !hour.contains(hr) {
-                guard let nextHourStart = calendar.date(byAdding: .hour, value: 1, to: startOfHour(candidate, calendar: calendar)) else {
+                let nextHourStart: Date? = {
+                    if let interval = calendar.dateInterval(of: .hour, for: candidate), interval.end > candidate {
+                        return interval.end
+                    }
+                    if let added = calendar.date(byAdding: .hour, value: 1, to: candidate), added > candidate {
+                        return added
+                    }
+                    return candidate.addingTimeInterval(3600)
+                }()
+                guard let nextHourStart, nextHourStart > candidate else {
                     return nil
                 }
                 candidate = nextHourStart
@@ -141,7 +173,16 @@ struct CronExpression: Equatable, Hashable, Sendable {
             }
 
             if !minute.contains(min) {
-                guard let nextMinute = calendar.date(byAdding: .minute, value: 1, to: candidate) else {
+                let nextMinute: Date? = {
+                    if let interval = calendar.dateInterval(of: .minute, for: candidate), interval.end > candidate {
+                        return interval.end
+                    }
+                    if let added = calendar.date(byAdding: .minute, value: 1, to: candidate), added > candidate {
+                        return added
+                    }
+                    return candidate.addingTimeInterval(60)
+                }()
+                guard let nextMinute, nextMinute > candidate else {
                     return nil
                 }
                 candidate = nextMinute
@@ -152,16 +193,6 @@ struct CronExpression: Equatable, Hashable, Sendable {
         }
 
         return nil
-    }
-
-    private func startOfMonth(_ date: Date, calendar: Calendar) -> Date {
-        let comps = calendar.dateComponents([.year, .month], from: date)
-        return calendar.date(from: comps) ?? date
-    }
-
-    private func startOfHour(_ date: Date, calendar: Calendar) -> Date {
-        let comps = calendar.dateComponents([.year, .month, .day, .hour], from: date)
-        return calendar.date(from: comps) ?? date
     }
 
     private static func parseField(
@@ -378,22 +409,31 @@ enum ScheduleEvaluator {
             guard let (hour, minute) = parseHHMM(task.fixedTimeHHMM) else { return false }
             var calendar = Calendar(identifier: .gregorian)
             calendar.timeZone = timeZone(for: task)
-            let weekday = calendar.component(.weekday, from: now)
-            guard weekdayMatches(calendarWeekday: weekday, mask: task.weekdayMask) else { return false }
+            let startOfToday = calendar.startOfDay(for: now)
 
-            var comps = calendar.dateComponents([.year, .month, .day], from: now)
-            comps.hour = hour
-            comps.minute = minute
-            comps.second = 0
-            guard let scheduledToday = calendar.date(from: comps) else { return false }
+            // Check today and yesterday to support grace windows crossing midnight (e.g. 23:55 -> 00:02).
+            for dayOffset in [0, -1] {
+                guard let targetDay = calendar.date(byAdding: .day, value: dayOffset, to: startOfToday) else {
+                    continue
+                }
+                let weekday = calendar.component(.weekday, from: targetDay)
+                guard weekdayMatches(calendarWeekday: weekday, mask: task.weekdayMask) else {
+                    continue
+                }
+                var comps = calendar.dateComponents([.year, .month, .day], from: targetDay)
+                comps.hour = hour
+                comps.minute = minute
+                comps.second = 0
+                guard let scheduledAt = calendar.date(from: comps) else { continue }
 
-            let elapsed = now.timeIntervalSince(scheduledToday)
-            guard elapsed >= 0, elapsed <= fixedTimeGraceWindowSeconds else { return false }
-
-            if let last = task.lastRunAt, last >= scheduledToday {
-                return false
+                let elapsed = now.timeIntervalSince(scheduledAt)
+                guard elapsed >= 0, elapsed <= fixedTimeGraceWindowSeconds else { continue }
+                if let last = task.lastRunAt, last >= scheduledAt {
+                    continue
+                }
+                return true
             }
-            return true
+            return false
 
         case .once:
             guard let onceAt = task.onceAt else { return false }
@@ -431,22 +471,14 @@ enum ScheduleEvaluator {
 /// Active execution is gated by `!AppEnvironment.isAppStore` (Direct edition only).
 actor SchedulerService {
     typealias ExecutionHandler = @Sendable (ScheduledTaskRecord) async -> ScheduledTaskRunOutcome
+    typealias CancellationHandler = @Sendable (ScheduledTaskRecord) async -> Void
 
     static let shared = SchedulerService(fileURL: defaultFileURL)
 
     /// Default persistence URL (`~/Library/Application Support/DiffCode/schedules.json`),
     /// isolated to a temporary directory under `XCTestConfigurationFilePath`.
     static var defaultFileURL: URL {
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            return FileManager.default.temporaryDirectory
-                .appendingPathComponent("DiffCodeTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
-                .appendingPathComponent("schedules.json", isDirectory: false)
-        }
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent("Library/Application Support"))
-        return appSupport
-            .appendingPathComponent("DiffCode", isDirectory: true)
-            .appendingPathComponent("schedules.json", isDirectory: false)
+        DiffCodeStoragePaths.item("schedules.json", isDirectory: false)
     }
 
     /// Built-in agent tool specifications exposed to local AI providers.
@@ -487,11 +519,18 @@ actor SchedulerService {
 
     private let fileURL: URL
     private let respectsEdition: Bool
+    private let jsonEncoder = SharedJSONCodecs.makeEncoder(
+        iso8601Dates: true,
+        outputFormatting: [.prettyPrinted, .sortedKeys]
+    )
+    private let jsonDecoder = SharedJSONCodecs.makeDecoder(iso8601Dates: true)
     private var loaded = false
     private var tasks: [ScheduledTaskRecord] = []
     private var activeTaskIDs: Set<UUID> = []
+    private var runningTasks: [UUID: Task<Void, Never>] = [:]
     private var loopTask: Task<Void, Never>?
     private var executionHandler: ExecutionHandler?
+    private var cancellationHandler: CancellationHandler?
 
     init(fileURL: URL = SchedulerService.defaultFileURL, respectsEdition: Bool = true) {
         self.fileURL = fileURL
@@ -503,6 +542,11 @@ actor SchedulerService {
         self.executionHandler = handler
     }
 
+    /// Registers an optional interruption/cancellation hook invoked when a scheduled task times out or is cancelled.
+    func setCancellationHandler(_ handler: CancellationHandler?) {
+        self.cancellationHandler = handler
+    }
+
     /// Starts the 5-second precision tick loop (no-op in App Store edition).
     func start() {
         guard !respectsEdition || !AppEnvironment.isAppStore else { return }
@@ -510,16 +554,31 @@ actor SchedulerService {
         ensureLoaded()
         loopTask = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.tick(now: Date())
+                guard let self else { break }
+                await self.tick(now: Date())
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
     }
 
-    /// Stops the background tick loop.
+    /// Stops the background tick loop and cancels any in-flight scheduled runs.
     func stop() {
         loopTask?.cancel()
         loopTask = nil
+        for running in runningTasks.values {
+            running.cancel()
+        }
+        runningTasks.removeAll()
+    }
+
+    /// Waits for all concurrently dispatched tasks from `tick(now:)` to settle.
+    func waitForActiveTasks() async {
+        while !runningTasks.isEmpty {
+            let pending = Array(runningTasks.values)
+            for task in pending {
+                await task.value
+            }
+        }
     }
 
     // MARK: - CRUD
@@ -541,10 +600,25 @@ actor SchedulerService {
         if normalized.kind == .interval {
             normalized.intervalSeconds = ScheduleEvaluator.clampedIntervalSeconds(normalized.intervalSeconds)
         }
-        if normalized.isEnabled && normalized.nextRunAt == nil {
+        let existingIndex = tasks.firstIndex(where: { $0.id == normalized.id })
+        let scheduleChanged: Bool = {
+            guard let existingIndex else { return false }
+            let existing = tasks[existingIndex]
+            return existing.kind != normalized.kind
+                || existing.intervalSeconds != normalized.intervalSeconds
+                || existing.fixedTimeHHMM != normalized.fixedTimeHHMM
+                || existing.weekdayMask != normalized.weekdayMask
+                || existing.onceAt != normalized.onceAt
+                || existing.cronExpression != normalized.cronExpression
+                || existing.timeZoneIdentifier != normalized.timeZoneIdentifier
+                || existing.isEnabled != normalized.isEnabled
+        }()
+        if !normalized.isEnabled {
+            normalized.nextRunAt = nil
+        } else if normalized.nextRunAt == nil || scheduleChanged {
             normalized.nextRunAt = ScheduleEvaluator.nextFireDate(for: normalized, after: Date())
         }
-        if let idx = tasks.firstIndex(where: { $0.id == normalized.id }) {
+        if let idx = existingIndex {
             tasks[idx] = normalized
         } else {
             tasks.append(normalized)
@@ -558,6 +632,9 @@ actor SchedulerService {
         ensureLoaded()
         let before = tasks.count
         tasks.removeAll { $0.id == id }
+        if let running = runningTasks.removeValue(forKey: id) {
+            running.cancel()
+        }
         guard tasks.count != before else { return false }
         persist()
         return true
@@ -576,16 +653,18 @@ actor SchedulerService {
         return tasks[idx]
     }
 
-    /// Immediately runs the task with `id`, bypassing schedule timing.
+    /// Immediately runs the task with `id`, bypassing schedule timing while preventing overlapping runs for the same task.
     @discardableResult
     func runNow(id: UUID) async -> ScheduledTaskRunOutcome? {
         guard !respectsEdition || !AppEnvironment.isAppStore else { return nil }
         ensureLoaded()
+        guard !activeTaskIDs.contains(id) else { return nil }
         guard let record = tasks.first(where: { $0.id == id }) else { return nil }
-        return await executeTask(record, at: Date())
+        activeTaskIDs.insert(record.id)
+        return await executeClaimedTask(record, at: Date())
     }
 
-    /// Evaluates all enabled tasks against `now` and runs any that are due.
+    /// Evaluates all enabled tasks against `now` and concurrently dispatches any that are due without blocking the scheduler loop.
     func tick(now: Date = Date()) async {
         guard !respectsEdition || !AppEnvironment.isAppStore else { return }
         ensureLoaded()
@@ -593,22 +672,35 @@ actor SchedulerService {
             !activeTaskIDs.contains(task.id) && ScheduleEvaluator.isDue(task, at: now)
         }
         for task in dueTasks {
-            _ = await executeTask(task, at: now)
+            activeTaskIDs.insert(task.id)
+            let taskID = task.id
+            let runner = Task { [weak self] in
+                guard let self else { return }
+                _ = await self.executeClaimedTask(task, at: now)
+            }
+            runningTasks[taskID] = runner
         }
     }
 
     // MARK: - Execution
 
-    private func executeTask(_ record: ScheduledTaskRecord, at startedAt: Date) async -> ScheduledTaskRunOutcome {
-        activeTaskIDs.insert(record.id)
-        defer { activeTaskIDs.remove(record.id) }
+    private func executeClaimedTask(_ record: ScheduledTaskRecord, at startedAt: Date) async -> ScheduledTaskRunOutcome {
+        defer {
+            activeTaskIDs.remove(record.id)
+            runningTasks.removeValue(forKey: record.id)
+        }
 
         let timeoutSeconds = max(1, record.timeoutSeconds)
         let handler = executionHandler
+        let cancelHandler = cancellationHandler
 
         let outcome: ScheduledTaskRunOutcome
         if let handler {
-            outcome = await runWithTimeout(seconds: timeoutSeconds) {
+            outcome = await runWithTimeout(
+                seconds: timeoutSeconds,
+                record: record,
+                cancellationHandler: cancelHandler
+            ) {
                 await handler(record)
             }
         } else {
@@ -648,28 +740,112 @@ actor SchedulerService {
         return finalOutcome
     }
 
+    private final class TimeoutRunState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<ScheduledTaskRunOutcome, Never>?
+        private var workTask: Task<Void, Never>?
+        private var timeoutTask: Task<Void, Never>?
+        private var settledOutcome: ScheduledTaskRunOutcome?
+        private var finished = false
+
+        func attach(
+            continuation: CheckedContinuation<ScheduledTaskRunOutcome, Never>,
+            workTask: Task<Void, Never>,
+            timeoutTask: Task<Void, Never>
+        ) {
+            lock.lock()
+            if finished {
+                let outcome = settledOutcome ?? ScheduledTaskRunOutcome(
+                    succeeded: false,
+                    statusLabel: "cancelled",
+                    errorMessage: "Scheduled task cancelled"
+                )
+                lock.unlock()
+                workTask.cancel()
+                timeoutTask.cancel()
+                continuation.resume(returning: outcome)
+                return
+            }
+            self.continuation = continuation
+            self.workTask = workTask
+            self.timeoutTask = timeoutTask
+            lock.unlock()
+        }
+
+        func claimCompletion(_ outcome: ScheduledTaskRunOutcome) -> (
+            claimed: Bool,
+            continuation: CheckedContinuation<ScheduledTaskRunOutcome, Never>?,
+            workTask: Task<Void, Never>?,
+            timeoutTask: Task<Void, Never>?
+        ) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !finished else { return (false, nil, nil, nil) }
+            finished = true
+            settledOutcome = outcome
+            let cont = continuation
+            let work = workTask
+            let timer = timeoutTask
+            continuation = nil
+            workTask = nil
+            timeoutTask = nil
+            return (true, cont, work, timer)
+        }
+    }
+
     private func runWithTimeout(
         seconds: Int,
+        record: ScheduledTaskRecord,
+        cancellationHandler: CancellationHandler?,
         operation: @escaping @Sendable () async -> ScheduledTaskRunOutcome
     ) async -> ScheduledTaskRunOutcome {
-        await withTaskGroup(of: ScheduledTaskRunOutcome?.self) { group in
-            group.addTask {
-                await operation()
+        let state = TimeoutRunState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let workTask = Task {
+                    let outcome = await operation()
+                    let res = state.claimCompletion(outcome)
+                    if res.claimed {
+                        res.timeoutTask?.cancel()
+                        res.continuation?.resume(returning: outcome)
+                    }
+                }
+                let timeoutTask = Task {
+                    try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    let timedOut = ScheduledTaskRunOutcome(
+                        succeeded: false,
+                        statusLabel: "timed-out",
+                        errorMessage: "Scheduled task timed out after \(seconds)s"
+                    )
+                    let res = state.claimCompletion(timedOut)
+                    if res.claimed {
+                        res.workTask?.cancel()
+                        if let cancellationHandler {
+                            await cancellationHandler(record)
+                        }
+                        res.continuation?.resume(returning: timedOut)
+                    }
+                }
+                state.attach(continuation: continuation, workTask: workTask, timeoutTask: timeoutTask)
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            if let outcome = first {
-                return outcome
-            }
-            return ScheduledTaskRunOutcome(
+        } onCancel: {
+            let cancelled = ScheduledTaskRunOutcome(
                 succeeded: false,
-                statusLabel: "timed-out",
-                errorMessage: "Scheduled task timed out after \(seconds)s"
+                statusLabel: "cancelled",
+                errorMessage: "Scheduled task cancelled"
             )
+            let res = state.claimCompletion(cancelled)
+            if res.claimed {
+                res.workTask?.cancel()
+                res.timeoutTask?.cancel()
+                if let cancellationHandler {
+                    Task {
+                        await cancellationHandler(record)
+                    }
+                }
+                res.continuation?.resume(returning: cancelled)
+            }
         }
     }
 
@@ -682,16 +858,11 @@ actor SchedulerService {
             tasks = []
             return
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        tasks = (try? decoder.decode([ScheduledTaskRecord].self, from: data)) ?? []
+        tasks = (try? jsonDecoder.decode([ScheduledTaskRecord].self, from: data)) ?? []
     }
 
     private func persist() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(tasks) else { return }
+        guard let data = try? jsonEncoder.encode(tasks) else { return }
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try? data.write(to: fileURL, options: .atomic)

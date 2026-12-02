@@ -374,7 +374,7 @@ enum ThreadTitleService: Sendable {
 
         func decodeObject(_ candidate: String) -> ThreadTitleAndWorktreeResult? {
             guard let data = candidate.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(DecodedTitleJSON.self, from: data) else {
+                  let decoded = try? SharedJSONCodecs.defaultDecoder.decode(DecodedTitleJSON.self, from: data) else {
                 return nil
             }
             let title = decoded.title.flatMap { cleanTitle($0, projectTitle: projectTitle, maxChars: maxParsedTitleChars) }
@@ -428,8 +428,8 @@ enum ThreadTitleService: Sendable {
         attachmentNames: [String] = [],
         maxChars: Int = defaultInputPrefixMaxChars
     ) -> String? {
-        let extractedUser = AgentPromptContextEnvelope.extract(from: message).userMessage
-        let source = nonEmpty(extractedUser) ?? nonEmpty(message)
+        let cleanedUser = cleanUserDisplayText(from: message)
+        let source = nonEmpty(cleanedUser) ?? nonEmpty(message)
         if let source {
             let collapsed = source
                 .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
@@ -844,19 +844,46 @@ enum ThreadTitleService: Sendable {
             }
         }
 
+        // Enforce a total wall-clock budget across all candidate providers so multiple offline/hung backends
+        // never stack timeouts sequentially (e.g. 4 x 35s = 140s).
         let oneShotCwd = effectiveCwd ?? FileManager.default.temporaryDirectory
-        for candidate in candidates {
+        let totalBudget = max(1.0, min(timeoutSeconds, 45.0))
+        let deadline = Date().addingTimeInterval(totalBudget)
+        let boundedCandidates = Array(candidates.prefix(4))
+        for (idx, candidate) in boundedCandidates.enumerated() {
             if Task.isCancelled { return nil }
+            let remainingBudget = deadline.timeIntervalSinceNow
+            let remainingCandidates = boundedCandidates.count - idx
+            guard let attemptTimeout = computeCandidateAttemptTimeout(
+                remainingBudget: remainingBudget,
+                remainingCandidates: remainingCandidates
+            ) else {
+                break
+            }
             if let raw = try? await ProviderRegistry.shared.generateOneShotText(
                 prompt: prompt,
                 modelSelection: candidate,
                 cwd: oneShotCwd,
-                timeoutSeconds: timeoutSeconds
+                timeoutSeconds: attemptTimeout
             ), let parsed = parse(raw) {
                 return parsed
             }
         }
         return nil
+    }
+
+    /// Computes the per-candidate timeout slice within the remaining total budget so multi-provider fallback
+    /// stays strictly bounded while giving the last remaining candidate all leftover time.
+    static func computeCandidateAttemptTimeout(
+        remainingBudget: TimeInterval,
+        remainingCandidates: Int
+    ) -> TimeInterval? {
+        guard remainingCandidates > 0, remainingBudget >= 0.5 else { return nil }
+        if remainingCandidates == 1 {
+            return remainingBudget
+        }
+        let fairShare = remainingBudget / Double(remainingCandidates)
+        return min(remainingBudget, max(min(remainingBudget, 3.0), fairShare))
     }
 
     // MARK: - Private Helpers
@@ -872,7 +899,7 @@ enum ThreadTitleService: Sendable {
     private static func extractBranchSlugFromJSON(in text: String) -> String? {
         func decode(_ candidate: String) -> String? {
             guard let data = candidate.data(using: .utf8),
-                  let decoded = try? JSONDecoder().decode(DecodedTitleJSON.self, from: data) else {
+                  let decoded = try? SharedJSONCodecs.defaultDecoder.decode(DecodedTitleJSON.self, from: data) else {
                 return nil
             }
             return decoded.branch ?? decoded.slug ?? decoded.name ?? decoded.title
@@ -898,7 +925,7 @@ enum ThreadTitleService: Sendable {
 
     private static func decodeTitleJSON(from candidate: String) -> (title: String, needsRefinement: Bool)? {
         guard let data = candidate.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(DecodedTitleJSON.self, from: data),
+              let decoded = try? SharedJSONCodecs.defaultDecoder.decode(DecodedTitleJSON.self, from: data),
               let title = decoded.title else {
             return nil
         }
@@ -1078,7 +1105,7 @@ enum ThreadTitleService: Sendable {
     }
 
     private static func jsonLiteral(_ value: String) -> String {
-        guard let data = try? JSONEncoder().encode(value),
+        guard let data = try? SharedJSONCodecs.sortedEncoder.encode(value),
               let str = String(data: data, encoding: .utf8) else {
             return "\"\(value)\""
         }

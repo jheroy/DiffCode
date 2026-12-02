@@ -425,35 +425,16 @@ struct ProviderOptionChoice: Identifiable, Codable, Equatable, Hashable, Sendabl
 /// Dynamic model/session configuration option exposed by a provider (e.g. reasoning effort, mode).
 struct ProviderOptionDescriptor: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: String
-    var category: String?
+    var category: String? = nil
     var label: String
-    var choices: [ProviderOptionChoice]
-    var currentValue: String?
-
-    init(
-        id: String,
-        category: String? = nil,
-        label: String,
-        choices: [ProviderOptionChoice] = [],
-        currentValue: String? = nil
-    ) {
-        self.id = id
-        self.category = category
-        self.label = label
-        self.choices = choices
-        self.currentValue = currentValue
-    }
+    var choices: [ProviderOptionChoice] = []
+    var currentValue: String? = nil
 }
 
 /// Chosen value for a provider option (`optionID` -> `value`).
 struct ProviderOptionSelection: Codable, Equatable, Hashable, Sendable {
     var optionID: String
     var value: String
-
-    init(optionID: String, value: String) {
-        self.optionID = optionID
-        self.value = value
-    }
 }
 
 /// Selectable model advertised by a provider driver, along with its reasoning/config metadata.
@@ -461,92 +442,34 @@ struct ProviderModelDescriptor: Identifiable, Codable, Equatable, Hashable, Send
     var id: String
     var name: String
     var provider: T3ProviderKind
-    var isDefault: Bool
-    var supportedReasoningEfforts: [String]
-    var defaultReasoningEffort: String?
-    var options: [ProviderOptionDescriptor]
-    var contextWindow: Int?
-
-    init(
-        id: String,
-        name: String,
-        provider: T3ProviderKind,
-        isDefault: Bool = false,
-        supportedReasoningEfforts: [String] = [],
-        defaultReasoningEffort: String? = nil,
-        options: [ProviderOptionDescriptor] = [],
-        contextWindow: Int? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.provider = provider
-        self.isDefault = isDefault
-        self.supportedReasoningEfforts = supportedReasoningEfforts
-        self.defaultReasoningEffort = defaultReasoningEffort
-        self.options = options
-        self.contextWindow = contextWindow
-    }
+    var isDefault: Bool = false
+    var supportedReasoningEfforts: [String] = []
+    var defaultReasoningEffort: String? = nil
+    var options: [ProviderOptionDescriptor] = []
+    var contextWindow: Int? = nil
 }
 
 /// Active model, reasoning effort, and provider-specific options selected for a thread or turn.
 struct ModelSelection: Codable, Equatable, Hashable, Sendable {
-    var provider: T3ProviderKind
-    var instanceID: String?
-    var modelID: String?
-    var reasoningEffort: String?
-    var options: [ProviderOptionSelection]
-
-    init(
-        provider: T3ProviderKind = .agy,
-        instanceID: String? = nil,
-        modelID: String? = nil,
-        reasoningEffort: String? = nil,
-        options: [ProviderOptionSelection] = []
-    ) {
-        self.provider = provider
-        self.instanceID = instanceID
-        self.modelID = modelID
-        self.reasoningEffort = reasoningEffort
-        self.options = options
-    }
+    var provider: T3ProviderKind = .agy
+    var instanceID: String? = nil
+    var modelID: String? = nil
+    var reasoningEffort: String? = nil
+    var options: [ProviderOptionSelection] = []
 }
 
 /// Availability, version, and authentication status of a local provider backend.
 struct ProviderHealthStatus: Codable, Equatable, Hashable, Sendable {
     var provider: T3ProviderKind
-    var instanceID: String?
+    var instanceID: String? = nil
     var isInstalled: Bool
-    var isAuthenticated: Bool
-    var version: String?
-    var executablePath: String?
+    var isAuthenticated: Bool = false
+    var version: String? = nil
+    var executablePath: String? = nil
     var transportKind: ProviderTransportKind
-    var activeAuthMethod: ProviderAuthMethod?
-    var detail: String?
-    var checkedAt: Date
-
-    init(
-        provider: T3ProviderKind,
-        instanceID: String? = nil,
-        isInstalled: Bool,
-        isAuthenticated: Bool = false,
-        version: String? = nil,
-        executablePath: String? = nil,
-        transportKind: ProviderTransportKind,
-        activeAuthMethod: ProviderAuthMethod? = nil,
-        detail: String? = nil,
-        checkedAt: Date = Date()
-    ) {
-        self.provider = provider
-        self.instanceID = instanceID
-        self.isInstalled = isInstalled
-        self.isAuthenticated = isAuthenticated
-        self.version = version
-        self.executablePath = executablePath
-        self.transportKind = transportKind
-        self.activeAuthMethod = activeAuthMethod
-        self.detail = detail
-        self.checkedAt = checkedAt
-    }
+    var activeAuthMethod: ProviderAuthMethod? = nil
+    var detail: String? = nil
+    var checkedAt: Date = Date()
 }
 
 /// Execution lifecycle state of a native provider subagent or swarm worker.
@@ -573,133 +496,49 @@ enum AgentSubagentStatus: String, Codable, Equatable, Hashable, Sendable {
 /// Persisted lineage and status metadata stored on `.subagent` child `AgentThreadRecord`s.
 struct AgentSubagentMetadata: Codable, Equatable, Hashable, Sendable {
     var providerSubagentID: String
-    var parentToolCallID: String?
-    var childSessionID: String?
-    var agentType: String?
-    var role: String?
-    var modelID: String?
-    var status: AgentSubagentStatus
-    var prompt: String?
-    var resultText: String?
-    var errorMessage: String?
-    var startedAt: Date?
-    var finishedAt: Date?
-
-    init(
-        providerSubagentID: String,
-        parentToolCallID: String? = nil,
-        childSessionID: String? = nil,
-        agentType: String? = nil,
-        role: String? = nil,
-        modelID: String? = nil,
-        status: AgentSubagentStatus = .running,
-        prompt: String? = nil,
-        resultText: String? = nil,
-        errorMessage: String? = nil,
-        startedAt: Date? = nil,
-        finishedAt: Date? = nil
-    ) {
-        self.providerSubagentID = providerSubagentID
-        self.parentToolCallID = parentToolCallID
-        self.childSessionID = childSessionID
-        self.agentType = agentType
-        self.role = role
-        self.modelID = modelID
-        self.status = status
-        self.prompt = prompt
-        self.resultText = resultText
-        self.errorMessage = errorMessage
-        self.startedAt = startedAt
-        self.finishedAt = finishedAt
-    }
+    var parentToolCallID: String? = nil
+    var childSessionID: String? = nil
+    var agentType: String? = nil
+    var role: String? = nil
+    var modelID: String? = nil
+    var status: AgentSubagentStatus = .running
+    var prompt: String? = nil
+    var resultText: String? = nil
+    var errorMessage: String? = nil
+    var startedAt: Date? = nil
+    var finishedAt: Date? = nil
 }
 
 /// Lifecycle update payload emitted by providers when a native subagent is created, updated, or settled.
 struct SubagentUpdatePayload: Codable, Equatable, Hashable, Sendable {
     var subagentID: String
-    var parentToolCallID: String?
-    var childSessionID: String?
-    var title: String?
-    var role: String?
-    var agentType: String?
-    var modelID: String?
-    var status: AgentSubagentStatus
-    var prompt: String?
-    var resultText: String?
-    var errorMessage: String?
-    var usage: MessageTraceUsage?
-    var durationMs: Int?
-
-    init(
-        subagentID: String,
-        parentToolCallID: String? = nil,
-        childSessionID: String? = nil,
-        title: String? = nil,
-        role: String? = nil,
-        agentType: String? = nil,
-        modelID: String? = nil,
-        status: AgentSubagentStatus = .running,
-        prompt: String? = nil,
-        resultText: String? = nil,
-        errorMessage: String? = nil,
-        usage: MessageTraceUsage? = nil,
-        durationMs: Int? = nil
-    ) {
-        self.subagentID = subagentID
-        self.parentToolCallID = parentToolCallID
-        self.childSessionID = childSessionID
-        self.title = title
-        self.role = role
-        self.agentType = agentType
-        self.modelID = modelID
-        self.status = status
-        self.prompt = prompt
-        self.resultText = resultText
-        self.errorMessage = errorMessage
-        self.usage = usage
-        self.durationMs = durationMs
-    }
+    var parentToolCallID: String? = nil
+    var childSessionID: String? = nil
+    var title: String? = nil
+    var role: String? = nil
+    var agentType: String? = nil
+    var modelID: String? = nil
+    var status: AgentSubagentStatus = .running
+    var prompt: String? = nil
+    var resultText: String? = nil
+    var errorMessage: String? = nil
+    var usage: MessageTraceUsage? = nil
+    var durationMs: Int? = nil
 }
 
 /// Idempotent timeline snapshot read from a subagent's native on-disk transcript (e.g. Antigravity `transcript.jsonl`).
 struct SubagentChildSnapshot: Codable, Equatable, Hashable, Sendable {
-    var items: [AgentTurnItem]
-    var assistantMarkdown: String
-    var thinkingText: String
-    var prompt: String?
-    var modelID: String?
-    var usage: MessageTraceUsage?
-    var statusOverride: AgentSubagentStatus?
-    var resultText: String?
-    var errorMessage: String?
-    var startedAt: Date?
-    var finishedAt: Date?
-
-    init(
-        items: [AgentTurnItem] = [],
-        assistantMarkdown: String = "",
-        thinkingText: String = "",
-        prompt: String? = nil,
-        modelID: String? = nil,
-        usage: MessageTraceUsage? = nil,
-        statusOverride: AgentSubagentStatus? = nil,
-        resultText: String? = nil,
-        errorMessage: String? = nil,
-        startedAt: Date? = nil,
-        finishedAt: Date? = nil
-    ) {
-        self.items = items
-        self.assistantMarkdown = assistantMarkdown
-        self.thinkingText = thinkingText
-        self.prompt = prompt
-        self.modelID = modelID
-        self.usage = usage
-        self.statusOverride = statusOverride
-        self.resultText = resultText
-        self.errorMessage = errorMessage
-        self.startedAt = startedAt
-        self.finishedAt = finishedAt
-    }
+    var items: [AgentTurnItem] = []
+    var assistantMarkdown: String = ""
+    var thinkingText: String = ""
+    var prompt: String? = nil
+    var modelID: String? = nil
+    var usage: MessageTraceUsage? = nil
+    var statusOverride: AgentSubagentStatus? = nil
+    var resultText: String? = nil
+    var errorMessage: String? = nil
+    var startedAt: Date? = nil
+    var finishedAt: Date? = nil
 }
 
 /// Non-recursive stream/snapshot event targeting a child subagent thread.
@@ -722,82 +561,32 @@ struct SwarmBoardMessage: Identifiable, Codable, Equatable, Hashable, Sendable {
     var seq: Int
     var agent: String
     var text: String
-    var timestamp: Date?
-    var kind: String?
-    var channel: String?
-    var requestID: String?
-    var mentions: [String]
-    var referencedSeqs: [Int]
-    var inferredParentSeq: Int?
-    var statusTag: String?
+    var timestamp: Date? = nil
+    var kind: String? = nil
+    var channel: String? = nil
+    var requestID: String? = nil
+    var mentions: [String] = []
+    var referencedSeqs: [Int] = []
+    var inferredParentSeq: Int? = nil
+    var statusTag: String? = nil
 
     var id: Int { seq }
-
-    init(
-        seq: Int,
-        agent: String,
-        text: String,
-        timestamp: Date? = nil,
-        kind: String? = nil,
-        channel: String? = nil,
-        requestID: String? = nil,
-        mentions: [String] = [],
-        referencedSeqs: [Int] = [],
-        inferredParentSeq: Int? = nil,
-        statusTag: String? = nil
-    ) {
-        self.seq = seq
-        self.agent = agent
-        self.text = text
-        self.timestamp = timestamp
-        self.kind = kind
-        self.channel = channel
-        self.requestID = requestID
-        self.mentions = mentions
-        self.referencedSeqs = referencedSeqs
-        self.inferredParentSeq = inferredParentSeq
-        self.statusTag = statusTag
-    }
 }
 
 /// One member entry from an Antigravity Swarm roster (`members.json`).
 struct SwarmMemberSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable {
     var name: String
-    var conversationID: String?
-    var role: String
-    var phase: String
-    var desiredState: String
-    var model: String?
-    var wakeMode: String?
-    var lastReadSeq: Int?
-    var lastPostSeq: Int?
-    var killed: Bool
+    var conversationID: String? = nil
+    var role: String = "worker"
+    var phase: String = ""
+    var desiredState: String = ""
+    var model: String? = nil
+    var wakeMode: String? = nil
+    var lastReadSeq: Int? = nil
+    var lastPostSeq: Int? = nil
+    var killed: Bool = false
 
     var id: String { name }
-
-    init(
-        name: String,
-        conversationID: String? = nil,
-        role: String = "worker",
-        phase: String = "",
-        desiredState: String = "",
-        model: String? = nil,
-        wakeMode: String? = nil,
-        lastReadSeq: Int? = nil,
-        lastPostSeq: Int? = nil,
-        killed: Bool = false
-    ) {
-        self.name = name
-        self.conversationID = conversationID
-        self.role = role
-        self.phase = phase
-        self.desiredState = desiredState
-        self.model = model
-        self.wakeMode = wakeMode
-        self.lastReadSeq = lastReadSeq
-        self.lastPostSeq = lastPostSeq
-        self.killed = killed
-    }
 
     var isCoordinator: Bool {
         let normalizedRole = role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -870,61 +659,26 @@ struct SwarmMemberSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable
 struct SwarmPlanThread: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: String
     var title: String
-    var goal: String?
-    var tasks: [String]
-
-    init(id: String, title: String, goal: String? = nil, tasks: [String] = []) {
-        self.id = id
-        self.title = title
-        self.goal = goal
-        self.tasks = tasks
-    }
+    var goal: String? = nil
+    var tasks: [String] = []
 }
 
 /// Overview plan parsed from an Antigravity Swarm `plan.json`.
 struct SwarmPlanSnapshot: Codable, Equatable, Hashable, Sendable {
-    var goalTitle: String?
-    var goalLine: String?
-    var tasks: [String: String]
-    var threads: [SwarmPlanThread]
-
-    init(
-        goalTitle: String? = nil,
-        goalLine: String? = nil,
-        tasks: [String: String] = [:],
-        threads: [SwarmPlanThread] = []
-    ) {
-        self.goalTitle = goalTitle
-        self.goalLine = goalLine
-        self.tasks = tasks
-        self.threads = threads
-    }
+    var goalTitle: String? = nil
+    var goalLine: String? = nil
+    var tasks: [String: String] = [:]
+    var threads: [SwarmPlanThread] = []
 }
 
 /// Complete snapshot of an Antigravity Swarm session's shared board, roster, and plan.
 struct SwarmBoardState: Codable, Equatable, Hashable, Sendable {
     var swarmID: String
-    var title: String?
-    var createdAt: Date?
-    var plan: SwarmPlanSnapshot?
-    var members: [SwarmMemberSnapshot]
-    var messages: [SwarmBoardMessage]
-
-    init(
-        swarmID: String,
-        title: String? = nil,
-        createdAt: Date? = nil,
-        plan: SwarmPlanSnapshot? = nil,
-        members: [SwarmMemberSnapshot] = [],
-        messages: [SwarmBoardMessage] = []
-    ) {
-        self.swarmID = swarmID
-        self.title = title
-        self.createdAt = createdAt
-        self.plan = plan
-        self.members = members
-        self.messages = messages
-    }
+    var title: String? = nil
+    var createdAt: Date? = nil
+    var plan: SwarmPlanSnapshot? = nil
+    var members: [SwarmMemberSnapshot] = []
+    var messages: [SwarmBoardMessage] = []
 
     /// True when at least one non-coordinator Swarm worker is actively executing a turn.
     var hasActiveWorkers: Bool {
@@ -998,23 +752,11 @@ struct ProviderSlashCommandDescriptor: Identifiable, Codable, Equatable, Hashabl
     }
 
     var name: String
-    var description: String
-    var inputHint: String?
-    var source: Source
+    var description: String = ""
+    var inputHint: String? = nil
+    var source: Source = .providerCommand
 
     var id: String { "\(source.rawValue):\(name.lowercased())" }
-
-    init(
-        name: String,
-        description: String = "",
-        inputHint: String? = nil,
-        source: Source = .providerCommand
-    ) {
-        self.name = name
-        self.description = description
-        self.inputHint = inputHint
-        self.source = source
-    }
 }
 
 /// Long-lived, interactive provider session supporting streaming, steering, interrupt, and approval callbacks.
@@ -1185,37 +927,15 @@ struct ChatAttachment: Identifiable, Codable, Equatable, Hashable, Sendable {
         case repoPath
     }
 
-    var id: UUID
+    var id: UUID = UUID()
     var kind: Kind
     var name: String
-    var path: String?
-    var mimeType: String?
-    var byteSize: Int
-    var inlineText: String?
-    var startLine: Int?
-    var endLine: Int?
-
-    init(
-        id: UUID = UUID(),
-        kind: Kind,
-        name: String,
-        path: String? = nil,
-        mimeType: String? = nil,
-        byteSize: Int = 0,
-        inlineText: String? = nil,
-        startLine: Int? = nil,
-        endLine: Int? = nil
-    ) {
-        self.id = id
-        self.kind = kind
-        self.name = name
-        self.path = path
-        self.mimeType = mimeType
-        self.byteSize = byteSize
-        self.inlineText = inlineText
-        self.startLine = startLine
-        self.endLine = endLine
-    }
+    var path: String? = nil
+    var mimeType: String? = nil
+    var byteSize: Int = 0
+    var inlineText: String? = nil
+    var startLine: Int? = nil
+    var endLine: Int? = nil
 }
 
 /// Lifecycle state of an individual tool call card (aligned with Alma UI states).
@@ -1333,41 +1053,21 @@ struct UserInputQuestion: Identifiable, Codable, Equatable, Hashable, Sendable {
     }
 
     var id: String
-    var header: String?
+    var header: String? = nil
     var question: String
-    var isMultiSelect: Bool
-    var isSecret: Bool
-    var options: [Option]
-    var allowCustomAnswer: Bool
-    var isRequired: Bool
-    var companionOtherFieldID: String?
+    var isMultiSelect: Bool = false
+    var isSecret: Bool = false
+    var options: [Option] = []
+    var allowCustomAnswer: Bool = true
+    var isRequired: Bool = true
+    var companionOtherFieldID: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, header, question, isMultiSelect, isSecret, options, allowCustomAnswer, isRequired, companionOtherFieldID
     }
+}
 
-    init(
-        id: String,
-        header: String? = nil,
-        question: String,
-        isMultiSelect: Bool = false,
-        isSecret: Bool = false,
-        options: [Option] = [],
-        allowCustomAnswer: Bool = true,
-        isRequired: Bool = true,
-        companionOtherFieldID: String? = nil
-    ) {
-        self.id = id
-        self.header = header
-        self.question = question
-        self.isMultiSelect = isMultiSelect
-        self.isSecret = isSecret
-        self.options = options
-        self.allowCustomAnswer = allowCustomAnswer
-        self.isRequired = isRequired
-        self.companionOtherFieldID = companionOtherFieldID
-    }
-
+extension UserInputQuestion {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
@@ -1429,22 +1129,17 @@ struct AgentTurnItem: Identifiable, Codable, Equatable, Hashable, Sendable {
         case error(String)
     }
 
-    var id: UUID
-    var createdAt: Date
+    var id: UUID = UUID()
+    var createdAt: Date = Date()
     var kind: Kind
-    var composerContext: JSONValue?
+    var composerContext: JSONValue? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id, createdAt, kind, composerContext
     }
+}
 
-    init(id: UUID = UUID(), createdAt: Date = Date(), kind: Kind, composerContext: JSONValue? = nil) {
-        self.id = id
-        self.createdAt = createdAt
-        self.kind = kind
-        self.composerContext = composerContext
-    }
-
+extension AgentTurnItem {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -1456,20 +1151,20 @@ struct AgentTurnItem: Identifiable, Codable, Equatable, Hashable, Sendable {
 
 /// Token, cache hit, step, and latency metrics displayed in the message trace bar.
 struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
-    var inputTokens: Int?
-    var outputTokens: Int?
-    var cachedInputTokens: Int?
-    var cacheWriteInputTokens: Int?
-    var reasoningTokens: Int?
-    var totalTokens: Int?
-    var contextWindowTokens: Int?
-    var toolCallsCount: Int
-    var stepsCount: Int
-    var durationMs: Int?
-    var stopReason: String?
-    var firstTokenLatencyMs: Int?
-    var usedContextTokens: Int?
-    var inputIncludesCachedTokens: Bool?
+    var inputTokens: Int? = nil
+    var outputTokens: Int? = nil
+    var cachedInputTokens: Int? = nil
+    var cacheWriteInputTokens: Int? = nil
+    var reasoningTokens: Int? = nil
+    var totalTokens: Int? = nil
+    var contextWindowTokens: Int? = nil
+    var toolCallsCount: Int = 0
+    var stepsCount: Int = 0
+    var durationMs: Int? = nil
+    var stopReason: String? = nil
+    var firstTokenLatencyMs: Int? = nil
+    var usedContextTokens: Int? = nil
+    var inputIncludesCachedTokens: Bool? = nil
 
     /// Resolves whether `inputTokens` already includes `cachedInputTokens` (OpenAI/Codex) vs excludes them (Anthropic/Claude/Antigravity).
     var resolvedInputIncludesCachedTokens: Bool {
@@ -1539,38 +1234,6 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
         return min(1.0, max(0.0, Double(used) / Double(limit)))
     }
 
-    init(
-        inputTokens: Int? = nil,
-        outputTokens: Int? = nil,
-        cachedInputTokens: Int? = nil,
-        cacheWriteInputTokens: Int? = nil,
-        reasoningTokens: Int? = nil,
-        totalTokens: Int? = nil,
-        contextWindowTokens: Int? = nil,
-        toolCallsCount: Int = 0,
-        stepsCount: Int = 0,
-        durationMs: Int? = nil,
-        stopReason: String? = nil,
-        firstTokenLatencyMs: Int? = nil,
-        usedContextTokens: Int? = nil,
-        inputIncludesCachedTokens: Bool? = nil
-    ) {
-        self.inputTokens = inputTokens
-        self.outputTokens = outputTokens
-        self.cachedInputTokens = cachedInputTokens
-        self.cacheWriteInputTokens = cacheWriteInputTokens
-        self.reasoningTokens = reasoningTokens
-        self.totalTokens = totalTokens
-        self.contextWindowTokens = contextWindowTokens
-        self.toolCallsCount = toolCallsCount
-        self.stepsCount = stepsCount
-        self.durationMs = durationMs
-        self.stopReason = stopReason
-        self.firstTokenLatencyMs = firstTokenLatencyMs
-        self.usedContextTokens = usedContextTokens
-        self.inputIncludesCachedTokens = inputIncludesCachedTokens
-    }
-
     /// Merges non-nil usage fields from an incoming partial update without clobbering earlier metrics.
     func merging(
         _ incoming: MessageTraceUsage,
@@ -1609,13 +1272,13 @@ struct MessageTraceUsage: Codable, Equatable, Hashable, Sendable {
 /// Git file diff summary captured for a single orchestration turn.
 struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
     var path: String
-    var oldPath: String?
+    var oldPath: String? = nil
     var statusCode: String // "A", "M", "D", "R"
-    var additions: Int
-    var deletions: Int
-    var fromTreeOID: String?
-    var toTreeOID: String?
-    var isUntracked: Bool
+    var additions: Int = 0
+    var deletions: Int = 0
+    var fromTreeOID: String? = nil
+    var toTreeOID: String? = nil
+    var isUntracked: Bool = false
 
     var id: String { "\(fromTreeOID ?? "head")->\(toTreeOID ?? "wt"):\(path)" }
 
@@ -1628,38 +1291,6 @@ struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
         case fromTreeOID
         case toTreeOID
         case isUntracked
-    }
-
-    init(
-        path: String,
-        oldPath: String? = nil,
-        statusCode: String,
-        additions: Int = 0,
-        deletions: Int = 0,
-        fromTreeOID: String? = nil,
-        toTreeOID: String? = nil,
-        isUntracked: Bool = false
-    ) {
-        self.path = path
-        self.oldPath = oldPath
-        self.statusCode = statusCode
-        self.additions = additions
-        self.deletions = deletions
-        self.fromTreeOID = fromTreeOID
-        self.toTreeOID = toTreeOID
-        self.isUntracked = isUntracked
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        path = try container.decode(String.self, forKey: .path)
-        oldPath = try container.decodeIfPresent(String.self, forKey: .oldPath)
-        statusCode = try container.decode(String.self, forKey: .statusCode)
-        additions = try container.decodeIfPresent(Int.self, forKey: .additions) ?? 0
-        deletions = try container.decodeIfPresent(Int.self, forKey: .deletions) ?? 0
-        fromTreeOID = try container.decodeIfPresent(String.self, forKey: .fromTreeOID)
-        toTreeOID = try container.decodeIfPresent(String.self, forKey: .toTreeOID)
-        isUntracked = try container.decodeIfPresent(Bool.self, forKey: .isUntracked) ?? false
     }
 
     /// Combines an earlier and a later turn's diff entry for the same `path`, preserving the earliest `fromTreeOID`
@@ -1700,6 +1331,20 @@ struct TurnChangedFile: Identifiable, Codable, Equatable, Hashable, Sendable {
             }
         }
         return orderedPaths.compactMap { byPath[$0] }
+    }
+}
+
+extension TurnChangedFile {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        path = try container.decode(String.self, forKey: .path)
+        oldPath = try container.decodeIfPresent(String.self, forKey: .oldPath)
+        statusCode = try container.decode(String.self, forKey: .statusCode)
+        additions = try container.decodeIfPresent(Int.self, forKey: .additions) ?? 0
+        deletions = try container.decodeIfPresent(Int.self, forKey: .deletions) ?? 0
+        fromTreeOID = try container.decodeIfPresent(String.self, forKey: .fromTreeOID)
+        toTreeOID = try container.decodeIfPresent(String.self, forKey: .toTreeOID)
+        isUntracked = try container.decodeIfPresent(Bool.self, forKey: .isUntracked) ?? false
     }
 }
 
@@ -1817,31 +1462,31 @@ struct TurnHandoverInfo: Codable, Equatable, Hashable, Sendable {
 
 /// Persisted record of one user -> agent turn with timeline items, metrics, and rollback checkpoint.
 struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
-    var clientMessageID: String?
+    var id: UUID = UUID()
+    var clientMessageID: String? = nil
     var userMessage: String
-    var fullPrompt: String?
-    var attachments: [ChatAttachment]
-    var composerContext: JSONValue?
-    var interactionMode: InteractionMode
-    var runtimeMode: RuntimeMode
-    var modelSelection: ModelSelection?
-    var providerSessionID: String?
-    var handover: TurnHandoverInfo?
-    var items: [AgentTurnItem]
-    var assistantMarkdown: String
-    var thinkingText: String
-    var thinkingDurationSeconds: TimeInterval?
-    var trace: MessageTraceUsage?
-    var checkpointID: UUID?
-    var status: AgentTurnStatus
-    var startedAt: Date
-    var finishedAt: Date?
-    var changedFiles: [TurnChangedFile]
-    var isAutoResumeContinuation: Bool
-    var taskSteps: [AgentTaskStep]
-    var providerTurnID: String?
-    var providerAssistantMessageID: String?
+    var fullPrompt: String? = nil
+    var attachments: [ChatAttachment] = []
+    var composerContext: JSONValue? = nil
+    var interactionMode: InteractionMode = .default
+    var runtimeMode: RuntimeMode = .approvalRequired
+    var modelSelection: ModelSelection? = nil
+    var providerSessionID: String? = nil
+    var handover: TurnHandoverInfo? = nil
+    var items: [AgentTurnItem] = []
+    var assistantMarkdown: String = ""
+    var thinkingText: String = ""
+    var thinkingDurationSeconds: TimeInterval? = nil
+    var trace: MessageTraceUsage? = nil
+    var checkpointID: UUID? = nil
+    var status: AgentTurnStatus = .running
+    var startedAt: Date = Date()
+    var finishedAt: Date? = nil
+    var changedFiles: [TurnChangedFile] = []
+    var isAutoResumeContinuation: Bool = false
+    var taskSteps: [AgentTaskStep] = []
+    var providerTurnID: String? = nil
+    var providerAssistantMessageID: String? = nil
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -1870,61 +1515,9 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case providerTurnID
         case providerAssistantMessageID
     }
+}
 
-    init(
-        id: UUID = UUID(),
-        clientMessageID: String? = nil,
-        userMessage: String,
-        fullPrompt: String? = nil,
-        attachments: [ChatAttachment] = [],
-        composerContext: JSONValue? = nil,
-        interactionMode: InteractionMode = .default,
-        runtimeMode: RuntimeMode = .approvalRequired,
-        modelSelection: ModelSelection? = nil,
-        providerSessionID: String? = nil,
-        handover: TurnHandoverInfo? = nil,
-        items: [AgentTurnItem] = [],
-        assistantMarkdown: String = "",
-        thinkingText: String = "",
-        thinkingDurationSeconds: TimeInterval? = nil,
-        trace: MessageTraceUsage? = nil,
-        checkpointID: UUID? = nil,
-        status: AgentTurnStatus = .running,
-        startedAt: Date = Date(),
-        finishedAt: Date? = nil,
-        changedFiles: [TurnChangedFile] = [],
-        isAutoResumeContinuation: Bool = false,
-        taskSteps: [AgentTaskStep] = [],
-        providerTurnID: String? = nil,
-        providerAssistantMessageID: String? = nil
-    ) {
-        self.id = id
-        self.clientMessageID = clientMessageID
-        self.userMessage = userMessage
-        self.fullPrompt = fullPrompt
-        self.attachments = attachments
-        self.composerContext = composerContext
-        self.interactionMode = interactionMode
-        self.runtimeMode = runtimeMode
-        self.modelSelection = modelSelection
-        self.providerSessionID = providerSessionID
-        self.handover = handover
-        self.items = items
-        self.assistantMarkdown = assistantMarkdown
-        self.thinkingText = thinkingText
-        self.thinkingDurationSeconds = thinkingDurationSeconds
-        self.trace = trace
-        self.checkpointID = checkpointID
-        self.status = status
-        self.startedAt = startedAt
-        self.finishedAt = finishedAt
-        self.changedFiles = changedFiles
-        self.isAutoResumeContinuation = isAutoResumeContinuation
-        self.taskSteps = taskSteps
-        self.providerTurnID = providerTurnID
-        self.providerAssistantMessageID = providerAssistantMessageID
-    }
-
+extension AgentTurnRecord {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -1957,42 +1550,22 @@ struct AgentTurnRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
 
 /// Pending follow-up message queued while a thread turn is active.
 struct QueuedThreadMessage: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
-    var clientMessageID: String?
+    var id: UUID = UUID()
+    var clientMessageID: String? = nil
     var text: String
-    var attachments: [ChatAttachment]
-    var composerContext: JSONValue?
-    var interactionMode: InteractionMode
-    var modelSelection: ModelSelection?
-    var createdAt: Date
-    var isPinned: Bool
+    var attachments: [ChatAttachment] = []
+    var composerContext: JSONValue? = nil
+    var interactionMode: InteractionMode = .default
+    var modelSelection: ModelSelection? = nil
+    var createdAt: Date = Date()
+    var isPinned: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case id, clientMessageID, text, attachments, composerContext, interactionMode, modelSelection, createdAt, isPinned
     }
+}
 
-    init(
-        id: UUID = UUID(),
-        clientMessageID: String? = nil,
-        text: String,
-        attachments: [ChatAttachment] = [],
-        composerContext: JSONValue? = nil,
-        interactionMode: InteractionMode = .default,
-        modelSelection: ModelSelection? = nil,
-        createdAt: Date = Date(),
-        isPinned: Bool = false
-    ) {
-        self.id = id
-        self.clientMessageID = clientMessageID
-        self.text = text
-        self.attachments = attachments
-        self.composerContext = composerContext
-        self.interactionMode = interactionMode
-        self.modelSelection = modelSelection
-        self.createdAt = createdAt
-        self.isPinned = isPinned
-    }
-
+extension QueuedThreadMessage {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -2168,41 +1741,546 @@ func arraysShareIdenticalStorage<T>(_ lhs: [T], _ rhs: [T]) -> Bool {
     }
 }
 
-/// Fast `AgentTurnRecord` equality check with O(1) COW storage short-circuiting on `items` / `changedFiles`.
+/// Metadata for an interactive permission or question request opened while applying a stream delta.
+struct OpenedRuntimeRequestEffect: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case permission
+        case userInput
+    }
+
+    var kind: Kind
+    var requestID: String
+    var title: String
+    var detail: String?
+    var questions: [UserInputQuestion]
+}
+
+/// Side-effect summary produced by `AgentTurnRecord.apply(delta:...)` so callers (`OrchestrationEngine` / App UI)
+/// can track timers, stop reasons, failures, and newly opened runtime requests without duplicating delta logic.
+struct TurnDeltaApplicationEffect: Equatable, Sendable {
+    var thinkingStartedAt: Date?
+    var firstTokenAt: Date?
+    var startedToolID: String?
+    var startedToolAt: Date?
+    var reportedStopReason: String?
+    var reportedFailure: String?
+    var openedRequest: OpenedRuntimeRequestEffect?
+}
+
+extension AgentTurnRecord {
+    /// Returns `true` when any item in this turn still holds an active/in-flight runtime state.
+    var hasActiveItems: Bool {
+        for item in items {
+            switch item.kind {
+            case .thinking(_, true, _):
+                return true
+            case .toolCall(_, _, _, _, _, let status, _, _) where !status.isTerminal:
+                return true
+            case .subagent(_, _, _, _, _, let status, _, _, _, _, _, _, _) where status.isActive:
+                return true
+            case .runtimeRequest(_, _, _, _, nil):
+                return true
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
+    /// Counts distinct tool call IDs recorded in this turn's timeline items.
+    func countUniqueToolCalls() -> Int {
+        var seen = Set<String>()
+        for item in items {
+            if case .toolCall(let id, _, _, _, _, _, _, _) = item.kind {
+                seen.insert(id)
+            }
+        }
+        return seen.count
+    }
+
+    /// Finds the most recent timeline index matching a `.toolCall` with `id`.
+    func lastToolCallIndex(id: String) -> Int? {
+        items.lastIndex { item in
+            if case .toolCall(let existingID, _, _, _, _, _, _, _) = item.kind {
+                return existingID == id
+            }
+            return false
+        }
+    }
+
+    /// Marks the most recent streaming `.thinking` item as finished and accumulates `thinkingDurationSeconds`.
+    mutating func finalizeOpenThinking(durationSeconds: TimeInterval?) {
+        for idx in items.indices.reversed() {
+            if case .thinking(let text, true, let existingDuration) = items[idx].kind {
+                let blockDuration = durationSeconds ?? existingDuration
+                items[idx].kind = .thinking(
+                    text: text,
+                    isStreaming: false,
+                    durationSeconds: blockDuration
+                )
+                if let blockDuration {
+                    thinkingDurationSeconds = (thinkingDurationSeconds ?? 0) + blockDuration
+                }
+                break
+            }
+        }
+    }
+
+    /// Closes an active streaming `.thinking` block, computing elapsed duration when `thinkingStartedAt` is known.
+    @discardableResult
+    mutating func closeActiveThinking(thinkingStartedAt: inout Date?, now: Date = Date()) -> TimeInterval? {
+        guard let startedAt = thinkingStartedAt else {
+            finalizeOpenThinking(durationSeconds: nil)
+            return nil
+        }
+        let duration = max(0, now.timeIntervalSince(startedAt))
+        thinkingStartedAt = nil
+        finalizeOpenThinking(durationSeconds: duration)
+        return duration
+    }
+
+    /// Settles every in-flight thinking, toolCall, subagent, and unresolved runtimeRequest item inside this turn.
+    mutating func cancelActiveItems(at now: Date = Date()) {
+        finalizeOpenThinking(durationSeconds: nil)
+        for itemIdx in items.indices {
+            switch items[itemIdx].kind {
+            case .toolCall(let id, let title, let kind, let input, let output, let status, let seg, let dur)
+                where !status.isTerminal:
+                items[itemIdx].kind = .toolCall(
+                    id: id,
+                    title: title,
+                    kind: kind,
+                    input: input,
+                    output: output,
+                    status: .cancelled,
+                    segmentKey: seg,
+                    durationMs: dur
+                )
+            case .subagent(
+                let id, let title, let role, let agentType, let modelID,
+                let status, let prompt, let resultText, let errorMessage,
+                let childThreadID, let childSessionID, let usage, let durationMs
+            ) where status.isActive:
+                items[itemIdx].kind = .subagent(
+                    id: id,
+                    title: title,
+                    role: role,
+                    agentType: agentType,
+                    modelID: modelID,
+                    status: .cancelled,
+                    prompt: prompt,
+                    resultText: resultText,
+                    errorMessage: errorMessage,
+                    childThreadID: childThreadID,
+                    childSessionID: childSessionID,
+                    usage: usage,
+                    durationMs: durationMs
+                )
+            case .runtimeRequest(let requestID, let title, let detail, let questions, nil):
+                items[itemIdx].kind = .runtimeRequest(
+                    requestID: requestID,
+                    title: title,
+                    detail: detail,
+                    questions: questions,
+                    resolution: RuntimeRequestResolution(decision: .cancel, resolvedAt: now)
+                )
+            default:
+                break
+            }
+        }
+    }
+
+    static func composePermissionDetail(
+        kind: String?,
+        detail: String?,
+        rawCommand: String?,
+        targetPaths: [String]
+    ) -> String? {
+        var parts: [String] = []
+        if let kind, !kind.isEmpty { parts.append("[\(kind)]") }
+        if let detail, !detail.isEmpty { parts.append(detail) }
+        if let rawCommand, !rawCommand.isEmpty { parts.append("Command: \(rawCommand)") }
+        if !targetPaths.isEmpty { parts.append("Paths: \(targetPaths.joined(separator: ", "))") }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    static func isQuestionToolCall(title: String, kind: String?) -> Bool {
+        let normKind = (kind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normKind == "ask_question" || normKind == "question" || normKind == "elicitation" {
+            return true
+        }
+        let normTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return normTitle == "ask_question"
+            || normTitle == "run ask_question"
+            || normTitle == "askuserquestion"
+            || normTitle == "run askuserquestion"
+            || normTitle == "request_user_input"
+            || normTitle == "requestuserinput"
+            || normTitle == "question"
+    }
+
+    /// Pure shared state transition applying a `ProviderStreamDelta` to this turn.
+    /// Shared across `OrchestrationEngine` and App/UI streaming layers so duplicate `toolCallStarted` updates in place
+    /// and orphan `toolCallUpdated` creates a matching tool item consistently everywhere.
+    @discardableResult
+    mutating func apply(
+        delta: ProviderStreamDelta,
+        now: Date = Date(),
+        thinkingStartedAt: Date? = nil,
+        firstTokenAt: Date? = nil,
+        toolStartTimes: [String: Date] = [:],
+        existingStopReason: String? = nil,
+        fallbackToolTitle: String = "Tool"
+    ) -> TurnDeltaApplicationEffect {
+        var effect = TurnDeltaApplicationEffect(
+            thinkingStartedAt: thinkingStartedAt,
+            firstTokenAt: firstTokenAt,
+            reportedStopReason: existingStopReason
+        )
+
+        switch delta {
+        case .sessionStarted(let sessionID, _):
+            let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                providerSessionID = trimmed
+            }
+
+        case .turnCursor(let nextProviderTurnID, let nextAssistantMessageID):
+            if let tid = nextProviderTurnID?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+                providerTurnID = tid
+            }
+            if let mid = nextAssistantMessageID?.trimmingCharacters(in: .whitespacesAndNewlines), !mid.isEmpty {
+                providerAssistantMessageID = mid
+            }
+
+        case .thinkingDelta(let chunk):
+            if effect.firstTokenAt == nil {
+                effect.firstTokenAt = now
+                var nextTrace = trace ?? MessageTraceUsage()
+                if nextTrace.firstTokenLatencyMs == nil {
+                    nextTrace.firstTokenLatencyMs = max(0, Int(now.timeIntervalSince(startedAt) * 1000))
+                    trace = nextTrace
+                }
+            }
+            if effect.thinkingStartedAt == nil {
+                effect.thinkingStartedAt = now
+            }
+            thinkingText.append(chunk)
+            if let lastIdx = items.indices.last,
+               case .thinking(let existing, true, _) = items[lastIdx].kind {
+                items[lastIdx].kind = .thinking(
+                    text: existing + chunk,
+                    isStreaming: true,
+                    durationSeconds: nil
+                )
+            } else {
+                items.append(AgentTurnItem(createdAt: now, kind: .thinking(text: chunk, isStreaming: true, durationSeconds: nil)))
+            }
+
+        case .thinkingFinished(let reportedDuration):
+            let duration: TimeInterval
+            if reportedDuration > 0 {
+                duration = reportedDuration
+            } else if let started = effect.thinkingStartedAt {
+                duration = max(0, now.timeIntervalSince(started))
+            } else {
+                duration = 0
+            }
+            effect.thinkingStartedAt = nil
+            finalizeOpenThinking(durationSeconds: duration)
+
+        case .messageDelta(let chunk):
+            if effect.firstTokenAt == nil {
+                effect.firstTokenAt = now
+                var nextTrace = trace ?? MessageTraceUsage()
+                if nextTrace.firstTokenLatencyMs == nil {
+                    nextTrace.firstTokenLatencyMs = max(0, Int(now.timeIntervalSince(startedAt) * 1000))
+                    trace = nextTrace
+                }
+            }
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            assistantMarkdown.append(chunk)
+            if let lastIdx = items.indices.last,
+               case .markdown(let existing) = items[lastIdx].kind {
+                items[lastIdx].kind = .markdown(text: existing + chunk)
+            } else {
+                items.append(AgentTurnItem(createdAt: now, kind: .markdown(text: chunk)))
+            }
+
+        case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            effect.startedToolID = id
+            effect.startedToolAt = now
+            let resolvedTitle = title.isEmpty ? (kind ?? fallbackToolTitle) : title
+            if let idx = lastToolCallIndex(id: id),
+               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = items[idx].kind {
+                items[idx].kind = .toolCall(
+                    id: id,
+                    title: resolvedTitle.isEmpty ? prevTitle : resolvedTitle,
+                    kind: kind ?? prevKind,
+                    input: input ?? prevInput,
+                    output: prevOutput,
+                    status: .inputStreaming,
+                    segmentKey: segmentKey ?? prevSegment,
+                    durationMs: prevDuration
+                )
+            } else {
+                items.append(AgentTurnItem(
+                    createdAt: now,
+                    kind: .toolCall(
+                        id: id,
+                        title: resolvedTitle,
+                        kind: kind,
+                        input: input,
+                        output: nil,
+                        status: .inputStreaming,
+                        segmentKey: segmentKey,
+                        durationMs: nil
+                    )
+                ))
+            }
+
+        case .toolCallUpdated(let id, let title, let status, let input, let output):
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            if let idx = lastToolCallIndex(id: id),
+               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = items[idx].kind {
+                var durationMs = prevDuration
+                if durationMs == nil, status.isTerminal {
+                    let started = toolStartTimes[id] ?? items[idx].createdAt
+                    durationMs = max(0, Int(now.timeIntervalSince(started) * 1000))
+                }
+                let merged = CommandToolFormatter.mergeToolCallUpdate(
+                    previousTitle: prevTitle,
+                    previousKind: prevKind,
+                    previousInput: prevInput,
+                    incomingTitle: title,
+                    incomingInput: input
+                )
+                items[idx].kind = .toolCall(
+                    id: id,
+                    title: merged.title,
+                    kind: merged.kind,
+                    input: merged.input,
+                    output: output ?? prevOutput,
+                    status: status,
+                    segmentKey: prevSegment,
+                    durationMs: durationMs
+                )
+            } else {
+                if !status.isTerminal {
+                    effect.startedToolID = id
+                    effect.startedToolAt = now
+                }
+                let durationMs: Int? = status.isTerminal
+                    ? toolStartTimes[id].map { max(0, Int(now.timeIntervalSince($0) * 1000)) }
+                    : nil
+                items.append(AgentTurnItem(
+                    createdAt: now,
+                    kind: .toolCall(
+                        id: id,
+                        title: (title?.isEmpty == false) ? title! : fallbackToolTitle,
+                        kind: nil,
+                        input: input,
+                        output: output,
+                        status: status,
+                        segmentKey: nil,
+                        durationMs: durationMs
+                    )
+                ))
+            }
+
+        case .permissionRequested(let id, let title, let kind, let detail, let rawCommand, let targetPaths):
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            let composedDetail = Self.composePermissionDetail(
+                kind: kind,
+                detail: detail,
+                rawCommand: rawCommand,
+                targetPaths: targetPaths
+            )
+            items.append(AgentTurnItem(
+                createdAt: now,
+                kind: .runtimeRequest(
+                    requestID: id,
+                    title: title,
+                    detail: composedDetail,
+                    questions: [],
+                    resolution: nil
+                )
+            ))
+            status = .waitingApproval
+            effect.openedRequest = OpenedRuntimeRequestEffect(
+                kind: .permission,
+                requestID: id,
+                title: title,
+                detail: composedDetail,
+                questions: []
+            )
+
+        case .userInputRequested(let id, let title, let questions):
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            let resolvedTitle = (title?.isEmpty == false)
+                ? title!
+                : (questions.first?.header ?? questions.first?.question ?? "Input Required")
+            items.append(AgentTurnItem(
+                createdAt: now,
+                kind: .runtimeRequest(
+                    requestID: id,
+                    title: resolvedTitle,
+                    detail: nil,
+                    questions: questions,
+                    resolution: nil
+                )
+            ))
+            status = .waitingApproval
+            effect.openedRequest = OpenedRuntimeRequestEffect(
+                kind: .userInput,
+                requestID: id,
+                title: resolvedTitle,
+                detail: nil,
+                questions: questions
+            )
+
+        case .usageUpdated(let incoming):
+            trace = (trace ?? MessageTraceUsage()).merging(
+                incoming,
+                fallbackToolCallsCount: countUniqueToolCalls(),
+                fallbackStopReason: existingStopReason
+            )
+
+        case .taskStepsUpdated(let steps):
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            taskSteps = steps
+
+        case .subagentUpdated(let payload):
+            if let toolCallID = payload.parentToolCallID, !toolCallID.isEmpty {
+                items.removeAll { item in
+                    if case .toolCall(let existingID, _, _, _, _, _, _, _) = item.kind {
+                        return existingID == toolCallID
+                    }
+                    return false
+                }
+            }
+            if let idx = items.firstIndex(where: {
+                if case .subagent(let existingID, _, _, _, _, _, _, _, _, _, _, _, _) = $0.kind {
+                    return existingID == payload.subagentID
+                }
+                return false
+            }), case .subagent(
+                _, let prevTitle, let prevRole, let prevType, let prevModel,
+                _, let prevPrompt, let prevResult, let prevError,
+                let prevChildTID, let prevChildSID, let prevUsage, let prevDur
+            ) = items[idx].kind {
+                let resolvedTitle = (payload.title?.isEmpty == false) ? payload.title! : prevTitle
+                items[idx].kind = .subagent(
+                    id: payload.subagentID,
+                    title: resolvedTitle,
+                    role: payload.role ?? prevRole,
+                    agentType: payload.agentType ?? prevType,
+                    modelID: payload.modelID ?? prevModel,
+                    status: payload.status,
+                    prompt: payload.prompt ?? prevPrompt,
+                    resultText: payload.resultText ?? prevResult,
+                    errorMessage: payload.errorMessage ?? prevError,
+                    childThreadID: prevChildTID,
+                    childSessionID: payload.childSessionID ?? prevChildSID,
+                    usage: payload.usage ?? prevUsage,
+                    durationMs: payload.durationMs ?? prevDur
+                )
+            } else {
+                closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+                items.append(AgentTurnItem(
+                    createdAt: now,
+                    kind: .subagent(
+                        id: payload.subagentID,
+                        title: payload.title ?? payload.role ?? "Subagent",
+                        role: payload.role,
+                        agentType: payload.agentType,
+                        modelID: payload.modelID,
+                        status: payload.status,
+                        prompt: payload.prompt,
+                        resultText: payload.resultText,
+                        errorMessage: payload.errorMessage,
+                        childThreadID: nil,
+                        childSessionID: payload.childSessionID,
+                        usage: payload.usage,
+                        durationMs: payload.durationMs
+                    )
+                ))
+            }
+
+        case .slashCommandsUpdated, .subagentChildEvent, .swarmBoardUpdated:
+            break
+
+        case .statusNote(let note):
+            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                items.append(AgentTurnItem(createdAt: now, kind: .statusNote(text: trimmed, isError: false)))
+            }
+
+        case .turnCompleted(let stopReason):
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            effect.reportedStopReason = stopReason
+
+        case .turnFailed(let message):
+            closeActiveThinking(thinkingStartedAt: &effect.thinkingStartedAt, now: now)
+            effect.reportedFailure = message
+            items.append(AgentTurnItem(createdAt: now, kind: .error(message)))
+        }
+
+        return effect
+    }
+}
+
+/// Fast `AgentTurnRecord` equality check verifying every stored property with O(1) COW storage short-circuiting
+/// on `items`, `changedFiles`, `attachments`, and `taskSteps`.
 func turnsEqualFast(_ lhs: AgentTurnRecord, _ rhs: AgentTurnRecord) -> Bool {
     guard lhs.id == rhs.id,
+          lhs.clientMessageID == rhs.clientMessageID,
           lhs.status == rhs.status,
           lhs.items.count == rhs.items.count,
           lhs.changedFiles.count == rhs.changedFiles.count,
+          lhs.attachments.count == rhs.attachments.count,
+          lhs.taskSteps.count == rhs.taskSteps.count,
           lhs.userMessage.utf8.count == rhs.userMessage.utf8.count,
           lhs.assistantMarkdown.utf8.count == rhs.assistantMarkdown.utf8.count,
           lhs.thinkingText.utf8.count == rhs.thinkingText.utf8.count,
           lhs.finishedAt == rhs.finishedAt,
           lhs.startedAt == rhs.startedAt,
-          lhs.checkpointID == rhs.checkpointID else {
+          lhs.checkpointID == rhs.checkpointID,
+          lhs.isAutoResumeContinuation == rhs.isAutoResumeContinuation,
+          lhs.providerTurnID == rhs.providerTurnID,
+          lhs.providerAssistantMessageID == rhs.providerAssistantMessageID,
+          lhs.thinkingDurationSeconds == rhs.thinkingDurationSeconds,
+          lhs.interactionMode == rhs.interactionMode,
+          lhs.runtimeMode == rhs.runtimeMode,
+          lhs.providerSessionID == rhs.providerSessionID,
+          lhs.modelSelection == rhs.modelSelection,
+          lhs.handover == rhs.handover,
+          lhs.trace == rhs.trace,
+          lhs.composerContext == rhs.composerContext,
+          lhs.userMessage == rhs.userMessage,
+          lhs.fullPrompt == rhs.fullPrompt,
+          lhs.assistantMarkdown == rhs.assistantMarkdown,
+          lhs.thinkingText == rhs.thinkingText else {
         return false
     }
-    if arraysShareIdenticalStorage(lhs.items, rhs.items),
-       arraysShareIdenticalStorage(lhs.changedFiles, rhs.changedFiles),
-       arraysShareIdenticalStorage(lhs.attachments, rhs.attachments),
-       lhs.userMessage == rhs.userMessage,
-       lhs.fullPrompt == rhs.fullPrompt,
-       lhs.assistantMarkdown == rhs.assistantMarkdown,
-       lhs.thinkingText == rhs.thinkingText,
-       lhs.thinkingDurationSeconds == rhs.thinkingDurationSeconds,
-       lhs.interactionMode == rhs.interactionMode,
-       lhs.runtimeMode == rhs.runtimeMode,
-       lhs.modelSelection == rhs.modelSelection,
-       lhs.providerSessionID == rhs.providerSessionID,
-       lhs.handover == rhs.handover,
-       lhs.trace == rhs.trace,
-       lhs.taskSteps == rhs.taskSteps {
-        return true
+    if !arraysShareIdenticalStorage(lhs.items, rhs.items), lhs.items != rhs.items {
+        return false
     }
-    return lhs == rhs
+    if !arraysShareIdenticalStorage(lhs.changedFiles, rhs.changedFiles), lhs.changedFiles != rhs.changedFiles {
+        return false
+    }
+    if !arraysShareIdenticalStorage(lhs.attachments, rhs.attachments), lhs.attachments != rhs.attachments {
+        return false
+    }
+    if !arraysShareIdenticalStorage(lhs.taskSteps, rhs.taskSteps), lhs.taskSteps != rhs.taskSteps {
+        return false
+    }
+    return true
 }
 
-/// Fast `AgentThreadRecord` equality check with O(1) COW storage short-circuiting on `turns`.
+/// Fast `AgentThreadRecord` equality check verifying every stored property with O(1) COW storage short-circuiting
+/// on `turns` and element-wise `turnsEqualFast` fallback.
 func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> Bool {
     switch (lhs, rhs) {
     case (nil, nil):
@@ -2210,31 +2288,56 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
     case let (l?, r?):
         guard l.id == r.id,
               l.updatedAt == r.updatedAt,
+              l.createdAt == r.createdAt,
               l.isRunning == r.isRunning,
               l.hasUnread == r.hasUnread,
               l.isPinned == r.isPinned,
               l.isArchived == r.isArchived,
+              l.hasCustomTitle == r.hasCustomTitle,
+              l.titleNeedsRefinement == r.titleNeedsRefinement,
+              l.origin == r.origin,
               l.settledOverride == r.settledOverride,
+              l.settledAt == r.settledAt,
+              l.unsettledAt == r.unsettledAt,
               l.latestTurnStatus == r.latestTurnStatus,
               l.turns.count == r.turns.count,
-              l.title == r.title else {
+              l.queuedMessages.count == r.queuedMessages.count,
+              l.title == r.title,
+              l.branch == r.branch,
+              l.projectID == r.projectID,
+              l.repoRootPath == r.repoRootPath,
+              l.worktreePath == r.worktreePath,
+              l.providerSessionID == r.providerSessionID,
+              l.providerInstanceID == r.providerInstanceID,
+              l.scheduledTaskID == r.scheduledTaskID,
+              l.parentThreadID == r.parentThreadID,
+              l.personaID == r.personaID,
+              l.interactionMode == r.interactionMode,
+              l.runtimeMode == r.runtimeMode,
+              l.sideChatForkBoundaryTurnCount == r.sideChatForkBoundaryTurnCount,
+              l.sideChatUsedNativeFork == r.sideChatUsedNativeFork,
+              l.pendingSessionRebuildReason == r.pendingSessionRebuildReason,
+              l.pendingNativeRollbackAssistantMessageID == r.pendingNativeRollbackAssistantMessageID,
+              l.sideChatSourceQuote == r.sideChatSourceQuote,
+              l.modelSelection == r.modelSelection,
+              l.subagentMetadata == r.subagentMetadata,
+              l.questionDraftsByRequestID == r.questionDraftsByRequestID,
+              l.swarmBoardState == r.swarmBoardState else {
             return false
         }
-        if arraysShareIdenticalStorage(l.turns, r.turns),
-           l.queuedMessages == r.queuedMessages,
-           l.questionDraftsByRequestID == r.questionDraftsByRequestID,
-           l.swarmBoardState == r.swarmBoardState,
-           l.modelSelection == r.modelSelection,
-           l.interactionMode == r.interactionMode,
-           l.runtimeMode == r.runtimeMode,
-           l.worktreePath == r.worktreePath,
-           l.repoRootPath == r.repoRootPath,
-           l.projectID == r.projectID,
-           l.personaID == r.personaID,
-           l.providerSessionID == r.providerSessionID {
+        if !arraysShareIdenticalStorage(l.queuedMessages, r.queuedMessages),
+           l.queuedMessages != r.queuedMessages {
+            return false
+        }
+        if arraysShareIdenticalStorage(l.turns, r.turns) {
             return true
         }
-        return l == r
+        for idx in l.turns.indices {
+            if !turnsEqualFast(l.turns[idx], r.turns[idx]) {
+                return false
+            }
+        }
+        return true
     default:
         return false
     }
@@ -2242,48 +2345,48 @@ func threadsEqualFast(_ lhs: AgentThreadRecord?, _ rhs: AgentThreadRecord?) -> B
 
 /// Persistent thread aggregate combining provider session state, turns, queue, and DiffCode project/worktree links.
 struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
+    var id: UUID = UUID()
     var title: String
-    var origin: AgentThreadOrigin
-    var projectID: UUID?
-    var repoRootPath: String?
-    var worktreePath: String?
-    var branch: String?
-    var providerSessionID: String?
-    var providerInstanceID: String?
-    var modelSelection: ModelSelection
-    var runtimeMode: RuntimeMode
-    var interactionMode: InteractionMode
-    var turns: [AgentTurnRecord]
-    var queuedMessages: [QueuedThreadMessage]
-    var isPinned: Bool
-    var isArchived: Bool
-    var hasUnread: Bool
-    var isRunning: Bool
-    var latestTurnStatus: AgentTurnStatus?
-    var createdAt: Date
-    var updatedAt: Date
-    var scheduledTaskID: UUID?
-    var settledOverride: AgentThreadSettledOverride?
-    var settledAt: Date?
-    var unsettledAt: Date?
-    var parentThreadID: UUID?
-    var sideChatSourceQuote: String?
-    var subagentMetadata: AgentSubagentMetadata?
-    var personaID: String?
-    var hasCustomTitle: Bool
-    var titleNeedsRefinement: Bool
-    var questionDraftsByRequestID: [String: RuntimeRequestDraft]
+    var origin: AgentThreadOrigin = .chat
+    var projectID: UUID? = nil
+    var repoRootPath: String? = nil
+    var worktreePath: String? = nil
+    var branch: String? = nil
+    var providerSessionID: String? = nil
+    var providerInstanceID: String? = nil
+    var modelSelection: ModelSelection = ModelSelection()
+    var runtimeMode: RuntimeMode = .approvalRequired
+    var interactionMode: InteractionMode = .default
+    var turns: [AgentTurnRecord] = []
+    var queuedMessages: [QueuedThreadMessage] = []
+    var isPinned: Bool = false
+    var isArchived: Bool = false
+    var hasUnread: Bool = false
+    var isRunning: Bool = false
+    var latestTurnStatus: AgentTurnStatus? = nil
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+    var scheduledTaskID: UUID? = nil
+    var settledOverride: AgentThreadSettledOverride? = nil
+    var settledAt: Date? = nil
+    var unsettledAt: Date? = nil
+    var parentThreadID: UUID? = nil
+    var sideChatSourceQuote: String? = nil
+    var subagentMetadata: AgentSubagentMetadata? = nil
+    var personaID: String? = nil
+    var hasCustomTitle: Bool = false
+    var titleNeedsRefinement: Bool = false
+    var questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:]
     /// Non-nil when the underlying provider session was explicitly cleared and the next turn will create a fresh session.
-    var pendingSessionRebuildReason: String?
+    var pendingSessionRebuildReason: String? = nil
     /// Number of parent turns already inherited when a `.sideChat` thread forked (used to slice post-fork parent delta).
-    var sideChatForkBoundaryTurnCount: Int?
+    var sideChatForkBoundaryTurnCount: Int? = nil
     /// Whether this `.sideChat` thread already succeeded in native session forking (`true`) or needs portable history (`false`/`nil`).
-    var sideChatUsedNativeFork: Bool?
+    var sideChatUsedNativeFork: Bool? = nil
     /// Provider-native assistant message UUID to pass to `--resume-session-at` on the next turn after a Claude rollback.
-    var pendingNativeRollbackAssistantMessageID: String?
+    var pendingNativeRollbackAssistantMessageID: String? = nil
     /// Latest Antigravity Swarm board state captured for this parent thread.
-    var swarmBoardState: SwarmBoardState?
+    var swarmBoardState: SwarmBoardState? = nil
 
     var isChildThread: Bool { origin.isChildThread }
 
@@ -2319,62 +2422,112 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         var turnID: UUID
     }
 
-    private final class SubagentEntriesCache: @unchecked Sendable {
-        static let shared = SubagentEntriesCache()
-        private let lock = NSLock()
-        private var entriesByThreadID: [UUID: (turns: [AgentTurnRecord], entries: [SubagentEntry])] = [:]
-        private var order: [UUID] = []
-        private let maxEntries = 256
+    /// Lightweight value fingerprint for `.subagent` entries that holds zero references to `[AgentTurnRecord]`,
+    /// preserving Swift Copy-on-Write unique references during high-frequency streaming mutations.
+    private struct SubagentFingerprint: Equatable {
+        var turnsCount: Int
+        var subagentItemCount: Int
+        var primaryHash: Int
+        var secondaryHash: UInt64
 
-        private static func turnsMatchForSubagents(_ lhs: [AgentTurnRecord], _ rhs: [AgentTurnRecord]) -> Bool {
-            if arraysShareIdenticalStorage(lhs, rhs) { return true }
-            guard lhs.count == rhs.count else { return false }
-            for idx in lhs.indices {
-                let l = lhs[idx]
-                let r = rhs[idx]
-                guard l.id == r.id, l.items.count == r.items.count else { return false }
-                if arraysShareIdenticalStorage(l.items, r.items) { continue }
-                for iIdx in l.items.indices {
-                    let li = l.items[iIdx]
-                    let ri = r.items[iIdx]
-                    guard li.id == ri.id else { return false }
-                    if case .subagent = li.kind {
-                        if li.kind != ri.kind { return false }
-                    } else if case .subagent = ri.kind {
-                        return false
+        static func compute(from turns: [AgentTurnRecord]) -> SubagentFingerprint? {
+            var subagentCount = 0
+            var hasher = Hasher()
+            var fnv: UInt64 = 14_695_981_039_346_656_037
+            @inline(__always)
+            func mix(_ value: UInt64) {
+                fnv ^= value
+                fnv &*= 1_099_511_628_211
+            }
+
+            hasher.combine(turns.count)
+            for turn in turns {
+                for item in turn.items {
+                    if case let .subagent(
+                        id, title, role, agentType, modelID, status, prompt, resultText, errorMessage,
+                        childThreadID, childSessionID, usage, durationMs
+                    ) = item.kind {
+                        subagentCount += 1
+                        hasher.combine(turn.id)
+                        hasher.combine(item.id)
+                        hasher.combine(id)
+                        hasher.combine(title)
+                        hasher.combine(role)
+                        hasher.combine(agentType)
+                        hasher.combine(modelID)
+                        hasher.combine(status)
+                        hasher.combine(prompt)
+                        hasher.combine(resultText)
+                        hasher.combine(errorMessage)
+                        hasher.combine(childThreadID)
+                        hasher.combine(childSessionID)
+                        hasher.combine(usage)
+                        hasher.combine(durationMs)
+
+                        mix(UInt64(bitPattern: Int64(id.utf8.count)))
+                        mix(UInt64(bitPattern: Int64(title.utf8.count)))
+                        mix(UInt64(bitPattern: Int64(status.rawValue.utf8.count)))
+                        for b in status.rawValue.utf8 { mix(UInt64(b)) }
+                        mix(UInt64(bitPattern: Int64(resultText?.utf8.count ?? -1)))
+                        mix(UInt64(bitPattern: Int64(errorMessage?.utf8.count ?? -1)))
+                        mix(UInt64(bitPattern: Int64(durationMs ?? -1)))
+                        mix(UInt64(bitPattern: Int64(usage?.totalTokens ?? -1)))
                     }
                 }
             }
-            return true
+            guard subagentCount > 0 else { return nil }
+            return SubagentFingerprint(
+                turnsCount: turns.count,
+                subagentItemCount: subagentCount,
+                primaryHash: hasher.finalize(),
+                secondaryHash: fnv
+            )
         }
+    }
 
-        func get(threadID: UUID, turns: [AgentTurnRecord]) -> [SubagentEntry]? {
+    private final class SubagentEntriesCache: @unchecked Sendable {
+        static let shared = SubagentEntriesCache()
+        private let lock = NSLock()
+        private var entriesByThreadID: [UUID: (fingerprint: SubagentFingerprint, entries: [SubagentEntry])] = [:]
+        private var order: [UUID] = []
+        private var head = 0
+        private let maxEntries = 128
+
+        func get(threadID: UUID, fingerprint: SubagentFingerprint) -> [SubagentEntry]? {
             lock.lock()
             defer { lock.unlock() }
             guard let cached = entriesByThreadID[threadID],
-                  Self.turnsMatchForSubagents(cached.turns, turns) else {
+                  cached.fingerprint == fingerprint else {
                 return nil
             }
             return cached.entries
         }
 
-        func set(_ result: [SubagentEntry], threadID: UUID, turns: [AgentTurnRecord]) {
+        func set(_ result: [SubagentEntry], threadID: UUID, fingerprint: SubagentFingerprint) {
             lock.lock()
             defer { lock.unlock() }
             if entriesByThreadID[threadID] == nil {
-                if order.count >= maxEntries {
-                    let oldest = order.removeFirst()
+                while entriesByThreadID.count >= maxEntries, head < order.count {
+                    let oldest = order[head]
+                    head += 1
                     entriesByThreadID.removeValue(forKey: oldest)
+                }
+                if head >= maxEntries / 2 {
+                    order.removeFirst(head)
+                    head = 0
                 }
                 order.append(threadID)
             }
-            entriesByThreadID[threadID] = (turns, result)
+            entriesByThreadID[threadID] = (fingerprint, result)
         }
     }
 
     var subagentEntries: [SubagentEntry] {
-        guard !turns.isEmpty else { return [] }
-        if let cached = SubagentEntriesCache.shared.get(threadID: id, turns: turns) {
+        guard !turns.isEmpty,
+              let fingerprint = SubagentFingerprint.compute(from: turns) else {
+            return []
+        }
+        if let cached = SubagentEntriesCache.shared.get(threadID: id, fingerprint: fingerprint) {
             return cached
         }
         var orderedIDs: [String] = []
@@ -2408,8 +2561,94 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
             }
         }
         let result = orderedIDs.compactMap { byID[$0] }
-        SubagentEntriesCache.shared.set(result, threadID: id, turns: turns)
+        SubagentEntriesCache.shared.set(result, threadID: id, fingerprint: fingerprint)
         return result
+    }
+
+    /// True when this thread retains any active running/streaming/waiting/unfinalized state needing recovery or settling.
+    var hasUnsettledRuntimeState: Bool {
+        if isRunning
+            || latestTurnStatus?.isActive == true
+            || subagentMetadata?.status.isActive == true
+            || swarmBoardState?.needsFinalization == true {
+            return true
+        }
+        return turns.contains { $0.status.isActive || $0.hasActiveItems }
+    }
+
+    /// Settles active turns, in-flight timeline items (thinking/toolCall/subagent/runtimeRequest), question drafts,
+    /// subagent metadata, and Swarm board state in one shared routine used by `ThreadStore` and `OrchestrationEngine`.
+    @discardableResult
+    mutating func settleActiveState(
+        markSettled: Bool,
+        interruptionNote: String? = nil,
+        at now: Date = Date()
+    ) -> Bool {
+        var mutated = false
+        if markSettled && hasUnread {
+            hasUnread = false
+            mutated = true
+        }
+        if isRunning {
+            isRunning = false
+            mutated = true
+        }
+        if !questionDraftsByRequestID.isEmpty {
+            questionDraftsByRequestID.removeAll()
+            mutated = true
+        }
+        for idx in turns.indices {
+            let wasActive = turns[idx].status.isActive
+            guard wasActive || turns[idx].hasActiveItems else { continue }
+            turns[idx].cancelActiveItems(at: now)
+            if wasActive {
+                turns[idx].status = .cancelled
+                turns[idx].finishedAt = turns[idx].finishedAt ?? now
+                if let interruptionNote, !interruptionNote.isEmpty {
+                    let alreadyNoted = turns[idx].items.last.map {
+                        if case .statusNote(let text, _) = $0.kind {
+                            return text == interruptionNote
+                        }
+                        return false
+                    } ?? false
+                    if !alreadyNoted {
+                        turns[idx].items.append(AgentTurnItem(
+                            createdAt: now,
+                            kind: .statusNote(text: interruptionNote, isError: false)
+                        ))
+                    }
+                }
+            }
+            mutated = true
+        }
+        if let lastStatus = latestTurnStatus, lastStatus.isActive {
+            latestTurnStatus = .cancelled
+            mutated = true
+        }
+        if var meta = subagentMetadata, meta.status.isActive {
+            meta.status = .cancelled
+            meta.finishedAt = meta.finishedAt ?? now
+            subagentMetadata = meta
+            mutated = true
+        }
+        if let boardState = swarmBoardState, boardState.needsFinalization {
+            swarmBoardState = boardState.finalizedForEndedSession()
+            mutated = true
+        }
+        if markSettled {
+            if settledOverride != .settled {
+                settledOverride = .settled
+                settledAt = now
+                mutated = true
+            } else if settledAt == nil {
+                settledAt = now
+                mutated = true
+            }
+        }
+        if mutated {
+            updatedAt = now
+        }
+        return mutated
     }
 
     var isSettled: Bool {
@@ -2552,85 +2791,9 @@ struct AgentThreadRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
         case pendingNativeRollbackAssistantMessageID
         case swarmBoardState
     }
+}
 
-    init(
-        id: UUID = UUID(),
-        title: String,
-        origin: AgentThreadOrigin = .chat,
-        projectID: UUID? = nil,
-        repoRootPath: String? = nil,
-        worktreePath: String? = nil,
-        branch: String? = nil,
-        providerSessionID: String? = nil,
-        providerInstanceID: String? = nil,
-        modelSelection: ModelSelection = ModelSelection(),
-        runtimeMode: RuntimeMode = .approvalRequired,
-        interactionMode: InteractionMode = .default,
-        turns: [AgentTurnRecord] = [],
-        queuedMessages: [QueuedThreadMessage] = [],
-        isPinned: Bool = false,
-        isArchived: Bool = false,
-        hasUnread: Bool = false,
-        isRunning: Bool = false,
-        latestTurnStatus: AgentTurnStatus? = nil,
-        createdAt: Date = Date(),
-        updatedAt: Date = Date(),
-        scheduledTaskID: UUID? = nil,
-        settledOverride: AgentThreadSettledOverride? = nil,
-        settledAt: Date? = nil,
-        unsettledAt: Date? = nil,
-        parentThreadID: UUID? = nil,
-        sideChatSourceQuote: String? = nil,
-        subagentMetadata: AgentSubagentMetadata? = nil,
-        personaID: String? = nil,
-        hasCustomTitle: Bool = false,
-        titleNeedsRefinement: Bool = false,
-        questionDraftsByRequestID: [String: RuntimeRequestDraft] = [:],
-        pendingSessionRebuildReason: String? = nil,
-        sideChatForkBoundaryTurnCount: Int? = nil,
-        sideChatUsedNativeFork: Bool? = nil,
-        pendingNativeRollbackAssistantMessageID: String? = nil,
-        swarmBoardState: SwarmBoardState? = nil
-    ) {
-        self.id = id
-        self.title = title
-        self.origin = origin
-        self.projectID = projectID
-        self.repoRootPath = repoRootPath
-        self.worktreePath = worktreePath
-        self.branch = branch
-        self.providerSessionID = providerSessionID
-        self.providerInstanceID = providerInstanceID
-        self.modelSelection = modelSelection
-        self.runtimeMode = runtimeMode
-        self.interactionMode = interactionMode
-        self.turns = turns
-        self.queuedMessages = queuedMessages
-        self.isPinned = isPinned
-        self.isArchived = isArchived
-        self.hasUnread = hasUnread
-        self.isRunning = isRunning
-        self.latestTurnStatus = latestTurnStatus
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-        self.scheduledTaskID = scheduledTaskID
-        self.settledOverride = settledOverride
-        self.settledAt = settledAt
-        self.unsettledAt = unsettledAt
-        self.parentThreadID = parentThreadID
-        self.sideChatSourceQuote = sideChatSourceQuote
-        self.subagentMetadata = subagentMetadata
-        self.personaID = personaID
-        self.hasCustomTitle = hasCustomTitle
-        self.titleNeedsRefinement = titleNeedsRefinement
-        self.questionDraftsByRequestID = questionDraftsByRequestID
-        self.pendingSessionRebuildReason = pendingSessionRebuildReason
-        self.sideChatForkBoundaryTurnCount = sideChatForkBoundaryTurnCount
-        self.sideChatUsedNativeFork = sideChatUsedNativeFork
-        self.pendingNativeRollbackAssistantMessageID = pendingNativeRollbackAssistantMessageID
-        self.swarmBoardState = swarmBoardState
-    }
-
+extension AgentThreadRecord {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -2712,21 +2875,9 @@ enum RuntimeRequestDecision: String, Codable, Hashable, Sendable {
 /// Resolution payload recorded when a permission/question prompt is answered.
 struct RuntimeRequestResolution: Codable, Equatable, Hashable, Sendable {
     var decision: RuntimeRequestDecision
-    var answers: [String: [String]]
-    var resolvedByClientID: String?
-    var resolvedAt: Date
-
-    init(
-        decision: RuntimeRequestDecision,
-        answers: [String: [String]] = [:],
-        resolvedByClientID: String? = nil,
-        resolvedAt: Date = Date()
-    ) {
-        self.decision = decision
-        self.answers = answers
-        self.resolvedByClientID = resolvedByClientID
-        self.resolvedAt = resolvedAt
-    }
+    var answers: [String: [String]] = [:]
+    var resolvedByClientID: String? = nil
+    var resolvedAt: Date = Date()
 }
 
 /// Strategy when dispatching a user message to a thread that may already have an active turn.
@@ -2790,25 +2941,9 @@ struct ProviderQuotaSnapshot: Equatable, Sendable {
     var instanceID: String
     var provider: T3ProviderKind
     var items: [ProviderQuotaItem]
-    var fetchedAt: Date
-    var sourceDescription: String?
-    var errorMessage: String?
-
-    init(
-        instanceID: String,
-        provider: T3ProviderKind,
-        items: [ProviderQuotaItem],
-        fetchedAt: Date = Date(),
-        sourceDescription: String? = nil,
-        errorMessage: String? = nil
-    ) {
-        self.instanceID = instanceID
-        self.provider = provider
-        self.items = items
-        self.fetchedAt = fetchedAt
-        self.sourceDescription = sourceDescription
-        self.errorMessage = errorMessage
-    }
+    var fetchedAt: Date = Date()
+    var sourceDescription: String? = nil
+    var errorMessage: String? = nil
 }
 
 /// Unified command envelope shared between DiffCode desktop UI, Scheduler, and `t3-connect` RPC.
@@ -2918,76 +3053,28 @@ enum ScheduleThreadMode: String, CaseIterable, Codable, Hashable, Sendable {
 
 /// Persisted local scheduled task or heartbeat rule.
 struct ScheduledTaskRecord: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
+    var id: UUID = UUID()
     var name: String
-    var isEnabled: Bool
+    var isEnabled: Bool = true
     var kind: ScheduleKind
-    var intervalSeconds: Int?
-    var fixedTimeHHMM: String?
-    var weekdayMask: Int?
-    var onceAt: Date?
-    var cronExpression: String?
-    var timeZoneIdentifier: String?
-    var threadMode: ScheduleThreadMode
-    var targetThreadID: UUID?
-    var repoRootPath: String?
+    var intervalSeconds: Int? = nil
+    var fixedTimeHHMM: String? = nil
+    var weekdayMask: Int? = nil
+    var onceAt: Date? = nil
+    var cronExpression: String? = nil
+    var timeZoneIdentifier: String? = nil
+    var threadMode: ScheduleThreadMode = .newThread
+    var targetThreadID: UUID? = nil
+    var repoRootPath: String? = nil
     var prompt: String
-    var modelSelection: ModelSelection?
-    var runtimeMode: RuntimeMode
-    var isHeartbeat: Bool
-    var timeoutSeconds: Int
-    var lastRunAt: Date?
-    var nextRunAt: Date?
-    var lastStatus: String?
-    var lastError: String?
-
-    init(
-        id: UUID = UUID(),
-        name: String,
-        isEnabled: Bool = true,
-        kind: ScheduleKind,
-        intervalSeconds: Int? = nil,
-        fixedTimeHHMM: String? = nil,
-        weekdayMask: Int? = nil,
-        onceAt: Date? = nil,
-        cronExpression: String? = nil,
-        timeZoneIdentifier: String? = nil,
-        threadMode: ScheduleThreadMode = .newThread,
-        targetThreadID: UUID? = nil,
-        repoRootPath: String? = nil,
-        prompt: String,
-        modelSelection: ModelSelection? = nil,
-        runtimeMode: RuntimeMode = .readOnly,
-        isHeartbeat: Bool = false,
-        timeoutSeconds: Int = 300,
-        lastRunAt: Date? = nil,
-        nextRunAt: Date? = nil,
-        lastStatus: String? = nil,
-        lastError: String? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.isEnabled = isEnabled
-        self.kind = kind
-        self.intervalSeconds = intervalSeconds
-        self.fixedTimeHHMM = fixedTimeHHMM
-        self.weekdayMask = weekdayMask
-        self.onceAt = onceAt
-        self.cronExpression = cronExpression
-        self.timeZoneIdentifier = timeZoneIdentifier
-        self.threadMode = threadMode
-        self.targetThreadID = targetThreadID
-        self.repoRootPath = repoRootPath
-        self.prompt = prompt
-        self.modelSelection = modelSelection
-        self.runtimeMode = runtimeMode
-        self.isHeartbeat = isHeartbeat
-        self.timeoutSeconds = timeoutSeconds
-        self.lastRunAt = lastRunAt
-        self.nextRunAt = nextRunAt
-        self.lastStatus = lastStatus
-        self.lastError = lastError
-    }
+    var modelSelection: ModelSelection? = nil
+    var runtimeMode: RuntimeMode = .readOnly
+    var isHeartbeat: Bool = false
+    var timeoutSeconds: Int = 300
+    var lastRunAt: Date? = nil
+    var nextRunAt: Date? = nil
+    var lastStatus: String? = nil
+    var lastError: String? = nil
 }
 
 /// Snapshot of macOS TCC and notification permission states surfaced in Settings.
@@ -2999,22 +3086,10 @@ struct MacTCCPermissionStatus: Codable, Equatable, Hashable, Sendable {
         case unavailable
     }
 
-    var screenRecording: State
-    var accessibility: State
-    var notifications: State
-    var localNetwork: State
-
-    init(
-        screenRecording: State = .notDetermined,
-        accessibility: State = .notDetermined,
-        notifications: State = .notDetermined,
-        localNetwork: State = .notDetermined
-    ) {
-        self.screenRecording = screenRecording
-        self.accessibility = accessibility
-        self.notifications = notifications
-        self.localNetwork = localNetwork
-    }
+    var screenRecording: State = .notDetermined
+    var accessibility: State = .notDetermined
+    var notifications: State = .notDetermined
+    var localNetwork: State = .notDetermined
 }
 
 /// Notification category emitted to direct push channels (`DirectNotifyHook` / `CloudRelayAndNotifyService`).
@@ -3035,37 +3110,15 @@ enum DirectNotifyChannel: String, CaseIterable, Codable, Hashable, Sendable {
 
 /// User-configured direct notification target for run completion, failure, and approval alerts.
 struct DirectNotifyConfig: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
+    var id: UUID = UUID()
     var channel: DirectNotifyChannel
-    var isEnabled: Bool
-    var endpointURL: String
-    var authToken: String?
-    var topicOrKey: String?
-    var notifyOnCompletion: Bool
-    var notifyOnFailure: Bool
-    var notifyOnApproval: Bool
-
-    init(
-        id: UUID = UUID(),
-        channel: DirectNotifyChannel,
-        isEnabled: Bool = false,
-        endpointURL: String = "",
-        authToken: String? = nil,
-        topicOrKey: String? = nil,
-        notifyOnCompletion: Bool = true,
-        notifyOnFailure: Bool = true,
-        notifyOnApproval: Bool = true
-    ) {
-        self.id = id
-        self.channel = channel
-        self.isEnabled = isEnabled
-        self.endpointURL = endpointURL
-        self.authToken = authToken
-        self.topicOrKey = topicOrKey
-        self.notifyOnCompletion = notifyOnCompletion
-        self.notifyOnFailure = notifyOnFailure
-        self.notifyOnApproval = notifyOnApproval
-    }
+    var isEnabled: Bool = false
+    var endpointURL: String = ""
+    var authToken: String? = nil
+    var topicOrKey: String? = nil
+    var notifyOnCompletion: Bool = true
+    var notifyOnFailure: Bool = true
+    var notifyOnApproval: Bool = true
 }
 
 /// Supplies elapsed seconds since the user's last system-wide keyboard, mouse, or trackpad input event.
@@ -3117,17 +3170,7 @@ struct NotificationRoutingConfig: Codable, Equatable, Hashable, Sendable {
 struct NotificationRoutingDecision: Equatable, Sendable {
     var deliverDesktop: Bool
     var deliverMobile: Bool
-    var resolvedIdleSeconds: TimeInterval?
-
-    init(
-        deliverDesktop: Bool,
-        deliverMobile: Bool,
-        resolvedIdleSeconds: TimeInterval? = nil
-    ) {
-        self.deliverDesktop = deliverDesktop
-        self.deliverMobile = deliverMobile
-        self.resolvedIdleSeconds = resolvedIdleSeconds
-    }
+    var resolvedIdleSeconds: TimeInterval? = nil
 }
 
 /// Stateless evaluator for desktop vs. mobile notification routing decisions.
@@ -3251,25 +3294,7 @@ struct AgentPersonaDefinition: Identifiable, Codable, Equatable, Hashable, Senda
     var source: SkillSourceKind
     var filePath: String
     var promptMarkdown: String
-    var isDefault: Bool
-
-    init(
-        id: String,
-        name: String,
-        summary: String,
-        source: SkillSourceKind,
-        filePath: String,
-        promptMarkdown: String,
-        isDefault: Bool = false
-    ) {
-        self.id = id
-        self.name = name
-        self.summary = summary
-        self.source = source
-        self.filePath = filePath
-        self.promptMarkdown = promptMarkdown
-        self.isDefault = isDefault
-    }
+    var isDefault: Bool = false
 }
 
 /// Execution state of a node inside a `PlanWeaveGraph` DAG.
@@ -3288,67 +3313,25 @@ enum PlanWeaveNodeStatus: String, Codable, Hashable, Sendable {
 struct PlanWeaveNode: Identifiable, Codable, Equatable, Hashable, Sendable {
     var id: String
     var title: String
-    var description: String
-    var kind: String
-    var dependsOn: [String]
-    var status: PlanWeaveNodeStatus
-    var assignedThreadID: UUID?
-    var worktreePath: String?
-    var reviewCycle: Int
-    var maxReviewCycles: Int
-    var resultSummary: String?
-
-    init(
-        id: String,
-        title: String,
-        description: String = "",
-        kind: String = "implementation",
-        dependsOn: [String] = [],
-        status: PlanWeaveNodeStatus = .pending,
-        assignedThreadID: UUID? = nil,
-        worktreePath: String? = nil,
-        reviewCycle: Int = 0,
-        maxReviewCycles: Int = 3,
-        resultSummary: String? = nil
-    ) {
-        self.id = id
-        self.title = title
-        self.description = description
-        self.kind = kind
-        self.dependsOn = dependsOn
-        self.status = status
-        self.assignedThreadID = assignedThreadID
-        self.worktreePath = worktreePath
-        self.reviewCycle = reviewCycle
-        self.maxReviewCycles = maxReviewCycles
-        self.resultSummary = resultSummary
-    }
+    var description: String = ""
+    var kind: String = "implementation"
+    var dependsOn: [String] = []
+    var status: PlanWeaveNodeStatus = .pending
+    var assignedThreadID: UUID? = nil
+    var worktreePath: String? = nil
+    var reviewCycle: Int = 0
+    var maxReviewCycles: Int = 3
+    var resultSummary: String? = nil
 }
 
 /// Persisted PlanWeave DAG stored under `.diffcode/plan/` for multi-step build/review loops.
 struct PlanWeaveGraph: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
+    var id: UUID = UUID()
     var title: String
     var repoRootPath: String
-    var nodes: [PlanWeaveNode]
-    var createdAt: Date
-    var updatedAt: Date
-
-    init(
-        id: UUID = UUID(),
-        title: String,
-        repoRootPath: String,
-        nodes: [PlanWeaveNode] = [],
-        createdAt: Date = Date(),
-        updatedAt: Date = Date()
-    ) {
-        self.id = id
-        self.title = title
-        self.repoRootPath = repoRootPath
-        self.nodes = nodes
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-    }
+    var nodes: [PlanWeaveNode] = []
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
 }
 
 /// Reachable `t3-connect` HTTP/WS endpoint advertised by this host (LAN, Tailscale, or Relay).
@@ -3386,21 +3369,7 @@ struct ConnectPairingQRInfo: Codable, Equatable, Hashable, Sendable {
     var pairingCode: String
     var environmentID: String
     var expiresAt: Date
-    var endpoints: [ConnectEndpointInfo]
-
-    init(
-        pairingURL: String,
-        pairingCode: String,
-        environmentID: String,
-        expiresAt: Date,
-        endpoints: [ConnectEndpointInfo] = []
-    ) {
-        self.pairingURL = pairingURL
-        self.pairingCode = pairingCode
-        self.environmentID = environmentID
-        self.expiresAt = expiresAt
-        self.endpoints = endpoints
-    }
+    var endpoints: [ConnectEndpointInfo] = []
 }
 
 /// Paired T3 Mobile / Web client bound via DPoP key thumbprint.
@@ -3410,83 +3379,35 @@ struct ConnectedClientDevice: Identifiable, Codable, Equatable, Hashable, Sendab
     var platform: String
     var proofKeyThumbprint: String
     var verificationCode: String
-    var isApproved: Bool
-    var pairedAt: Date
-    var lastSeenAt: Date?
-
-    init(
-        id: String,
-        deviceName: String,
-        platform: String,
-        proofKeyThumbprint: String,
-        verificationCode: String,
-        isApproved: Bool = false,
-        pairedAt: Date = Date(),
-        lastSeenAt: Date? = nil
-    ) {
-        self.id = id
-        self.deviceName = deviceName
-        self.platform = platform
-        self.proofKeyThumbprint = proofKeyThumbprint
-        self.verificationCode = verificationCode
-        self.isApproved = isApproved
-        self.pairedAt = pairedAt
-        self.lastSeenAt = lastSeenAt
-    }
+    var isApproved: Bool = false
+    var pairedAt: Date = Date()
+    var lastSeenAt: Date? = nil
 }
 
 /// Configuration for optional T3 Connect Relay + `cloudflared` tunnel connectivity.
 struct RelayConfiguration: Codable, Equatable, Hashable, Sendable {
-    var isEnabled: Bool
-    var relayURL: String?
-    var relayIssuer: String?
-    var publishOnly: Bool
-    var useCloudflared: Bool
-    var environmentID: String?
-    var environmentCredential: String?
-    var cloudUserId: String?
-    var cloudMintPublicKey: String?
-    var publishAgentActivity: Bool
-    var liveActivitiesEnabled: Bool
-    var holdWebhooksWhileOffline: Bool
-    var clerkAuthenticated: Bool
-
-    init(
-        isEnabled: Bool = false,
-        relayURL: String? = nil,
-        relayIssuer: String? = nil,
-        publishOnly: Bool = true,
-        useCloudflared: Bool = false,
-        environmentID: String? = nil,
-        environmentCredential: String? = nil,
-        cloudUserId: String? = nil,
-        cloudMintPublicKey: String? = nil,
-        publishAgentActivity: Bool = true,
-        liveActivitiesEnabled: Bool = true,
-        holdWebhooksWhileOffline: Bool = false,
-        clerkAuthenticated: Bool = false
-    ) {
-        self.isEnabled = isEnabled
-        self.relayURL = relayURL
-        self.relayIssuer = relayIssuer
-        self.publishOnly = publishOnly
-        self.useCloudflared = useCloudflared
-        self.environmentID = environmentID
-        self.environmentCredential = environmentCredential
-        self.cloudUserId = cloudUserId
-        self.cloudMintPublicKey = cloudMintPublicKey
-        self.publishAgentActivity = publishAgentActivity
-        self.liveActivitiesEnabled = liveActivitiesEnabled
-        self.holdWebhooksWhileOffline = holdWebhooksWhileOffline
-        self.clerkAuthenticated = clerkAuthenticated
-    }
+    var isEnabled: Bool = false
+    var relayURL: String? = nil
+    var relayIssuer: String? = nil
+    var publishOnly: Bool = true
+    var useCloudflared: Bool = false
+    var environmentID: String? = nil
+    var environmentCredential: String? = nil
+    var cloudUserId: String? = nil
+    var cloudMintPublicKey: String? = nil
+    var publishAgentActivity: Bool = true
+    var liveActivitiesEnabled: Bool = true
+    var holdWebhooksWhileOffline: Bool = false
+    var clerkAuthenticated: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case isEnabled, relayURL, relayIssuer, publishOnly, useCloudflared
         case environmentID, environmentCredential, cloudUserId, cloudMintPublicKey
         case publishAgentActivity, liveActivitiesEnabled, holdWebhooksWhileOffline, clerkAuthenticated
     }
+}
 
+extension RelayConfiguration {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
@@ -3507,38 +3428,14 @@ struct RelayConfiguration: Codable, Equatable, Hashable, Sendable {
 
 /// Git tree + untracked snapshot captured before a turn executes to support Alma-style file rollback.
 struct CheckpointSnapshot: Identifiable, Codable, Equatable, Hashable, Sendable {
-    var id: UUID
+    var id: UUID = UUID()
     var threadID: UUID
     var turnID: UUID
     var repoRootPath: String
-    var headOID: String?
-    var treeOID: String?
-    var fullTreeOID: String?
-    var untrackedPatchPath: String?
-    var modifiedFileCount: Int
-    var createdAt: Date
-
-    init(
-        id: UUID = UUID(),
-        threadID: UUID,
-        turnID: UUID,
-        repoRootPath: String,
-        headOID: String? = nil,
-        treeOID: String? = nil,
-        fullTreeOID: String? = nil,
-        untrackedPatchPath: String? = nil,
-        modifiedFileCount: Int = 0,
-        createdAt: Date = Date()
-    ) {
-        self.id = id
-        self.threadID = threadID
-        self.turnID = turnID
-        self.repoRootPath = repoRootPath
-        self.headOID = headOID
-        self.treeOID = treeOID
-        self.fullTreeOID = fullTreeOID
-        self.untrackedPatchPath = untrackedPatchPath
-        self.modifiedFileCount = modifiedFileCount
-        self.createdAt = createdAt
-    }
+    var headOID: String? = nil
+    var treeOID: String? = nil
+    var fullTreeOID: String? = nil
+    var untrackedPatchPath: String? = nil
+    var modifiedFileCount: Int = 0
+    var createdAt: Date = Date()
 }

@@ -19,7 +19,17 @@ struct AssistantCitation: Identifiable, Codable, Equatable, Hashable, Sendable {
     var sourceOrigin: AgentThreadOrigin?
 
     var id: String {
-        "\(threadID.uuidString):\(turnID?.uuidString ?? messageID):\(text.hashValue)"
+        "\(threadID.uuidString):\(turnID?.uuidString ?? messageID):\(Self.stableDigest(text))"
+    }
+
+    private static func stableDigest(_ text: String) -> String {
+        // Deterministic 64-bit FNV-1a digest so `id` remains stable across process launches.
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in text.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return String(format: "%016llx", hash)
     }
 
     /// Short human-friendly preview label for composer/bubble chips.
@@ -62,7 +72,11 @@ struct AssistantCitation: Identifiable, Codable, Equatable, Hashable, Sendable {
             queryItems.append(URLQueryItem(name: "origin", value: sourceOrigin.rawValue))
         }
         components.queryItems = queryItems
-        return components.string ?? "\(Self.schemePrefix)\(safeEnv)/\(threadID.uuidString)/\(safeMessage)"
+        let raw = components.string ?? "\(Self.schemePrefix)\(safeEnv)/\(threadID.uuidString)/\(safeMessage)"
+        // Percent-encode parentheses so embedded Markdown links `[label](t3-citation://...)` never truncate on `foo()`.
+        return raw
+            .replacingOccurrences(of: "(", with: "%28")
+            .replacingOccurrences(of: ")", with: "%29")
     }
 
     /// Encodes this citation as a Markdown link token embedded in composer text / persisted messages.
@@ -126,7 +140,8 @@ enum AssistantCitationCodec {
     }
 
     private static let citationRegex: NSRegularExpression? = {
-        let pattern = #"\[([^\[\]\n]{0,256})\]\((t3-citation://v1/[^\s\)]+)\)"#
+        // Matches percent-encoded URLs cleanly and remains backward-compatible with legacy links containing balanced `()`.
+        let pattern = #"\[([^\[\]\n]{0,256})\]\((t3-citation://v1/(?:[^\s\(\)]|\([^\s\(\)]*\))+)\)"#
         return try? NSRegularExpression(pattern: pattern)
     }()
 
@@ -285,9 +300,7 @@ enum AssistantCitationCodec {
             out += nsText.substring(from: cursor)
         }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let jsonString = (try? encoder.encode(payloadEntries))
+        let jsonString = (try? SharedJSONCodecs.sortedEncoder.encode(payloadEntries))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         let block = "<assistant_citations>\n\(jsonString)\n</assistant_citations>"
         let combined = out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

@@ -622,6 +622,32 @@ final class ThreadTitleServiceTests: XCTestCase {
         XCTAssertEqual(reloaded.threadTitleInstructions, "Keep titles under 5 words")
         XCTAssertEqual(reloaded.threadTitleModelSelection, customSelection)
     }
+
+    func testInputPrefixFallbackCleansInlineTokensAndCandidateTimeoutBudget() throws {
+        let imgToken = ImageReferenceCodec.encodeToken(ImageReference(
+            attachmentID: UUID(),
+            name: "shot.png"
+        ))
+        let sessToken = SessionReferenceCodec.encodeToken(SessionReference(
+            id: UUID(),
+            title: "Prev Session"
+        ))
+        let cleanedFallback = ThreadTitleService.inputPrefixFallbackTitle(
+            from: "\(imgToken) \(sessToken) 修复线程存储懒加载问题",
+            maxChars: 80
+        )
+        XCTAssertNotNil(cleanedFallback)
+        XCTAssertFalse(cleanedFallback?.contains("⟪dif:") ?? true)
+        XCTAssertTrue(cleanedFallback?.contains("修复线程存储懒加载问题") ?? false)
+
+        // Multi-candidate timeout budget splits remaining time instead of multiplying 20s * N
+        let t1 = try XCTUnwrap(ThreadTitleService.computeCandidateAttemptTimeout(remainingBudget: 30, remainingCandidates: 4))
+        XCTAssertLessThanOrEqual(t1, 15.0)
+        XCTAssertGreaterThanOrEqual(t1, 3.0)
+        let tLast = try XCTUnwrap(ThreadTitleService.computeCandidateAttemptTimeout(remainingBudget: 8, remainingCandidates: 1))
+        XCTAssertEqual(tLast, 8.0, accuracy: 0.01)
+        XCTAssertNil(ThreadTitleService.computeCandidateAttemptTimeout(remainingBudget: 0.1, remainingCandidates: 2))
+    }
 }
 
 // MARK: - Mocks

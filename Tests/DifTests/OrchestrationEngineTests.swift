@@ -2055,6 +2055,384 @@ final class OrchestrationEngineTests: XCTestCase {
         }
     }
 
+    // MARK: - Storage Lazy LRU, Flush Isolation, Write Amplification, Draft Monotonicity & Fast Equality
+
+    func testThreadStoreLazyLoadLRUFlushIsolationAndSettleCleanup() async throws {
+        // 1. Seed 5 threads on disk, then open a fresh store with LRU cap = 2
+        let seedStore = ThreadStore(directoryURL: threadsDir)
+        var ids: [UUID] = []
+        for i in 0..<5 {
+            let rec = AgentThreadRecord(title: "Thread \(i)", repoRootPath: repoDir.path, worktreePath: repoDir.path)
+            ids.append(rec.id)
+            try await seedStore.save(rec)
+        }
+
+        let lazyStore = ThreadStore(directoryURL: threadsDir, maxCachedRecords: 2)
+        let entries = await lazyStore.indexEntries(includeArchived: true)
+        XCTAssertEqual(entries.count, 5)
+        let cachedAfterIndex = await lazyStore.cachedRecordCount
+        XCTAssertEqual(cachedAfterIndex, 0, "Index query must not decode thread JSON files")
+
+        // Load 3 threads -> LRU keeps at most 2 idle records
+        _ = await lazyStore.thread(id: ids[0])
+        _ = await lazyStore.thread(id: ids[1])
+        _ = await lazyStore.thread(id: ids[2])
+        let cachedAfterThree = await lazyStore.cachedRecordCount
+        XCTAssertEqual(cachedAfterThree, 2)
+        let stillCached0 = await lazyStore.isRecordCached(id: ids[0])
+        XCTAssertFalse(stillCached0)
+
+        // Running & dirty records must never be evicted
+        _ = try await lazyStore.mutate(id: ids[1], persistPolicy: .debounced) { rec in
+            rec.isRunning = true
+            rec.updatedAt = Date()
+        }
+        _ = try await lazyStore.mutate(id: ids[2], persistPolicy: .debounced) { rec in
+            rec.title = "Dirty B"
+            rec.updatedAt = Date()
+        }
+        _ = await lazyStore.thread(id: ids[3])
+        _ = await lazyStore.thread(id: ids[4])
+        let cachedRunning = await lazyStore.isRecordCached(id: ids[1])
+        let cachedDirty = await lazyStore.isRecordCached(id: ids[2])
+        XCTAssertTrue(cachedRunning)
+        XCTAssertTrue(cachedDirty)
+
+        // 2. Flushing thread A must NOT cancel the debounced timer for dirty thread B
+        try await lazyStore.flush(id: ids[1])
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let verifyStore = ThreadStore(directoryURL: threadsDir)
+        let reloadedB = await verifyStore.thread(id: ids[2])
+        XCTAssertEqual(reloadedB?.title, "Dirty B")
+
+        // 3. Debounced updates without summary changes skip rewriting index.json
+        let indexURL = threadsDir.appendingPathComponent("index.json")
+        let beforeIndexMtime = (try? FileManager.default.attributesOfItem(atPath: indexURL.path)[.modificationDate] as? Date) ?? .distantPast
+        try await Task.sleep(nanoseconds: 50_000_000)
+        _ = try await verifyStore.mutate(id: ids[3], persistPolicy: .debounced) { rec in
+            rec.updatedAt = Date()
+        }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let afterIndexMtime = (try? FileManager.default.attributesOfItem(atPath: indexURL.path)[.modificationDate] as? Date) ?? .distantFuture
+        XCTAssertEqual(beforeIndexMtime, afterIndexMtime)
+
+        // 4. ThreadStore.settle cleans active thinking/toolCall/subagent/runtimeRequest & question drafts
+        let activeTurn = AgentTurnRecord(
+            userMessage: "Work",
+            items: [
+                AgentTurnItem(kind: .thinking(text: "thinking...", isStreaming: true, durationSeconds: nil)),
+                AgentTurnItem(kind: .toolCall(id: "t1", title: "Run", kind: "execute", input: "echo 1", output: nil, status: .inputAvailable, segmentKey: "execute", durationMs: nil)),
+                AgentTurnItem(kind: .subagent(id: "sub-1", title: "Helper", role: "worker", agentType: nil, modelID: nil, status: .running, prompt: nil, resultText: nil, errorMessage: nil, childThreadID: nil, childSessionID: nil, usage: nil, durationMs: nil)),
+                AgentTurnItem(kind: .runtimeRequest(requestID: "req-1", title: "Ask", detail: nil, questions: [], resolution: nil)),
+            ],
+            status: .running
+        )
+        let dirtyThread = AgentThreadRecord(
+            title: "Active Settle",
+            turns: [activeTurn],
+            isRunning: true,
+            latestTurnStatus: .running,
+            questionDraftsByRequestID: ["req-1": RuntimeRequestDraft(selectedOptions: ["q": ["a"]])]
+        )
+        try await verifyStore.save(dirtyThread)
+        let settled = try XCTUnwrap(try await verifyStore.settle(id: dirtyThread.id))
+        XCTAssertFalse(settled.isRunning)
+        XCTAssertTrue(settled.questionDraftsByRequestID.isEmpty)
+        XCTAssertEqual(settled.turns[0].status, .interrupted)
+        XCTAssertFalse(settled.turns[0].hasActiveItems)
+    }
+
+    func testSubagentStreamingDebouncesChildDiskWrites() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.customDeltaEmitter = { onDelta in
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "sub-stream-1", childSessionID: "sess-sub-1", title: "Stream Helper", role: "worker", status: .running
+            )))
+            onDelta(.subagentChildEvent(
+                subagentID: "sub-stream-1",
+                childSessionID: "sess-sub-1",
+                event: .thinkingDelta("start")
+            ))
+            for i in 0..<50 {
+                onDelta(.subagentChildEvent(
+                    subagentID: "sub-stream-1",
+                    childSessionID: "sess-sub-1",
+                    event: .messageDelta("chunk-\(i) ")
+                ))
+            }
+            onDelta(.subagentChildEvent(
+                subagentID: "sub-stream-1",
+                childSessionID: "sess-sub-1",
+                event: .turnCompleted(stopReason: "end_turn")
+            ))
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "sub-stream-1", childSessionID: "sess-sub-1", title: "Stream Helper", role: "worker", status: .completed, resultText: "done"
+            )))
+        }
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (store, _, engine) = makeEngine(driver: driver)
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Subagent Host",
+            origin: .chat,
+            projectID: UUID(),
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Spawn helper",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+
+        let parentAfter = try XCTUnwrap(await engine.thread(id: thread.id))
+        let childID = try XCTUnwrap(parentAfter.subagentEntries.first(where: { $0.id == "sub-stream-1" })?.childThreadID)
+        try await store.flush(id: nil)
+        let child = try XCTUnwrap(await engine.thread(id: childID))
+        XCTAssertFalse(child.isRunning)
+        XCTAssertTrue(child.turns.last?.assistantMarkdown.contains("chunk-49") ?? false)
+    }
+
+    func testQueuedMessagePreservedOnStartFailureAndManualTitleProtected() async throws {
+        let session = MockProviderSession(provider: .agy)
+        session.holdPromptGate = true
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (store, _, engine) = makeEngine(driver: driver)
+
+        let thread = try XCTUnwrap(try await engine.execute(.createThread(
+            id: nil,
+            title: "Original",
+            origin: .chat,
+            projectID: UUID(),
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+            runtimeMode: .fullAccess,
+            interactionMode: .default
+        )))
+
+        // Manual title must not be overwritten by background automatic title generation
+        _ = try await engine.execute(.renameThread(threadID: thread.id, title: "User Chosen Name", isManual: true))
+        let afterAuto = try await engine.applyGeneratedThreadTitle(
+            id: thread.id,
+            title: "Auto Generated Override",
+            isManual: false,
+            needsRefinement: false
+        )
+        XCTAssertEqual(afterAuto.title, "User Chosen Name")
+        XCTAssertTrue(afterAuto.hasCustomTitle)
+
+        // Start turn 1, queue turn 2, then break worktreePath before releasing turn 1 so queued launch fails
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Turn 1",
+            attachments: [],
+            mode: .startImmediately
+        ))
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == true }
+
+        _ = try await engine.execute(.dispatchMessage(
+            threadID: thread.id,
+            text: "Queued Must Survive",
+            attachments: [],
+            mode: .queueAfterActive
+        ))
+        _ = try await store.mutate(id: thread.id, persistPolicy: .immediate) { rec in
+            rec.worktreePath = "/nonexistent/path/\(UUID().uuidString)"
+            rec.repoRootPath = rec.worktreePath
+        }
+        session.holdPromptGate = false
+        session.releaseCurrentPrompt()
+        try await waitUntil { await engine.thread(id: thread.id)?.isRunning == false }
+
+        let finalThread = try XCTUnwrap(await engine.thread(id: thread.id))
+        XCTAssertEqual(finalThread.queuedMessages.map(\.text), ["Queued Must Survive"])
+    }
+
+    func testTurnsEqualFastAndThreadsEqualFastDetectEveryFieldMutation() {
+        let baseTurn = AgentTurnRecord(
+            userMessage: "Prompt",
+            fullPrompt: "Full",
+            assistantMarkdown: "Answer",
+            status: .completed
+        )
+        XCTAssertTrue(turnsEqualFast(baseTurn, baseTurn))
+
+        let turnMutations: [(String, (inout AgentTurnRecord) -> Void)] = [
+            ("id", { $0.id = UUID() }),
+            ("clientMessageID", { $0.clientMessageID = "cm-1" }),
+            ("userMessage", { $0.userMessage = "Changed" }),
+            ("fullPrompt", { $0.fullPrompt = "Changed Full" }),
+            ("composerContext", { $0.composerContext = .object(["k": .string("v")]) }),
+            ("attachments", { $0.attachments = [ChatAttachment(kind: .file, name: "a.txt", path: "/tmp/a.txt")] }),
+            ("interactionMode", { $0.interactionMode = .plan }),
+            ("runtimeMode", { $0.runtimeMode = .fullAccess }),
+            ("modelSelection", { $0.modelSelection = ModelSelection(provider: .codex, modelID: "gpt-5") }),
+            ("providerSessionID", { $0.providerSessionID = "ps-1" }),
+            ("handover", { $0.handover = TurnHandoverInfo(kind: .modelSwitch, fromProvider: .agy, toProvider: .codex) }),
+            ("items", { $0.items = [AgentTurnItem(kind: .markdown(text: "hi"))] }),
+            ("assistantMarkdown", { $0.assistantMarkdown = "Changed Answer" }),
+            ("thinkingText", { $0.thinkingText = "Thought" }),
+            ("thinkingDurationSeconds", { $0.thinkingDurationSeconds = 2.0 }),
+            ("status", { $0.status = .failed("err") }),
+            ("startedAt", { $0.startedAt = Date(timeIntervalSince1970: 100) }),
+            ("finishedAt", { $0.finishedAt = Date(timeIntervalSince1970: 102) }),
+            ("checkpointID", { $0.checkpointID = UUID() }),
+            ("changedFiles", { $0.changedFiles = [TurnChangedFile(path: "a.swift", statusCode: "M")] }),
+            ("trace", { $0.trace = MessageTraceUsage(inputTokens: 42) }),
+            ("taskSteps", { $0.taskSteps = [AgentTaskStep(title: "step")] }),
+            ("isAutoResumeContinuation", { $0.isAutoResumeContinuation = true }),
+            ("providerTurnID", { $0.providerTurnID = "pt-1" }),
+            ("providerAssistantMessageID", { $0.providerAssistantMessageID = "pam-1" }),
+        ]
+        for (name, mutate) in turnMutations {
+            var copy = baseTurn
+            mutate(&copy)
+            XCTAssertFalse(turnsEqualFast(baseTurn, copy), "turnsEqualFast missed \(name)")
+        }
+
+        let baseThread = AgentThreadRecord(title: "Base", turns: [baseTurn])
+        XCTAssertTrue(threadsEqualFast(baseThread, baseThread))
+
+        let threadMutations: [(String, (inout AgentThreadRecord) -> Void)] = [
+            ("id", { $0.id = UUID() }),
+            ("title", { $0.title = "Other" }),
+            ("origin", { $0.origin = .sideChat }),
+            ("projectID", { $0.projectID = UUID() }),
+            ("repoRootPath", { $0.repoRootPath = "/tmp/r" }),
+            ("worktreePath", { $0.worktreePath = "/tmp/w" }),
+            ("branch", { $0.branch = "feat" }),
+            ("providerSessionID", { $0.providerSessionID = "sess-1" }),
+            ("providerInstanceID", { $0.providerInstanceID = "inst-1" }),
+            ("modelSelection", { $0.modelSelection = ModelSelection(provider: .codex, modelID: "gpt-5") }),
+            ("runtimeMode", { $0.runtimeMode = .fullAccess }),
+            ("interactionMode", { $0.interactionMode = .plan }),
+            ("turns", { $0.turns[0].providerTurnID = "changed-turn-id" }),
+            ("queuedMessages", { $0.queuedMessages = [QueuedThreadMessage(text: "q")] }),
+            ("isPinned", { $0.isPinned = true }),
+            ("isArchived", { $0.isArchived = true }),
+            ("hasUnread", { $0.hasUnread = true }),
+            ("isRunning", { $0.isRunning = true }),
+            ("latestTurnStatus", { $0.latestTurnStatus = .running }),
+            ("createdAt", { $0.createdAt = Date(timeIntervalSince1970: 50) }),
+            ("updatedAt", { $0.updatedAt = Date(timeIntervalSince1970: 51) }),
+            ("scheduledTaskID", { $0.scheduledTaskID = UUID() }),
+            ("settledOverride", { $0.settledOverride = .settled }),
+            ("settledAt", { $0.settledAt = Date(timeIntervalSince1970: 52) }),
+            ("unsettledAt", { $0.unsettledAt = Date(timeIntervalSince1970: 53) }),
+            ("parentThreadID", { $0.parentThreadID = UUID() }),
+            ("sideChatSourceQuote", { $0.sideChatSourceQuote = "quote" }),
+            ("subagentMetadata", { $0.subagentMetadata = AgentSubagentMetadata(providerSubagentID: "s1", role: "worker") }),
+            ("personaID", { $0.personaID = "architect" }),
+            ("hasCustomTitle", { $0.hasCustomTitle = true }),
+            ("titleNeedsRefinement", { $0.titleNeedsRefinement = true }),
+            ("questionDraftsByRequestID", { $0.questionDraftsByRequestID = ["r": RuntimeRequestDraft(selectedOptions: ["q": ["x"]])] }),
+            ("pendingSessionRebuildReason", { $0.pendingSessionRebuildReason = "rewind" }),
+            ("sideChatForkBoundaryTurnCount", { $0.sideChatForkBoundaryTurnCount = 2 }),
+            ("sideChatUsedNativeFork", { $0.sideChatUsedNativeFork = true }),
+            ("pendingNativeRollbackAssistantMessageID", { $0.pendingNativeRollbackAssistantMessageID = "m-1" }),
+            ("swarmBoardState", { $0.swarmBoardState = SwarmBoardState(swarmID: "sw-1", title: "Board") }),
+        ]
+        for (name, mutate) in threadMutations {
+            var copy = baseThread
+            mutate(&copy)
+            XCTAssertFalse(threadsEqualFast(baseThread, copy), "threadsEqualFast missed \(name)")
+        }
+    }
+
+    @MainActor
+    func testAgentDraftStorageMonotonicWritesNeverResurrectDeletedDraft() async throws {
+        let storageURL = tempRoot.appendingPathComponent("drafts.json")
+        let storage = AgentDraftStorage(fileURL: storageURL)
+
+        let now = Date()
+        let draft = AgentDraftThread(
+            id: UUID(),
+            projectID: nil,
+            repoRootPath: repoDir.path,
+            worktreePath: repoDir.path,
+            createNewWorktree: false,
+            draftText: "Temporary draft",
+            pendingAttachments: [],
+            modelSelection: ModelSelection(),
+            runtimeMode: .approvalRequired,
+            interactionMode: .default,
+            createdAt: now,
+            updatedAt: now
+        )
+        let stateWithDraft = PersistedAgentDraftState(draftThreads: [draft], activeDraftID: draft.id)
+        let emptyState = PersistedAgentDraftState(draftThreads: [], activeDraftID: nil)
+
+        // Schedule a debounced write, then immediately delete/overwrite before debounce fires
+        storage.scheduleSave(stateWithDraft, delaySeconds: 0.06)
+        storage.saveImmediately(emptyState)
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let reloaded = AgentDraftStorage(fileURL: storageURL).load()
+        XCTAssertTrue(reloaded.draftThreads.isEmpty)
+        XCTAssertNil(reloaded.activeDraftID)
+    }
+
+    func testCheckpointServiceDeduplicationRetentionAndReadOnlyGitIndex() async throws {
+        let checkpoints = CheckpointService(
+            storageRootURL: checkpointsDir,
+            maxUntrackedFileBytes: 1024,
+            maxUntrackedTurnTotalBytes: 2048,
+            maxRetainedCheckpointsPerThread: 2
+        )
+        let threadID = UUID()
+
+        // Stage a tracked modification in the real git index BEFORE checkpointing & rolling back
+        try writeRepoFile("README.md", "# Staged Change\n")
+        try git("add", "README.md")
+        let indexBefore = try Data(contentsOf: repoDir.appendingPathComponent(".git/index"))
+
+        // Create an identical small untracked file & an oversized untracked file (>1024B)
+        try writeRepoFile("notes.txt", "same untracked payload\n")
+        try writeRepoFile("huge.bin", String(repeating: "X", count: 2000))
+
+        let snap1 = try await checkpoints.capture(threadID: threadID, turnID: UUID(), repoRoot: repoDir)
+        let manifest1 = try String(
+            contentsOf: checkpointsDir.appendingPathComponent("\(threadID.uuidString)/\(snap1.turnID.uuidString)/untracked-manifest.json"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(manifest1.contains("notes.txt"))
+        XCTAssertTrue(manifest1.contains("huge.bin"))
+        XCTAssertTrue(manifest1.contains("skippedUntrackedFiles"))
+
+        // Second capture with identical `notes.txt` shares content blob via hard link
+        let snap2 = try await checkpoints.capture(threadID: threadID, turnID: UUID(), repoRoot: repoDir)
+        let p1 = checkpointsDir.appendingPathComponent("\(threadID.uuidString)/\(snap1.turnID.uuidString)/untracked/notes.txt").path
+        let p2 = checkpointsDir.appendingPathComponent("\(threadID.uuidString)/\(snap2.turnID.uuidString)/untracked/notes.txt").path
+        let ino1 = (try FileManager.default.attributesOfItem(atPath: p1)[.systemFileNumber] as? NSNumber)?.uint64Value
+        let ino2 = (try FileManager.default.attributesOfItem(atPath: p2)[.systemFileNumber] as? NSNumber)?.uint64Value
+        XCTAssertEqual(ino1, ino2)
+
+        // Third capture triggers retention cap (maxRetainedCheckpointsPerThread = 2)
+        let snap3 = try await checkpoints.capture(threadID: threadID, turnID: UUID(), repoRoot: repoDir)
+        let threadDirContents = try FileManager.default.contentsOfDirectory(
+            at: checkpointsDir.appendingPathComponent(threadID.uuidString),
+            includingPropertiesForKeys: nil
+        )
+        XCTAssertLessThanOrEqual(threadDirContents.count, 2)
+
+        // Create new untracked file & modify working tree, then rollback -> must NOT touch real .git/index or delete skipped huge.bin
+        try writeRepoFile("ephemeral.txt", "remove me")
+        try writeRepoFile("src/App.swift", "let version = 999\n")
+        try await checkpoints.rollback(checkpoint: snap3)
+        let indexAfter = try Data(contentsOf: repoDir.appendingPathComponent(".git/index"))
+        XCTAssertEqual(indexBefore, indexAfter, "Checkpoint rollback must never modify real .git/index")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("ephemeral.txt").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repoDir.appendingPathComponent("huge.bin").path))
+        XCTAssertEqual(try readRepoFile("src/App.swift"), "let version = 1\n")
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

@@ -637,4 +637,43 @@ final class CommandToolCardTests: XCTestCase {
         ])
         XCTAssertTrue(tracker.drainReconcilableCompletions().isEmpty)
     }
+
+    func testMergeToolCallUpdateKeepsValidJSONAndCacheSkipsOversizedAndNonFormattedTools() throws {
+        // 1. Merging location paths into incoming JSON preserves valid JSON structure across updates
+        let merged1 = CommandToolFormatter.mergeToolCallUpdate(
+            previousTitle: "edit_file",
+            previousKind: "edit",
+            previousInput: "{\"old\":1}\n/repo/Sources/Foo.swift",
+            incomingTitle: "edit_file",
+            incomingInput: "{\"new\":2}"
+        )
+        let json1 = try XCTUnwrap(merged1.input)
+        let obj1 = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json1.utf8)) as? [String: Any])
+        XCTAssertEqual(obj1["new"] as? Int, 2)
+        XCTAssertEqual(obj1["paths"] as? [String], ["/repo/Sources/Foo.swift"])
+
+        let merged2 = CommandToolFormatter.mergeToolCallUpdate(
+            previousTitle: "edit_file",
+            previousKind: "edit",
+            previousInput: json1,
+            incomingTitle: "edit_file",
+            incomingInput: "{\"step\":3}"
+        )
+        let json2 = try XCTUnwrap(merged2.input)
+        let obj2 = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json2.utf8)) as? [String: Any])
+        XCTAssertEqual(obj2["step"] as? Int, 3)
+        XCTAssertEqual(obj2["paths"] as? [String], ["/repo/Sources/Foo.swift"])
+
+        // 2. StringFormatCache only caches command/read tools and skips >8KB inputs
+        CommandToolFormatter.clearFormatCacheForTesting()
+        _ = CommandToolFormatter.format(rawTitle: "edit_file", rawKind: "edit", inputText: #"{"Path":"a.swift"}"#)
+        XCTAssertEqual(CommandToolFormatter.formatCacheCount, 0)
+
+        let hugeCommand = String(repeating: "a", count: 9_000)
+        _ = CommandToolFormatter.format(rawTitle: "run_command", rawKind: "execute", inputText: hugeCommand)
+        XCTAssertEqual(CommandToolFormatter.formatCacheCount, 0)
+
+        _ = CommandToolFormatter.format(rawTitle: "run_command", rawKind: "execute", inputText: "git status")
+        XCTAssertEqual(CommandToolFormatter.formatCacheCount, 1)
+    }
 }

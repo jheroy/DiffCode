@@ -42,7 +42,7 @@ struct MacSystemIdleTimeProvider: SystemIdleTimeProviding, Sendable {
         if let num = prop as? NSNumber {
             nanoseconds = num.uint64Value
         } else if let data = prop as? Data, data.count >= MemoryLayout<UInt64>.size {
-            nanoseconds = data.withUnsafeBytes { $0.load(as: UInt64.self) }
+            nanoseconds = data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }
         } else {
             nanoseconds = nil
         }
@@ -135,13 +135,20 @@ final class MacDeviceService {
             "--out", resizedURL.path,
         ]
         let sipsStatus = await runSubprocess(executable: "/usr/bin/sips", arguments: sipsArgs)
-        try? FileManager.default.removeItem(at: rawURL)
-
-        let finalURL = (sipsStatus == 0 && FileManager.default.fileExists(atPath: resizedURL.path)) ? resizedURL : rawURL
+        let resizedSucceeded = (sipsStatus == 0 && FileManager.default.fileExists(atPath: resizedURL.path))
+        let finalURL: URL
+        if resizedSucceeded {
+            try? FileManager.default.removeItem(at: rawURL)
+            finalURL = resizedURL
+        } else {
+            try? FileManager.default.removeItem(at: resizedURL)
+            finalURL = rawURL
+        }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: finalURL.path),
               let byteSize = (attrs[.size] as? NSNumber)?.intValue,
               byteSize > 0
         else {
+            try? FileManager.default.removeItem(at: finalURL)
             return nil
         }
 
@@ -154,29 +161,126 @@ final class MacDeviceService {
         )
     }
 
-    private func runSubprocess(executable: String, arguments: [String]) async -> Int32 {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
+    private final class SubprocessController: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var continuation: CheckedContinuation<Int32, Never>?
+        private var timeoutWorkItem: DispatchWorkItem?
+        private var finished = false
+
+        func attach(
+            process: Process,
+            continuation: CheckedContinuation<Int32, Never>,
+            timeoutWorkItem: DispatchWorkItem
+        ) {
+            lock.lock()
+            self.process = process
+            self.continuation = continuation
+            self.timeoutWorkItem = timeoutWorkItem
+            lock.unlock()
+        }
+
+        func complete(status: Int32) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let cont = continuation
+            let timer = timeoutWorkItem
+            continuation = nil
+            timeoutWorkItem = nil
+            process = nil
+            lock.unlock()
+
+            timer?.cancel()
+            cont?.resume(returning: status)
+        }
+
+        func cancelAndTerminate(status: Int32 = -1) {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            let proc = process
+            let cont = continuation
+            let timer = timeoutWorkItem
+            process = nil
+            continuation = nil
+            timeoutWorkItem = nil
+            lock.unlock()
+
+            timer?.cancel()
+            if let proc, proc.isRunning {
+                let pid = proc.processIdentifier
+                proc.terminate()
+                if pid > 0 {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
+                        if proc.isRunning {
+                            kill(pid, SIGKILL)
+                        }
+                    }
+                }
+            }
+            cont?.resume(returning: status)
+        }
+    }
+
+    private func runSubprocess(
+        executable: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 15
+    ) async -> Int32 {
+        let controller = SubprocessController()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(returning: -1)
+                    return
+                }
                 let process = Process()
                 process.executableURL = URL(fileURLWithPath: executable)
                 process.arguments = arguments
+                process.standardInput = FileHandle.nullDevice
                 process.standardOutput = FileHandle.nullDevice
                 process.standardError = FileHandle.nullDevice
+
+                let timeoutWorkItem = DispatchWorkItem {
+                    controller.cancelAndTerminate(status: -1)
+                }
+                controller.attach(process: process, continuation: continuation, timeoutWorkItem: timeoutWorkItem)
+
+                process.terminationHandler = { proc in
+                    controller.complete(status: proc.terminationStatus)
+                }
+
                 do {
                     try process.run()
-                    process.waitUntilExit()
-                    continuation.resume(returning: process.terminationStatus)
+                    let clampedTimeout = max(0.5, timeoutSeconds)
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(
+                        deadline: .now() + clampedTimeout,
+                        execute: timeoutWorkItem
+                    )
                 } catch {
-                    continuation.resume(returning: -1)
+                    controller.complete(status: -1)
                 }
             }
+        } onCancel: {
+            controller.cancelAndTerminate(status: -1)
         }
     }
 
     // MARK: - Accessibility Snapshot (Focus-Preserving)
 
-    /// Reads an Accessibility summary of the target PID (or frontmost app) without stealing user focus.
-    func captureAccessibilitySnapshot(pid targetPID: pid_t? = nil, maxElements: Int = 40) -> AXWindowSnapshot? {
+    /// Reads an Accessibility summary of the target PID (or frontmost app) off the main thread without stealing user focus.
+    func captureAccessibilitySnapshot(
+        pid targetPID: pid_t? = nil,
+        maxElements: Int = 40,
+        timeoutSeconds: TimeInterval = 1.0
+    ) async -> AXWindowSnapshot? {
         guard !AppEnvironment.isAppStore, AXIsProcessTrusted() else { return nil }
 
         let app: NSRunningApplication?
@@ -186,12 +290,43 @@ final class MacDeviceService {
             app = NSWorkspace.shared.frontmostApplication
         }
         guard let runningApp = app else { return nil }
+        let resolvedPID = runningApp.processIdentifier
+        let resolvedAppName = runningApp.localizedName ?? "Unknown"
+        let clampedLimit = max(1, maxElements)
+        let clampedTimeout = max(0.1, timeoutSeconds)
 
-        let appElement = AXUIElementCreateApplication(runningApp.processIdentifier)
+        return await Task.detached(priority: .userInitiated) {
+            Self.captureAccessibilitySnapshotDetached(
+                pid: resolvedPID,
+                appName: resolvedAppName,
+                maxElements: clampedLimit,
+                timeoutSeconds: clampedTimeout
+            )
+        }.value
+    }
+
+    private nonisolated static func captureAccessibilitySnapshotDetached(
+        pid: pid_t,
+        appName: String,
+        maxElements: Int,
+        timeoutSeconds: TimeInterval
+    ) -> AXWindowSnapshot? {
+        guard !Task.isCancelled else { return nil }
+        let appElement = AXUIElementCreateApplication(pid)
+        let perCallTimeout = Float(min(0.5, timeoutSeconds))
+        AXUIElementSetMessagingTimeout(appElement, perCallTimeout)
+
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
         let focusedWindow = copyAXElement(appElement, attribute: kAXFocusedWindowAttribute as String)
+        if let focusedWindow {
+            AXUIElementSetMessagingTimeout(focusedWindow, perCallTimeout)
+        }
         let windowTitle = focusedWindow.flatMap { copyAXString($0, attribute: kAXTitleAttribute as String) }
 
         let focusedUI = copyAXElement(appElement, attribute: kAXFocusedUIElementAttribute as String)
+        if let focusedUI {
+            AXUIElementSetMessagingTimeout(focusedUI, perCallTimeout)
+        }
         let focusedRole = focusedUI.flatMap { copyAXString($0, attribute: kAXRoleAttribute as String) }
         let focusedTitle = focusedUI.flatMap {
             copyAXString($0, attribute: kAXTitleAttribute as String)
@@ -199,13 +334,24 @@ final class MacDeviceService {
         }
 
         var summaries: [String] = []
+        var visitedNodes = 0
+        let maxVisitedNodes = max(maxElements * 8, 200)
         if let window = focusedWindow {
-            collectAXSummaries(element: window, depth: 0, maxDepth: 4, limit: maxElements, into: &summaries)
+            collectAXSummaries(
+                element: window,
+                depth: 0,
+                maxDepth: 4,
+                limit: maxElements,
+                maxVisitedNodes: maxVisitedNodes,
+                deadline: deadline,
+                visitedNodes: &visitedNodes,
+                into: &summaries
+            )
         }
 
         return AXWindowSnapshot(
-            appName: runningApp.localizedName ?? "Unknown",
-            processIdentifier: runningApp.processIdentifier,
+            appName: appName,
+            processIdentifier: pid,
             windowTitle: windowTitle,
             focusedRole: focusedRole,
             focusedTitle: focusedTitle,
@@ -213,7 +359,7 @@ final class MacDeviceService {
         )
     }
 
-    private func copyAXElement(_ element: AXUIElement, attribute: String) -> AXUIElement? {
+    private nonisolated static func copyAXElement(_ element: AXUIElement, attribute: String) -> AXUIElement? {
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         guard err == .success, let value else { return nil }
@@ -221,21 +367,32 @@ final class MacDeviceService {
         return unsafeDowncast(value, to: AXUIElement.self)
     }
 
-    private func copyAXString(_ element: AXUIElement, attribute: String) -> String? {
+    private nonisolated static func copyAXString(_ element: AXUIElement, attribute: String) -> String? {
         var value: CFTypeRef?
         let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
         guard err == .success, let str = value as? String, !str.isEmpty else { return nil }
         return str
     }
 
-    private func collectAXSummaries(
+    private nonisolated static func collectAXSummaries(
         element: AXUIElement,
         depth: Int,
         maxDepth: Int,
         limit: Int,
+        maxVisitedNodes: Int,
+        deadline: Date,
+        visitedNodes: inout Int,
         into output: inout [String]
     ) {
-        guard depth <= maxDepth, output.count < limit else { return }
+        guard !Task.isCancelled,
+              depth <= maxDepth,
+              output.count < limit,
+              visitedNodes < maxVisitedNodes,
+              Date() < deadline
+        else {
+            return
+        }
+        visitedNodes += 1
         let role = copyAXString(element, attribute: kAXRoleAttribute as String) ?? "AXUnknown"
         let title = copyAXString(element, attribute: kAXTitleAttribute as String)
             ?? copyAXString(element, attribute: kAXValueAttribute as String)
@@ -244,6 +401,8 @@ final class MacDeviceService {
             output.append("\(role): \(clipped)")
         }
 
+        guard output.count < limit, visitedNodes < maxVisitedNodes, Date() < deadline else { return }
+
         var childrenRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
               let children = childrenRef as? [AXUIElement]
@@ -251,8 +410,19 @@ final class MacDeviceService {
             return
         }
         for child in children {
-            if output.count >= limit { break }
-            collectAXSummaries(element: child, depth: depth + 1, maxDepth: maxDepth, limit: limit, into: &output)
+            if Task.isCancelled || output.count >= limit || visitedNodes >= maxVisitedNodes || Date() >= deadline {
+                break
+            }
+            collectAXSummaries(
+                element: child,
+                depth: depth + 1,
+                maxDepth: maxDepth,
+                limit: limit,
+                maxVisitedNodes: maxVisitedNodes,
+                deadline: deadline,
+                visitedNodes: &visitedNodes,
+                into: &output
+            )
         }
     }
 

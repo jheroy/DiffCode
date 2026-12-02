@@ -182,12 +182,29 @@ enum CommandToolFormatter {
         let inputText: String?
     }
 
+    private static let maxCachedInputUTF8Bytes = 8_192
+
     private final class StringFormatCache: @unchecked Sendable {
         static let shared = StringFormatCache()
         private let lock = NSLock()
         private var entries: [StringFormatCacheKey: FormattedCommandToolCall] = [:]
         private var order: [StringFormatCacheKey] = []
-        private let maxEntries = 4096
+        private var head = 0
+        private let maxEntries = 512
+
+        var count: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return entries.count
+        }
+
+        func clear() {
+            lock.lock()
+            defer { lock.unlock() }
+            entries.removeAll(keepingCapacity: false)
+            order.removeAll(keepingCapacity: false)
+            head = 0
+        }
 
         func get(_ key: StringFormatCacheKey) -> FormattedCommandToolCall? {
             lock.lock()
@@ -199,14 +216,27 @@ enum CommandToolFormatter {
             lock.lock()
             defer { lock.unlock() }
             if entries[key] == nil {
-                if order.count >= maxEntries {
-                    let oldest = order.removeFirst()
+                while entries.count >= maxEntries, head < order.count {
+                    let oldest = order[head]
+                    head += 1
                     entries.removeValue(forKey: oldest)
+                }
+                if head > 0 && (head >= maxEntries || head * 2 >= order.count) {
+                    order.removeFirst(head)
+                    head = 0
                 }
                 order.append(key)
             }
             entries[key] = value
         }
+    }
+
+    static var formatCacheCount: Int {
+        StringFormatCache.shared.count
+    }
+
+    static func clearFormatCacheForTesting() {
+        StringFormatCache.shared.clear()
     }
 
     /// Formats a command tool call when `inputText` may be either raw JSON or an already-extracted command string.
@@ -215,8 +245,11 @@ enum CommandToolFormatter {
         rawKind: String?,
         inputText: String?
     ) -> FormattedCommandToolCall {
-        let cacheKey = StringFormatCacheKey(rawTitle: rawTitle, rawKind: rawKind, inputText: inputText)
-        if let hit = StringFormatCache.shared.get(cacheKey) {
+        let canCacheInput = (inputText?.utf8.count ?? 0) <= maxCachedInputUTF8Bytes
+        let cacheKey: StringFormatCacheKey? = canCacheInput
+            ? StringFormatCacheKey(rawTitle: rawTitle, rawKind: rawKind, inputText: inputText)
+            : nil
+        if let cacheKey, let hit = StringFormatCache.shared.get(cacheKey) {
             return hit
         }
 
@@ -239,7 +272,9 @@ enum CommandToolFormatter {
             formatted = format(rawTitle: rawTitle, rawKind: rawKind, rawInput: rawInputValue)
         }
 
-        StringFormatCache.shared.set(formatted, for: cacheKey)
+        if let cacheKey, formatted.shouldUseFormattedPresentation {
+            StringFormatCache.shared.set(formatted, for: cacheKey)
+        }
         return formatted
     }
 
@@ -356,19 +391,13 @@ enum CommandToolFormatter {
             // Preserve previously attached location paths if the incremental update drops them.
             if let previousInput, !previousInput.isEmpty {
                 let normalizedIncoming = trimmedIncoming.replacingOccurrences(of: "\\/", with: "/")
-                let preservedLocationLines = previousInput
-                    .components(separatedBy: .newlines)
-                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    .filter { line in
-                        !line.isEmpty
-                            && !line.contains("{")
-                            && !line.contains("}")
-                            && !line.contains(" ")
-                            && line.contains("/")
-                            && !normalizedIncoming.contains(line)
+                let preservedLocations = extractPreservedLocations(from: previousInput)
+                    .filter { !normalizedIncoming.contains($0) }
+                if !preservedLocations.isEmpty {
+                    if let mergedJSON = mergeLocationsIntoJSONObject(trimmedIncoming, locations: preservedLocations) {
+                        return mergedJSON
                     }
-                if !preservedLocationLines.isEmpty {
-                    return "\(incomingInput!)\n\(preservedLocationLines.joined(separator: "\n"))"
+                    return "\(incomingInput!)\n\(preservedLocations.joined(separator: "\n"))"
                 }
             }
             return incomingInput
@@ -625,5 +654,85 @@ enum CommandToolFormatter {
                 .replacingOccurrences(of: "\"", with: "\\\"") + "\""
         }
         return arg
+    }
+
+    private static func extractPreservedLocations(from previousInput: String) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+
+        func appendLocation(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, trimmed.contains("/"), seen.insert(trimmed).inserted else { return }
+            result.append(trimmed)
+        }
+
+        // First inspect structured JSON arrays (`paths`, `_locations`, `locations`) if `previousInput` is a JSON object.
+        let trimmedPrev = previousInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedPrev.hasPrefix("{"),
+           let data = trimmedPrev.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            for key in ["paths", "_locations", "locations"] {
+                if let list = obj[key] as? [String] {
+                    for item in list {
+                        appendLocation(item)
+                    }
+                }
+            }
+        }
+
+        // Also support legacy newline-appended raw path lines.
+        for rawLine in previousInput.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty
+                && !line.contains("{")
+                && !line.contains("}")
+                && !line.contains(" ")
+                && line.contains("/")
+            {
+                appendLocation(line)
+            }
+        }
+
+        return result
+    }
+
+    private static func mergeLocationsIntoJSONObject(_ trimmedJSON: String, locations: [String]) -> String? {
+        guard trimmedJSON.hasPrefix("{"),
+              let data = trimmedJSON.data(using: .utf8),
+              var dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return nil
+        }
+
+        let targetKey: String
+        var mergedList: [String]
+        if let existing = dict["paths"] as? [String] {
+            targetKey = "paths"
+            mergedList = existing
+        } else if dict["paths"] == nil {
+            targetKey = "paths"
+            mergedList = []
+        } else if let existing = dict["_locations"] as? [String] {
+            targetKey = "_locations"
+            mergedList = existing
+        } else {
+            targetKey = "_locations"
+            mergedList = []
+        }
+
+        var seen = Set(mergedList)
+        for loc in locations where seen.insert(loc).inserted {
+            mergedList.append(loc)
+        }
+        dict[targetKey] = mergedList
+
+        guard let encoded = try? JSONSerialization.data(
+            withJSONObject: dict,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        ) else {
+            return nil
+        }
+        return String(data: encoded, encoding: .utf8)
     }
 }

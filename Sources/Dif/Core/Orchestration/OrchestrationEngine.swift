@@ -67,11 +67,124 @@ enum OrchestrationError: Error, LocalizedError, Equatable {
     }
 }
 
+/// Bounded per-subscriber event queue that caps memory while preserving critical lifecycle/terminal events
+/// (`.turnStarted`, `.turnFinished`, `.runtimeRequestOpened`, `.runtimeRequestResolved`, `.threadCreated`, `.threadDeleted`, `.checkpointRestored`).
+private final class BoundedEventChannel: @unchecked Sendable {
+    private let capacity: Int
+    private let lock = NSLock()
+    private var buffer: [OrchestrationEvent] = []
+    private var waitingContinuation: CheckedContinuation<OrchestrationEvent?, Never>?
+    private var isFinished = false
+    private var onTerminate: (@Sendable () -> Void)?
+
+    init(capacity: Int = 512, onTerminate: @escaping @Sendable () -> Void) {
+        self.capacity = max(16, capacity)
+        self.onTerminate = onTerminate
+    }
+
+    func yield(_ event: OrchestrationEvent) {
+        var resumeTarget: CheckedContinuation<OrchestrationEvent?, Never>?
+        lock.lock()
+        if !isFinished {
+            if let cont = waitingContinuation {
+                waitingContinuation = nil
+                resumeTarget = cont
+            } else {
+                // Coalesce consecutive/superseded `.threadUpdated` snapshots for the same thread when buffered.
+                if case .threadUpdated(let incoming) = event,
+                   let prevIdx = buffer.lastIndex(where: {
+                       if case .threadUpdated(let existing) = $0 { return existing.id == incoming.id }
+                       return false
+                   }) {
+                    buffer[prevIdx] = event
+                } else {
+                    if buffer.count >= capacity {
+                        evictOneLocked()
+                    }
+                    buffer.append(event)
+                }
+            }
+        }
+        lock.unlock()
+        resumeTarget?.resume(returning: event)
+    }
+
+    func finish() {
+        var resumeTarget: CheckedContinuation<OrchestrationEvent?, Never>?
+        var terminateCallback: (@Sendable () -> Void)?
+        lock.lock()
+        if !isFinished {
+            isFinished = true
+            resumeTarget = waitingContinuation
+            waitingContinuation = nil
+            terminateCallback = onTerminate
+            onTerminate = nil
+        }
+        lock.unlock()
+        resumeTarget?.resume(returning: nil)
+        terminateCallback?()
+    }
+
+    func next() async -> OrchestrationEvent? {
+        if Task.isCancelled {
+            finish()
+            return nil
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<OrchestrationEvent?, Never>) in
+                lock.lock()
+                if !buffer.isEmpty {
+                    let event = buffer.removeFirst()
+                    lock.unlock()
+                    continuation.resume(returning: event)
+                    return
+                }
+                if isFinished {
+                    lock.unlock()
+                    continuation.resume(returning: nil)
+                    return
+                }
+                waitingContinuation = continuation
+                lock.unlock()
+            }
+        } onCancel: {
+            self.finish()
+        }
+    }
+
+    private func evictOneLocked() {
+        // Prefer dropping the oldest low-priority streaming delta first so lifecycle & terminal events are never lost.
+        if let deltaIdx = buffer.firstIndex(where: { Self.isLowPriority($0) }) {
+            buffer.remove(at: deltaIdx)
+            return
+        }
+        // Next prefer dropping an older `.threadUpdated` snapshot before any terminal/lifecycle event.
+        if let updateIdx = buffer.firstIndex(where: {
+            if case .threadUpdated = $0 { return true }
+            return false
+        }) {
+            buffer.remove(at: updateIdx)
+            return
+        }
+        // Hard cap fallback for completely abandoned consumers.
+        if !buffer.isEmpty {
+            buffer.removeFirst()
+        }
+    }
+
+    private static func isLowPriority(_ event: OrchestrationEvent) -> Bool {
+        if case .turnDelta = event {
+            return true
+        }
+        return false
+    }
+}
+
 /// Core thread, turn, queue, approval, checkpoint, and streaming event coordinator.
 actor OrchestrationEngine: OrchestrationServiceProtocol {
     private struct Subscriber {
         var filterThreadID: UUID?
-        var continuation: AsyncStream<OrchestrationEvent>.Continuation
+        var channel: BoundedEventChannel
     }
 
     private struct ActiveRun {
@@ -80,11 +193,22 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var canonicalRepoRoot: String = ""
         var concurrentPeerThreadIDs: Set<UUID> = []
         var wasInterruptedByUser: Bool = false
+        var interruptWaiterHoldsGate: Bool = false
         var thinkingStartedAt: Date?
         var firstTokenAt: Date?
         var toolCallStartTimes: [String: Date] = [:]
         var reportedStopReason: String?
         var reportedFailure: String?
+    }
+
+    private struct GateWaiter {
+        var isFinalize: Bool
+        var continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private struct ThreadGateState {
+        var isLocked: Bool = false
+        var waiters: [GateWaiter] = []
     }
 
     private enum PendingRequestKind: Sendable {
@@ -102,10 +226,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var subagentID: String
     }
 
+    private struct PendingRequestWaiter {
+        var id: UUID
+        var continuation: CheckedContinuation<RuntimeRequestResolution, Never>
+    }
+
     private struct PendingRuntimeRequest {
         var turnID: UUID
         var kind: PendingRequestKind
-        var continuations: [CheckedContinuation<RuntimeRequestResolution, Never>]
+        var waiters: [PendingRequestWaiter]
     }
 
     private let threadStore: ThreadStore
@@ -117,6 +246,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     private var activeSessions: [UUID: any T3ProviderSession] = [:]
     private var activeRuns: [UUID: ActiveRun] = [:]
+    private var threadGates: [UUID: ThreadGateState] = [:]
     private var subagentChildThreadIDs: [SubagentChildKey: UUID] = [:]
     private var pendingRequests: [RequestKey: PendingRuntimeRequest] = [:]
     private var resolvedRequests: [RequestKey: RuntimeRequestResolution] = [:]
@@ -182,11 +312,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     /// Recovers interrupted threads and optionally prepares eligible actively-running threads for auto-continuation.
+    /// Uses index pre-filtering so clean historical threads are never woken from disk on startup.
     func recoverInterruptedRuns(prepareAutoResume: Bool) async -> InterruptedRecoveryResult {
-        let all = await threadStore.listThreads(includeArchived: true)
+        let entries = await threadStore.indexEntries(includeArchived: true)
         var recovered: [AgentThreadRecord] = []
         var candidates: [AutoResumeCandidate] = []
-        for thread in all where activeRuns[thread.id] == nil && activeSessions[thread.id] == nil {
+        for entry in entries where activeRuns[entry.id] == nil && activeSessions[entry.id] == nil {
+            let mayNeedRecovery = entry.isRunning
+                || entry.latestTurnStatus?.isActive == true
+                || entry.needsRecoveryCheck == true
+            guard mayNeedRecovery, let thread = await threadStore.thread(id: entry.id) else { continue }
             guard Self.needsOrphanedRunRecovery(thread) else { continue }
             let candidate = prepareAutoResume ? Self.makeAutoResumeCandidate(from: thread) : nil
             if let updated = await recoverOrphanedThreadIfNeeded(
@@ -208,21 +343,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard !candidates.isEmpty, !AppEnvironment.isAppStore else { return [] }
         var resumed: [UUID] = []
         for candidate in candidates {
-            guard activeRuns[candidate.threadID] == nil,
-                  let fresh = await threadStore.thread(id: candidate.threadID),
-                  !fresh.isArchived,
-                  !fresh.isRunning,
-                  !Self.isAwaitingInteractiveQuestion(fresh) else {
-                continue
+            let started = await withThreadGate(candidate.threadID) { () -> Bool in
+                guard activeRuns[candidate.threadID] == nil,
+                      let fresh = await threadStore.thread(id: candidate.threadID),
+                      !fresh.isArchived,
+                      !fresh.isRunning,
+                      !Self.isAwaitingInteractiveQuestion(fresh) else {
+                    return false
+                }
+                return (try? await startTurn(
+                    on: fresh,
+                    text: candidate.continuationText,
+                    attachments: [],
+                    interactionMode: candidate.interactionMode,
+                    modelSelection: candidate.modelSelection,
+                    isAutoResumeContinuation: true
+                )) != nil
             }
-            if (try? await startTurn(
-                on: fresh,
-                text: candidate.continuationText,
-                attachments: [],
-                interactionMode: candidate.interactionMode,
-                modelSelection: candidate.modelSelection,
-                isAutoResumeContinuation: true
-            )) != nil {
+            if started {
                 resumed.append(candidate.threadID)
             }
         }
@@ -264,6 +402,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
         }
         try? await threadStore.flush()
+        AgentDraftStorage.flushAllPendingWrites()
     }
 
     private func recoverOrphanedThreadIfNeeded(
@@ -313,12 +452,68 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     func eventStream(for threadID: UUID? = nil) async -> AsyncStream<OrchestrationEvent> {
         let subscriberID = UUID()
-        let (stream, continuation) = AsyncStream<OrchestrationEvent>.makeStream()
-        subscribers[subscriberID] = Subscriber(filterThreadID: threadID, continuation: continuation)
-        continuation.onTermination = { [weak self] _ in
+        let channel = BoundedEventChannel(capacity: 512) { [weak self] in
             Task { await self?.removeSubscriber(id: subscriberID) }
         }
-        return stream
+        subscribers[subscriberID] = Subscriber(filterThreadID: threadID, channel: channel)
+        return AsyncStream {
+            await channel.next()
+        } onCancel: {
+            channel.finish()
+        }
+    }
+
+    // MARK: - Per-Thread Serialization Gate
+
+    private func withThreadGate<T: Sendable>(
+        _ threadID: UUID,
+        _ operation: () async throws -> T
+    ) async rethrows -> T {
+        _ = await acquireThreadGate(threadID, isFinalize: false)
+        defer { releaseThreadGate(threadID) }
+        return try await operation()
+    }
+
+    /// Returns `true` if this caller owns the gate lock and must release it, or `false` if ownership
+    /// was temporarily delegated by an interrupting gate holder awaiting `run.task.value`.
+    private func acquireThreadGate(_ threadID: UUID, isFinalize: Bool) async -> Bool {
+        if isFinalize, activeRuns[threadID]?.interruptWaiterHoldsGate == true {
+            return false
+        }
+        var state = threadGates[threadID] ?? ThreadGateState()
+        if !state.isLocked {
+            state.isLocked = true
+            threadGates[threadID] = state
+            return true
+        }
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            var current = threadGates[threadID] ?? ThreadGateState(isLocked: true)
+            current.waiters.append(GateWaiter(isFinalize: isFinalize, continuation: continuation))
+            threadGates[threadID] = current
+        }
+    }
+
+    private func releaseThreadGate(_ threadID: UUID) {
+        guard var state = threadGates[threadID] else { return }
+        if !state.waiters.isEmpty {
+            let next = state.waiters.removeFirst()
+            threadGates[threadID] = state
+            next.continuation.resume(returning: true)
+        } else {
+            threadGates.removeValue(forKey: threadID)
+        }
+    }
+
+    /// Wakes a queued `finalizeTurn` waiter without transferring gate ownership so `handleInterruptRun`
+    /// can safely `await run.task.value` while holding the thread gate.
+    private func handOffWaitingFinalizeIfNeeded(for threadID: UUID) {
+        guard var state = threadGates[threadID],
+              let idx = state.waiters.firstIndex(where: \.isFinalize) else {
+            return
+        }
+        let waiter = state.waiters.remove(at: idx)
+        threadGates[threadID] = state
+        waiter.continuation.resume(returning: false)
     }
 
     @discardableResult
@@ -345,14 +540,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
 
         case .archiveThread(let threadID, let archived):
-            if archived, activeRuns[threadID] != nil {
-                _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
+            return try await withThreadGate(threadID) {
+                if archived, activeRuns[threadID] != nil {
+                    _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                }
+                guard let updated = try await threadStore.archive(id: threadID, archived: archived) else {
+                    throw OrchestrationError.threadNotFound(threadID)
+                }
+                broadcast(.threadUpdated(updated))
+                return updated
             }
-            guard let updated = try await threadStore.archive(id: threadID, archived: archived) else {
-                throw OrchestrationError.threadNotFound(threadID)
-            }
-            broadcast(.threadUpdated(updated))
-            return updated
 
         case .pinThread(let threadID, let pinned):
             guard let updated = try await threadStore.pin(id: threadID, pinned: pinned) else {
@@ -363,19 +560,32 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         case .renameThread(let threadID, let title, let isManual):
             let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let updated = try await updateThread(id: threadID) { record in
+            guard let mutation = try await threadStore.mutateReturning(id: threadID, { record -> Bool in
+                if !isManual && record.hasCustomTitle {
+                    return false
+                }
                 if !trimmed.isEmpty {
                     record.title = trimmed
                 }
-                record.hasCustomTitle = isManual
+                if isManual {
+                    record.hasCustomTitle = true
+                }
                 record.titleNeedsRefinement = false
                 record.updatedAt = Date()
+                return true
+            }) else {
+                throw OrchestrationError.threadNotFound(threadID)
             }
-            await propagateChildSubagentTitleIfNeeded(childThread: updated)
-            return updated
+            if mutation.result {
+                broadcast(.threadUpdated(mutation.record))
+                await propagateChildSubagentTitleIfNeeded(childThread: mutation.record)
+            }
+            return mutation.record
 
         case .deleteThread(let threadID):
-            try await handleDeleteThread(threadID: threadID)
+            try await withThreadGate(threadID) {
+                try await handleDeleteThreadUnlocked(threadID: threadID)
+            }
             return nil
 
         case .settleThread(let threadID):
@@ -410,21 +620,23 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
 
         case .setThreadWorktree(let threadID, let projectID, let repoRootPath, let worktreePath):
-            if activeRuns[threadID] != nil {
-                throw OrchestrationError.threadBusy(threadID)
-            }
-            if let existing = activeSessions.removeValue(forKey: threadID) {
-                await existing.close()
-            }
-            return try await updateThread(id: threadID) { record in
-                record.projectID = projectID
-                record.repoRootPath = repoRootPath
-                record.worktreePath = worktreePath
-                record.providerSessionID = nil
-                if !record.turns.isEmpty {
-                    record.pendingSessionRebuildReason = "worktree_changed"
+            return try await withThreadGate(threadID) {
+                if activeRuns[threadID] != nil {
+                    throw OrchestrationError.threadBusy(threadID)
                 }
-                record.updatedAt = Date()
+                if let existing = activeSessions.removeValue(forKey: threadID) {
+                    await existing.close()
+                }
+                return try await updateThread(id: threadID) { record in
+                    record.projectID = projectID
+                    record.repoRootPath = repoRootPath
+                    record.worktreePath = worktreePath
+                    record.providerSessionID = nil
+                    if !record.turns.isEmpty {
+                        record.pendingSessionRebuildReason = "worktree_changed"
+                    }
+                    record.updatedAt = Date()
+                }
             }
 
         case .updateThreadMetadata(let threadID, let title, let updateBranch, let branch, let updateWorktreePath, let worktreePath):
@@ -446,7 +658,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
 
         case .switchProvider(let threadID, let modelSelection):
-            return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
+            return try await withThreadGate(threadID) {
+                try await handleSwitchProviderUnlocked(threadID: threadID, modelSelection: modelSelection)
+            }
 
         case .dispatchMessage(let threadID, let text, let attachments, let mode, let clientMessageID, let composerContext, let modelSelection):
             return try await handleDispatchMessage(
@@ -461,10 +675,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
 
         case .interruptRun(let threadID, let clearQueue):
-            return try await handleInterruptRun(threadID: threadID, clearQueue: clearQueue)
+            return try await withThreadGate(threadID) {
+                try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: clearQueue)
+            }
 
         case .stopThread(let threadID):
-            return try await handleStopThread(threadID: threadID)
+            return try await withThreadGate(threadID) {
+                try await handleStopThreadUnlocked(threadID: threadID)
+            }
 
         case .editQueuedMessage(let threadID, let messageID, let text):
             return try await handleEditQueuedMessage(threadID: threadID, messageID: messageID, text: text)
@@ -488,7 +706,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
 
         case .setModelSelection(let threadID, let modelSelection):
-            return try await handleSetModelSelection(threadID: threadID, modelSelection: modelSelection)
+            return try await withThreadGate(threadID) {
+                try await handleSetModelSelectionUnlocked(threadID: threadID, modelSelection: modelSelection)
+            }
 
         case .resolveRuntimeRequest(let threadID, let requestID, let resolution):
             return try await handleResolveRuntimeRequest(
@@ -498,43 +718,79 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
 
         case .rollbackCheckpoint(let threadID, let turnID, let filesOnly):
-            return try await handleRollbackCheckpoint(
-                threadID: threadID,
-                turnID: turnID,
-                filesOnly: filesOnly
-            )
+            return try await withThreadGate(threadID) {
+                try await handleRollbackCheckpointUnlocked(
+                    threadID: threadID,
+                    turnID: turnID,
+                    filesOnly: filesOnly
+                )
+            }
 
         case .rewindThread(let threadID, let upToTurnID):
-            return try await handleRewindThread(threadID: threadID, upToTurnID: upToTurnID)
+            return try await withThreadGate(threadID) {
+                try await handleRewindThreadUnlocked(threadID: threadID, upToTurnID: upToTurnID)
+            }
         }
     }
 
     // MARK: - Runtime Request Continuation Bridge
 
-    /// Suspends until `resolveRuntimeRequest` is called for `(threadID, requestID)` or the run is interrupted.
+    /// Suspends until `resolveRuntimeRequest` is called for `(threadID, requestID)` or the run/task is cancelled.
     /// Safe across desktop UI and remote `t3-connect` callers.
     func awaitRuntimeRequestResolution(threadID: UUID, requestID: String) async -> RuntimeRequestResolution {
         let key = RequestKey(threadID: threadID, requestID: requestID)
         if let alreadyResolved = resolvedRequests.removeValue(forKey: key) {
             return alreadyResolved
         }
+        if Task.isCancelled || activeRuns[threadID] == nil || activeRuns[threadID]?.wasInterruptedByUser == true {
+            return RuntimeRequestResolution(decision: .cancel)
+        }
 
-        return await withCheckedContinuation { continuation in
-            if var pending = pendingRequests[key] {
-                pending.continuations.append(continuation)
-                pendingRequests[key] = pending
-            } else {
-                let turnID = activeRuns[threadID]?.turnID ?? UUID()
-                pendingRequests[key] = PendingRuntimeRequest(
-                    turnID: turnID,
-                    kind: .permission,
-                    continuations: [continuation]
-                )
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if let alreadyResolved = resolvedRequests.removeValue(forKey: key) {
+                    continuation.resume(returning: alreadyResolved)
+                    return
+                }
+                if Task.isCancelled || activeRuns[threadID] == nil || activeRuns[threadID]?.wasInterruptedByUser == true {
+                    continuation.resume(returning: RuntimeRequestResolution(decision: .cancel))
+                    return
+                }
+                let waiter = PendingRequestWaiter(id: waiterID, continuation: continuation)
+                if var pending = pendingRequests[key] {
+                    pending.waiters.append(waiter)
+                    pendingRequests[key] = pending
+                } else {
+                    let turnID = activeRuns[threadID]?.turnID ?? UUID()
+                    pendingRequests[key] = PendingRuntimeRequest(
+                        turnID: turnID,
+                        kind: .permission,
+                        waiters: [waiter]
+                    )
+                }
             }
+        } onCancel: {
+            Task { await self.cancelRuntimeRequestWaiter(key: key, waiterID: waiterID) }
         }
     }
 
+    private func cancelRuntimeRequestWaiter(key: RequestKey, waiterID: UUID) {
+        guard var pending = pendingRequests[key],
+              let idx = pending.waiters.firstIndex(where: { $0.id == waiterID }) else {
+            return
+        }
+        let waiter = pending.waiters.remove(at: idx)
+        if pending.waiters.isEmpty {
+            pendingRequests.removeValue(forKey: key)
+        } else {
+            pendingRequests[key] = pending
+        }
+        waiter.continuation.resume(returning: RuntimeRequestResolution(decision: .cancel))
+    }
+
     /// Applies an AI-generated or manually refined thread title while tracking whether a second-pass refinement is still needed.
+    /// Automatic background titles (`isManual == false`) never overwrite a thread whose user already set a custom title.
     @discardableResult
     func applyGeneratedThreadTitle(
         id: UUID,
@@ -543,16 +799,29 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         needsRefinement: Bool
     ) async throws -> AgentThreadRecord {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let updated = try await updateThread(id: id) { record in
+        guard let mutation = try await threadStore.mutateReturning(id: id, { record -> Bool in
+            if !isManual && record.hasCustomTitle {
+                return false
+            }
             if !trimmed.isEmpty {
                 record.title = trimmed
             }
-            record.hasCustomTitle = isManual
-            record.titleNeedsRefinement = isManual ? false : needsRefinement
+            if isManual {
+                record.hasCustomTitle = true
+                record.titleNeedsRefinement = false
+            } else {
+                record.titleNeedsRefinement = needsRefinement
+            }
             record.updatedAt = Date()
+            return true
+        }) else {
+            throw OrchestrationError.threadNotFound(id)
         }
-        await propagateChildSubagentTitleIfNeeded(childThread: updated)
-        return updated
+        if mutation.result {
+            broadcast(.threadUpdated(mutation.record))
+            await propagateChildSubagentTitleIfNeeded(childThread: mutation.record)
+        }
+        return mutation.record
     }
 
     /// Marks a thread as read and emits a `.threadUpdated` event when its unread state changes.
@@ -738,20 +1007,46 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return forked
     }
 
-    private func handleDeleteThread(threadID: UUID) async throws {
+    private func handleDeleteThreadUnlocked(threadID: UUID) async throws {
         if activeRuns[threadID] != nil {
-            _ = try? await handleStopThread(threadID: threadID)
+            _ = try? await handleStopThreadUnlocked(threadID: threadID)
         } else if let session = activeSessions.removeValue(forKey: threadID) {
             await session.close()
         }
         cancelPendingRequests(for: threadID, decision: .cancel)
         pruneResolvedRequests(for: threadID)
+        pruneSubagentChildCache(forThreadID: threadID)
         try await threadStore.delete(id: threadID)
         await checkpointService.deleteCheckpoints(forThreadID: threadID)
         broadcast(.threadDeleted(threadID: threadID))
     }
 
-    private func handleSwitchProvider(threadID: UUID, modelSelection: ModelSelection) async throws -> AgentThreadRecord {
+    private func pruneSubagentChildCache(forThreadID threadID: UUID) {
+        subagentChildThreadIDs = subagentChildThreadIDs.filter { key, value in
+            key.parentThreadID != threadID && value != threadID
+        }
+    }
+
+    private func pruneOrphanedSubagentChildCache(forParentThreadID parentThreadID: UUID, remainingTurns: [AgentTurnRecord]) {
+        var keptSubagentIDs: Set<String> = []
+        var keptChildThreadIDs: Set<UUID> = []
+        for turn in remainingTurns {
+            for item in turn.items {
+                if case .subagent(let subID, _, _, _, _, _, _, _, _, let childTID, _, _, _) = item.kind {
+                    keptSubagentIDs.insert(subID)
+                    if let childTID {
+                        keptChildThreadIDs.insert(childTID)
+                    }
+                }
+            }
+        }
+        subagentChildThreadIDs = subagentChildThreadIDs.filter { key, value in
+            guard key.parentThreadID == parentThreadID else { return true }
+            return keptSubagentIDs.contains(key.subagentID) || keptChildThreadIDs.contains(value)
+        }
+    }
+
+    private func handleSwitchProviderUnlocked(threadID: UUID, modelSelection: ModelSelection) async throws -> AgentThreadRecord {
         guard let initial = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
@@ -768,7 +1063,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         if providerChanged {
             if activeRuns[threadID] != nil {
-                _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
+                _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
             }
             if let oldSession = activeSessions.removeValue(forKey: threadID) {
                 await oldSession.close()
@@ -791,7 +1086,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return updated
     }
 
-    private func handleSetModelSelection(threadID: UUID, modelSelection: ModelSelection) async throws -> AgentThreadRecord {
+    private func handleSetModelSelectionUnlocked(threadID: UUID, modelSelection: ModelSelection) async throws -> AgentThreadRecord {
         guard let existing = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
@@ -805,7 +1100,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
         if existing.modelSelection.provider != modelSelection.provider
             || existingInstanceID != nextInstanceID {
-            return try await handleSwitchProvider(threadID: threadID, modelSelection: modelSelection)
+            return try await handleSwitchProviderUnlocked(threadID: threadID, modelSelection: modelSelection)
         }
         if let session = activeSessions[threadID] {
             try? await session.updateModelSelection(modelSelection)
@@ -876,6 +1171,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    private enum DispatchSteerPreparation: Sendable {
+        case completed(AgentThreadRecord)
+        case performExternalSteer(session: any T3ProviderSession, targetTurnID: UUID?)
+    }
+
     private func handleDispatchMessage(
         threadID: UUID,
         text: String,
@@ -889,9 +1189,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         guard !AppEnvironment.isAppStore else {
             throw OrchestrationError.unsupportedInAppStore
         }
-        guard let initial = await threadStore.thread(id: threadID) else {
-            throw OrchestrationError.threadNotFound(threadID)
-        }
         let extracted = AgentPromptContextEnvelope.extract(from: text, composerContext: composerContext)
         let cleanTrimmed = extracted.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -899,140 +1196,185 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.emptyMessage
         }
 
-        if activeRuns[threadID] == nil && activeSessions[threadID] == nil && Self.needsOrphanedRunRecovery(initial) {
-            _ = await recoverOrphanedThreadIfNeeded(id: threadID)
-        }
+        let preparation: DispatchSteerPreparation = try await withThreadGate(threadID) {
+            guard let initial = await threadStore.thread(id: threadID) else {
+                throw OrchestrationError.threadNotFound(threadID)
+            }
+            if activeRuns[threadID] == nil && activeSessions[threadID] == nil && Self.needsOrphanedRunRecovery(initial) {
+                _ = await recoverOrphanedThreadIfNeeded(id: threadID)
+            }
 
-        let currentSnapshot = await threadStore.thread(id: threadID) ?? initial
-        let isBusy = activeRuns[threadID] != nil || currentSnapshot.isRunning
+            let currentSnapshot = await threadStore.thread(id: threadID) ?? initial
+            let isBusy = activeRuns[threadID] != nil || currentSnapshot.isRunning
 
-        if isBusy {
-            switch mode {
-            case .queueAfterActive:
-                return try await enqueueQueuedMessage(
-                    threadID: threadID,
-                    text: text,
-                    attachments: attachments,
-                    clientMessageID: clientMessageID,
-                    composerContext: composerContext,
-                    modelSelection: modelSelection
-                )
-
-            case .steerActive:
-                if let session = activeSessions[threadID] {
-                    if let modelSelection, !Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
-                        _ = try? await handleSetModelSelection(threadID: threadID, modelSelection: modelSelection)
-                    }
-                    do {
-                        try await session.steer(extracted.fullPrompt ?? extracted.userMessage, attachments: attachments)
-                        let activeTurnID = activeRuns[threadID]?.turnID
-                        let displayText = cleanTrimmed.isEmpty ? trimmed : cleanTrimmed
-                        let now = Date()
-                        return try await updateThread(id: threadID) { record in
-                            if let activeTurnID,
-                               let idx = record.turns.firstIndex(where: { $0.id == activeTurnID }) {
-                                record.turns[idx].items.append(AgentTurnItem(
-                                    id: explicitTurnID ?? UUID(),
-                                    createdAt: now,
-                                    kind: .userSteerMessage(
-                                        text: displayText,
-                                        fullPrompt: extracted.fullPrompt,
-                                        attachments: attachments,
-                                        timestamp: now
-                                    ),
-                                    composerContext: composerContext
-                                ))
-                                record.updatedAt = now
-                            }
-                        }
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        // Mirror t3code: if the active turn finished concurrently during steer delivery, fall through
-                        // and start a fresh turn immediately; if still active (steer declined), queue gracefully.
-                        let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
-                        let stillBusy = activeRuns[threadID] != nil || storedRunning
-                        if stillBusy {
-                            return try await enqueueQueuedMessage(
-                                threadID: threadID,
-                                text: text,
-                                attachments: attachments,
-                                clientMessageID: clientMessageID,
-                                composerContext: composerContext,
-                                modelSelection: modelSelection
-                            )
-                        }
-                    }
-                } else {
-                    return try await enqueueQueuedMessage(
+            if isBusy {
+                switch mode {
+                case .queueAfterActive, .startImmediately:
+                    return .completed(try await enqueueQueuedMessage(
                         threadID: threadID,
                         text: text,
                         attachments: attachments,
                         clientMessageID: clientMessageID,
                         composerContext: composerContext,
                         modelSelection: modelSelection
-                    )
-                }
+                    ))
 
-            case .restartActive:
-                _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
-                guard activeRuns[threadID] == nil else {
-                    throw OrchestrationError.threadBusy(threadID)
-                }
+                case .steerActive:
+                    if let session = activeSessions[threadID] {
+                        if let modelSelection, !Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
+                            _ = try? await handleSetModelSelectionUnlocked(threadID: threadID, modelSelection: modelSelection)
+                        }
+                        // Release thread gate before invoking external `session.steer(...)` so concurrent turn finalization
+                        // cannot deadlock if steer waits for turn completion.
+                        return .performExternalSteer(session: session, targetTurnID: activeRuns[threadID]?.turnID)
+                    } else {
+                        return .completed(try await enqueueQueuedMessage(
+                            threadID: threadID,
+                            text: text,
+                            attachments: attachments,
+                            clientMessageID: clientMessageID,
+                            composerContext: composerContext,
+                            modelSelection: modelSelection
+                        ))
+                    }
 
-            case .startImmediately:
-                // Mirror t3code: dispatching while a turn is active queues behind the running turn instead of failing.
-                return try await enqueueQueuedMessage(
-                    threadID: threadID,
-                    text: text,
-                    attachments: attachments,
-                    clientMessageID: clientMessageID,
-                    composerContext: composerContext,
-                    modelSelection: modelSelection
-                )
-            }
-        }
-
-        if !isBusy, Self.isAwaitingInteractiveQuestion(currentSnapshot), mode != .queueAfterActive {
-            _ = try? await updateThread(id: threadID) { record in
-                let now = Date()
-                record.questionDraftsByRequestID.removeAll()
-                for idx in record.turns.indices where record.turns[idx].status.isActive || Self.hasActiveItem(in: record.turns[idx]) {
-                    Self.cancelActiveItems(in: &record.turns[idx], at: now)
-                    if record.turns[idx].status.isActive {
-                        record.turns[idx].status = .cancelled
-                        record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
+                case .restartActive:
+                    _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                    guard activeRuns[threadID] == nil else {
+                        throw OrchestrationError.threadBusy(threadID)
                     }
                 }
-                if record.latestTurnStatus?.isActive == true {
-                    record.latestTurnStatus = .cancelled
+            }
+
+            return .completed(try await startNewTurnAfterIdleCheck(
+                threadID: threadID,
+                text: text,
+                attachments: attachments,
+                mode: mode,
+                turnID: explicitTurnID,
+                clientMessageID: clientMessageID,
+                composerContext: composerContext,
+                modelSelection: modelSelection
+            ))
+        }
+
+        switch preparation {
+        case .completed(let record):
+            return record
+
+        case .performExternalSteer(let session, let targetTurnID):
+            do {
+                try await session.steer(extracted.fullPrompt ?? extracted.userMessage, attachments: attachments)
+                let displayText = cleanTrimmed.isEmpty ? trimmed : cleanTrimmed
+                let now = Date()
+                return try await withThreadGate(threadID) {
+                    let resolvedTurnID = activeRuns[threadID]?.turnID ?? targetTurnID
+                    return try await updateThread(id: threadID) { record in
+                        if let resolvedTurnID,
+                           let idx = record.turns.firstIndex(where: { $0.id == resolvedTurnID }) {
+                            record.turns[idx].items.append(AgentTurnItem(
+                                id: explicitTurnID ?? UUID(),
+                                createdAt: now,
+                                kind: .userSteerMessage(
+                                    text: displayText,
+                                    fullPrompt: extracted.fullPrompt,
+                                    attachments: attachments,
+                                    timestamp: now
+                                ),
+                                composerContext: composerContext
+                            ))
+                            record.updatedAt = now
+                        }
+                    }
                 }
-                record.updatedAt = now
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Re-acquire thread gate to inspect authoritative post-steer state atomically with `finalizeTurn`:
+                // if still active (steer declined), queue gracefully; if turn finished concurrently, start immediately.
+                return try await withThreadGate(threadID) {
+                    let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
+                    let stillBusy = activeRuns[threadID] != nil || storedRunning
+                    if stillBusy {
+                        return try await enqueueQueuedMessage(
+                            threadID: threadID,
+                            text: text,
+                            attachments: attachments,
+                            clientMessageID: clientMessageID,
+                            composerContext: composerContext,
+                            modelSelection: modelSelection
+                        )
+                    }
+                    return try await startNewTurnAfterIdleCheck(
+                        threadID: threadID,
+                        text: text,
+                        attachments: attachments,
+                        mode: mode,
+                        turnID: explicitTurnID,
+                        clientMessageID: clientMessageID,
+                        composerContext: composerContext,
+                        modelSelection: modelSelection
+                    )
+                }
             }
         }
+    }
 
-        if let modelSelection,
-           let preStartSnapshot = await threadStore.thread(id: threadID),
-           preStartSnapshot.modelSelection != modelSelection || Self.switchesProvider(from: preStartSnapshot, to: modelSelection) {
-            _ = try await handleSetModelSelection(threadID: threadID, modelSelection: modelSelection)
-        }
-
-        guard let fresh = await threadStore.thread(id: threadID) else {
+    private func startNewTurnAfterIdleCheck(
+        threadID: UUID,
+        text: String,
+        attachments: [ChatAttachment],
+        mode: MessageDispatchMode,
+        turnID explicitTurnID: UUID?,
+        clientMessageID: String?,
+        composerContext: JSONValue?,
+        modelSelection: ModelSelection?
+    ) async throws -> AgentThreadRecord {
+        guard let currentSnapshot = await threadStore.thread(id: threadID) else {
             throw OrchestrationError.threadNotFound(threadID)
         }
+        let clearPendingQuestion = Self.isAwaitingInteractiveQuestion(currentSnapshot) && mode != .queueAfterActive
+
+        // Apply provider switch side-effects (closing old session or updating live session model) without an extra disk write;
+        // the metadata update is merged directly into `startTurn`'s atomic write.
+        var didSwitchProvider = false
+        var updatedModelSelection: ModelSelection? = nil
+        var updatedInstanceID: String? = nil
+        if let modelSelection,
+           currentSnapshot.modelSelection != modelSelection || Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
+            let nextInstanceID = ProviderRegistry.effectiveInstanceID(
+                modelSelection.instanceID,
+                for: modelSelection.provider
+            )
+            if Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
+                didSwitchProvider = true
+                if let oldSession = activeSessions.removeValue(forKey: threadID) {
+                    await oldSession.close()
+                }
+            } else if let session = activeSessions[threadID] {
+                try? await session.updateModelSelection(modelSelection)
+            }
+            updatedModelSelection = modelSelection
+            updatedInstanceID = nextInstanceID
+        }
+
         return try await startTurn(
-            on: fresh,
+            on: currentSnapshot,
             text: text,
             attachments: attachments,
             composerContext: composerContext,
-            interactionMode: fresh.interactionMode,
-            modelSelection: fresh.modelSelection,
+            interactionMode: currentSnapshot.interactionMode,
+            modelSelection: updatedModelSelection ?? currentSnapshot.modelSelection,
             turnID: explicitTurnID,
-            clientMessageID: clientMessageID
+            clientMessageID: clientMessageID,
+            applyModelSelectionUpdate: updatedModelSelection,
+            applyProviderInstanceID: updatedInstanceID,
+            didSwitchProvider: didSwitchProvider,
+            clearPendingQuestionBeforeStart: clearPendingQuestion
         )
     }
 
-    private func handleInterruptRun(threadID: UUID, clearQueue: Bool) async throws -> AgentThreadRecord {
+    private func handleInterruptRunUnlocked(threadID: UUID, clearQueue: Bool) async throws -> AgentThreadRecord {
         guard await threadStore.thread(id: threadID) != nil else {
             throw OrchestrationError.threadNotFound(threadID)
         }
@@ -1041,7 +1383,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         if var run = activeRuns[threadID] {
             run.wasInterruptedByUser = true
+            run.interruptWaiterHoldsGate = true
             activeRuns[threadID] = run
+            handOffWaitingFinalizeIfNeeded(for: threadID)
             if let session = activeSessions[threadID] {
                 try? await session.interrupt()
             }
@@ -1051,33 +1395,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         return try await updateThread(id: threadID) { record in
             let now = Date()
-            record.questionDraftsByRequestID.removeAll()
-            let hasActiveWork = record.isRunning
-                || record.latestTurnStatus?.isActive == true
-                || record.subagentMetadata?.status.isActive == true
-                || record.turns.contains { $0.status.isActive || Self.hasActiveItem(in: $0) }
-                || record.swarmBoardState?.needsFinalization == true
-            if hasActiveWork {
-                record.isRunning = false
-                for idx in record.turns.indices where record.turns[idx].status.isActive || Self.hasActiveItem(in: record.turns[idx]) {
-                    Self.cancelActiveItems(in: &record.turns[idx], at: now)
-                    if record.turns[idx].status.isActive {
-                        record.turns[idx].status = .cancelled
-                        record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
-                    }
-                }
-                if record.latestTurnStatus?.isActive == true {
-                    record.latestTurnStatus = .cancelled
-                }
-                if var meta = record.subagentMetadata, meta.status.isActive {
-                    meta.status = .cancelled
-                    meta.finishedAt = meta.finishedAt ?? now
-                    record.subagentMetadata = meta
-                }
-                if let boardState = record.swarmBoardState, boardState.needsFinalization {
-                    record.swarmBoardState = boardState.finalizedForEndedSession()
-                }
-            }
+            _ = record.settleActiveState(markSettled: false, at: now)
             if clearQueue && !record.queuedMessages.isEmpty {
                 record.queuedMessages.removeAll()
             }
@@ -1085,8 +1403,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
-    private func handleStopThread(threadID: UUID) async throws -> AgentThreadRecord {
-        let updated = try await handleInterruptRun(threadID: threadID, clearQueue: true)
+    private func handleStopThreadUnlocked(threadID: UUID) async throws -> AgentThreadRecord {
+        let updated = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: true)
         if let session = activeSessions.removeValue(forKey: threadID) {
             await session.close()
         }
@@ -1228,8 +1546,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let postRestartContinuation = mutation.result
 
         if let pending {
-            for continuation in pending.continuations {
-                continuation.resume(returning: resolution)
+            for waiter in pending.waiters {
+                waiter.continuation.resume(returning: resolution)
             }
         } else if isLiveSession {
             resolvedRequests[key] = resolution
@@ -1254,13 +1572,21 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 questions: postRestartContinuation.questions,
                 resolution: postRestartContinuation.resolution
             )
-            if let started = try? await startTurn(
-                on: record,
-                text: promptText,
-                attachments: [],
-                interactionMode: record.interactionMode,
-                modelSelection: record.modelSelection
-            ) {
+            let started = await withThreadGate(threadID) { () -> AgentThreadRecord? in
+                guard activeRuns[threadID] == nil,
+                      let fresh = await threadStore.thread(id: threadID),
+                      !fresh.isRunning else {
+                    return nil
+                }
+                return try? await startTurn(
+                    on: fresh,
+                    text: promptText,
+                    attachments: [],
+                    interactionMode: fresh.interactionMode,
+                    modelSelection: fresh.modelSelection
+                )
+            }
+            if let started {
                 return started
             }
         }
@@ -1316,13 +1642,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             || normTitle == "question"
     }
 
-    private func handleRollbackCheckpoint(
+    private func handleRollbackCheckpointUnlocked(
         threadID: UUID,
         turnID: UUID,
         filesOnly: Bool
     ) async throws -> AgentThreadRecord {
         if activeRuns[threadID] != nil {
-            _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
+            _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
         }
 
         guard let existing = await threadStore.thread(id: threadID) else {
@@ -1393,6 +1719,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.threadNotFound(threadID)
         }
 
+        if !filesOnly {
+            pruneOrphanedSubagentChildCache(forParentThreadID: threadID, remainingTurns: mutation.record.turns)
+        }
         for removedTurnID in mutation.result {
             await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
         }
@@ -1402,12 +1731,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return mutation.record
     }
 
-    private func handleRewindThread(
+    private func handleRewindThreadUnlocked(
         threadID: UUID,
         upToTurnID: UUID
     ) async throws -> AgentThreadRecord {
         if activeRuns[threadID] != nil {
-            _ = try await handleInterruptRun(threadID: threadID, clearQueue: false)
+            _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
         }
 
         if let oldSession = activeSessions.removeValue(forKey: threadID) {
@@ -1454,6 +1783,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             throw OrchestrationError.threadNotFound(threadID)
         }
 
+        pruneOrphanedSubagentChildCache(forParentThreadID: threadID, remainingTurns: mutation.record.turns)
         for removedTurnID in mutation.result {
             await checkpointService.deleteCheckpoint(threadID: threadID, turnID: removedTurnID)
         }
@@ -1464,6 +1794,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     // MARK: - Turn Execution & Streaming Accumulation
 
+    private struct PreparedTurnCheckpoint: Sendable {
+        var snapshotID: UUID
+        var prevTurnID: UUID?
+        var frozenPrevFiles: [TurnChangedFile]?
+    }
+
     private func startTurn(
         on existingRecord: AgentThreadRecord,
         text: String,
@@ -1473,7 +1809,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         modelSelection: ModelSelection?,
         turnID explicitTurnID: UUID? = nil,
         clientMessageID: String? = nil,
-        isAutoResumeContinuation: Bool = false
+        isAutoResumeContinuation: Bool = false,
+        consumeQueuedMessageID: UUID? = nil,
+        applyModelSelectionUpdate: ModelSelection? = nil,
+        applyProviderInstanceID: String? = nil,
+        didSwitchProvider: Bool = false,
+        clearPendingQuestionBeforeStart: Bool = false
     ) async throws -> AgentThreadRecord {
         guard activeRuns[existingRecord.id] == nil else {
             throw OrchestrationError.threadBusy(existingRecord.id)
@@ -1520,6 +1861,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         } else if !existingRecord.turns.isEmpty {
             let willNeedPortableRecovery: Bool = {
                 if existingRecord.pendingNativeRollbackAssistantMessageID != nil { return false }
+                if didSwitchProvider { return true }
                 if existingRecord.pendingSessionRebuildReason != nil { return true }
                 if existingRecord.providerSessionID == nil { return true }
                 if let lastProvider = existingRecord.turns.last?.modelSelection?.provider,
@@ -1529,7 +1871,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 return false
             }()
             if willNeedPortableRecovery {
-                let reason = existingRecord.pendingSessionRebuildReason ?? "session_recreated"
+                let reason = didSwitchProvider
+                    ? "provider_switch"
+                    : (existingRecord.pendingSessionRebuildReason ?? "session_recreated")
                 let portable = PortableContextHandoff.buildPortableHistoryContext(
                     for: existingRecord,
                     turns: existingRecord.turns,
@@ -1562,6 +1906,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 throw OrchestrationError.threadBusy(threadID)
             }
             let now = Date()
+            if clearPendingQuestionBeforeStart {
+                _ = record.settleActiveState(markSettled: false, at: now)
+            }
+            if let applyModelSelectionUpdate {
+                record.modelSelection = applyModelSelectionUpdate
+            }
+            if let applyProviderInstanceID {
+                record.providerInstanceID = applyProviderInstanceID
+            }
+            if didSwitchProvider {
+                record.providerSessionID = nil
+                if !record.turns.isEmpty {
+                    record.pendingSessionRebuildReason = "provider_switch"
+                }
+            }
+            if let consumeQueuedMessageID,
+               let qIdx = record.queuedMessages.firstIndex(where: { $0.id == consumeQueuedMessageID }) {
+                record.queuedMessages.remove(at: qIdx)
+            }
             let previousTurn = record.turns.last
             let rebuildReason = record.pendingSessionRebuildReason
             record.pendingSessionRebuildReason = nil
@@ -1676,43 +2039,42 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         turnID: UUID,
         prevTurnID: UUID?,
         cwd: URL
-    ) async {
+    ) async -> PreparedTurnCheckpoint? {
         guard let repoRoot = await Git.repositoryRoot(for: cwd),
               let snapshot = try? await checkpointService.capture(threadID: threadID, turnID: turnID, repoRoot: repoRoot) else {
-            return
+            return nil
         }
         guard !Task.isCancelled else {
             await checkpointService.deleteCheckpoint(threadID: threadID, turnID: turnID)
-            return
+            return nil
         }
-        let prevTurnNeedsFreeze: Bool
+        var prevTurnForFreeze: AgentTurnRecord?
         if let prevTurnID,
            let existing = await threadStore.thread(id: threadID),
-           let prevTurn = existing.turns.first(where: { $0.id == prevTurnID }) {
-            prevTurnNeedsFreeze = prevTurn.changedFiles.contains { $0.toTreeOID == nil }
+           let prevTurn = existing.turns.first(where: { $0.id == prevTurnID }),
+           prevTurn.changedFiles.contains(where: { $0.toTreeOID == nil }) {
+            prevTurnForFreeze = prevTurn
+        }
+        let frozenPrevFiles: [TurnChangedFile]?
+        if let prevTurn = prevTurnForFreeze,
+           let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurn.id) {
+            let rawFrozen = await checkpointService.changedFiles(from: prevSnapshot, to: snapshot)
+            frozenPrevFiles = await isolateSessionChangedFiles(
+                rawFrozen,
+                threadID: threadID,
+                turnID: prevTurn.id,
+                preSnapshot: prevSnapshot,
+                activeRun: nil,
+                turnEndOverride: prevTurn.finishedAt ?? Date()
+            )
         } else {
-            prevTurnNeedsFreeze = false
+            frozenPrevFiles = nil
         }
-        let frozenPrevFiles: [TurnChangedFile]
-        if prevTurnNeedsFreeze,
-           let prevTurnID,
-           let prevSnapshot = await checkpointService.snapshot(threadID: threadID, turnID: prevTurnID) {
-            frozenPrevFiles = await checkpointService.changedFiles(from: prevSnapshot, to: snapshot)
-        } else {
-            frozenPrevFiles = []
-        }
-        if let updated = try? await threadStore.mutate(id: threadID, { record in
-            if let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) {
-                record.turns[turnIdx].checkpointID = snapshot.id
-            }
-            if prevTurnNeedsFreeze,
-               let prevTurnID,
-               let prevIdx = record.turns.firstIndex(where: { $0.id == prevTurnID }) {
-                record.turns[prevIdx].changedFiles = frozenPrevFiles
-            }
-        }) {
-            broadcast(.threadUpdated(updated))
-        }
+        return PreparedTurnCheckpoint(
+            snapshotID: snapshot.id,
+            prevTurnID: prevTurnForFreeze?.id,
+            frozenPrevFiles: frozenPrevFiles
+        )
     }
 
     private func executeTurnTask(
@@ -1744,9 +2106,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var thrownFailureMessage: String?
 
         do {
-            // Capture the pre-turn Git checkpoint concurrently with session startup so neither blocks user bubble display
-            // and the workspace tree is snapshotted before `sendPrompt` executes any edits.
-            async let checkpointReady: Void = captureTurnCheckpointIfGitRepo(
+            // Capture the pre-turn Git checkpoint concurrently with session startup, then persist
+            // session ID, handover metadata, checkpoint ID, and frozen previous-turn diff in ONE merged write.
+            async let checkpointReady = captureTurnCheckpointIfGitRepo(
                 threadID: threadID,
                 turnID: turnID,
                 prevTurnID: prevTurnID,
@@ -1760,7 +2122,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
             )
-            await reconcileTurnSessionAndHandover(
+            let preparedCheckpoint = await checkpointReady
+            await persistPrePromptTurnSetup(
                 threadID: threadID,
                 turnID: turnID,
                 actualSessionID: TurnHandoverInfo.normalizedNonEmpty(session.sessionID),
@@ -1770,9 +2133,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 previousModelSelection: previousModelSelection,
                 previousSessionID: previousSessionID,
                 currentModelSelection: modelSelection,
-                rebuildReason: rebuildReason
+                rebuildReason: rebuildReason,
+                preparedCheckpoint: preparedCheckpoint
             )
-            _ = await checkpointReady
 
             try Task.checkCancellation()
 
@@ -1807,7 +2170,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
     }
 
-    private func reconcileTurnSessionAndHandover(
+    private func persistPrePromptTurnSetup(
         threadID: UUID,
         turnID: UUID,
         actualSessionID: String?,
@@ -1817,7 +2180,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         previousModelSelection: ModelSelection?,
         previousSessionID: String?,
         currentModelSelection: ModelSelection,
-        rebuildReason: String?
+        rebuildReason: String?,
+        preparedCheckpoint: PreparedTurnCheckpoint?
     ) async {
         let sessionWasRecreated: Bool = {
             guard hadPreviousTurn, !reusedActiveSession else { return false }
@@ -1839,17 +2203,37 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
             : nil
 
-        guard actualSessionID != nil || resolvedHandover != nil else { return }
-        if let updated = try? await threadStore.mutate(id: threadID, { record in
-            guard let idx = record.turns.firstIndex(where: { $0.id == turnID }) else { return }
-            if let actualSessionID {
-                record.turns[idx].providerSessionID = actualSessionID
+        guard actualSessionID != nil || resolvedHandover != nil || preparedCheckpoint != nil else { return }
+        if let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> Bool in
+            var changed = false
+            if let actualSessionID, record.providerSessionID != actualSessionID {
+                record.providerSessionID = actualSessionID
+                changed = true
             }
-            if let resolvedHandover {
-                record.turns[idx].handover = resolvedHandover
+            if let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) {
+                if let actualSessionID, record.turns[turnIdx].providerSessionID != actualSessionID {
+                    record.turns[turnIdx].providerSessionID = actualSessionID
+                    changed = true
+                }
+                if let resolvedHandover, record.turns[turnIdx].handover != resolvedHandover {
+                    record.turns[turnIdx].handover = resolvedHandover
+                    changed = true
+                }
+                if let preparedCheckpoint, record.turns[turnIdx].checkpointID != preparedCheckpoint.snapshotID {
+                    record.turns[turnIdx].checkpointID = preparedCheckpoint.snapshotID
+                    changed = true
+                }
             }
-        }) {
-            broadcast(.threadUpdated(updated))
+            if let preparedCheckpoint,
+               let prevTurnID = preparedCheckpoint.prevTurnID,
+               let frozenPrevFiles = preparedCheckpoint.frozenPrevFiles,
+               let prevIdx = record.turns.firstIndex(where: { $0.id == prevTurnID }) {
+                record.turns[prevIdx].changedFiles = frozenPrevFiles
+                changed = true
+            }
+            return changed
+        }), mutation.result {
+            broadcast(.threadUpdated(mutation.record))
         }
     }
 
@@ -1996,30 +2380,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             )
         }
         activeSessions[threadID] = session
-
-        let sessionID = session.sessionID
-        if !sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            _ = try? await threadStore.mutate(id: threadID) { record in
-                if record.providerSessionID != sessionID {
-                    record.providerSessionID = sessionID
-                }
-            }
-        }
         return (session, false)
-    }
-
-    private struct DeltaMutationResult: Sendable {
-        var nextThinkingStartedAt: Date?
-        var firstTokenAt: Date?
-        var startedToolID: String?
-        var startedToolAt: Date?
-        var reportedStopReason: String?
-        var reportedFailure: String?
-        var pendingKindToRegister: PendingRequestKind?
-        var openedRequestID: String?
-        var openedRequestTitle: String?
-        var openedRequestDetail: String?
-        var openedRequestQuestions: [UserInputQuestion] = []
     }
 
     private func applyDelta(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID) async {
@@ -2038,20 +2399,49 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return
         }
 
+        // Pre-register runtime request kind BEFORE awaiting persistence so concurrent `awaitRuntimeRequestResolution`
+        // and `resolveRuntimeRequest` never race on a missing `pendingRequests` entry.
+        switch delta {
+        case .permissionRequested(let id, _, _, _, _, _):
+            let key = RequestKey(threadID: threadID, requestID: id)
+            if resolvedRequests[key] == nil {
+                if pendingRequests[key] == nil {
+                    pendingRequests[key] = PendingRuntimeRequest(turnID: turnID, kind: .permission, waiters: [])
+                } else {
+                    pendingRequests[key]?.kind = .permission
+                }
+            }
+        case .userInputRequested(let id, _, _):
+            let key = RequestKey(threadID: threadID, requestID: id)
+            if resolvedRequests[key] == nil {
+                if pendingRequests[key] == nil {
+                    pendingRequests[key] = PendingRuntimeRequest(turnID: turnID, kind: .userInput, waiters: [])
+                } else {
+                    pendingRequests[key]?.kind = .userInput
+                }
+            }
+        default:
+            break
+        }
+
         let initialThinkingStartedAt = activeRuns[threadID]?.thinkingStartedAt
         let initialFirstTokenAt = activeRuns[threadID]?.firstTokenAt
         let toolStartTimes = activeRuns[threadID]?.toolCallStartTimes ?? [:]
         let existingStopReason = activeRuns[threadID]?.reportedStopReason
 
-        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .debounced, { record -> DeltaMutationResult? in
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .debounced, { record -> TurnDeltaApplicationEffect? in
             guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
                 return nil
             }
+            let now = Date()
             var turn = record.turns[turnIdx]
-            var result = DeltaMutationResult(
-                nextThinkingStartedAt: initialThinkingStartedAt,
+            let effect = turn.apply(
+                delta: delta,
+                now: now,
+                thinkingStartedAt: initialThinkingStartedAt,
                 firstTokenAt: initialFirstTokenAt,
-                reportedStopReason: existingStopReason
+                toolStartTimes: toolStartTimes,
+                existingStopReason: existingStopReason
             )
 
             switch delta {
@@ -2059,7 +2449,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     record.providerSessionID = trimmed
-                    turn.providerSessionID = trimmed
                     if turnIdx > 0 {
                         let prevTurn = record.turns[turnIdx - 1]
                         if let prevSessionID = TurnHandoverInfo.normalizedNonEmpty(prevTurn.providerSessionID),
@@ -2075,234 +2464,27 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     }
                 }
 
-            case .turnCursor(let providerTurnID, let assistantMessageID):
-                if let tid = providerTurnID?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
-                    turn.providerTurnID = tid
-                }
-                if let mid = assistantMessageID?.trimmingCharacters(in: .whitespacesAndNewlines), !mid.isEmpty {
-                    turn.providerAssistantMessageID = mid
-                }
-
-            case .thinkingDelta(let chunk):
-                let now = Date()
-                if result.firstTokenAt == nil {
-                    result.firstTokenAt = now
-                    var trace = turn.trace ?? MessageTraceUsage()
-                    if trace.firstTokenLatencyMs == nil {
-                        trace.firstTokenLatencyMs = max(0, Int(now.timeIntervalSince(turn.startedAt) * 1000))
-                        turn.trace = trace
-                    }
-                }
-                if result.nextThinkingStartedAt == nil {
-                    result.nextThinkingStartedAt = now
-                }
-                turn.thinkingText.append(chunk)
-                if let lastIdx = turn.items.indices.last,
-                   case .thinking(let existing, true, _) = turn.items[lastIdx].kind {
-                    turn.items[lastIdx].kind = .thinking(
-                        text: existing + chunk,
-                        isStreaming: true,
-                        durationSeconds: nil
-                    )
-                } else {
-                    turn.items.append(AgentTurnItem(kind: .thinking(text: chunk, isStreaming: true, durationSeconds: nil)))
-                }
-
-            case .thinkingFinished(let reportedDuration):
-                let duration = Self.resolveThinkingDuration(reported: reportedDuration, startedAt: result.nextThinkingStartedAt)
-                result.nextThinkingStartedAt = nil
-                Self.finalizeOpenThinkingItem(in: &turn, durationSeconds: duration)
-
-            case .messageDelta(let chunk):
-                let now = Date()
-                if result.firstTokenAt == nil {
-                    result.firstTokenAt = now
-                    var trace = turn.trace ?? MessageTraceUsage()
-                    if trace.firstTokenLatencyMs == nil {
-                        trace.firstTokenLatencyMs = max(0, Int(now.timeIntervalSince(turn.startedAt) * 1000))
-                        turn.trace = trace
-                    }
-                }
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                turn.assistantMarkdown.append(chunk)
-                if let lastIdx = turn.items.indices.last,
-                   case .markdown(let existing) = turn.items[lastIdx].kind {
-                    turn.items[lastIdx].kind = .markdown(text: existing + chunk)
-                } else {
-                    turn.items.append(AgentTurnItem(kind: .markdown(text: chunk)))
-                }
-
-            case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                result.startedToolID = id
-                result.startedToolAt = Date()
-                let resolvedTitle = title.isEmpty ? (kind ?? "Tool") : title
-                if let idx = Self.findToolCallIndex(id: id, in: turn.items),
-                   case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[idx].kind {
-                    turn.items[idx].kind = .toolCall(
-                        id: id,
-                        title: resolvedTitle.isEmpty ? prevTitle : resolvedTitle,
-                        kind: kind ?? prevKind,
-                        input: input ?? prevInput,
-                        output: prevOutput,
-                        status: .inputStreaming,
-                        segmentKey: segmentKey ?? prevSegment,
-                        durationMs: prevDuration
-                    )
-                } else {
-                    turn.items.append(AgentTurnItem(
-                        kind: .toolCall(
-                            id: id,
-                            title: resolvedTitle,
-                            kind: kind,
-                            input: input,
-                            output: nil,
-                            status: .inputStreaming,
-                            segmentKey: segmentKey,
-                            durationMs: nil
-                        )
-                    ))
-                }
-
-            case .toolCallUpdated(let id, let title, let status, let input, let output):
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                if let idx = Self.findToolCallIndex(id: id, in: turn.items),
-                   case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDuration) = turn.items[idx].kind {
-                    var durationMs = prevDuration
-                    if durationMs == nil, status.isTerminal {
-                        let started = toolStartTimes[id] ?? turn.items[idx].createdAt
-                        durationMs = max(0, Int(Date().timeIntervalSince(started) * 1000))
-                    }
-                    let merged = CommandToolFormatter.mergeToolCallUpdate(
-                        previousTitle: prevTitle,
-                        previousKind: prevKind,
-                        previousInput: prevInput,
-                        incomingTitle: title,
-                        incomingInput: input
-                    )
-                    turn.items[idx].kind = .toolCall(
-                        id: id,
-                        title: merged.title,
-                        kind: merged.kind,
-                        input: merged.input,
-                        output: output ?? prevOutput,
-                        status: status,
-                        segmentKey: prevSegment,
-                        durationMs: durationMs
-                    )
-                } else {
-                    let now = Date()
-                    if !status.isTerminal {
-                        result.startedToolID = id
-                        result.startedToolAt = now
-                    }
-                    let durationMs: Int? = status.isTerminal ? toolStartTimes[id].map { max(0, Int(now.timeIntervalSince($0) * 1000)) } : nil
-                    turn.items.append(AgentTurnItem(
-                        createdAt: now,
-                        kind: .toolCall(
-                            id: id,
-                            title: (title?.isEmpty == false) ? title! : "Tool",
-                            kind: nil,
-                            input: input,
-                            output: output,
-                            status: status,
-                            segmentKey: nil,
-                            durationMs: durationMs
-                        )
-                    ))
-                }
-
-            case .permissionRequested(let id, let title, let kind, let detail, let rawCommand, let targetPaths):
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                let composedDetail = Self.composePermissionDetail(
-                    kind: kind,
-                    detail: detail,
-                    rawCommand: rawCommand,
-                    targetPaths: targetPaths
-                )
-                turn.items.append(AgentTurnItem(
-                    kind: .runtimeRequest(
-                        requestID: id,
-                        title: title,
-                        detail: composedDetail,
-                        questions: [],
-                        resolution: nil
-                    )
-                ))
-                turn.status = .waitingApproval
+            case .permissionRequested, .userInputRequested:
                 record.latestTurnStatus = .waitingApproval
                 record.settledOverride = .active
-                record.unsettledAt = Date()
-                result.pendingKindToRegister = .permission
-                result.openedRequestID = id
-                result.openedRequestTitle = title
-                result.openedRequestDetail = composedDetail
-
-            case .userInputRequested(let id, let title, let questions):
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                let resolvedTitle = (title?.isEmpty == false)
-                    ? title!
-                    : (questions.first?.header ?? questions.first?.question ?? "Input Required")
-                turn.items.append(AgentTurnItem(
-                    kind: .runtimeRequest(
-                        requestID: id,
-                        title: resolvedTitle,
-                        detail: nil,
-                        questions: questions,
-                        resolution: nil
-                    )
-                ))
-                turn.status = .waitingApproval
-                record.latestTurnStatus = .waitingApproval
-                record.settledOverride = .active
-                record.unsettledAt = Date()
-                result.pendingKindToRegister = .userInput
-                result.openedRequestID = id
-                result.openedRequestTitle = resolvedTitle
-                result.openedRequestQuestions = questions
-
-            case .usageUpdated(let incoming):
-                turn.trace = (turn.trace ?? MessageTraceUsage()).merging(
-                    incoming,
-                    fallbackToolCallsCount: Self.countToolCalls(in: turn.items),
-                    fallbackStopReason: existingStopReason
-                )
-
-            case .taskStepsUpdated(let steps):
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                turn.taskSteps = steps
-
-            case .slashCommandsUpdated, .subagentUpdated, .subagentChildEvent:
-                break
+                record.unsettledAt = now
 
             case .swarmBoardUpdated(let boardState):
                 record.swarmBoardState = boardState
 
-            case .statusNote(let note):
-                let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    turn.items.append(AgentTurnItem(kind: .statusNote(text: trimmed, isError: false)))
-                }
-
-            case .turnCompleted(let stopReason):
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                result.reportedStopReason = stopReason
-
-            case .turnFailed(let message):
-                Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &result.nextThinkingStartedAt)
-                result.reportedFailure = message
-                turn.items.append(AgentTurnItem(kind: .error(message)))
+            default:
+                break
             }
 
             record.turns[turnIdx] = turn
-            record.updatedAt = Date()
-            return result
+            record.updatedAt = now
+            return effect
         }), let effect = mutation.result else {
             return
         }
 
         if var run = activeRuns[threadID], run.turnID == turnID {
-            run.thinkingStartedAt = effect.nextThinkingStartedAt
+            run.thinkingStartedAt = effect.thinkingStartedAt
             run.firstTokenAt = effect.firstTokenAt
             if let startedID = effect.startedToolID, let startedAt = effect.startedToolAt,
                run.toolCallStartTimes[startedID] == nil {
@@ -2317,33 +2499,24 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             activeRuns[threadID] = run
         }
 
-        if let requestID = effect.openedRequestID, let kind = effect.pendingKindToRegister {
-            let key = RequestKey(threadID: threadID, requestID: requestID)
-            if pendingRequests[key] == nil {
-                pendingRequests[key] = PendingRuntimeRequest(turnID: turnID, kind: kind, continuations: [])
-            } else {
-                pendingRequests[key]?.kind = kind
-            }
-        }
-
         let updatedRecord = mutation.record
         broadcast(.turnDelta(threadID: threadID, turnID: turnID, delta: delta))
-        if let requestID = effect.openedRequestID, let title = effect.openedRequestTitle {
+        if let opened = effect.openedRequest {
             try? await threadStore.flush(id: threadID)
             broadcast(.runtimeRequestOpened(
                 threadID: threadID,
                 turnID: turnID,
-                requestID: requestID,
-                title: title,
-                detail: effect.openedRequestDetail,
-                questions: effect.openedRequestQuestions
+                requestID: opened.requestID,
+                title: opened.title,
+                detail: opened.detail,
+                questions: opened.questions
             ))
             broadcast(.threadUpdated(updatedRecord))
             await notifyDirect(
                 thread: updatedRecord,
                 turnID: turnID,
-                kind: effect.pendingKindToRegister == .userInput ? .userInputRequested : .approvalRequested,
-                message: title
+                kind: opened.kind == .userInput ? .userInputRequested : .approvalRequested,
+                message: opened.title
             )
         }
     }
@@ -2353,13 +2526,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         threadID: UUID,
         turnID: UUID,
         preSnapshot: CheckpointSnapshot?,
-        activeRun: ActiveRun?
+        activeRun: ActiveRun?,
+        turnEndOverride: Date? = nil
     ) async -> [TurnChangedFile] {
         guard !rawChangedFiles.isEmpty, let preSnapshot else {
             return rawChangedFiles
         }
-        let allThreads = await threadStore.listThreads(includeArchived: true)
-        guard let selfThread = allThreads.first(where: { $0.id == threadID }),
+        guard let selfThread = await threadStore.thread(id: threadID),
               let selfTurn = selfThread.turns.first(where: { $0.id == turnID }) else {
             return rawChangedFiles
         }
@@ -2372,7 +2545,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             return nil
         })
-        let childThreads = allThreads.filter { childThreadIDs.contains($0.id) }
+        var childThreads: [AgentThreadRecord] = []
+        for cid in childThreadIDs {
+            if let child = await threadStore.thread(id: cid) {
+                childThreads.append(child)
+            }
+        }
         let selfAttribution = SessionFileAttribution.analyze(
             items: selfTurn.items,
             childThreads: childThreads,
@@ -2380,15 +2558,26 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
 
         let turnStart = selfTurn.startedAt
-        let turnEnd = Date()
+        let turnEnd = turnEndOverride ?? Date()
         let explicitPeerIDs = activeRun?.concurrentPeerThreadIDs ?? []
         var peerExcludedPaths: Set<String> = []
         var hasOverlappingPeers = !explicitPeerIDs.isEmpty
 
-        for other in allThreads where other.id != threadID && !childThreadIDs.contains(other.id) && other.parentThreadID != threadID {
-            let otherRootRaw = other.worktreePath ?? other.repoRootPath
-            let sameRoot = otherRootRaw.map { CanonicalPathCache.resolve($0) == canonicalSnapRoot } ?? false
-            guard sameRoot || explicitPeerIDs.contains(other.id) else { continue }
+        // Filter candidates strictly via lightweight `indexEntries` so historical threads across other repos
+        // or earlier dates are never decoded from disk.
+        let indexEntries = await threadStore.indexEntries(includeArchived: true)
+        for entry in indexEntries where entry.id != threadID && !childThreadIDs.contains(entry.id) && entry.parentThreadID != threadID {
+            let isExplicitPeer = explicitPeerIDs.contains(entry.id)
+            if !isExplicitPeer {
+                let entryRootRaw = entry.worktreePath ?? entry.repoRootPath
+                let sameRoot = entryRootRaw.map { CanonicalPathCache.resolve($0) == canonicalSnapRoot } ?? false
+                guard sameRoot else { continue }
+                let mayOverlap = entry.isRunning || activeRuns[entry.id] != nil || entry.updatedAt >= turnStart
+                guard mayOverlap else { continue }
+            }
+
+            guard let other = await threadStore.thread(id: entry.id) else { continue }
+            if other.parentThreadID == threadID { continue }
 
             for peerTurn in other.turns {
                 if peerTurn.finishedAt == nil && !other.isRunning && !peerTurn.status.isActive && activeRuns[other.id] == nil {
@@ -2396,7 +2585,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
                 let peerEnd = peerTurn.finishedAt ?? turnEnd
                 let overlaps = peerTurn.startedAt <= turnEnd && peerEnd >= turnStart
-                guard overlaps || (explicitPeerIDs.contains(other.id) && peerEnd >= turnStart) else {
+                guard overlaps || (isExplicitPeer && peerEnd >= turnStart) else {
                     continue
                 }
                 hasOverlappingPeers = true
@@ -2439,14 +2628,25 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             rawChangedFiles = []
         }
 
-        let run = activeRuns.removeValue(forKey: threadID)
+        let currentRunSnapshot = activeRuns[threadID]
         let computedChangedFiles: [TurnChangedFile] = await isolateSessionChangedFiles(
             rawChangedFiles,
             threadID: threadID,
             turnID: turnID,
             preSnapshot: preSnapshot,
-            activeRun: run
+            activeRun: currentRunSnapshot
         )
+
+        // Acquire per-thread gate before removing `activeRuns[threadID]` and persisting final state so
+        // concurrent `.steerActive` / `.dispatchMessage` / `.rollback` never see an empty-window gap.
+        let ownsGate = await acquireThreadGate(threadID, isFinalize: true)
+        defer {
+            if ownsGate {
+                releaseThreadGate(threadID)
+            }
+        }
+
+        let run = activeRuns.removeValue(forKey: threadID)
         let wasInterrupted = run?.wasInterruptedByUser == true
         cancelPendingRequests(for: threadID, decision: .cancel)
         pruneResolvedRequests(for: threadID)
@@ -2458,7 +2658,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         guard let mutation = try? await threadStore.mutateReturning(id: threadID, { record -> (AgentTurnRecord, AgentTurnStatus, QueuedThreadMessage?, [(subagentID: String, childThreadID: UUID?)])? in
             guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
-                // Ensure the thread does not stay permanently marked as running if its turn was already pruned or replaced.
                 if record.isRunning {
                     record.isRunning = false
                 }
@@ -2473,7 +2672,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
             var turn = record.turns[turnIdx]
             var mutableThinkingStart = capturedThinkingStartedAt
-            Self.closeActiveThinkingIfNeeded(in: &turn, thinkingStartedAt: &mutableThinkingStart)
+            let finishedAt = Date()
+            turn.closeActiveThinking(thinkingStartedAt: &mutableThinkingStart, now: finishedAt)
 
             let resolvedStatus: AgentTurnStatus
             if wasInterrupted || initialStatus == .cancelled {
@@ -2489,13 +2689,12 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 resolvedStatus = .completed
             }
 
-            let finishedAt = Date()
             turn.finishedAt = finishedAt
             turn.status = resolvedStatus
             turn.changedFiles = computedChangedFiles
 
             let computedTTFT = capturedFirstTokenAt.map { max(0, Int($0.timeIntervalSince(turn.startedAt) * 1000)) }
-            let toolCallsCount = Self.countToolCalls(in: turn.items)
+            let toolCallsCount = turn.countUniqueToolCalls()
             let elapsedMs = max(0, Int(finishedAt.timeIntervalSince(turn.startedAt) * 1000))
             if var trace = turn.trace {
                 if trace.toolCallsCount == 0 { trace.toolCallsCount = toolCallsCount }
@@ -2520,7 +2719,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 }
                 return nil
             }
-            Self.cancelActiveItems(in: &turn, at: finishedAt)
+            turn.cancelActiveItems(at: finishedAt)
             record.turns[turnIdx] = turn
             record.isRunning = false
             record.latestTurnStatus = resolvedStatus
@@ -2535,11 +2734,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             record.updatedAt = finishedAt
 
-            // Automatically dequeue the next queued follow-up message only when the turn finished cleanly without user interruption.
-            var nextQueued: QueuedThreadMessage?
-            if resolvedStatus == .completed, !wasInterrupted, !record.queuedMessages.isEmpty {
-                nextQueued = record.queuedMessages.removeFirst()
-            }
+            // Peek (do NOT pop yet!) the next queued follow-up message so it is never lost if `startTurn` fails or throws.
+            let nextQueued: QueuedThreadMessage? = (resolvedStatus == .completed && !wasInterrupted)
+                ? record.queuedMessages.first
+                : nil
             return (turn, resolvedStatus, nextQueued, activeSubagentRefs)
         }), let result = mutation.result else {
             return
@@ -2582,25 +2780,45 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             break
         }
 
-        if let nextQueued, !AppEnvironment.isAppStore {
-            if var freshRecord = await threadStore.thread(id: threadID),
+        if let nextQueued, !AppEnvironment.isAppStore, !wasInterrupted {
+            if let freshRecord = await threadStore.thread(id: threadID),
                !freshRecord.isArchived,
                !freshRecord.isRunning,
-               activeRuns[threadID] == nil {
+               activeRuns[threadID] == nil,
+               freshRecord.queuedMessages.first?.id == nextQueued.id {
+                var didSwitchProvider = false
+                var updatedModelSelection: ModelSelection? = nil
+                var updatedInstanceID: String? = nil
                 if let queuedSelection = nextQueued.modelSelection,
                    queuedSelection != freshRecord.modelSelection || Self.switchesProvider(from: freshRecord, to: queuedSelection) {
-                    if let switched = try? await handleSetModelSelection(threadID: threadID, modelSelection: queuedSelection) {
-                        freshRecord = switched
+                    let nextInstanceID = ProviderRegistry.effectiveInstanceID(
+                        queuedSelection.instanceID,
+                        for: queuedSelection.provider
+                    )
+                    if Self.switchesProvider(from: freshRecord, to: queuedSelection) {
+                        didSwitchProvider = true
+                        if let oldSession = activeSessions.removeValue(forKey: threadID) {
+                            await oldSession.close()
+                        }
+                    } else if let session = activeSessions[threadID] {
+                        try? await session.updateModelSelection(queuedSelection)
                     }
+                    updatedModelSelection = queuedSelection
+                    updatedInstanceID = nextInstanceID
                 }
+                // `consumeQueuedMessageID` atomically removes `nextQueued` ONLY when `startTurn` succeeds.
                 _ = try? await startTurn(
                     on: freshRecord,
                     text: nextQueued.text,
                     attachments: nextQueued.attachments,
                     composerContext: nextQueued.composerContext,
                     interactionMode: nextQueued.interactionMode,
-                    modelSelection: nextQueued.modelSelection,
-                    clientMessageID: nextQueued.clientMessageID
+                    modelSelection: updatedModelSelection ?? freshRecord.modelSelection,
+                    clientMessageID: nextQueued.clientMessageID,
+                    consumeQueuedMessageID: nextQueued.id,
+                    applyModelSelectionUpdate: updatedModelSelection,
+                    applyProviderInstanceID: updatedInstanceID,
+                    didSwitchProvider: didSwitchProvider
                 )
             }
         }
@@ -2649,8 +2867,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let resolution = RuntimeRequestResolution(decision: decision)
         for key in matchingKeys {
             if let pending = pendingRequests.removeValue(forKey: key) {
-                for continuation in pending.continuations {
-                    continuation.resume(returning: resolution)
+                for waiter in pending.waiters {
+                    waiter.continuation.resume(returning: resolution)
                 }
             }
         }
@@ -2679,7 +2897,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     private func broadcast(_ event: OrchestrationEvent) {
         for subscriber in subscribers.values {
             if Self.matches(event: event, filterThreadID: subscriber.filterThreadID) {
-                subscriber.continuation.yield(event)
+                subscriber.channel.yield(event)
             }
         }
     }
@@ -2706,85 +2924,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
-    @discardableResult
-    private static func closeActiveThinkingIfNeeded(
-        in turn: inout AgentTurnRecord,
-        thinkingStartedAt: inout Date?
-    ) -> TimeInterval? {
-        guard let startedAt = thinkingStartedAt else {
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
-            return nil
-        }
-        let duration = max(0, Date().timeIntervalSince(startedAt))
-        thinkingStartedAt = nil
-        finalizeOpenThinkingItem(in: &turn, durationSeconds: duration)
-        return duration
-    }
-
-    private static func resolveThinkingDuration(reported: TimeInterval, startedAt: Date?) -> TimeInterval {
-        if reported > 0 { return reported }
-        if let startedAt { return max(0, Date().timeIntervalSince(startedAt)) }
-        return 0
-    }
-
-    private static func finalizeOpenThinkingItem(in turn: inout AgentTurnRecord, durationSeconds: TimeInterval?) {
-        for idx in turn.items.indices.reversed() {
-            if case .thinking(let text, true, let existingDuration) = turn.items[idx].kind {
-                let blockDuration = durationSeconds ?? existingDuration
-                turn.items[idx].kind = .thinking(
-                    text: text,
-                    isStreaming: false,
-                    durationSeconds: blockDuration
-                )
-                if let blockDuration {
-                    turn.thinkingDurationSeconds = (turn.thinkingDurationSeconds ?? 0) + blockDuration
-                }
-                break
-            }
-        }
-    }
-
-    private static func findToolCallIndex(id: String, in items: [AgentTurnItem]) -> Int? {
-        items.lastIndex { item in
-            if case .toolCall(let existingID, _, _, _, _, _, _, _) = item.kind {
-                return existingID == id
-            }
-            return false
-        }
-    }
-
-    private static func countToolCalls(in items: [AgentTurnItem]) -> Int {
-        var seen = Set<String>()
-        for item in items {
-            if case .toolCall(let id, _, _, _, _, _, _, _) = item.kind {
-                seen.insert(id)
-            }
-        }
-        return seen.count
-    }
-
-    private static func isTerminalToolStatus(_ status: ToolCallStatus) -> Bool {
-        status.isTerminal
-    }
-
-    private static func hasActiveItem(in turn: AgentTurnRecord) -> Bool {
-        for item in turn.items {
-            switch item.kind {
-            case .thinking(_, true, _):
-                return true
-            case .toolCall(_, _, _, _, _, let status, _, _) where !isTerminalToolStatus(status):
-                return true
-            case .subagent(_, _, _, _, _, let status, _, _, _, _, _, _, _) where status.isActive:
-                return true
-            case .runtimeRequest(_, _, _, _, nil):
-                return true
-            default:
-                continue
-            }
-        }
-        return false
-    }
-
     private static func hasUnresolvedRuntimeRequest(_ requestID: String, in record: AgentThreadRecord) -> Bool {
         record.turns.contains { turn in
             turn.status.isActive && turn.items.contains {
@@ -2809,7 +2948,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             case .subagent(_, _, _, _, _, let status, _, _, _, _, _, _, _) where status.isActive:
                 return true
             case .toolCall(_, let title, let kind, _, _, let status, _, _)
-                where !isTerminalToolStatus(status) && !isQuestionToolCall(title: title, kind: kind):
+                where !status.isTerminal && !isQuestionToolCall(title: title, kind: kind):
                 return true
             default:
                 continue
@@ -2832,16 +2971,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     if hasActiveNonQuestionWork(in: record.turns[idx]) {
                         return true
                     }
-                } else if record.turns[idx].status.isActive || hasActiveItem(in: record.turns[idx]) {
+                } else if record.turns[idx].status.isActive || record.turns[idx].hasActiveItems {
                     return true
                 }
             }
             return false
         }
-        return record.isRunning
-            || record.latestTurnStatus?.isActive == true
-            || record.subagentMetadata?.status.isActive == true
-            || record.turns.contains { $0.status.isActive || hasActiveItem(in: $0) }
+        return record.hasUnsettledRuntimeState
     }
 
     private static func makeAutoResumeCandidate(from record: AgentThreadRecord) -> AutoResumeCandidate? {
@@ -2903,56 +3039,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         )
     }
 
-    private static func cancelActiveItems(in turn: inout AgentTurnRecord, at now: Date) {
-        finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
-        for itemIdx in turn.items.indices {
-            switch turn.items[itemIdx].kind {
-            case .toolCall(let id, let title, let kind, let input, let output, let status, let seg, let dur)
-                where !isTerminalToolStatus(status):
-                turn.items[itemIdx].kind = .toolCall(
-                    id: id,
-                    title: title,
-                    kind: kind,
-                    input: input,
-                    output: output,
-                    status: .cancelled,
-                    segmentKey: seg,
-                    durationMs: dur
-                )
-            case .subagent(
-                let id, let title, let role, let agentType, let modelID,
-                let status, let prompt, let resultText, let errorMessage,
-                let childThreadID, let childSessionID, let usage, let durationMs
-            ) where status.isActive:
-                turn.items[itemIdx].kind = .subagent(
-                    id: id,
-                    title: title,
-                    role: role,
-                    agentType: agentType,
-                    modelID: modelID,
-                    status: .cancelled,
-                    prompt: prompt,
-                    resultText: resultText,
-                    errorMessage: errorMessage,
-                    childThreadID: childThreadID,
-                    childSessionID: childSessionID,
-                    usage: usage,
-                    durationMs: durationMs
-                )
-            case .runtimeRequest(let requestID, let title, let detail, let questions, nil):
-                turn.items[itemIdx].kind = .runtimeRequest(
-                    requestID: requestID,
-                    title: title,
-                    detail: detail,
-                    questions: questions,
-                    resolution: RuntimeRequestResolution(decision: .cancel, resolvedAt: now)
-                )
-            default:
-                break
-            }
-        }
-    }
-
     @discardableResult
     private static func settleOrphanedRunningState(
         in record: inout AgentThreadRecord,
@@ -2960,20 +3046,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         at now: Date = Date()
     ) -> Bool {
         guard needsOrphanedRunRecovery(record) else { return false }
-        record.isRunning = false
 
         if isAwaitingInteractiveQuestion(record), let lastIdx = record.turns.indices.last {
             // Preserve the waiting interactive question stage and any saved user draft answers across restarts.
+            record.isRunning = false
             for idx in record.turns.indices where idx < lastIdx {
                 let wasTurnActive = record.turns[idx].status.isActive
-                guard wasTurnActive || hasActiveItem(in: record.turns[idx]) else { continue }
-                cancelActiveItems(in: &record.turns[idx], at: now)
+                guard wasTurnActive || record.turns[idx].hasActiveItems else { continue }
+                record.turns[idx].cancelActiveItems(at: now)
                 if wasTurnActive {
                     record.turns[idx].status = .cancelled
                     record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
                 }
             }
-            finalizeOpenThinkingItem(in: &record.turns[lastIdx], durationSeconds: nil)
+            record.turns[lastIdx].finalizeOpenThinking(durationSeconds: nil)
             record.latestTurnStatus = record.turns[lastIdx].status
             if let boardState = record.swarmBoardState, boardState.needsFinalization {
                 record.swarmBoardState = boardState.finalizedForEndedSession()
@@ -2982,194 +3068,171 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return true
         }
 
-        record.questionDraftsByRequestID.removeAll()
-        for idx in record.turns.indices {
-            let wasTurnActive = record.turns[idx].status.isActive
-            guard wasTurnActive || hasActiveItem(in: record.turns[idx]) else { continue }
-            cancelActiveItems(in: &record.turns[idx], at: now)
-            if wasTurnActive {
-                record.turns[idx].status = .cancelled
-                record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
-                if let interruptionNote, !interruptionNote.isEmpty {
-                    let alreadyNoted = record.turns[idx].items.last.map {
-                        if case .statusNote(let text, _) = $0.kind {
-                            return text == interruptionNote
-                        }
-                        return false
-                    } ?? false
-                    if !alreadyNoted {
-                        record.turns[idx].items.append(AgentTurnItem(
-                            createdAt: now,
-                            kind: .statusNote(text: interruptionNote, isError: false)
-                        ))
-                    }
-                }
-            }
-        }
+        _ = record.settleActiveState(markSettled: false, interruptionNote: interruptionNote, at: now)
         record.latestTurnStatus = record.turns.last?.status
-        if var meta = record.subagentMetadata, meta.status.isActive {
-            meta.status = .cancelled
-            meta.finishedAt = meta.finishedAt ?? now
-            record.subagentMetadata = meta
-        }
-        if let boardState = record.swarmBoardState, boardState.needsFinalization {
-            record.swarmBoardState = boardState.finalizedForEndedSession()
-        }
         record.updatedAt = now
         return true
     }
 
-    private static func composePermissionDetail(
-        kind: String?,
-        detail: String?,
-        rawCommand: String?,
-        targetPaths: [String]
-    ) -> String? {
-        var parts: [String] = []
-        if let kind, !kind.isEmpty { parts.append("[\(kind)]") }
-        if let detail, !detail.isEmpty { parts.append(detail) }
-        if let rawCommand, !rawCommand.isEmpty { parts.append("Command: \(rawCommand)") }
-        if !targetPaths.isEmpty { parts.append("Paths: \(targetPaths.joined(separator: ", "))") }
-        return parts.isEmpty ? nil : parts.joined(separator: "\n")
-    }
-
     // MARK: - Subagent Child Thread Orchestration
 
-    private func resolveOrCreateSubagentChildThread(
+    /// Looks up a child subagent thread ID using memory cache first, then index-filtered `.subagent` entries only.
+    private func findExistingSubagentChildThreadID(
+        parentThreadID: UUID,
+        subagentID: String,
+        childSessionID: String?
+    ) async -> UUID? {
+        let key = SubagentChildKey(parentThreadID: parentThreadID, subagentID: subagentID)
+        if let cached = subagentChildThreadIDs[key] {
+            return cached
+        }
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        for entry in entries where entry.origin == .subagent {
+            if let entryParent = entry.parentThreadID, entryParent != parentThreadID {
+                continue
+            }
+            guard let thread = await threadStore.thread(id: entry.id),
+                  thread.parentThreadID == parentThreadID else {
+                continue
+            }
+            if thread.subagentMetadata?.providerSubagentID == subagentID {
+                subagentChildThreadIDs[key] = thread.id
+                return thread.id
+            }
+            if let childSID = childSessionID, !childSID.isEmpty,
+               thread.subagentMetadata?.childSessionID == childSID {
+                subagentChildThreadIDs[key] = thread.id
+                return thread.id
+            }
+        }
+        return nil
+    }
+
+    private static func applySubagentPayload(
+        _ payload: SubagentUpdatePayload,
+        preserveTerminalStatus: Bool,
+        to child: inout AgentThreadRecord,
+        at now: Date
+    ) {
+        var meta = child.subagentMetadata ?? AgentSubagentMetadata(
+            providerSubagentID: payload.subagentID,
+            startedAt: child.createdAt
+        )
+        if let pTool = payload.parentToolCallID, !pTool.isEmpty {
+            meta.parentToolCallID = pTool
+        }
+        if let childSID = payload.childSessionID, !childSID.isEmpty {
+            meta.childSessionID = childSID
+            child.providerSessionID = childSID
+        }
+        if let role = payload.role, !role.isEmpty {
+            meta.role = role
+        }
+        if let type = payload.agentType, !type.isEmpty {
+            meta.agentType = type
+        }
+        if let modelID = payload.modelID, !modelID.isEmpty {
+            meta.modelID = modelID
+            child.modelSelection = derivedSubagentModelSelection(
+                base: child.modelSelection,
+                modelID: modelID
+            )
+        }
+        if let prompt = payload.prompt, !prompt.isEmpty {
+            meta.prompt = prompt
+        }
+        if let resultText = payload.resultText, !resultText.isEmpty {
+            meta.resultText = resultText
+        }
+        if let err = payload.errorMessage, !err.isEmpty {
+            meta.errorMessage = err
+        }
+        let effectiveStatus: AgentSubagentStatus = (preserveTerminalStatus && meta.status.isTerminal && !payload.status.isTerminal)
+            ? meta.status
+            : payload.status
+        meta.status = effectiveStatus
+        if effectiveStatus.isTerminal {
+            meta.finishedAt = meta.finishedAt ?? now
+        } else {
+            meta.finishedAt = nil
+        }
+        child.subagentMetadata = meta
+
+        if !child.hasCustomTitle,
+           let incomingTitle = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !incomingTitle.isEmpty,
+           (AgentThreadRecord.isPlaceholderTitle(child.title) || child.title.hasPrefix("Subagent #")) {
+            child.title = incomingTitle
+        }
+
+        if child.turns.isEmpty {
+            child.turns = [AgentTurnRecord(
+                userMessage: meta.prompt ?? meta.role ?? child.title,
+                modelSelection: child.modelSelection,
+                status: mapSubagentStatusToTurnStatus(effectiveStatus, error: meta.errorMessage),
+                startedAt: meta.startedAt ?? child.createdAt
+            )]
+        } else {
+            var turn = child.turns[0]
+            if let prompt = meta.prompt, !prompt.isEmpty,
+               (turn.userMessage.isEmpty || turn.userMessage.hasPrefix("Subagent #") || turn.userMessage == meta.role) {
+                turn.userMessage = prompt
+            }
+            if let usage = payload.usage {
+                turn.trace = (turn.trace ?? MessageTraceUsage()).merging(usage, fallbackToolCallsCount: turn.countUniqueToolCalls())
+            }
+            if let durationMs = payload.durationMs {
+                var trace = turn.trace ?? MessageTraceUsage()
+                if trace.durationMs == nil { trace.durationMs = durationMs }
+                turn.trace = trace
+            }
+            if let err = meta.errorMessage, effectiveStatus == .failed {
+                if !turn.items.contains(where: { if case .error = $0.kind { return true }; return false }) {
+                    turn.items.append(AgentTurnItem(kind: .error(err)))
+                }
+            } else if let result = meta.resultText,
+                      !result.isEmpty,
+                      turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                turn.assistantMarkdown = result
+                if !turn.items.contains(where: { if case .markdown = $0.kind { return true }; return false }) {
+                    turn.items.append(AgentTurnItem(kind: .markdown(text: result)))
+                }
+            }
+            turn.status = mapSubagentStatusToTurnStatus(effectiveStatus, error: meta.errorMessage)
+            if effectiveStatus.isTerminal {
+                turn.finishedAt = turn.finishedAt ?? meta.finishedAt ?? now
+            } else {
+                turn.finishedAt = nil
+            }
+            child.turns[0] = turn
+        }
+
+        child.isRunning = effectiveStatus.isActive
+        child.latestTurnStatus = child.turns.first?.status
+        child.updatedAt = now
+    }
+
+    private func createSubagentChildThread(
         payload: SubagentUpdatePayload,
         parentThreadID: UUID,
-        preserveTerminalStatus: Bool = false
+        initialEvent: SubagentChildEventPayload? = nil
     ) async -> AgentThreadRecord? {
-        let key = SubagentChildKey(parentThreadID: parentThreadID, subagentID: payload.subagentID)
-        var existingID = subagentChildThreadIDs[key]
-
-        if existingID == nil {
-            let allThreads = await threadStore.listThreads(includeArchived: true)
-            if let matched = allThreads.first(where: { thread in
-                guard thread.origin == .subagent, thread.parentThreadID == parentThreadID else { return false }
-                if thread.subagentMetadata?.providerSubagentID == payload.subagentID { return true }
-                if let childSID = payload.childSessionID, !childSID.isEmpty,
-                   thread.subagentMetadata?.childSessionID == childSID {
-                    return true
-                }
-                return false
-            }) {
-                existingID = matched.id
-                subagentChildThreadIDs[key] = matched.id
-            }
-        }
-
-        if let existingID {
-            let updated = try? await threadStore.mutate(id: existingID) { child in
-                let now = Date()
-                var meta = child.subagentMetadata ?? AgentSubagentMetadata(
-                    providerSubagentID: payload.subagentID,
-                    startedAt: child.createdAt
-                )
-                if let pTool = payload.parentToolCallID, !pTool.isEmpty {
-                    meta.parentToolCallID = pTool
-                }
-                if let childSID = payload.childSessionID, !childSID.isEmpty {
-                    meta.childSessionID = childSID
-                    child.providerSessionID = childSID
-                }
-                if let role = payload.role, !role.isEmpty {
-                    meta.role = role
-                }
-                if let type = payload.agentType, !type.isEmpty {
-                    meta.agentType = type
-                }
-                if let modelID = payload.modelID, !modelID.isEmpty {
-                    meta.modelID = modelID
-                    child.modelSelection = Self.derivedSubagentModelSelection(
-                        base: child.modelSelection,
-                        modelID: modelID
-                    )
-                }
-                if let prompt = payload.prompt, !prompt.isEmpty {
-                    meta.prompt = prompt
-                }
-                if let resultText = payload.resultText, !resultText.isEmpty {
-                    meta.resultText = resultText
-                }
-                if let err = payload.errorMessage, !err.isEmpty {
-                    meta.errorMessage = err
-                }
-                let effectiveStatus: AgentSubagentStatus = (preserveTerminalStatus && meta.status.isTerminal && !payload.status.isTerminal)
-                    ? meta.status
-                    : payload.status
-                meta.status = effectiveStatus
-                if effectiveStatus.isTerminal {
-                    meta.finishedAt = meta.finishedAt ?? now
-                } else {
-                    meta.finishedAt = nil
-                }
-                child.subagentMetadata = meta
-
-                if !child.hasCustomTitle,
-                   let incomingTitle = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !incomingTitle.isEmpty,
-                   (AgentThreadRecord.isPlaceholderTitle(child.title) || child.title.hasPrefix("Subagent #")) {
-                    child.title = incomingTitle
-                }
-
-                if child.turns.isEmpty {
-                    child.turns = [AgentTurnRecord(
-                        userMessage: meta.prompt ?? meta.role ?? child.title,
-                        modelSelection: child.modelSelection,
-                        status: Self.mapSubagentStatusToTurnStatus(effectiveStatus, error: meta.errorMessage),
-                        startedAt: meta.startedAt ?? child.createdAt
-                    )]
-                } else {
-                    var turn = child.turns[0]
-                    if let prompt = meta.prompt, !prompt.isEmpty,
-                       (turn.userMessage.isEmpty || turn.userMessage.hasPrefix("Subagent #") || turn.userMessage == meta.role) {
-                        turn.userMessage = prompt
-                    }
-                    if let usage = payload.usage {
-                        turn.trace = (turn.trace ?? MessageTraceUsage()).merging(usage, fallbackToolCallsCount: Self.countToolCalls(in: turn.items))
-                    }
-                    if let durationMs = payload.durationMs {
-                        var trace = turn.trace ?? MessageTraceUsage()
-                        if trace.durationMs == nil { trace.durationMs = durationMs }
-                        turn.trace = trace
-                    }
-                    if let err = meta.errorMessage, effectiveStatus == .failed {
-                        if !turn.items.contains(where: { if case .error = $0.kind { return true }; return false }) {
-                            turn.items.append(AgentTurnItem(kind: .error(err)))
-                        }
-                    } else if let result = meta.resultText,
-                              !result.isEmpty,
-                              turn.assistantMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        turn.assistantMarkdown = result
-                        if !turn.items.contains(where: { if case .markdown = $0.kind { return true }; return false }) {
-                            turn.items.append(AgentTurnItem(kind: .markdown(text: result)))
-                        }
-                    }
-                    turn.status = Self.mapSubagentStatusToTurnStatus(effectiveStatus, error: meta.errorMessage)
-                    if effectiveStatus.isTerminal {
-                        turn.finishedAt = turn.finishedAt ?? meta.finishedAt ?? now
-                    } else {
-                        turn.finishedAt = nil
-                    }
-                    child.turns[0] = turn
-                }
-
-                child.isRunning = effectiveStatus.isActive
-                child.latestTurnStatus = child.turns.first?.status
-                child.updatedAt = now
-            }
-            if let updated {
-                broadcast(.threadUpdated(updated))
-            }
-            return updated
-        }
-
         guard let parent = await threadStore.thread(id: parentThreadID) else {
             return nil
         }
-        let allExisting = await threadStore.listThreads(includeArchived: true)
-        let ordinal = allExisting.filter { $0.origin == .subagent && $0.parentThreadID == parentThreadID }.count + 1
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        var siblingCount = 0
+        for entry in entries where entry.origin == .subagent {
+            if let entryParent = entry.parentThreadID {
+                if entryParent == parentThreadID {
+                    siblingCount += 1
+                }
+            } else if let legacy = await threadStore.thread(id: entry.id),
+                      legacy.parentThreadID == parentThreadID {
+                siblingCount += 1
+            }
+        }
+        let ordinal = siblingCount + 1
         let fallback = AgentThreadRecord.resolvedSubagentFallbackTitle(
             title: payload.title,
             role: payload.role,
@@ -3199,7 +3262,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             startedAt: now,
             finishedAt: payload.status.isTerminal ? now : nil
         )
-        let childRecord = AgentThreadRecord(
+        var childRecord = AgentThreadRecord(
             id: UUID(),
             title: fallback.title,
             origin: .subagent,
@@ -3237,14 +3300,47 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             hasCustomTitle: false,
             titleNeedsRefinement: fallback.needsRefinement
         )
+        if let initialEvent {
+            Self.applySubagentChildEvent(initialEvent, childSessionID: payload.childSessionID, to: &childRecord)
+        }
         do {
             try await threadStore.save(childRecord)
         } catch {
             return nil
         }
+        let key = SubagentChildKey(parentThreadID: parentThreadID, subagentID: payload.subagentID)
         subagentChildThreadIDs[key] = childRecord.id
         broadcast(.threadCreated(childRecord))
         return childRecord
+    }
+
+    private func resolveOrCreateSubagentChildThread(
+        payload: SubagentUpdatePayload,
+        parentThreadID: UUID,
+        preserveTerminalStatus: Bool = false,
+        persistPolicy: ThreadStore.PersistencePolicy = .debounced
+    ) async -> AgentThreadRecord? {
+        if let existingID = await findExistingSubagentChildThreadID(
+            parentThreadID: parentThreadID,
+            subagentID: payload.subagentID,
+            childSessionID: payload.childSessionID
+        ) {
+            let effectivePolicy: ThreadStore.PersistencePolicy = payload.status.isTerminal ? .immediate : persistPolicy
+            let updated = try? await threadStore.mutate(id: existingID, persistPolicy: effectivePolicy) { child in
+                Self.applySubagentPayload(
+                    payload,
+                    preserveTerminalStatus: preserveTerminalStatus,
+                    to: &child,
+                    at: Date()
+                )
+            }
+            if let updated {
+                broadcast(.threadUpdated(updated))
+            }
+            return updated
+        }
+
+        return await createSubagentChildThread(payload: payload, parentThreadID: parentThreadID)
     }
 
     private func handleSubagentUpdated(
@@ -3254,7 +3350,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     ) async {
         let childRecord = await resolveOrCreateSubagentChildThread(
             payload: payload,
-            parentThreadID: parentThreadID
+            parentThreadID: parentThreadID,
+            persistPolicy: payload.status.isTerminal ? .immediate : .debounced
         )
         guard let updatedParent = try? await threadStore.mutate(id: parentThreadID, persistPolicy: .debounced, { parent in
             guard let tIdx = parent.turns.firstIndex(where: { $0.id == parentTurnID }) else { return }
@@ -3308,7 +3405,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }) {
                 turn.items[existingIdx].kind = newKind
             } else {
-                Self.finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+                turn.finalizeOpenThinking(durationSeconds: nil)
                 turn.items.append(AgentTurnItem(kind: newKind))
             }
 
@@ -3342,18 +3439,6 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             default: return false
             }
         }()
-        guard let existingChild = await resolveOrCreateSubagentChildThread(
-            payload: SubagentUpdatePayload(
-                subagentID: subagentID,
-                childSessionID: childSessionID,
-                status: seedStatus
-            ),
-            parentThreadID: parentThreadID,
-            preserveTerminalStatus: !hasExplicitStatus
-        ) else {
-            return
-        }
-
         let isTerminalEvent: Bool = {
             switch event {
             case .turnCompleted, .turnFailed: return true
@@ -3361,44 +3446,79 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             default: return false
             }
         }()
-        let policy: ThreadStore.PersistencePolicy = isTerminalEvent ? .immediate : .debounced
-        guard let updatedChild = try? await threadStore.mutate(id: existingChild.id, persistPolicy: policy, { child in
-            Self.applySubagentChildEvent(event, childSessionID: childSessionID, to: &child)
-        }) else {
-            return
-        }
-        broadcast(.threadUpdated(updatedChild))
 
-        // Mirror updated child metadata (status, model, usage, result, error) back onto the parent's `.subagent` card.
-        if let meta = updatedChild.subagentMetadata,
-           let updatedParent = try? await threadStore.mutate(id: parentThreadID, persistPolicy: .debounced, { parent in
-            guard let tIdx = parent.turns.firstIndex(where: { $0.id == parentTurnID }) else { return }
-            if let iIdx = parent.turns[tIdx].items.firstIndex(where: {
-                if case .subagent(let existingID, _, _, _, _, _, _, _, _, _, _, _, _) = $0.kind {
-                    return existingID == subagentID
-                }
-                return false
-            }) {
-                let usage = updatedChild.turns.first?.trace
-                parent.turns[tIdx].items[iIdx].kind = .subagent(
-                    id: subagentID,
-                    title: updatedChild.title,
-                    role: meta.role,
-                    agentType: meta.agentType,
-                    modelID: meta.modelID,
-                    status: meta.status,
-                    prompt: meta.prompt,
-                    resultText: meta.resultText,
-                    errorMessage: meta.errorMessage,
-                    childThreadID: updatedChild.id,
-                    childSessionID: meta.childSessionID,
-                    usage: usage,
-                    durationMs: usage?.durationMs
+        let seedPayload = SubagentUpdatePayload(
+            subagentID: subagentID,
+            childSessionID: childSessionID,
+            status: seedStatus
+        )
+        let updatedChild: AgentThreadRecord
+        if let existingID = await findExistingSubagentChildThreadID(
+            parentThreadID: parentThreadID,
+            subagentID: subagentID,
+            childSessionID: childSessionID
+        ) {
+            // Single coalesced mutation combining metadata sync + child event application (eliminates double mutate & per-token immediate writes).
+            let policy: ThreadStore.PersistencePolicy = isTerminalEvent ? .immediate : .debounced
+            guard let mutated = try? await threadStore.mutate(id: existingID, persistPolicy: policy, { child in
+                let now = Date()
+                Self.applySubagentPayload(
+                    seedPayload,
+                    preserveTerminalStatus: !hasExplicitStatus,
+                    to: &child,
+                    at: now
                 )
-                parent.updatedAt = Date()
+                Self.applySubagentChildEvent(event, childSessionID: childSessionID, to: &child)
+            }) else {
+                return
             }
-        }) {
-            broadcast(.threadUpdated(updatedParent))
+            updatedChild = mutated
+            broadcast(.threadUpdated(updatedChild))
+        } else {
+            guard let created = await createSubagentChildThread(
+                payload: seedPayload,
+                parentThreadID: parentThreadID,
+                initialEvent: event
+            ) else {
+                return
+            }
+            updatedChild = created
+        }
+
+        // Mirror updated child summary back onto the parent's `.subagent` card ONLY when visible card fields changed.
+        if let meta = updatedChild.subagentMetadata,
+           let mutation = try? await threadStore.mutateReturning(id: parentThreadID, persistPolicy: .debounced, { parent -> Bool in
+               guard let tIdx = parent.turns.firstIndex(where: { $0.id == parentTurnID }) else { return false }
+               guard let iIdx = parent.turns[tIdx].items.firstIndex(where: {
+                   if case .subagent(let existingID, _, _, _, _, _, _, _, _, _, _, _, _) = $0.kind {
+                       return existingID == subagentID
+                   }
+                   return false
+               }) else {
+                   return false
+               }
+               let usage = updatedChild.turns.first?.trace
+               let newKind: AgentTurnItem.Kind = .subagent(
+                   id: subagentID,
+                   title: updatedChild.title,
+                   role: meta.role,
+                   agentType: meta.agentType,
+                   modelID: meta.modelID,
+                   status: meta.status,
+                   prompt: meta.prompt,
+                   resultText: meta.resultText,
+                   errorMessage: meta.errorMessage,
+                   childThreadID: updatedChild.id,
+                   childSessionID: meta.childSessionID,
+                   usage: usage,
+                   durationMs: usage?.durationMs
+               )
+               guard parent.turns[tIdx].items[iIdx].kind != newKind else { return false }
+               parent.turns[tIdx].items[iIdx].kind = newKind
+               parent.updatedAt = Date()
+               return true
+           }), mutation.result {
+            broadcast(.threadUpdated(mutation.record))
         }
     }
 
@@ -3441,13 +3561,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     private func descendantSubagentThreadIDs(of rootThreadID: UUID) async -> [UUID] {
-        let allThreads = await threadStore.listThreads(includeArchived: true)
-        var byID: [UUID: AgentThreadRecord] = [:]
+        let indexEntries = await threadStore.indexEntries(includeArchived: true)
+        var subagentEntryIDs: Set<UUID> = []
         var childrenByParent: [UUID: [UUID]] = [:]
-        for thread in allThreads {
-            byID[thread.id] = thread
-            if thread.origin == .subagent, let parentID = thread.parentThreadID {
-                childrenByParent[parentID, default: []].append(thread.id)
+
+        for entry in indexEntries where entry.origin == .subagent {
+            subagentEntryIDs.insert(entry.id)
+            if let parentID = entry.parentThreadID {
+                childrenByParent[parentID, default: []].append(entry.id)
+            } else if let legacy = await threadStore.thread(id: entry.id),
+                      let parentID = legacy.parentThreadID {
+                childrenByParent[parentID, default: []].append(entry.id)
             }
         }
 
@@ -3460,10 +3584,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             cursor += 1
 
             var candidateIDs = childrenByParent[currentID] ?? []
-            if let currentRecord = byID[currentID] {
+            if let currentRecord = await threadStore.thread(id: currentID) {
                 for entry in currentRecord.subagentEntries {
                     if let childID = entry.childThreadID,
-                       byID[childID]?.origin == .subagent {
+                       subagentEntryIDs.contains(childID) {
                         candidateIDs.append(childID)
                     }
                 }
@@ -3481,48 +3605,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let childIDs = await descendantSubagentThreadIDs(of: parentThreadID)
         for childID in childIDs {
             let mutation = try? await threadStore.mutateReturning(id: childID) { record -> Bool in
-                var mutated = false
-                if record.hasUnread {
-                    record.hasUnread = false
-                    mutated = true
-                }
-                if record.isRunning {
-                    record.isRunning = false
-                    mutated = true
-                }
-                for idx in record.turns.indices {
-                    let wasActive = record.turns[idx].status.isActive
-                    if wasActive || Self.hasActiveItem(in: record.turns[idx]) {
-                        Self.cancelActiveItems(in: &record.turns[idx], at: now)
-                        if wasActive {
-                            record.turns[idx].status = .cancelled
-                            record.turns[idx].finishedAt = record.turns[idx].finishedAt ?? now
-                        }
-                        mutated = true
-                    }
-                }
-                if let lastStatus = record.latestTurnStatus, lastStatus.isActive {
-                    record.latestTurnStatus = .cancelled
-                    mutated = true
-                }
-                if var meta = record.subagentMetadata, meta.status.isActive {
-                    meta.status = .cancelled
-                    meta.finishedAt = meta.finishedAt ?? now
-                    record.subagentMetadata = meta
-                    mutated = true
-                }
-                if record.settledOverride != .settled {
-                    record.settledOverride = .settled
-                    record.settledAt = now
-                    mutated = true
-                } else if record.settledAt == nil {
-                    record.settledAt = now
-                    mutated = true
-                }
-                if mutated {
-                    record.updatedAt = now
-                }
-                return mutated
+                record.settleActiveState(markSettled: true, at: now)
             }
             if let mutation, mutation.result {
                 broadcast(.threadUpdated(mutation.record))
@@ -3547,8 +3630,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
         }
         if !unresolvedSubagentIDs.isEmpty {
-            let allThreads = await threadStore.listThreads(includeArchived: true)
-            for thread in allThreads where thread.origin == .subagent && thread.parentThreadID == parentThreadID {
+            let entries = await threadStore.indexEntries(includeArchived: true)
+            for entry in entries where entry.origin == .subagent {
+                if let entryParent = entry.parentThreadID, entryParent != parentThreadID {
+                    continue
+                }
+                guard let thread = await threadStore.thread(id: entry.id),
+                      thread.parentThreadID == parentThreadID else {
+                    continue
+                }
                 if let subID = thread.subagentMetadata?.providerSubagentID, unresolvedSubagentIDs.contains(subID) {
                     resolvedChildIDs.insert(thread.id)
                 }
@@ -3600,105 +3690,39 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
 
         case .thinkingDelta(let chunk):
-            turn.thinkingText.append(chunk)
-            if let lastIdx = turn.items.indices.last,
-               case .thinking(let existing, true, _) = turn.items[lastIdx].kind {
-                turn.items[lastIdx].kind = .thinking(text: existing + chunk, isStreaming: true, durationSeconds: nil)
-            } else {
-                turn.items.append(AgentTurnItem(kind: .thinking(text: chunk, isStreaming: true, durationSeconds: nil)))
-            }
+            _ = turn.apply(delta: .thinkingDelta(chunk), now: now)
 
         case .thinkingFinished(let duration):
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: duration > 0 ? duration : nil)
+            turn.finalizeOpenThinking(durationSeconds: duration > 0 ? duration : nil)
 
         case .messageDelta(let chunk):
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
-            turn.assistantMarkdown.append(chunk)
-            if let lastIdx = turn.items.indices.last,
-               case .markdown(let existing) = turn.items[lastIdx].kind {
-                turn.items[lastIdx].kind = .markdown(text: existing + chunk)
-            } else {
-                turn.items.append(AgentTurnItem(kind: .markdown(text: chunk)))
-            }
+            _ = turn.apply(delta: .messageDelta(chunk), now: now)
 
         case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
-            let normalizedTitle = title.isEmpty ? (kind ?? "Tool") : title
-            if findToolCallIndex(id: id, in: turn.items) == nil {
-                turn.items.append(AgentTurnItem(kind: .toolCall(
-                    id: id,
-                    title: normalizedTitle,
-                    kind: kind,
-                    input: input,
-                    output: nil,
-                    status: .inputStreaming,
-                    segmentKey: segmentKey,
-                    durationMs: nil
-                )))
-            }
+            _ = turn.apply(delta: .toolCallStarted(id: id, title: title, kind: kind, input: input, segmentKey: segmentKey), now: now)
 
         case .toolCallUpdated(let id, let title, let status, let input, let output):
-            if let existingIdx = findToolCallIndex(id: id, in: turn.items),
-               case .toolCall(_, let prevTitle, let prevKind, let prevInput, let prevOutput, _, let prevSegment, let prevDur) = turn.items[existingIdx].kind {
-                var durationMs = prevDur
-                if durationMs == nil, status.isTerminal {
-                    durationMs = max(0, Int(Date().timeIntervalSince(turn.items[existingIdx].createdAt) * 1000))
-                }
-                let merged = CommandToolFormatter.mergeToolCallUpdate(
-                    previousTitle: prevTitle,
-                    previousKind: prevKind,
-                    previousInput: prevInput,
-                    incomingTitle: title,
-                    incomingInput: input
-                )
-                turn.items[existingIdx].kind = .toolCall(
-                    id: id,
-                    title: merged.title,
-                    kind: merged.kind,
-                    input: merged.input,
-                    output: output ?? prevOutput,
-                    status: status,
-                    segmentKey: prevSegment,
-                    durationMs: durationMs
-                )
-            } else {
-                turn.items.append(AgentTurnItem(kind: .toolCall(
-                    id: id,
-                    title: (title?.isEmpty == false) ? title! : id,
-                    kind: nil,
-                    input: input,
-                    output: output,
-                    status: status,
-                    segmentKey: nil,
-                    durationMs: nil
-                )))
-            }
+            _ = turn.apply(delta: .toolCallUpdated(id: id, title: title, status: status, input: input, output: output), now: now, fallbackToolTitle: id)
 
         case .usageUpdated(let usage):
-            turn.trace = (turn.trace ?? MessageTraceUsage()).merging(
-                usage,
-                fallbackToolCallsCount: countToolCalls(in: turn.items)
-            )
+            _ = turn.apply(delta: .usageUpdated(usage), now: now)
 
         case .statusNote(let note):
-            let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                turn.items.append(AgentTurnItem(kind: .statusNote(text: trimmed, isError: false)))
-            }
+            _ = turn.apply(delta: .statusNote(note), now: now)
 
         case .turnCompleted(let stopReason):
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+            turn.finalizeOpenThinking(durationSeconds: nil)
             meta.status = .completed
             meta.finishedAt = now
             turn.status = .completed
             turn.finishedAt = now
             var trace = turn.trace ?? MessageTraceUsage()
             if trace.stopReason == nil { trace.stopReason = stopReason }
-            if trace.toolCallsCount == 0 { trace.toolCallsCount = countToolCalls(in: turn.items) }
+            if trace.toolCallsCount == 0 { trace.toolCallsCount = turn.countUniqueToolCalls() }
             turn.trace = trace
 
         case .turnFailed(let err):
-            finalizeOpenThinkingItem(in: &turn, durationSeconds: nil)
+            turn.finalizeOpenThinking(durationSeconds: nil)
             meta.status = .failed
             meta.errorMessage = err
             meta.finishedAt = now

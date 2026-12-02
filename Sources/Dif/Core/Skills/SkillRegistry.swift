@@ -12,8 +12,41 @@ actor SkillRegistry {
         var body: String
     }
 
+    private struct FileStamp: Equatable, Hashable, Sendable {
+        let path: String
+        let exists: Bool
+        let mtime: TimeInterval
+        let size: Int64
+    }
+
+    private struct CachedBody: Sendable {
+        let stamp: FileStamp
+        let body: String
+    }
+
+    private struct CachedSkillList: Sendable {
+        let fingerprint: [FileStamp]
+        let skills: [SkillDefinition]
+    }
+
+    private struct CachedPersonaList: Sendable {
+        let fingerprint: [FileStamp]
+        let personas: [AgentPersonaDefinition]
+    }
+
+    private static let maxRepoCacheBuckets = 16
+    private static let maxCachedBodies = 128
+
     private let userHome: String
-    private var cachedBodies: [String: String] = [:]
+    private var cachedBodies: [String: CachedBody] = [:]
+    private var cachedBodyOrder: [String] = []
+    private var skillsCache: [String: CachedSkillList] = [:]
+    private var skillsCacheOrder: [String] = []
+    private var personasCache: [String: CachedPersonaList] = [:]
+    private var personasCacheOrder: [String] = []
+
+    private(set) var skillDiskReadCount = 0
+    private(set) var personaDiskReadCount = 0
 
     init(userHome: String = Sandbox.realHome) {
         self.userHome = userHome
@@ -23,23 +56,38 @@ actor SkillRegistry {
 
     /// Parses `--- ... ---` YAML frontmatter (`name`, `description`, `summary`) from a markdown file.
     nonisolated static func parseFrontmatter(from markdown: String) -> ParsedFrontmatter {
-        let normalized = markdown.replacingOccurrences(of: "\r\n", with: "\n")
-        guard normalized.hasPrefix("---\n") else {
-            return ParsedFrontmatter(name: nil, description: nil, summary: nil, body: markdown)
-        }
-        let afterOpening = normalized.dropFirst(4)
-        guard let closingRange = afterOpening.range(of: "\n---\n") ?? afterOpening.range(of: "\n---") else {
+        let normalized = markdown
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let firstLine = lines.first,
+              isFrontmatterDelimiterLine(firstLine)
+        else {
             return ParsedFrontmatter(name: nil, description: nil, summary: nil, body: markdown)
         }
 
-        let headerBlock = String(afterOpening[..<closingRange.lowerBound])
-        let bodyStart = closingRange.upperBound
-        let body = String(afterOpening[bodyStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        var closingLineIndex: Int?
+        if lines.count > 1 {
+            for idx in 1..<lines.count {
+                if isFrontmatterDelimiterLine(lines[idx]) {
+                    closingLineIndex = idx
+                    break
+                }
+            }
+        }
+        guard let closingLineIndex else {
+            return ParsedFrontmatter(name: nil, description: nil, summary: nil, body: markdown)
+        }
+
+        let headerLines = lines[1..<closingLineIndex]
+        let body = lines[(closingLineIndex + 1)...]
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
         var name: String?
         var description: String?
         var summary: String?
-        for line in headerBlock.split(separator: "\n", omittingEmptySubsequences: false) {
+        for line in headerLines {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("name:") {
                 name = unquoteYAMLValue(String(trimmed.dropFirst("name:".count)))
@@ -53,88 +101,128 @@ actor SkillRegistry {
         return ParsedFrontmatter(name: name, description: description, summary: summary, body: body)
     }
 
-    private static func unquoteYAMLValue(_ raw: String) -> String {
+    private nonisolated static func isFrontmatterDelimiterLine(_ line: String) -> Bool {
+        line.trimmingCharacters(in: .whitespaces) == "---"
+    }
+
+    private nonisolated static func unquoteYAMLValue(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        if (trimmed.hasPrefix("\"") && trimmed.hasSuffix("\""))
-            || (trimmed.hasPrefix("'") && trimmed.hasSuffix("'"))
-        {
-            return String(trimmed.dropFirst().dropLast())
+        guard trimmed.count >= 2 else { return trimmed }
+        if trimmed.hasPrefix("\""), trimmed.hasSuffix("\"") {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return unescapeDoubleQuotedYAML(inner)
+        }
+        if trimmed.hasPrefix("'"), trimmed.hasSuffix("'") {
+            let inner = String(trimmed.dropFirst().dropLast())
+            return inner.replacingOccurrences(of: "''", with: "'")
         }
         return trimmed
     }
 
+    private nonisolated static func unescapeDoubleQuotedYAML(_ text: String) -> String {
+        guard text.contains("\\") else { return text }
+        var output = ""
+        output.reserveCapacity(text.count)
+        var index = text.startIndex
+        while index < text.endIndex {
+            let ch = text[index]
+            if ch == "\\" {
+                let next = text.index(after: index)
+                if next < text.endIndex {
+                    let escaped = text[next]
+                    switch escaped {
+                    case "\"": output.append("\"")
+                    case "\\": output.append("\\")
+                    case "/": output.append("/")
+                    case "n": output.append("\n")
+                    case "r": output.append("\r")
+                    case "t": output.append("\t")
+                    default:
+                        output.append("\\")
+                        output.append(escaped)
+                    }
+                    index = text.index(after: next)
+                    continue
+                }
+            }
+            output.append(ch)
+            index = text.index(after: index)
+        }
+        return output
+    }
+
+    private nonisolated static func escapeDoubleQuotedYAML(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
+    }
+
     // MARK: - Discovery
 
-    /// Lists all built-in and local-directory skills (without eagerly loading external `SKILL.md` bodies).
+    /// Lists all built-in and local-directory skills (without eagerly loading external `SKILL.md` bodies),
+    /// using directory/file `mtime` + `size` fingerprints to avoid redundant disk reads.
     func listSkills(repoRootPath: String? = nil) -> [SkillDefinition] {
-        var results = Self.builtInSkills
-        var seenNames = Set(results.map { $0.name.lowercased() })
-        var visitedDirs = Set<String>()
-        let fm = FileManager.default
-
-        for (source, rawRootURL) in discoveryDirectories(repoRootPath: repoRootPath) {
-            let rootURL = rawRootURL.standardizedFileURL.resolvingSymlinksInPath()
-            guard visitedDirs.insert(rootURL.path).inserted else { continue }
-            guard fm.fileExists(atPath: rootURL.path) else { continue }
-            guard let children = try? fm.contentsOfDirectory(
-                at: rootURL,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                continue
-            }
-
-            for rawDirURL in children.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
-                let resolvedDir = rawDirURL.standardizedFileURL.resolvingSymlinksInPath()
-                var isDir: ObjCBool = false
-                guard fm.fileExists(atPath: resolvedDir.path, isDirectory: &isDir), isDir.boolValue else {
-                    continue
-                }
-                let upperSkill = resolvedDir.appendingPathComponent("SKILL.md", isDirectory: false)
-                let lowerSkill = resolvedDir.appendingPathComponent("skill.md", isDirectory: false)
-                let skillFile = fm.fileExists(atPath: upperSkill.path) ? upperSkill : lowerSkill
-                guard fm.fileExists(atPath: skillFile.path),
-                      let raw = try? String(contentsOf: skillFile, encoding: .utf8)
-                else {
-                    continue
-                }
-                let parsed = Self.parseFrontmatter(from: raw)
-                let name = (parsed.name?.isEmpty == false ? parsed.name : nil) ?? rawDirURL.lastPathComponent
-                let dedupeKey = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                guard !dedupeKey.isEmpty, seenNames.insert(dedupeKey).inserted else { continue }
-                let description = parsed.description ?? parsed.summary ?? "Local skill at \(rawDirURL.lastPathComponent)"
-                results.append(
-                    SkillDefinition(
-                        name: name,
-                        description: description,
-                        source: source,
-                        directoryPath: resolvedDir.path,
-                        skillFilePath: skillFile.path,
-                        bodyMarkdown: nil,
-                        isEnabled: true
-                    )
-                )
-            }
+        let cacheKey = normalizedRepoCacheKey(repoRootPath)
+        let (fingerprint, candidates) = scanSkillCandidates(repoRootPath: repoRootPath)
+        if let cached = skillsCache[cacheKey], cached.fingerprint == fingerprint {
+            return cached.skills
         }
 
+        var results = Self.builtInSkills
+        var seenNames = Set(results.map { $0.name.lowercased() })
+
+        for candidate in candidates {
+            guard let raw = try? String(contentsOf: candidate.skillFile, encoding: .utf8) else {
+                continue
+            }
+            skillDiskReadCount += 1
+            let parsed = Self.parseFrontmatter(from: raw)
+            let name = (parsed.name?.isEmpty == false ? parsed.name : nil) ?? candidate.rawDirName
+            let dedupeKey = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !dedupeKey.isEmpty, seenNames.insert(dedupeKey).inserted else { continue }
+            let description = parsed.description ?? parsed.summary ?? "Local skill at \(candidate.rawDirName)"
+            results.append(
+                SkillDefinition(
+                    name: name,
+                    description: description,
+                    source: candidate.source,
+                    directoryPath: candidate.resolvedDir.path,
+                    skillFilePath: candidate.skillFile.path,
+                    bodyMarkdown: nil,
+                    isEnabled: true
+                )
+            )
+        }
+
+        storeSkillsCache(CachedSkillList(fingerprint: fingerprint, skills: results), for: cacheKey)
         return results
     }
 
-    /// Loads the full markdown body for a skill on demand.
+    /// Loads the full markdown body for a skill on demand, automatically refreshing if the file's `mtime` or size changes.
     func loadBody(for skill: SkillDefinition) -> String? {
         if let body = skill.bodyMarkdown {
             return body
         }
-        if let cached = cachedBodies[skill.id] {
-            return cached
+        guard skill.source != .builtIn else { return nil }
+        let fileURL = URL(fileURLWithPath: skill.skillFilePath, isDirectory: false)
+        let currentStamp = fileStamp(at: fileURL)
+        if currentStamp.exists,
+           let cached = cachedBodies[skill.id],
+           cached.stamp == currentStamp
+        {
+            return cached.body
         }
-        guard skill.source != .builtIn,
+        guard currentStamp.exists,
               let raw = try? String(contentsOfFile: skill.skillFilePath, encoding: .utf8)
         else {
+            cachedBodies.removeValue(forKey: skill.id)
             return nil
         }
         let body = Self.parseFrontmatter(from: raw).body
-        cachedBodies[skill.id] = body
+        storeCachedBody(CachedBody(stamp: currentStamp, body: body), for: skill.id)
         return body
     }
 
@@ -203,8 +291,15 @@ actor SkillRegistry {
     // MARK: - Personas (Alma SOUL.md & Specialist Engineering Roles)
 
     /// Lists built-in coding-optimized personas plus local overrides/additions from
-    /// `~/.config/alma/SOUL.md`, `~/.alma/SOUL.md`, `~/.diffcode/personas/*.md`, and `<repo>/.diffcode/personas/*.md`.
+    /// `~/.config/alma/SOUL.md`, `~/.alma/SOUL.md`, `~/.diffcode/personas/*.md`, and `<repo>/.diffcode/personas/*.md`,
+    /// using directory/file `mtime` + `size` fingerprints to avoid redundant disk reads.
     func listPersonas(repoRootPath: String? = nil) -> [AgentPersonaDefinition] {
+        let cacheKey = normalizedRepoCacheKey(repoRootPath)
+        let (fingerprint, candidates) = scanPersonaCandidates(repoRootPath: repoRootPath)
+        if let cached = personasCache[cacheKey], cached.fingerprint == fingerprint {
+            return cached.personas
+        }
+
         var orderedIDs: [String] = []
         var byID: [String: AgentPersonaDefinition] = [:]
 
@@ -223,14 +318,118 @@ actor SkillRegistry {
             upsert(builtIn)
         }
 
+        for candidate in candidates {
+            if let persona = loadPersonaMarkdownFile(
+                at: candidate.fileURL,
+                idOverride: candidate.idOverride,
+                source: candidate.source
+            ) {
+                upsert(persona)
+            }
+        }
+
+        let resolved = orderedIDs.compactMap { byID[$0] }
+        storePersonasCache(CachedPersonaList(fingerprint: fingerprint, personas: resolved), for: cacheKey)
+        return resolved
+    }
+
+    private struct SkillCandidate {
+        let source: SkillSourceKind
+        let rawDirName: String
+        let resolvedDir: URL
+        let skillFile: URL
+    }
+
+    private struct PersonaCandidate {
+        let idOverride: String
+        let source: SkillSourceKind
+        let fileURL: URL
+    }
+
+    private func normalizedRepoCacheKey(_ repoRootPath: String?) -> String {
+        guard let repoRootPath, !repoRootPath.isEmpty else { return "" }
+        return URL(fileURLWithPath: repoRootPath, isDirectory: true).standardizedFileURL.path
+    }
+
+    private func fileStamp(at url: URL) -> FileStamp {
+        let path = url.path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else {
+            return FileStamp(path: path, exists: false, mtime: 0, size: 0)
+        }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        return FileStamp(path: path, exists: true, mtime: mtime, size: size)
+    }
+
+    private func scanSkillCandidates(repoRootPath: String?) -> ([FileStamp], [SkillCandidate]) {
+        var fingerprint: [FileStamp] = []
+        var candidates: [SkillCandidate] = []
+        var visitedDirs = Set<String>()
+        let fm = FileManager.default
+
+        for (source, rawRootURL) in discoveryDirectories(repoRootPath: repoRootPath) {
+            let rootURL = rawRootURL.standardizedFileURL.resolvingSymlinksInPath()
+            guard visitedDirs.insert(rootURL.path).inserted else { continue }
+            let rootStamp = fileStamp(at: rootURL)
+            fingerprint.append(rootStamp)
+            guard rootStamp.exists,
+                  let children = try? fm.contentsOfDirectory(
+                      at: rootURL,
+                      includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                      options: [.skipsHiddenFiles]
+                  )
+            else {
+                continue
+            }
+
+            for rawDirURL in children.sorted(by: { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }) {
+                let resolvedDir = rawDirURL.standardizedFileURL.resolvingSymlinksInPath()
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: resolvedDir.path, isDirectory: &isDir), isDir.boolValue else {
+                    continue
+                }
+                fingerprint.append(fileStamp(at: resolvedDir))
+                let upperSkill = resolvedDir.appendingPathComponent("SKILL.md", isDirectory: false)
+                let lowerSkill = resolvedDir.appendingPathComponent("skill.md", isDirectory: false)
+                let upperStamp = fileStamp(at: upperSkill)
+                let skillFile: URL
+                let skillStamp: FileStamp
+                if upperStamp.exists {
+                    skillFile = upperSkill
+                    skillStamp = upperStamp
+                } else {
+                    skillFile = lowerSkill
+                    skillStamp = fileStamp(at: lowerSkill)
+                }
+                fingerprint.append(skillStamp)
+                guard skillStamp.exists else { continue }
+                candidates.append(SkillCandidate(
+                    source: source,
+                    rawDirName: rawDirURL.lastPathComponent,
+                    resolvedDir: resolvedDir,
+                    skillFile: skillFile
+                ))
+            }
+        }
+
+        return (fingerprint, candidates)
+    }
+
+    private func scanPersonaCandidates(repoRootPath: String?) -> ([FileStamp], [PersonaCandidate]) {
+        var fingerprint: [FileStamp] = []
+        var candidates: [PersonaCandidate] = []
+        let fm = FileManager.default
         let home = URL(fileURLWithPath: userHome, isDirectory: true)
+
         let almaSoulCandidates: [(String, URL)] = [
             ("alma-soul", home.appendingPathComponent(".config/alma/SOUL.md", isDirectory: false)),
             ("alma-soul-local", home.appendingPathComponent(".alma/SOUL.md", isDirectory: false)),
         ]
         for (id, fileURL) in almaSoulCandidates {
-            if let persona = loadPersonaMarkdownFile(at: fileURL, idOverride: id, source: .almaDir) {
-                upsert(persona)
+            let stamp = fileStamp(at: fileURL)
+            fingerprint.append(stamp)
+            if stamp.exists {
+                candidates.append(PersonaCandidate(idOverride: id, source: .almaDir, fileURL: fileURL))
             }
         }
 
@@ -243,24 +442,62 @@ actor SkillRegistry {
         }
 
         for (source, dirURL) in personaDirs {
-            guard FileManager.default.fileExists(atPath: dirURL.path),
-                  let files = try? FileManager.default.contentsOfDirectory(
+            let dirStamp = fileStamp(at: dirURL)
+            fingerprint.append(dirStamp)
+            guard dirStamp.exists,
+                  let files = try? fm.contentsOfDirectory(
                       at: dirURL,
                       includingPropertiesForKeys: [.isRegularFileKey],
                       options: [.skipsHiddenFiles]
-                  ) else {
+                  )
+            else {
                 continue
             }
             for fileURL in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
             where fileURL.pathExtension.lowercased() == "md" {
-                let stem = fileURL.deletingPathExtension().lastPathComponent
-                if let persona = loadPersonaMarkdownFile(at: fileURL, idOverride: stem, source: source) {
-                    upsert(persona)
+                let fileStamp = fileStamp(at: fileURL)
+                fingerprint.append(fileStamp)
+                if fileStamp.exists {
+                    let stem = fileURL.deletingPathExtension().lastPathComponent
+                    candidates.append(PersonaCandidate(idOverride: stem, source: source, fileURL: fileURL))
                 }
             }
         }
 
-        return orderedIDs.compactMap { byID[$0] }
+        return (fingerprint, candidates)
+    }
+
+    private func storeSkillsCache(_ entry: CachedSkillList, for key: String) {
+        if skillsCache[key] == nil {
+            if skillsCacheOrder.count >= Self.maxRepoCacheBuckets {
+                let oldest = skillsCacheOrder.removeFirst()
+                skillsCache.removeValue(forKey: oldest)
+            }
+            skillsCacheOrder.append(key)
+        }
+        skillsCache[key] = entry
+    }
+
+    private func storePersonasCache(_ entry: CachedPersonaList, for key: String) {
+        if personasCache[key] == nil {
+            if personasCacheOrder.count >= Self.maxRepoCacheBuckets {
+                let oldest = personasCacheOrder.removeFirst()
+                personasCache.removeValue(forKey: oldest)
+            }
+            personasCacheOrder.append(key)
+        }
+        personasCache[key] = entry
+    }
+
+    private func storeCachedBody(_ entry: CachedBody, for id: String) {
+        if cachedBodies[id] == nil {
+            if cachedBodyOrder.count >= Self.maxCachedBodies {
+                let oldest = cachedBodyOrder.removeFirst()
+                cachedBodies.removeValue(forKey: oldest)
+            }
+            cachedBodyOrder.append(id)
+        }
+        cachedBodies[id] = entry
     }
 
     /// Resolves a persona by ID (or returns the default `soul-engineer` persona when `personaID` is nil/empty).
@@ -335,14 +572,18 @@ actor SkillRegistry {
             }
             let content = """
             ---
-            name: "\(persona.name)"
-            summary: "\(persona.summary)"
+            name: "\(Self.escapeDoubleQuotedYAML(persona.name))"
+            summary: "\(Self.escapeDoubleQuotedYAML(persona.summary))"
             ---
 
             \(persona.promptMarkdown)
             """
             try Data(content.utf8).write(to: fileURL, options: .atomic)
             written.append(fileURL)
+        }
+        if !written.isEmpty {
+            personasCache.removeAll()
+            personasCacheOrder.removeAll()
         }
         return written
     }
@@ -356,6 +597,7 @@ actor SkillRegistry {
               let raw = try? String(contentsOf: fileURL, encoding: .utf8) else {
             return nil
         }
+        personaDiskReadCount += 1
         let parsed = Self.parseFrontmatter(from: raw)
         let body = parsed.body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !body.isEmpty else { return nil }

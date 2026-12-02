@@ -33,7 +33,54 @@ enum PortableContextHandoff {
         let tailCount = max(16, maxChars - headCount - 28)
         let head = String(trimmed.prefix(headCount)).trimmingCharacters(in: .whitespacesAndNewlines)
         let tail = String(trimmed.suffix(tailCount)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(head)\n\n[... truncated \(trimmed.count - head.count - tail.count) chars ...]\n\n\(tail)"
+        return "\(head)\n\n[... truncated \(max(0, trimmed.count - head.count - tail.count)) chars ...]\n\n\(tail)"
+    }
+
+    /// Compacts `raw` so its UTF-8 byte count fits within `maxBytes` and its token estimate fits within `maxTokens`.
+    /// Properly accounts for multi-byte UTF-8 text (e.g. CJK characters) so long turns never exceed budget or get dropped.
+    static func compactPreservingEndsFitting(_ raw: String, maxBytes: Int, maxTokens: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let byteCeiling = max(64, min(maxBytes, max(64, maxTokens * 4)))
+        if trimmed.utf8.count <= byteCeiling && estimateTokens(for: trimmed) <= maxTokens {
+            return trimmed
+        }
+
+        let avgBytesPerChar = max(1.0, Double(trimmed.utf8.count) / Double(max(1, trimmed.count)))
+        var charLimit = max(48, Int(Double(byteCeiling) / avgBytesPerChar) - 24)
+        var candidate = compactPreservingEnds(trimmed, maxChars: charLimit)
+
+        for _ in 0..<8 {
+            let currentBytes = candidate.utf8.count
+            if currentBytes <= byteCeiling && estimateTokens(for: candidate) <= maxTokens {
+                return candidate
+            }
+            if charLimit <= 44 {
+                break
+            }
+            let ratio = Double(byteCeiling) / Double(max(1, currentBytes))
+            let nextLimit = max(44, Int(Double(charLimit) * ratio * 0.9) - 8)
+            if nextLimit >= charLimit {
+                charLimit = max(44, charLimit - 16)
+            } else {
+                charLimit = nextLimit
+            }
+            candidate = compactPreservingEnds(trimmed, maxChars: charLimit)
+        }
+
+        // Hard UTF-8-safe prefix fallback if `byteCeiling` is extremely tight.
+        var result = ""
+        var usedBytes = 0
+        let ellipsis = "…"
+        let ellipsisBytes = ellipsis.utf8.count
+        for ch in trimmed {
+            let chBytes = ch.utf8.count
+            if usedBytes + chBytes + ellipsisBytes > byteCeiling {
+                break
+            }
+            result.append(ch)
+            usedBytes += chBytes
+        }
+        return result.isEmpty ? String(trimmed.prefix(1)) : result + ellipsis
     }
 
     /// Single-line compact summary matching `t3code`'s `compactText(..., 240)` for activity digests.
@@ -100,7 +147,8 @@ enum PortableContextHandoff {
             return SelectedHistory(entries: [], omittedTurnCount: 0, totalTurnCount: 0)
         }
 
-        let effectiveByteCap = min(max(2_048, byteCap), max(2_048, tokenCap * 4))
+        let effectiveTokenCap = max(64, tokenCap)
+        let effectiveByteCap = min(max(256, byteCap), max(256, effectiveTokenCap * 4))
         let formatted = turns.enumerated().map { idx, turn in
             formatTurnEntry(turn, turnNumber: idx + 1)
         }
@@ -119,7 +167,7 @@ enum PortableContextHandoff {
             priorityIndices.append(0)
         }
 
-        var selectedIndices: Set<Int> = []
+        var selectedByIndex: [Int: String] = [:]
         var usedBytes = 0
         var usedTokens = 0
 
@@ -128,34 +176,29 @@ enum PortableContextHandoff {
             var bytes = candidate.utf8.count
             var tokens = estimateTokens(for: candidate)
 
-            // Ensure at least the newest turn fits even if single turn is massive.
-            if selectedIndices.isEmpty && (bytes > effectiveByteCap || tokens > tokenCap) {
-                let targetChars = max(512, min(effectiveByteCap / 2, tokenCap * 2))
-                candidate = compactPreservingEnds(candidate, maxChars: targetChars)
+            // Ensure at least the newest turn fits within both byte and token caps (including multi-byte CJK text).
+            if selectedByIndex.isEmpty && (bytes > effectiveByteCap || tokens > effectiveTokenCap) {
+                candidate = compactPreservingEndsFitting(
+                    candidate,
+                    maxBytes: effectiveByteCap,
+                    maxTokens: effectiveTokenCap
+                )
                 bytes = candidate.utf8.count
                 tokens = estimateTokens(for: candidate)
             }
 
-            if usedBytes + bytes <= effectiveByteCap && usedTokens + tokens <= tokenCap {
-                selectedIndices.insert(idx)
+            if usedBytes + bytes <= effectiveByteCap && usedTokens + tokens <= effectiveTokenCap {
+                selectedByIndex[idx] = candidate
                 usedBytes += bytes
                 usedTokens += tokens
             }
         }
 
-        let orderedEntries = turns.indices
-            .filter { selectedIndices.contains($0) }
-            .map { idx -> String in
-                if idx == turns.count - 1 && selectedIndices.count == 1 && formatted[idx].utf8.count > effectiveByteCap {
-                    let targetChars = max(512, min(effectiveByteCap / 2, tokenCap * 2))
-                    return compactPreservingEnds(formatted[idx], maxChars: targetChars)
-                }
-                return formatted[idx]
-            }
+        let orderedEntries = turns.indices.compactMap { selectedByIndex[$0] }
 
         return SelectedHistory(
             entries: orderedEntries,
-            omittedTurnCount: max(0, turns.count - selectedIndices.count),
+            omittedTurnCount: max(0, turns.count - selectedByIndex.count),
             totalTurnCount: turns.count
         )
     }

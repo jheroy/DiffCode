@@ -269,4 +269,227 @@ final class AutomationAndSkillsTests: XCTestCase {
         let status = await MacDeviceService.shared.probeTCCPermissions()
         XCTAssertEqual(status.notifications, .unavailable)
     }
+
+    // MARK: - DST Fall-Back, Midnight Grace, Concurrent Tick, PlanWeave & SkillRegistry Fixes
+
+    func testCronDSTFallBackDoesNotLoopInfinitely() throws {
+        let nyTZ = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = nyTZ
+
+        // 2026-11-01 01:30 EDT (05:30 UTC) and second 01:30 EST (06:30 UTC) on DST fall-back day
+        let firstOneThirtyUTC = Date(timeIntervalSince1970: 1_793_511_000) // 2026-11-01 05:30:00 UTC
+        let secondOneThirtyUTC = firstOneThirtyUTC.addingTimeInterval(3600) // 2026-11-01 06:30:00 UTC
+        let expr = try XCTUnwrap(CronExpression("0 3 * * *"))
+
+        for anchor in [firstOneThirtyUTC, secondOneThirtyUTC] {
+            let next = try XCTUnwrap(expr.nextFireDate(after: anchor, timeZone: nyTZ))
+            XCTAssertGreaterThan(next, anchor)
+            let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: next)
+            XCTAssertEqual(comps.year, 2026)
+            XCTAssertEqual(comps.month, 11)
+            XCTAssertEqual(comps.day, 1)
+            XCTAssertEqual(comps.hour, 3)
+            XCTAssertEqual(comps.minute, 0)
+        }
+    }
+
+    func testFixedTimeMidnightCrossingGraceWindow() throws {
+        let utc = try XCTUnwrap(TimeZone(identifier: "UTC"))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+
+        // Friday 2026-11-27 is weekday 6 (bit 5 = 1 << 5 = 32)
+        let fridayMask = 1 << (6 - 1)
+        var task = ScheduledTaskRecord(
+            name: "Late Friday Backup",
+            kind: .fixedTime,
+            fixedTimeHHMM: "23:55",
+            weekdayMask: fridayMask,
+            timeZoneIdentifier: "UTC",
+            prompt: "Backup"
+        )
+
+        // Saturday 00:02 UTC is 7 minutes after Friday 23:55 -> within 10-minute grace window
+        let saturday0002 = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 11, day: 28, hour: 0, minute: 2, second: 0
+        )))
+        XCTAssertTrue(ScheduleEvaluator.isDue(task, at: saturday0002))
+
+        // Saturday 00:06 UTC is 11 minutes after Friday 23:55 -> outside grace window
+        let saturday0006 = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 11, day: 28, hour: 0, minute: 6, second: 0
+        )))
+        XCTAssertFalse(ScheduleEvaluator.isDue(task, at: saturday0006))
+
+        // Once executed on Friday 23:56, should not re-trigger on Saturday 00:02
+        task.lastRunAt = try XCTUnwrap(calendar.date(from: DateComponents(
+            year: 2026, month: 11, day: 27, hour: 23, minute: 56, second: 0
+        )))
+        XCTAssertFalse(ScheduleEvaluator.isDue(task, at: saturday0002))
+    }
+
+    func testSchedulerConcurrentTickRunNowExclusionUpsertRecalcAndTimeoutCancel() async throws {
+        let dir = try makeTempDir()
+        let scheduler = SchedulerService(fileURL: dir.appendingPathComponent("schedules.json"), respectsEdition: false)
+
+        // 1. Upsert recomputes nextRunAt when schedule rule changes & clears when disabled
+        let cronTask = ScheduledTaskRecord(
+            name: "Cron Recalc",
+            kind: .cron,
+            cronExpression: "0 9 * * *",
+            timeZoneIdentifier: "UTC",
+            prompt: "Check"
+        )
+        let saved1 = await scheduler.upsert(cronTask)
+        var modified = saved1
+        modified.cronExpression = "30 14 * * *"
+        let saved2 = await scheduler.upsert(modified)
+        XCTAssertNotEqual(saved1.nextRunAt, saved2.nextRunAt)
+
+        var disabled = saved2
+        disabled.isEnabled = false
+        let saved3 = await scheduler.upsert(disabled)
+        XCTAssertNil(saved3.nextRunAt)
+        _ = await scheduler.delete(id: saved3.id)
+
+        // 2. Concurrent tick execution & runNow mutual exclusion
+        let now = Date()
+        let t1 = await scheduler.upsert(ScheduledTaskRecord(
+            name: "Task 1",
+            kind: .once,
+            onceAt: now.addingTimeInterval(-10),
+            prompt: "P1"
+        ))
+        let t2 = await scheduler.upsert(ScheduledTaskRecord(
+            name: "Task 2",
+            kind: .once,
+            onceAt: now.addingTimeInterval(-10),
+            prompt: "P2"
+        ))
+
+        actor ConcurrencyRecorder {
+            var active = 0
+            var maxActive = 0
+            var cancelledIDs: [UUID] = []
+            func enter() {
+                active += 1
+                maxActive = max(maxActive, active)
+            }
+            func leave() { active -= 1 }
+            func recordCancel(_ id: UUID) { cancelledIDs.append(id) }
+        }
+        let recorder = ConcurrencyRecorder()
+
+        await scheduler.setExecutionHandler { _ in
+            await recorder.enter()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            await recorder.leave()
+            return ScheduledTaskRunOutcome(succeeded: true, outputText: "ok")
+        }
+
+        await scheduler.tick(now: now)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        // Overlapping runNow while task is active must return nil
+        let overlapping = await scheduler.runNow(id: t1.id)
+        XCTAssertNil(overlapping)
+        await scheduler.waitForActiveTasks()
+
+        let peak = await recorder.maxActive
+        XCTAssertGreaterThanOrEqual(peak, 2)
+        let t1After = await scheduler.task(id: t1.id)
+        let t2After = await scheduler.task(id: t2.id)
+        XCTAssertEqual(t1After?.lastStatus, "succeeded")
+        XCTAssertEqual(t2After?.lastStatus, "succeeded")
+
+        // 3. Timeout triggers cancellation handler even if execution ignores cancellation
+        let timeoutTask = await scheduler.upsert(ScheduledTaskRecord(
+            name: "Timeout Task",
+            kind: .interval,
+            intervalSeconds: 120,
+            prompt: "Hang",
+            timeoutSeconds: 1
+        ))
+        await scheduler.setCancellationHandler { task in
+            await recorder.recordCancel(task.id)
+        }
+        await scheduler.setExecutionHandler { _ in
+            // Deliberately ignore Task cancellation to verify timeout returns promptly
+            for _ in 0..<200 {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            return ScheduledTaskRunOutcome(succeeded: true, outputText: "too-late")
+        }
+        let timedOut = await scheduler.runNow(id: timeoutTask.id)
+        XCTAssertEqual(timedOut?.statusLabel, "timed-out")
+        let cancelled = await recorder.cancelledIDs
+        XCTAssertTrue(cancelled.contains(timeoutTask.id))
+    }
+
+    func testPlanWeaveDuplicateNodeIDsDoNotCrash() async throws {
+        let dir = try makeTempDir()
+        let store = PlanWeaveStore()
+
+        let dup1 = PlanWeaveNode(id: "dup-node", title: "First", status: .pending, reviewCycle: 0)
+        let dup2 = PlanWeaveNode(id: "dup-node", title: "Second", status: .passed, reviewCycle: 2)
+        let graph = PlanWeaveGraph(title: "Dup DAG", repoRootPath: dir.path, nodes: [dup1, dup2])
+
+        _ = try await store.savePlan(graph)
+        let state = try XCTUnwrap(await store.loadState(repoRootPath: dir.path))
+        XCTAssertEqual(state.nodeStatuses["dup-node"], .passed)
+        XCTAssertEqual(state.reviewCycles["dup-node"], 2)
+    }
+
+    func testSkillRegistryFrontmatterEscapesAndMtimeCacheInvalidation() async throws {
+        // 1. Frontmatter ignores `----` horizontal rules inside header comments and unescapes double-quoted YAML
+        let tricky = """
+        ---
+        name: "quoted-\\"skill\\""
+        description: "Line1\\nLine2 \\\\ path"
+        # ---- not a closing fence
+        summary: 'It''s valid'
+        ---
+
+        Body content after fence.
+        """
+        let parsed = SkillRegistry.parseFrontmatter(from: tricky)
+        XCTAssertEqual(parsed.name, "quoted-\"skill\"")
+        XCTAssertEqual(parsed.description, "Line1\nLine2 \\ path")
+        XCTAssertEqual(parsed.summary, "It's valid")
+        XCTAssertEqual(parsed.body, "Body content after fence.")
+
+        // 2. Directory/file mtime cache avoids redundant reads and invalidates when modified
+        let root = try makeTempDir()
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let skillDir = fakeHome.appendingPathComponent(".agents/skills/my-skill", isDirectory: true)
+        try FileManager.default.createDirectory(at: skillDir, withIntermediateDirectories: true)
+        let skillFile = skillDir.appendingPathComponent("SKILL.md")
+        try Data("---\nname: my-skill\ndescription: v1\n---\nBody V1\n".utf8).write(to: skillFile)
+
+        let registry = SkillRegistry(userHome: fakeHome.path)
+        let list1 = await registry.listSkills()
+        let readCount1 = await registry.skillDiskReadCount
+        let list2 = await registry.listSkills()
+        let readCount2 = await registry.skillDiskReadCount
+        XCTAssertEqual(readCount1, readCount2)
+        let skill1 = try XCTUnwrap(list1.first(where: { $0.name == "my-skill" }))
+        XCTAssertEqual(skill1.description, "v1")
+        XCTAssertEqual(list2.first(where: { $0.name == "my-skill" })?.description, "v1")
+        let body1 = await registry.loadBody(for: skill1)
+        XCTAssertEqual(body1, "Body V1")
+
+        // Mutate file content & bump mtime -> cache must invalidate
+        try Data("---\nname: my-skill\ndescription: v2-updated\n---\nBody V2 Updated\n".utf8).write(to: skillFile)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(5)],
+            ofItemAtPath: skillFile.path
+        )
+        let list3 = await registry.listSkills()
+        let readCount3 = await registry.skillDiskReadCount
+        XCTAssertGreaterThan(readCount3, readCount2)
+        let skill3 = try XCTUnwrap(list3.first(where: { $0.name == "my-skill" }))
+        XCTAssertEqual(skill3.description, "v2-updated")
+        let body3 = await registry.loadBody(for: skill3)
+        XCTAssertEqual(body3, "Body V2 Updated")
+    }
 }

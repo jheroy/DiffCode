@@ -24,90 +24,138 @@ struct PersistedAgentDraftState: Codable, Equatable, Sendable {
 }
 
 /// Persists unsent Agent drafts and per-thread composer inputs in Application Support as atomic JSON.
+///
+/// Uses a monotonic write sequence number and a shared serial write queue so:
+/// 1. Delayed debounced writes can never resurrect or overwrite newer immediate writes (e.g. cleared/sent drafts).
+/// 2. Immediate saves never block `@MainActor` on synchronous disk I/O or lock contention.
+/// 3. Fresh instances reading the same file immediately after `saveImmediately` see the latest flushed state.
 final class AgentDraftStorage: @unchecked Sendable {
     static let shared = AgentDraftStorage(fileURL: defaultFileURL)
 
     static var defaultFileURL: URL {
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            return FileManager.default.temporaryDirectory
-                .appendingPathComponent("DiffCodeTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
-                .appendingPathComponent("agent-drafts.json", isDirectory: false)
-        }
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent("Library/Application Support"))
-        return appSupport
-            .appendingPathComponent("DiffCode", isDirectory: true)
-            .appendingPathComponent("agent-drafts.json", isDirectory: false)
+        DiffCodeStoragePaths.item("agent-drafts.json", isDirectory: false)
     }
+
+    private static let sharedWriteQueue = DispatchQueue(
+        label: "com.nanshanbei.DiffCode.agentDraftStorage",
+        qos: .utility
+    )
 
     private let fileURL: URL
     private let lock = NSLock()
-    private let writeQueue = DispatchQueue(label: "com.nanshanbei.DiffCode.agentDraftStorage", qos: .utility)
     private var pendingWorkItem: DispatchWorkItem?
+    private var writeSequence: UInt64 = 0
+    // Accessed strictly on `Self.sharedWriteQueue`.
     private var lastSavedState: PersistedAgentDraftState?
 
     init(fileURL: URL) {
         self.fileURL = fileURL
     }
 
-    /// Loads the persisted draft state from disk, returning an empty snapshot if missing or unreadable.
+    /// Waits for all queued background draft writes to finish (used during termination or direct disk assertions).
+    static func flushAllPendingWrites() {
+        sharedWriteQueue.sync {}
+    }
+
+    /// Waits for all queued writes for this storage to finish.
+    func flush() {
+        Self.sharedWriteQueue.sync {}
+    }
+
+    /// Loads the persisted draft state from disk after draining any queued immediate writes,
+    /// returning an empty snapshot if missing or unreadable.
     func load() -> PersistedAgentDraftState {
         lock.lock()
-        defer { lock.unlock() }
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
-        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
-            return PersistedAgentDraftState()
+        lock.unlock()
+
+        return Self.sharedWriteQueue.sync {
+            lock.lock()
+            writeSequence &+= 1
+            lock.unlock()
+
+            guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else {
+                lastSavedState = PersistedAgentDraftState()
+                return PersistedAgentDraftState()
+            }
+            guard var state = try? SharedJSONCodecs.iso8601Decoder.decode(PersistedAgentDraftState.self, from: data) else {
+                lastSavedState = PersistedAgentDraftState()
+                return PersistedAgentDraftState()
+            }
+            state.draftThreads = state.draftThreads.filter(\.hasUserContent)
+            state.unsentComposersByThreadID = state.unsentComposersByThreadID.filter { $0.value.hasUserContent }
+            lastSavedState = state
+            return state
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard var state = try? decoder.decode(PersistedAgentDraftState.self, from: data) else {
-            return PersistedAgentDraftState()
-        }
-        state.draftThreads = state.draftThreads.filter(\.hasUserContent)
-        state.unsentComposersByThreadID = state.unsentComposersByThreadID.filter { $0.value.hasUserContent }
-        lastSavedState = state
-        return state
     }
 
     /// Debounces disk persistence while typing in the composer.
     func scheduleSave(_ state: PersistedAgentDraftState, delaySeconds: TimeInterval = 0.25) {
         let normalized = Self.normalized(state)
+        let sequence: UInt64
         lock.lock()
+        writeSequence &+= 1
+        sequence = writeSequence
         pendingWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            self?.writeIfNeeded(normalized)
+            self?.writeOnSerialQueueIfCurrent(normalized, sequence: sequence)
         }
         pendingWorkItem = item
         lock.unlock()
-        writeQueue.asyncAfter(deadline: .now() + delaySeconds, execute: item)
+        Self.sharedWriteQueue.asyncAfter(deadline: .now() + max(0, delaySeconds), execute: item)
     }
 
-    /// Immediately cancels any pending debounced write and persists `state` synchronously (used on send/discard/quit).
+    /// Immediately cancels any pending debounced write and enqueues `state` on the serial write queue
+    /// with a newer monotonic sequence number without blocking the caller's thread.
     func saveImmediately(_ state: PersistedAgentDraftState) {
         let normalized = Self.normalized(state)
+        let sequence: UInt64
         lock.lock()
+        writeSequence &+= 1
+        sequence = writeSequence
         pendingWorkItem?.cancel()
         pendingWorkItem = nil
         lock.unlock()
-        writeIfNeeded(normalized)
+        Self.sharedWriteQueue.async { [weak self] in
+            self?.writeOnSerialQueueIfCurrent(normalized, sequence: sequence)
+        }
     }
 
-    private func writeIfNeeded(_ state: PersistedAgentDraftState) {
-        lock.lock()
-        defer { lock.unlock() }
+    private func writeOnSerialQueueIfCurrent(_ state: PersistedAgentDraftState, sequence: UInt64) {
+        let isLatest: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            return sequence == writeSequence
+        }()
+        guard isLatest else { return }
+
+        if state.isEmpty {
+            let exists = FileManager.default.fileExists(atPath: fileURL.path)
+            if lastSavedState == state && !exists {
+                return
+            }
+            if exists {
+                try? FileManager.default.removeItem(atPath: fileURL.path)
+            }
+            lastSavedState = state
+            return
+        }
+
         if lastSavedState == state, FileManager.default.fileExists(atPath: fileURL.path) {
             return
         }
-        if state.isEmpty {
-            lastSavedState = state
-            try? FileManager.default.removeItem(atPath: fileURL.path)
-            return
-        }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(state) else { return }
+
+        guard let data = try? SharedJSONCodecs.iso8601SortedEncoder.encode(state) else { return }
+
+        // Re-check right before touching disk in case a newer write superseded us during encoding.
+        let stillLatest: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            return sequence == writeSequence
+        }()
+        guard stillLatest else { return }
+
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if (try? data.write(to: fileURL, options: .atomic)) != nil {

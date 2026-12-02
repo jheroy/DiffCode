@@ -111,6 +111,66 @@ final class SideChatAndCitationTests: XCTestCase {
         XCTAssertFalse(projected.text.contains("t3-citation://"))
     }
 
+    func testCitationWithParenthesesRoundTripAndDeterministicID() throws {
+        let threadID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let turnID = UUID(uuidString: "66666666-7777-8888-9999-AAAAAAAAAAAA")!
+        let citation = AssistantCitation(
+            threadID: threadID,
+            turnID: turnID,
+            messageID: "m-paren",
+            text: "func foo(bar: Int) -> (Bool, String)",
+            comment: "Check tuple return (a, b)"
+        )
+
+        let url = citation.encodeURL()
+        XCTAssertFalse(url.contains("("))
+        XCTAssertFalse(url.contains(")"))
+        XCTAssertTrue(url.contains("%28"))
+        XCTAssertTrue(url.contains("%29"))
+
+        let md = "Inspect \(citation.encodeMarkdownLink()) right now."
+        let segments = AssistantCitationCodec.parseSegments(from: md)
+        let parsed = segments.compactMap { seg -> AssistantCitation? in
+            if case .citation(let c) = seg { return c }
+            return nil
+        }
+        XCTAssertEqual(parsed.count, 1)
+        XCTAssertEqual(parsed.first?.text, "func foo(bar: Int) -> (Bool, String)")
+        XCTAssertEqual(parsed.first?.comment, "Check tuple return (a, b)")
+        XCTAssertEqual(parsed.first?.id, citation.id)
+        XCTAssertEqual(citation.id, citation.id)
+    }
+
+    func testPortableHistoryChineseLongMessagesAndTwoTurnCompaction() {
+        // 1. Long Chinese messages must fit UTF-8 byte cap instead of being dropped empty
+        let longChinese = String(repeating: "这是一段包含多字节汉字的超长上下文内容，用于测试压缩保留首尾。", count: 80)
+        let turns = [
+            AgentTurnRecord(userMessage: longChinese, assistantMarkdown: longChinese, status: .completed),
+        ]
+        let selectedSingle = PortableContextHandoff.selectHistory(
+            from: turns,
+            tokenCap: 400,
+            byteCap: 900
+        )
+        XCTAssertEqual(selectedSingle.entries.count, 1)
+        XCTAssertLessThanOrEqual(selectedSingle.entries[0].utf8.count, 900)
+        XCTAssertTrue(selectedSingle.entries[0].contains("这是一段"))
+
+        // 2. Exactly two oversized turns must also be compacted rather than skipping compaction
+        let twoTurns = [
+            AgentTurnRecord(userMessage: "第一轮：" + longChinese, assistantMarkdown: "回复一：" + longChinese, status: .completed),
+            AgentTurnRecord(userMessage: "第二轮：" + longChinese, assistantMarkdown: "回复二：" + longChinese, status: .completed),
+        ]
+        let selectedTwo = PortableContextHandoff.selectHistory(
+            from: twoTurns,
+            tokenCap: 600,
+            byteCap: 1_400
+        )
+        XCTAssertFalse(selectedTwo.entries.isEmpty)
+        let totalBytes = selectedTwo.entries.reduce(0) { $0 + $1.utf8.count }
+        XCTAssertLessThanOrEqual(totalBytes, 1_400)
+    }
+
     func testThreadReferenceResolvesAndExpandsSideChatTranscript() async {
         let sideID = UUID()
         let sideThread = AgentThreadRecord(

@@ -68,74 +68,36 @@ enum SessionReferenceCodec {
 
     /// Encodes `reference` as a self-contained inline token safe for plain-text storage and persistence.
     static func encodeToken(_ reference: SessionReference) -> String {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(reference) else {
-            return reference.title
-        }
-        let b64 = data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return "\(tokenPrefix)\(b64)\(tokenSuffix)"
+        InlineTokenCodec.encode(
+            reference,
+            prefix: tokenPrefix,
+            suffix: tokenSuffix,
+            iso8601Dates: true
+        ) ?? reference.title
     }
 
     /// Decodes a single `⟪dif:session:...⟫` token back into `SessionReference`.
     static func decodeToken(_ token: String) -> SessionReference? {
-        guard token.hasPrefix(tokenPrefix), token.hasSuffix(tokenSuffix) else {
-            return nil
-        }
-        let payloadStart = token.index(token.startIndex, offsetBy: tokenPrefix.count)
-        let payloadEnd = token.index(token.endIndex, offsetBy: -tokenSuffix.count)
-        guard payloadStart < payloadEnd else { return nil }
-        return decodePayload(String(token[payloadStart..<payloadEnd]))
-    }
-
-    private static func decodePayload(_ payload: String) -> SessionReference? {
-        var b64 = payload
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = b64.count % 4
-        if remainder != 0 {
-            b64.append(String(repeating: "=", count: 4 - remainder))
-        }
-        guard let data = Data(base64Encoded: b64) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(SessionReference.self, from: data)
+        InlineTokenCodec.decodeToken(
+            token,
+            as: SessionReference.self,
+            prefix: tokenPrefix,
+            suffix: tokenSuffix,
+            iso8601Dates: true
+        )
     }
 
     /// Splits `text` into plain-text runs and decoded `SessionReference` tokens.
     static func parseSegments(from text: String) -> [Segment] {
-        guard text.contains(tokenPrefix) else {
-            return text.isEmpty ? [] : [.text(text)]
-        }
-        var segments: [Segment] = []
-        var cursor = text.startIndex
-
-        while cursor < text.endIndex {
-            guard let startRange = text.range(of: tokenPrefix, range: cursor..<text.endIndex) else {
-                let tail = String(text[cursor...])
-                if !tail.isEmpty { segments.append(.text(tail)) }
-                break
-            }
-            if startRange.lowerBound > cursor {
-                segments.append(.text(String(text[cursor..<startRange.lowerBound])))
-            }
-            guard let endRange = text.range(of: tokenSuffix, range: startRange.upperBound..<text.endIndex) else {
-                segments.append(.text(String(text[startRange.lowerBound...])))
-                break
-            }
-            let payload = String(text[startRange.upperBound..<endRange.lowerBound])
-            if let ref = decodePayload(payload) {
-                segments.append(.session(ref))
-            } else {
-                segments.append(.text(String(text[startRange.lowerBound..<endRange.upperBound])))
-            }
-            cursor = endRange.upperBound
-        }
-        return segments
+        InlineTokenCodec.parseSegments(
+            from: text,
+            as: SessionReference.self,
+            prefix: tokenPrefix,
+            suffix: tokenSuffix,
+            iso8601Dates: true,
+            makeText: Segment.text,
+            makeValue: Segment.session
+        )
     }
 
     /// Returns unique referenced sessions in order of appearance.
@@ -177,10 +139,8 @@ enum SessionReferenceCodec {
     /// Builds a structured JSON metadata block for referenced sessions to attach to agent prompts.
     static func agentPromptContext(for references: [SessionReference]) -> String {
         guard !references.isEmpty else { return "" }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        let payload = (try? encoder.encode(references)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        let payload = (try? SharedJSONCodecs.iso8601PrettyNoSlashEncoder.encode(references))
+            .flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         return """
         [Referenced Sessions Metadata]
         ```json
@@ -191,10 +151,7 @@ enum SessionReferenceCodec {
 
     /// Formats a single `SessionReference` as readable JSON for plain-text clipboard fallback.
     static func clipboardJSONString(for reference: SessionReference) -> String {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(reference),
+        guard let data = try? SharedJSONCodecs.iso8601PrettyNoSlashEncoder.encode(reference),
               let json = String(data: data, encoding: .utf8) else {
             return reference.id.uuidString
         }

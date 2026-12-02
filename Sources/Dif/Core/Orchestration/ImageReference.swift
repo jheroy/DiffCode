@@ -41,74 +41,42 @@ enum ImageReferenceCodec {
 
     /// Encodes `reference` as a self-contained inline token safe for plain-text storage and persistence.
     static func encodeToken(_ reference: ImageReference) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(reference) else {
-            if let index = reference.index {
-                return "[Image #\(index)]"
-            }
-            return "[Image: \(reference.name)]"
+        if let token = InlineTokenCodec.encode(
+            reference,
+            prefix: tokenPrefix,
+            suffix: tokenSuffix,
+            iso8601Dates: false
+        ) {
+            return token
         }
-        let b64 = data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return "\(tokenPrefix)\(b64)\(tokenSuffix)"
+        if let index = reference.index {
+            return "[Image #\(index)]"
+        }
+        return "[Image: \(reference.name)]"
     }
 
     /// Decodes a single `⟪dif:image:...⟫` token back into `ImageReference`.
     static func decodeToken(_ token: String) -> ImageReference? {
-        guard token.hasPrefix(tokenPrefix), token.hasSuffix(tokenSuffix) else {
-            return nil
-        }
-        let payloadStart = token.index(token.startIndex, offsetBy: tokenPrefix.count)
-        let payloadEnd = token.index(token.endIndex, offsetBy: -tokenSuffix.count)
-        guard payloadStart < payloadEnd else { return nil }
-        return decodePayload(String(token[payloadStart..<payloadEnd]))
-    }
-
-    private static func decodePayload(_ payload: String) -> ImageReference? {
-        var b64 = payload
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = b64.count % 4
-        if remainder != 0 {
-            b64.append(String(repeating: "=", count: 4 - remainder))
-        }
-        guard let data = Data(base64Encoded: b64) else { return nil }
-        return try? JSONDecoder().decode(ImageReference.self, from: data)
+        InlineTokenCodec.decodeToken(
+            token,
+            as: ImageReference.self,
+            prefix: tokenPrefix,
+            suffix: tokenSuffix,
+            iso8601Dates: false
+        )
     }
 
     /// Splits `text` into plain-text runs and decoded `ImageReference` tokens.
     static func parseSegments(from text: String) -> [Segment] {
-        guard text.contains(tokenPrefix) else {
-            return text.isEmpty ? [] : [.text(text)]
-        }
-        var segments: [Segment] = []
-        var cursor = text.startIndex
-
-        while cursor < text.endIndex {
-            guard let startRange = text.range(of: tokenPrefix, range: cursor..<text.endIndex) else {
-                let tail = String(text[cursor...])
-                if !tail.isEmpty { segments.append(.text(tail)) }
-                break
-            }
-            if startRange.lowerBound > cursor {
-                segments.append(.text(String(text[cursor..<startRange.lowerBound])))
-            }
-            guard let endRange = text.range(of: tokenSuffix, range: startRange.upperBound..<text.endIndex) else {
-                segments.append(.text(String(text[startRange.lowerBound...])))
-                break
-            }
-            let payload = String(text[startRange.upperBound..<endRange.lowerBound])
-            if let ref = decodePayload(payload) {
-                segments.append(.image(ref))
-            } else {
-                segments.append(.text(String(text[startRange.lowerBound..<endRange.upperBound])))
-            }
-            cursor = endRange.upperBound
-        }
-        return segments
+        InlineTokenCodec.parseSegments(
+            from: text,
+            as: ImageReference.self,
+            prefix: tokenPrefix,
+            suffix: tokenSuffix,
+            iso8601Dates: false,
+            makeText: Segment.text,
+            makeValue: Segment.image
+        )
     }
 
     /// Computes the 1-based image index among `.image` attachments in `attachments`, falling back to `fallbackIndex`.

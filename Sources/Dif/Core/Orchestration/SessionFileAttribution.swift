@@ -21,10 +21,13 @@ enum SessionFileAttribution {
         "edit", "edit_file", "edit file",
         "write", "write_file", "write file",
         "write_to_file", "write to file",
+        "write_file_content", "create_or_update_file",
+        "create_file", "create file", "insert_file", "update_file", "modify_file", "save_file",
+        "str_replace_editor", "str_replace_based_edit_tool", "str_replace",
         "replace_file_content", "multi_replace_file_content",
         "multiedit", "multi_edit",
-        "notebookedit", "notebook_edit",
-        "apply_patch", "file changes", "file_change", "filechange",
+        "notebookedit", "notebook_edit", "edit_notebook",
+        "apply_patch", "patch_file", "file changes", "file_change", "filechange",
         "delete_file", "remove_file", "move_file", "rename_file",
     ]
 
@@ -53,8 +56,24 @@ enum SessionFileAttribution {
     ]
 
     private static let editPathArrayKeys: Set<String> = [
-        "paths", "files", "changes", "targets",
+        "paths", "files", "changes", "targets", "locations", "_locations",
     ]
+
+    private static let textPathKeyAlternation = "path|file_path|filePath|TargetFile|target_file|targetFile|AbsolutePath|absolute_path|absolutePath|notebook_path|destination|new_path|old_path|uri|file"
+
+    private static let quotedTextPathRegex: NSRegularExpression? = {
+        let pattern = "\"(?:" + textPathKeyAlternation + ")\"\\s*:\\s*\"([^\"]+)\""
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }()
+
+    private static let unquotedTextPathRegex: NSRegularExpression? = {
+        let pattern = "(?<![A-Za-z0-9_])(?:" + textPathKeyAlternation + ")\\s*[:=]\\s*([^\\s,;\"'\\]}()]+)"
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }()
+
+    private static let trailingLineRangeRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #":\d+(?:-\d+)?$"#)
+    }()
 
     /// Analyzes `items` (and any spawned child subagent threads) to identify explicitly edited repo-relative file paths
     /// and whether any shell/command tool ran during the turn.
@@ -85,9 +104,14 @@ enum SessionFileAttribution {
         if !selfAttribution.editedPaths.isEmpty
             && !selfAttribution.hasShellCommands
             && !selfAttribution.hasUnresolvedEditTools {
-            return files.filter { file in
+            let matched = files.filter { file in
                 selfAttribution.editedPaths.contains(file.path)
                     || (file.oldPath.map { selfAttribution.editedPaths.contains($0) } ?? false)
+            }
+            // When there are no overlapping peer sessions, avoid dropping all valid repo edits to empty
+            // if attribution paths did not intersect the Git diff (e.g. external formatter/MCP tool side-effects).
+            if !matched.isEmpty || hasOverlappingPeerRuns || !peerExcludedPaths.isEmpty {
+                return matched
             }
         }
 
@@ -295,13 +319,11 @@ enum SessionFileAttribution {
 
     private static func collectTextPaths(from text: String, into out: inout [String]) {
         let unescaped = text.replacingOccurrences(of: "\\/", with: "/")
-        let keyAlternation = "path|file_path|filePath|TargetFile|target_file|targetFile|AbsolutePath|absolute_path|absolutePath|notebook_path|destination|new_path|old_path|uri|file"
-        let quotedPattern = "\"(?:" + keyAlternation + ")\"\\s*:\\s*\"([^\"]+)\""
-        let unquotedPattern = "(?<![A-Za-z0-9_])(?:" + keyAlternation + ")\\s*[:=]\\s*([^\\s,;\"'\\]}()]+)"
-
         let ns = unescaped as NSString
-        if let regex = try? NSRegularExpression(pattern: quotedPattern, options: [.caseInsensitive]) {
-            for match in regex.matches(in: unescaped, range: NSRange(location: 0, length: ns.length)) {
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        if let regex = quotedTextPathRegex {
+            for match in regex.matches(in: unescaped, range: fullRange) {
                 let r = match.range(at: 1)
                 if r.location != NSNotFound, r.length > 0 {
                     let candidate = ns.substring(with: r)
@@ -311,8 +333,8 @@ enum SessionFileAttribution {
                 }
             }
         }
-        if let regex = try? NSRegularExpression(pattern: unquotedPattern, options: [.caseInsensitive]) {
-            for match in regex.matches(in: unescaped, range: NSRange(location: 0, length: ns.length)) {
+        if let regex = unquotedTextPathRegex {
+            for match in regex.matches(in: unescaped, range: fullRange) {
                 let r = match.range(at: 1)
                 if r.location != NSNotFound, r.length > 0 {
                     let candidate = ns.substring(with: r)
@@ -363,7 +385,7 @@ enum SessionFileAttribution {
     }
 
     private static func stripTrailingLineRange(from raw: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #":\d+(?:-\d+)?$"#) else {
+        guard let regex = trailingLineRangeRegex else {
             return raw
         }
         let ns = raw as NSString

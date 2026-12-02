@@ -27,8 +27,14 @@ struct PlanWeaveExecutionState: Codable, Equatable, Sendable {
 
     init(graph: PlanWeaveGraph, updatedAt: Date = Date()) {
         self.graphID = graph.id
-        self.nodeStatuses = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0.status) })
-        self.reviewCycles = Dictionary(uniqueKeysWithValues: graph.nodes.map { ($0.id, $0.reviewCycle) })
+        self.nodeStatuses = Dictionary(
+            graph.nodes.map { ($0.id, $0.status) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        self.reviewCycles = Dictionary(
+            graph.nodes.map { ($0.id, $0.reviewCycle) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         self.updatedAt = updatedAt
     }
 }
@@ -38,6 +44,12 @@ actor PlanWeaveStore {
     static let shared = PlanWeaveStore()
 
     static let defaultMaxReviewCycles = 3
+
+    private let jsonEncoder = SharedJSONCodecs.makeEncoder(
+        iso8601Dates: true,
+        outputFormatting: [.prettyPrinted, .sortedKeys]
+    )
+    private let jsonDecoder = SharedJSONCodecs.makeDecoder(iso8601Dates: true)
 
     init() {}
 
@@ -81,18 +93,14 @@ actor PlanWeaveStore {
     func loadPlan(repoRootPath: String) -> PlanWeaveGraph? {
         let url = planFileURL(repoRootPath: repoRootPath)
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(PlanWeaveGraph.self, from: data)
+        return try? jsonDecoder.decode(PlanWeaveGraph.self, from: data)
     }
 
     /// Loads the persisted `PlanWeaveExecutionState` from `state.json`, if present.
     func loadState(repoRootPath: String) -> PlanWeaveExecutionState? {
         let url = stateFileURL(repoRootPath: repoRootPath)
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try? decoder.decode(PlanWeaveExecutionState.self, from: data)
+        return try? jsonDecoder.decode(PlanWeaveExecutionState.self, from: data)
     }
 
     /// Claims the next `.pending` or `.needsChanges` node whose `dependsOn` dependencies are all `.passed`.
@@ -205,15 +213,11 @@ actor PlanWeaveStore {
         let dir = planDirectory(repoRootPath: graph.repoRootPath)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-
-        let planData = try encoder.encode(graph)
+        let planData = try jsonEncoder.encode(graph)
         try planData.write(to: planFileURL(repoRootPath: graph.repoRootPath), options: .atomic)
 
         let state = PlanWeaveExecutionState(graph: graph, updatedAt: graph.updatedAt)
-        let stateData = try encoder.encode(state)
+        let stateData = try jsonEncoder.encode(state)
         try stateData.write(to: stateFileURL(repoRootPath: graph.repoRootPath), options: .atomic)
     }
 }
