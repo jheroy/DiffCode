@@ -320,8 +320,16 @@ enum ExternalOpenParser {
         if let url = URL(string: raw) {
             return url
         }
-        if let encoded = raw.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
-           let url = URL(string: encoded) {
+        if let hashIdx = raw.firstIndex(of: "#") {
+            let prefix = String(raw[..<hashIdx])
+            let frag = String(raw[raw.index(after: hashIdx)...])
+            if let encodedPrefix = prefix.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+               let encodedFrag = frag.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+               let url = URL(string: "\(encodedPrefix)#\(encodedFrag)") {
+                return url
+            }
+        } else if let encoded = raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+                  let url = URL(string: encoded) {
             return url
         }
         if raw.hasPrefix("/") && !raw.contains("://") {

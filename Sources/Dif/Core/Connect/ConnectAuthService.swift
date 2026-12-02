@@ -543,7 +543,6 @@ struct ConnectRevocationEvent: Sendable {
 }
 
 actor ConnectAuthService {
-    private static let keychainService = "com.nanshanbei.DiffCode.connect-host-key"
     private static let minPurgeInterval: TimeInterval = 30.0
     private static let maxConsumedDPoPJTIs = 4_096
     private static let maxPairingCredentials = 64
@@ -673,8 +672,6 @@ actor ConnectAuthService {
     private let hostSigningKey: Curve25519.Signing.PrivateKey
     private let stateFileURL: URL?
     private let hostKeyFileURL: URL?
-    private let useKeychainForHostKey: Bool
-    private var keyStoredInKeychain: Bool
     private let canPersistState: Bool
 
     private var pairingCredentials: [String: StoredPairingCredential] = [:] // keyed by code
@@ -691,15 +688,12 @@ actor ConnectAuthService {
         storageDirectory: URL? = nil,
         persistToDisk: Bool = true
     ) {
-        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         if persistToDisk {
             let dir = storageDirectory ?? Self.defaultStorageDirectory()
             let fileURL = dir.appendingPathComponent("connect-auth-state.json")
             let keyFileURL = dir.appendingPathComponent("connect-host-key")
-            let keychainEligible = (storageDirectory == nil) && !isRunningTests
             self.stateFileURL = fileURL
             self.hostKeyFileURL = keyFileURL
-            self.useKeychainForHostKey = keychainEligible
 
             Self.ensurePrivateDirectory(dir)
             let fm = FileManager.default
@@ -710,8 +704,7 @@ actor ConnectAuthService {
                     if let persisted = try? JSONDecoder().decode(PersistedKeyState.self, from: rawData),
                        let loadedKeyResult = Self.loadExistingHostKey(
                            persisted: persisted,
-                           keyFileURL: keyFileURL,
-                           keychainEligible: keychainEligible
+                           keyFileURL: keyFileURL
                        ) {
                         let resolvedEnvID = environmentID ?? persisted.environmentID
                         self.environmentID = resolvedEnvID
@@ -729,22 +722,12 @@ actor ConnectAuthService {
                             }
                         }
 
-                        var inKeychain = loadedKeyResult.fromKeychain
-                        var needsRewrite = loadedKeyResult.needsMigration
+                        let needsRewrite = loadedKeyResult.needsMigration
                             || (persisted.privateKeyBase64 != nil)
+                            || (persisted.privateKeyStoredInKeychain == true)
                             || Self.containsLegacyPlaintextSessionTokens(rawData)
 
-                        if !inKeychain && keychainEligible {
-                            if Self.saveKeyToKeychain(loadedKeyResult.key.rawRepresentation, account: resolvedEnvID) {
-                                inKeychain = true
-                                try? fm.removeItem(at: keyFileURL)
-                                needsRewrite = true
-                            }
-                        }
-                        if !inKeychain {
-                            Self.writePrivateFile(loadedKeyResult.key.rawRepresentation, to: keyFileURL)
-                        }
-                        self.keyStoredInKeychain = inKeychain
+                        Self.writePrivateFile(loadedKeyResult.key.rawRepresentation, to: keyFileURL)
                         Self.enforcePrivateFilePermissions(fileURL)
                         if needsRewrite {
                             let activeSessions = self.sessionsByTokenHash.values.filter { s in
@@ -753,7 +736,7 @@ actor ConnectAuthService {
                             let migrated = PersistedKeyState(
                                 environmentID: resolvedEnvID,
                                 privateKeyBase64: nil,
-                                privateKeyStoredInKeychain: inKeychain,
+                                privateKeyStoredInKeychain: false,
                                 approvedDevices: Array(self.approvedDevicesByThumbprint.values),
                                 sessions: Array(activeSessions)
                             )
@@ -770,15 +753,11 @@ actor ConnectAuthService {
                         self.environmentID = freshEnvID
                         self.hostSigningKey = freshKey
                         self.canPersistState = true
-                        let storedInKC = keychainEligible && Self.saveKeyToKeychain(freshKey.rawRepresentation, account: freshEnvID)
-                        self.keyStoredInKeychain = storedInKC
-                        if !storedInKC {
-                            Self.writePrivateFile(freshKey.rawRepresentation, to: keyFileURL)
-                        }
+                        Self.writePrivateFile(freshKey.rawRepresentation, to: keyFileURL)
                         let initial = PersistedKeyState(
                             environmentID: freshEnvID,
                             privateKeyBase64: nil,
-                            privateKeyStoredInKeychain: storedInKC,
+                            privateKeyStoredInKeychain: false,
                             approvedDevices: [],
                             sessions: []
                         )
@@ -791,7 +770,6 @@ actor ConnectAuthService {
                     ConnectDiagLog.error("Connect auth state at \(fileURL.path) could not be read; refusing to overwrite existing identity.")
                     self.environmentID = environmentID ?? UUID().uuidString.lowercased()
                     self.hostSigningKey = Curve25519.Signing.PrivateKey()
-                    self.keyStoredInKeychain = false
                     self.canPersistState = false
                 }
             } else {
@@ -800,15 +778,11 @@ actor ConnectAuthService {
                 self.environmentID = freshEnvID
                 self.hostSigningKey = freshKey
                 self.canPersistState = true
-                let storedInKC = keychainEligible && Self.saveKeyToKeychain(freshKey.rawRepresentation, account: freshEnvID)
-                self.keyStoredInKeychain = storedInKC
-                if !storedInKC {
-                    Self.writePrivateFile(freshKey.rawRepresentation, to: keyFileURL)
-                }
+                Self.writePrivateFile(freshKey.rawRepresentation, to: keyFileURL)
                 let initial = PersistedKeyState(
                     environmentID: freshEnvID,
                     privateKeyBase64: nil,
-                    privateKeyStoredInKeychain: storedInKC,
+                    privateKeyStoredInKeychain: false,
                     approvedDevices: [],
                     sessions: []
                 )
@@ -819,8 +793,6 @@ actor ConnectAuthService {
         } else {
             self.stateFileURL = nil
             self.hostKeyFileURL = nil
-            self.useKeychainForHostKey = false
-            self.keyStoredInKeychain = false
             self.canPersistState = false
             self.environmentID = environmentID ?? UUID().uuidString.lowercased()
             self.hostSigningKey = Curve25519.Signing.PrivateKey()
@@ -904,82 +876,25 @@ actor ConnectAuthService {
 
     private static func loadExistingHostKey(
         persisted: PersistedKeyState,
-        keyFileURL: URL,
-        keychainEligible: Bool
-    ) -> (key: Curve25519.Signing.PrivateKey, fromKeychain: Bool, needsMigration: Bool)? {
-        if persisted.privateKeyStoredInKeychain == true, keychainEligible,
-           let kcData = loadKeyFromKeychain(account: persisted.environmentID),
-           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: kcData) {
-            return (key, true, false)
-        }
+        keyFileURL: URL
+    ) -> (key: Curve25519.Signing.PrivateKey, needsMigration: Bool)? {
         if let fileKeyData = try? Data(contentsOf: keyFileURL),
            let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: fileKeyData) {
             enforcePrivateFilePermissions(keyFileURL)
-            return (key, false, false)
+            return (key, false)
         }
         if let b64 = persisted.privateKeyBase64,
            let keyData = Data(base64Encoded: b64),
            let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: keyData) {
-            return (key, false, true)
-        }
-        if keychainEligible,
-           let kcData = loadKeyFromKeychain(account: persisted.environmentID),
-           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: kcData) {
-            return (key, true, true)
+            return (key, true)
         }
         return nil
     }
 
-    private static func loadKeyFromKeychain(account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecUseDataProtectionKeychain as String: true,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data, data.count == 32 else {
-            return nil
-        }
-        return data
-    }
-
-    private static func saveKeyToKeychain(_ keyData: Data, account: String) -> Bool {
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: account,
-            kSecUseDataProtectionKeychain as String: true,
-        ]
-        let updateAttrs: [String: Any] = [
-            kSecValueData as String: keyData,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
-        if updateStatus == errSecSuccess {
-            return true
-        }
-        if updateStatus == errSecItemNotFound {
-            var addQuery = baseQuery
-            addQuery[kSecValueData as String] = keyData
-            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-        }
-        return false
-    }
-
     private func persistState(now: Date = Date()) {
         guard canPersistState, let stateFileURL else { return }
-        if !keyStoredInKeychain, let hostKeyFileURL {
-            if useKeychainForHostKey, Self.saveKeyToKeychain(hostSigningKey.rawRepresentation, account: environmentID) {
-                keyStoredInKeychain = true
-                try? FileManager.default.removeItem(at: hostKeyFileURL)
-            } else if !FileManager.default.fileExists(atPath: hostKeyFileURL.path) {
-                Self.writePrivateFile(hostSigningKey.rawRepresentation, to: hostKeyFileURL)
-            }
+        if let hostKeyFileURL, !FileManager.default.fileExists(atPath: hostKeyFileURL.path) {
+            Self.writePrivateFile(hostSigningKey.rawRepresentation, to: hostKeyFileURL)
         }
         let activeSessions = sessionsByTokenHash.values.filter { session in
             let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
@@ -988,7 +903,7 @@ actor ConnectAuthService {
         let snapshot = PersistedKeyState(
             environmentID: environmentID,
             privateKeyBase64: nil,
-            privateKeyStoredInKeychain: keyStoredInKeychain,
+            privateKeyStoredInKeychain: false,
             approvedDevices: Array(approvedDevicesByThumbprint.values),
             sessions: Array(activeSessions)
         )

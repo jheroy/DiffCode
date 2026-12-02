@@ -2099,7 +2099,12 @@ enum MermaidGraphLayoutEngine {
                 let sgReserve: CGFloat = hasSubgraphs ? min(110, CGFloat(cols) * 32) : 0
                 let totalGaps = CGFloat(max(0, cols - 1)) * sibGap + sgReserve
                 let perColBox = (diagramBudget - totalGaps) / CGFloat(cols)
-                rawBoxMax = min(640, max(baseMin + 28, perColBox))
+                if cols == 1 {
+                    let singleColCap: CGFloat = min(720, max(540, diagramBudget * 0.78))
+                    rawBoxMax = min(singleColCap, max(baseMin + 28, perColBox))
+                } else {
+                    rawBoxMax = min(480, max(baseMin + 28, perColBox))
+                }
             }
         } else {
             rawBoxMax = baseDefault + 28
@@ -2188,12 +2193,19 @@ enum MermaidGraphLayoutEngine {
                 hasSubgraphs: hasSubgraphs,
                 hasLabeledEdges: hasLabeledEdges
             )
+            let canReflowExplicitBreaks = !flowchart.direction.isHorizontal
+                && nodesInLayer == 1
+                && node.shape != .diamond
+                && node.shape != .circle
+                && availableWidth != nil
+                && nodeMaxWidth >= 380
             let measured = measureSimpleNode(
                 label: node.label,
                 shape: node.shape,
                 fontSize: fontSize,
                 maxWidth: nodeMaxWidth,
-                textStyle: effectiveStyle
+                textStyle: effectiveStyle,
+                reflowExplicitBreaks: canReflowExplicitBreaks
             )
             return GraphBoxNode(
                 id: node.id,
@@ -2347,10 +2359,14 @@ enum MermaidGraphLayoutEngine {
         shape: MermaidNodeShape,
         fontSize: CGFloat,
         maxWidth: CGFloat,
-        textStyle: MermaidTextStyle
+        textStyle: MermaidTextStyle,
+        reflowExplicitBreaks: Bool = false
     ) -> (size: CGSize, wrappedLines: [String]) {
         let font = MermaidTypography.ctFont(size: fontSize, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
-        let lines = wrapText(label, font: font, maxWidth: maxWidth)
+        let effectiveLabel = reflowExplicitBreaks
+            ? reflowExplicitLineBreaksIfRoomy(label, font: font, maxWidth: maxWidth)
+            : label
+        let lines = wrapText(effectiveLabel, font: font, maxWidth: maxWidth)
         let lineHeight = MermaidTypography.lineHeight(for: font, extra: 2)
         var maxLineWidth: CGFloat = 0
         for line in lines {
@@ -2414,6 +2430,82 @@ enum MermaidGraphLayoutEngine {
             wrappedSubtitleLines: wrappedSubtitleLines,
             headerHeight: titleH
         )
+    }
+
+    static func reflowExplicitLineBreaksIfRoomy(_ text: String, font: CTFont, maxWidth: CGFloat) -> String {
+        let rawLines = text.split(separator: "\n", omittingEmptySubsequences: false).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        guard rawLines.count > 1 else { return text }
+
+        func isListItem(_ line: String, previousIsBullet: Bool) -> Bool {
+            if line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ")
+                || line.hasPrefix("[ ] ") || line.hasPrefix("[x] ") || line.hasPrefix("[X] ") {
+                return true
+            }
+            if line.hasPrefix("+ ") && previousIsBullet {
+                return true
+            }
+            if let dotIdx = line.firstIndex(of: "."), dotIdx > line.startIndex {
+                let prefix = line[..<dotIdx]
+                let afterDot = line.index(after: dotIdx)
+                if afterDot < line.endIndex, line[afterDot] == " ", prefix.allSatisfy(\.isNumber) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        func joined(_ current: String, with next: String) -> String {
+            guard !current.isEmpty else { return next }
+            if current.hasSuffix("：") || current.hasSuffix("（") || current.hasSuffix("(") {
+                return current + next
+            }
+            return current + " " + next
+        }
+
+        var merged: [String] = []
+        var current = ""
+        var currentIsBullet = false
+
+        for line in rawLines {
+            if line.isEmpty {
+                if !current.isEmpty {
+                    merged.append(current)
+                    current = ""
+                }
+                merged.append("")
+                currentIsBullet = false
+                continue
+            }
+
+            let nextIsBullet = isListItem(line, previousIsBullet: currentIsBullet)
+            if current.isEmpty {
+                current = line
+                currentIsBullet = nextIsBullet
+                continue
+            }
+
+            if nextIsBullet || currentIsBullet {
+                merged.append(current)
+                current = line
+                currentIsBullet = nextIsBullet
+                continue
+            }
+
+            let candidate = joined(current, with: line)
+            if MermaidTypography.measureLineWidth(candidate, font: font) <= maxWidth {
+                current = candidate
+            } else {
+                merged.append(current)
+                current = line
+            }
+        }
+
+        if !current.isEmpty {
+            merged.append(current)
+        }
+        return merged.joined(separator: "\n")
     }
 
     static func wrapText(_ text: String, font: CTFont, maxWidth: CGFloat) -> [String] {

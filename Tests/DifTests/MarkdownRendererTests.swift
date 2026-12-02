@@ -1021,6 +1021,38 @@ final class MarkdownRendererTests: XCTestCase {
         narrowHost.frame = NSRect(x: 0, y: 0, width: 380, height: 1000)
         narrowHost.layoutSubtreeIfNeeded()
         XCTAssertLessThanOrEqual(narrowHost.fittingSize.width, 380.5)
+
+        // 4. Explicit `<br/>` breaks in single-column TD nodes reflow into fewer lines when roomy,
+        //    but stay intact when sibling nodes share the row or space is narrow.
+        let brSource = """
+        flowchart TD
+            P1["第一期：纯数据转移核心<br/>TransferPlayerData(rid, targetSid)<br/>独立新表 + 打包/传输/激活/清理<br/>(不用则对线上零影响)"] --> P2["第二期：回档数据保护<br/>快照存档 + 热备份 + 一键恢复<br/>(复用第一期导入，尽量少丢数据)"]
+            P2 --> P3["第三期：可登录可玩最小闭环<br/>登录重定向 + Recycle 补齐<br/>+ 邮件转发 + 名字/竞技场"]
+            P3 --> L["左侧分支<br/>第一行说明<br/>第二行说明"]
+            P3 --> R["右侧分支<br/>第一行说明<br/>第二行说明"]
+            P3 --> LIST["步骤清单<br/>- 检查路由<br/>- 校验数据"]
+        """
+        guard case let .flowchart(brChart)? = MermaidDiagramParser.parse(brSource) else {
+            return XCTFail("Expected parsed flowchart with explicit <br/> breaks")
+        }
+        let brWide = MermaidGraphLayoutEngine.layoutFlowchart(brChart, fontSize: 12, availableWidth: 960)
+        let brNarrow = MermaidGraphLayoutEngine.layoutFlowchart(brChart, fontSize: 12, availableWidth: 360)
+        assertCleanGraphLayout(brWide)
+        assertCleanGraphLayout(brNarrow)
+
+        let wideP1 = try XCTUnwrap(brWide.nodes.first { $0.id == "P1" })
+        let narrowP1 = try XCTUnwrap(brNarrow.nodes.first { $0.id == "P1" })
+        let wideP2 = try XCTUnwrap(brWide.nodes.first { $0.id == "P2" })
+        let wideP3 = try XCTUnwrap(brWide.nodes.first { $0.id == "P3" })
+        let wideLeft = try XCTUnwrap(brWide.nodes.first { $0.id == "L" })
+        let wideList = try XCTUnwrap(brWide.nodes.first { $0.id == "LIST" })
+
+        XCTAssertLessThan(wideP1.wrappedTitleLines.count, 4)
+        XCTAssertLessThanOrEqual(wideP2.wrappedTitleLines.count, 2)
+        XCTAssertLessThanOrEqual(wideP3.wrappedTitleLines.count, 2)
+        XCTAssertGreaterThan(wideP1.frame.width, narrowP1.frame.width)
+        XCTAssertEqual(wideLeft.wrappedTitleLines.count, 3)
+        XCTAssertEqual(wideList.wrappedTitleLines.count, 3)
     }
 
     func testInlineRichParserSupportsUnderlineLightItalicAndMultiFont() {

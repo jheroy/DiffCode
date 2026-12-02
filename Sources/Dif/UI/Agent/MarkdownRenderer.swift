@@ -6063,25 +6063,24 @@ private struct MarkdownCodeBlockView: View {
             )
         }
         let parsedMermaid = effectiveMermaid
-        let snapshotDesiredWidth: CGFloat? = if isSnapshotRender, let effectiveMermaid, !showMermaidSource {
-            max(
-                320,
-                ceil(MermaidDiagramView.preferredContentSize(
-                    for: effectiveMermaid,
-                    zoomScale: 1.0,
-                    textStyle: mermaidStyle,
-                    availableWidth: effectiveAvailableWidth
-                ).width) + 24
+        let mermaidPreferredSize: CGSize? = if let effectiveMermaid, !showMermaidSource {
+            MermaidDiagramView.preferredContentSize(
+                for: effectiveMermaid,
+                zoomScale: 1.0,
+                textStyle: mermaidStyle,
+                availableWidth: effectiveAvailableWidth
             )
         } else {
             nil
         }
-        let snapshotMermaidCardWidth: CGFloat? = snapshotDesiredWidth.map { desired in
+        let desiredMermaidCardWidth: CGFloat? = mermaidPreferredSize.map { size in
+            max(320, ceil(size.width) + 24)
+        }
+        let boundedMermaidCardWidth: CGFloat? = desiredMermaidCardWidth.map { desired in
             if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
-                min(desired, effectiveAvailableWidth)
-            } else {
-                desired
+                return min(desired, effectiveAvailableWidth)
             }
+            return desired
         }
 
         let panelRole: AlmaGlassPanelRole = parsedMermaid != nil ? .mermaid : .codeBlock
@@ -6235,7 +6234,7 @@ private struct MarkdownCodeBlockView: View {
 
             if let parsedMermaid, !showMermaidSource {
                 if isSnapshotRender {
-                    let size = MermaidDiagramView.preferredContentSize(
+                    let size = mermaidPreferredSize ?? MermaidDiagramView.preferredContentSize(
                         for: parsedMermaid,
                         zoomScale: 1.0,
                         textStyle: mermaidStyle,
@@ -6246,14 +6245,14 @@ private struct MarkdownCodeBlockView: View {
                         .padding(10)
                         .background(roleAppearance.innerBodyTint)
                 } else {
-                    let outerWidth = effectiveAvailableWidth ?? mermaidViewportWidth
+                    let outerWidth = boundedMermaidCardWidth ?? effectiveAvailableWidth ?? mermaidViewportWidth
                     let innerViewport = max(0, outerWidth - 20)
                     ScrollView(.horizontal, showsIndicators: true) {
                         MermaidDiagramView(diagram: parsedMermaid, textStyle: mermaidStyle, availableWidth: effectiveAvailableWidth)
                             .frame(minWidth: innerViewport, alignment: .center)
                             .padding(10)
                     }
-                    .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
+                    .frame(maxWidth: boundedMermaidCardWidth ?? effectiveAvailableWidth ?? .infinity)
                     .background(roleAppearance.innerBodyTint)
                 }
             } else {
@@ -6313,14 +6312,14 @@ private struct MarkdownCodeBlockView: View {
                     }
             }
 
-            if let snapshotMermaidCardWidth {
+            if let boundedMermaidCardWidth {
                 if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
                     card
-                        .frame(maxWidth: snapshotMermaidCardWidth)
+                        .frame(maxWidth: boundedMermaidCardWidth)
                         .frame(maxWidth: effectiveAvailableWidth, alignment: .center)
                 } else {
                     card
-                        .frame(maxWidth: snapshotMermaidCardWidth)
+                        .frame(maxWidth: boundedMermaidCardWidth)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
             } else if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {

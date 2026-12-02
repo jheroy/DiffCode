@@ -745,6 +745,18 @@ final class T3CodeFeaturesTests: XCTestCase {
         let reloaded = Settings(defaults: defaults, iconDirectory: iconDir, secretBackend: backend)
         XCTAssertEqual(reloaded.projectCustomIconData(forRepoPath: repoPath), iconBytes)
         XCTAssertEqual(reloaded.relayConfiguration.environmentCredential, "legacy-relay-secret")
+
+        // 5. LocalFileSecretBackend persists secrets in a private 0600 JSON file without Keychain.
+        let secretFile = iconDir.appendingPathComponent("settings-secrets.json", isDirectory: false)
+        let localBackend = LocalFileSecretBackend(fileURL: secretFile)
+        XCTAssertTrue(localBackend.writeSecret("local-relay-secret", account: "relay.environmentCredential"))
+        let localMode = ((try FileManager.default.attributesOfItem(atPath: secretFile.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        XCTAssertEqual(localMode, 0o600)
+        let reloadedLocalBackend = LocalFileSecretBackend(fileURL: secretFile)
+        XCTAssertEqual(reloadedLocalBackend.readSecret(account: "relay.environmentCredential"), "local-relay-secret")
+        XCTAssertTrue(reloadedLocalBackend.deleteSecret(account: "relay.environmentCredential"))
+        XCTAssertNil(reloadedLocalBackend.readSecret(account: "relay.environmentCredential"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: secretFile.path))
     }
 
     func testApplyDeltaDeduplicatesToolCallsAndSynthesizesMissingStarts() {

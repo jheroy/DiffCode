@@ -1,80 +1,94 @@
 import AppKit
 import CryptoKit
-import LocalAuthentication
+import Darwin
 import Observation
-import Security
 
-/// Abstraction over macOS Keychain for sensitive Settings credentials, allowing safe fallback
-/// in restricted/test environments without prompting UI dialogs.
+/// Abstraction over local private secret storage for sensitive Settings credentials,
+/// keeping credentials out of plaintext UserDefaults without prompting macOS Keychain dialogs.
 protocol SettingsSecretBackend: Sendable {
     func readSecret(account: String) -> String?
     func writeSecret(_ secret: String, account: String) -> Bool
     func deleteSecret(account: String) -> Bool
 }
 
-struct KeychainSecretBackend: SettingsSecretBackend {
-    let service: String
-
-    init(service: String = "com.diffcode.settings.secrets") {
-        self.service = service
+/// Private `0600` JSON file-backed secret store under `Application Support/DiffCode`.
+final class LocalFileSecretBackend: @unchecked Sendable, SettingsSecretBackend {
+    static var defaultFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("DiffCode", isDirectory: true)
+            .appendingPathComponent("settings-secrets.json", isDirectory: false)
     }
 
-    private static func nonInteractiveAuthContext() -> LAContext {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        return context
+    let fileURL: URL
+    private let lock = NSLock()
+    private var cachedSecrets: [String: String]?
+
+    init(fileURL: URL = LocalFileSecretBackend.defaultFileURL) {
+        self.fileURL = fileURL
+    }
+
+    private func loadSecretsLocked() -> [String: String] {
+        if let cachedSecrets {
+            return cachedSecrets
+        }
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            cachedSecrets = [:]
+            return [:]
+        }
+        _ = Darwin.chmod(fileURL.path, S_IRUSR | S_IWUSR)
+        cachedSecrets = decoded
+        return decoded
+    }
+
+    private func persistSecretsLocked(_ secrets: [String: String]) -> Bool {
+        if secrets.isEmpty {
+            if FileManager.default.fileExists(atPath: fileURL.path) {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+            cachedSecrets = [:]
+            return true
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(secrets) else { return false }
+        do {
+            try ProviderRegistry.writeSecureFile(data, to: fileURL)
+            cachedSecrets = secrets
+            return true
+        } catch {
+            return false
+        }
     }
 
     func readSecret(account: String) -> String? {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecReturnData: true,
-            kSecMatchLimit: kSecMatchLimitOne,
-            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        lock.lock()
+        defer { lock.unlock() }
+        return loadSecretsLocked()[account]
     }
 
     func writeSecret(_ secret: String, account: String) -> Bool {
-        let data = Data(secret.utf8)
-        let matchQuery: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
-        ]
-        let updateAttrs: [CFString: Any] = [
-            kSecValueData: data,
-            kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
-        let updateStatus = SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary)
-        if updateStatus == errSecSuccess {
+        lock.lock()
+        defer { lock.unlock() }
+        var secrets = loadSecretsLocked()
+        if secrets[account] == secret {
             return true
         }
-        if updateStatus != errSecItemNotFound {
-            return false
-        }
-        var addQuery = matchQuery
-        addQuery[kSecValueData] = data
-        addQuery[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        return addStatus == errSecSuccess
+        secrets[account] = secret
+        return persistSecretsLocked(secrets)
     }
 
     func deleteSecret(account: String) -> Bool {
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecAttrAccount: account,
-            kSecUseAuthenticationContext: Self.nonInteractiveAuthContext(),
-        ]
-        let status = SecItemDelete(query as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        lock.lock()
+        defer { lock.unlock() }
+        var secrets = loadSecretsLocked()
+        guard secrets.removeValue(forKey: account) != nil else {
+            return true
+        }
+        return persistSecretsLocked(secrets)
     }
 }
 
@@ -879,7 +893,7 @@ final class Settings {
         if let secretBackend {
             self.secretBackend = secretBackend
         } else if defaults === UserDefaults.standard {
-            self.secretBackend = KeychainSecretBackend()
+            self.secretBackend = LocalFileSecretBackend()
         } else {
             self.secretBackend = DisabledSecretBackend()
         }
@@ -1191,7 +1205,7 @@ final class Settings {
                 decoded.environmentCredential = nil
                 return Self.encodeStableJSON(decoded) ?? relayConfigJSON
             }
-            // Keychain unavailable: fall back safely to UserDefaults so credentials are never lost.
+            // Secret backend unavailable: fall back safely to UserDefaults so credentials are never lost.
             return relayConfigJSON
         } else {
             _ = secretBackend.deleteSecret(account: Self.relayCredentialAccount)

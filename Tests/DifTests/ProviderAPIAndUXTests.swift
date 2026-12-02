@@ -3789,7 +3789,16 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(fileMode, 0o600)
         XCTAssertEqual(dirMode, 0o700)
 
-        // 2. When Keychain save fails, registry safely falls back to keeping secrets in 0600 JSON instead of losing them.
+        // 2. Default ProviderRegistry (and failing store fallback) persists secrets in 0600 JSON without touching Keychain.
+        let defaultFile = dir.appendingPathComponent("DefaultLocal/providers.json")
+        let defaultRegistry = ProviderRegistry(fileURL: defaultFile)
+        try await defaultRegistry.saveConfigs([legacyConfig])
+        let defaultFileMode = ((try FileManager.default.attributesOfItem(atPath: defaultFile.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        XCTAssertEqual(defaultFileMode, 0o600)
+        let reloadedDefault = await ProviderRegistry(fileURL: defaultFile).loadConfigs()
+        XCTAssertEqual(reloadedDefault.first?.apiKey, "sk-legacy-secret")
+        XCTAssertEqual(reloadedDefault.first?.serverPassword, "srv-legacy-password")
+
         let failingStore = InMemoryProviderCredentialStore(failSaves: true)
         let fallbackFile = dir.appendingPathComponent("Fallback/providers.json")
         let fallbackRegistry = ProviderRegistry(fileURL: fallbackFile, credentialStore: failingStore)

@@ -1,94 +1,22 @@
 import Darwin
 import Foundation
-import Security
 
-/// Sensitive credential fields stored separately from plaintext JSON whenever Keychain is available.
+/// Sensitive credential fields supported by `ProviderCredentialStoring`.
 enum ProviderCredentialField: String, Sendable {
     case apiKey = "api_key"
     case serverPassword = "server_password"
 }
 
-/// Abstract secret storage used by `ProviderRegistry` so production stores secrets in macOS Keychain
-/// while tests and restricted environments degrade safely without losing user configuration.
+/// Abstract secret storage used by `ProviderRegistry`. Production defaults to storing credentials
+/// directly in the `0600` private `providers.json` file without touching macOS Keychain.
 protocol ProviderCredentialStoring: Sendable {
     func loadSecret(instanceID: String, field: ProviderCredentialField) -> String?
     func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool
     func deleteSecret(instanceID: String, field: ProviderCredentialField)
 }
 
-/// macOS Keychain-backed credential store for provider API keys and server passwords.
-struct KeychainProviderCredentialStore: ProviderCredentialStoring {
-    let service: String
-
-    init(service: String = "com.dif.provider-credentials") {
-        self.service = service
-    }
-
-    private func accountKey(instanceID: String, field: ProviderCredentialField) -> String {
-        "\(instanceID):\(field.rawValue)"
-    }
-
-    func loadSecret(instanceID: String, field: ProviderCredentialField) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(instanceID: instanceID, field: field),
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess, let data = item as? Data else {
-            return nil
-        }
-        return ProviderInstanceConfig.nonEmpty(String(data: data, encoding: .utf8))
-    }
-
-    func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool {
-        guard let trimmed = ProviderInstanceConfig.nonEmpty(value),
-              let data = trimmed.data(using: .utf8) else {
-            deleteSecret(instanceID: instanceID, field: field)
-            return true
-        }
-        let account = accountKey(instanceID: instanceID, field: field)
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            kSecValueData as String: data,
-        ]
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecSuccess {
-            return true
-        }
-        if addStatus == errSecDuplicateItem {
-            let matchQuery: [String: Any] = [
-                kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: service,
-                kSecAttrAccount as String: account,
-            ]
-            let updateAttrs: [String: Any] = [
-                kSecValueData as String: data,
-                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
-            ]
-            return SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary) == errSecSuccess
-        }
-        return false
-    }
-
-    func deleteSecret(instanceID: String, field: ProviderCredentialField) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: accountKey(instanceID: instanceID, field: field),
-        ]
-        SecItemDelete(query as CFDictionary)
-    }
-}
-
-/// Safe fallback store used in tests or restricted environments: refuses Keychain redaction so secrets
-/// remain persisted in the `0600` `providers.json` file instead of being lost.
+/// Default credential store: keeps secrets in the `0600` `providers.json` file so local builds
+/// never trigger macOS Keychain authorization prompts.
 struct NoopProviderCredentialStore: ProviderCredentialStoring {
     func loadSecret(instanceID: String, field: ProviderCredentialField) -> String? { nil }
     func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool { false }
@@ -230,15 +158,7 @@ actor ProviderRegistry {
         self.modelCacheFileURL = fileURL
             .deletingLastPathComponent()
             .appendingPathComponent("provider-models-cache.json", isDirectory: false)
-        if let credentialStore {
-            self.credentialStore = credentialStore
-        } else if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
-                  !AppEnvironment.isAppStore,
-                  fileURL.standardizedFileURL.path == Self.defaultFileURL.standardizedFileURL.path {
-            self.credentialStore = KeychainProviderCredentialStore()
-        } else {
-            self.credentialStore = NoopProviderCredentialStore()
-        }
+        self.credentialStore = credentialStore ?? NoopProviderCredentialStore()
         if let drivers {
             self.drivers = drivers
         } else {
@@ -442,7 +362,7 @@ actor ProviderRegistry {
                 try? Self.writeSecureFile(redactedData, to: fileURL)
             }
         } else {
-            // Tighten permissions on legacy plaintext files even when Keychain migration is not active.
+            // Tighten permissions on existing config files even when no migration rewrite is needed.
             let parent = fileURL.deletingLastPathComponent()
             if Self.shouldTightenDirectoryPermissions(parent) {
                 _ = Darwin.chmod(parent.path, S_IRWXU)
