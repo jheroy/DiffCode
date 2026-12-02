@@ -3860,4 +3860,83 @@ extension ProviderAPIAndUXTests {
             .split(whereSeparator: \.isNewline).count ?? 0
         XCTAssertEqual(invocations, 1, "Concurrent fetchQuota for same instanceID must coalesce into 1 run")
     }
+
+    func testProviderSettingsDraftStateIsolatesModelEditsAndExternalSync() throws {
+        let initial = ProviderInstanceConfig(
+            id: "openai-custom",
+            kind: .openAIAPI,
+            label: "OpenAI",
+            endpointURL: URL(string: "https://api.openai.com/v1"),
+            customModelIDs: ["gpt-5-custom"],
+            disabledModelIDs: ["model-b", "model-a"],
+            modelDisplayNames: ["gpt-4o": "4o"]
+        )
+
+        var state = ProviderSettingsDraftState()
+        state.load(from: initial)
+        XCTAssertFalse(state.isDirty)
+        XCTAssertFalse(state.hasPendingInlineInputs)
+        XCTAssertEqual(state.externalSyncAction(for: [initial]), .none)
+
+        // 1. Toggling model visibility stays local to draft and keeps originalSnapshot untouched.
+        state.toggleModelEnabled(modelID: "model-a")
+        XCTAssertTrue(state.isDirty)
+        XCTAssertEqual(state.originalSnapshot?.disabledModelIDs, ["model-b", "model-a"])
+        XCTAssertEqual(state.externalSyncAction(for: [initial]), .none)
+
+        // Toggling back restores clean state regardless of disabledModelIDs array order.
+        state.toggleModelEnabled(modelID: "model-a")
+        XCTAssertFalse(state.isDirty)
+
+        // 2. Adding / removing custom models and toggling all only mutate draft until Save/Revert.
+        state.newCustomModelID = "  deepseek-r1  "
+        XCTAssertTrue(state.hasPendingInlineInputs)
+        XCTAssertEqual(state.externalSyncAction(for: [initial]), .none)
+        state.addCustomModelID()
+        XCTAssertEqual(state.newCustomModelID, "")
+        XCTAssertEqual(state.draft?.customModelIDs, ["gpt-5-custom", "deepseek-r1"])
+        XCTAssertEqual(state.originalSnapshot?.customModelIDs, ["gpt-5-custom"])
+        XCTAssertTrue(state.isDirty)
+
+        state.setAllModelsEnabled(false, allIDs: ["gpt-5-custom", "deepseek-r1", "gpt-4o"])
+        XCTAssertEqual(Set(state.draft?.disabledModelIDs ?? []), ["gpt-5-custom", "deepseek-r1", "gpt-4o"])
+        XCTAssertTrue(state.isDirty)
+
+        XCTAssertTrue(state.revert())
+        XCTAssertFalse(state.isDirty)
+        XCTAssertEqual(state.draft, initial)
+
+        // 3. Inline alias editing marks dirty before Apply, can be canceled, or commits on Save.
+        state.beginEditingAlias(for: "gpt-4o", currentAlias: "4o")
+        XCTAssertTrue(state.hasPendingInlineInputs)
+        XCTAssertFalse(state.isDirty)
+        state.editingAliasText = "GPT-4o Fast"
+        XCTAssertTrue(state.isDirty)
+
+        state.cancelEditingAlias()
+        XCTAssertNil(state.editingAliasModelID)
+        XCTAssertFalse(state.isDirty)
+
+        state.beginEditingAlias(for: "gpt-4o", currentAlias: "4o")
+        state.editingAliasText = "GPT-4o Pro"
+        let prepared = try state.validateAndPrepareForSave().get()
+        XCTAssertEqual(prepared.modelDisplayNames["gpt-4o"], "GPT-4o Pro")
+        state.load(from: prepared)
+        XCTAssertFalse(state.isDirty)
+        XCTAssertNil(state.editingAliasModelID)
+
+        // 4. External sync ignores identical snapshots and respects dirty/inline inputs, reloading only real external changes.
+        var externallyUpdated = prepared
+        externallyUpdated.label = "OpenAI Updated"
+        state.newCustomModelID = "in-progress-model"
+        XCTAssertEqual(state.externalSyncAction(for: [externallyUpdated]), .none)
+        state.newCustomModelID = ""
+        XCTAssertEqual(state.externalSyncAction(for: [prepared]), .none)
+        XCTAssertEqual(state.externalSyncAction(for: [externallyUpdated]), .reload(externallyUpdated))
+
+        // 5. Removing selected instance selects next available or clears when empty.
+        let fallback = ProviderInstanceConfig(id: "claude-default", kind: .claude, label: "Claude")
+        XCTAssertEqual(state.externalSyncAction(for: [fallback]), .select(fallback))
+        XCTAssertEqual(state.externalSyncAction(for: []), .clear)
+    }
 }

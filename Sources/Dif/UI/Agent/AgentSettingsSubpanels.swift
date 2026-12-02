@@ -2266,24 +2266,301 @@ private final class AntigravityLoginCoordinator {
     }
 }
 
+/// Isolated local draft state for `ProvidersSettingsPanel` so editing provider or model fields
+/// stays purely local until the user explicitly clicks Save or Revert.
+struct ProviderSettingsDraftState: Equatable, Sendable {
+    enum ValidationError: Error, Equatable, Sendable {
+        case missingDraft
+        case invalidEndpointURL
+        case invalidWebsiteURL
+        case invalidAutoCompactWindow
+    }
+
+    enum ExternalSyncAction: Equatable, Sendable {
+        case none
+        case select(ProviderInstanceConfig)
+        case reload(ProviderInstanceConfig)
+        case clear
+    }
+
+    var selectedInstanceID: String?
+    var draft: ProviderInstanceConfig?
+    var originalSnapshot: ProviderInstanceConfig?
+    var endpointText = ""
+    var websiteText = ""
+    var launchArgsText = ""
+    var autoCompactText = ""
+
+    var newCustomModelID = ""
+    var editingAliasModelID: String?
+    var editingAliasText = ""
+    var newEnvKey = ""
+    var newEnvValue = ""
+
+    var hasPendingInlineInputs: Bool {
+        !newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || editingAliasModelID != nil
+            || !newEnvKey.isEmpty
+            || !newEnvValue.isEmpty
+    }
+
+    var isDirty: Bool {
+        guard let draft, let originalSnapshot else { return false }
+        let originalURL = originalSnapshot.endpointURL?.absoluteString ?? ""
+        if endpointText.trimmingCharacters(in: .whitespacesAndNewlines) != originalURL {
+            return true
+        }
+        let originalWebsite = originalSnapshot.websiteURL?.absoluteString ?? ""
+        if websiteText.trimmingCharacters(in: .whitespacesAndNewlines) != originalWebsite {
+            return true
+        }
+        let effectiveDraft = applyingPendingAliasEdit(to: draft)
+        return normalizedForComparison(effectiveDraft) != normalizedForComparison(originalSnapshot)
+    }
+
+    mutating func load(from instance: ProviderInstanceConfig) {
+        selectedInstanceID = instance.id
+        draft = instance
+        originalSnapshot = instance
+        endpointText = instance.endpointURL?.absoluteString ?? ""
+        websiteText = instance.websiteURL?.absoluteString ?? ""
+        launchArgsText = instance.customArguments.joined(separator: " ")
+        autoCompactText = instance.autoCompactWindow.map(String.init) ?? ""
+        newCustomModelID = ""
+        editingAliasModelID = nil
+        editingAliasText = ""
+        newEnvKey = ""
+        newEnvValue = ""
+    }
+
+    mutating func clear() {
+        selectedInstanceID = nil
+        draft = nil
+        originalSnapshot = nil
+        endpointText = ""
+        websiteText = ""
+        launchArgsText = ""
+        autoCompactText = ""
+        newCustomModelID = ""
+        editingAliasModelID = nil
+        editingAliasText = ""
+        newEnvKey = ""
+        newEnvValue = ""
+    }
+
+    @discardableResult
+    mutating func revert() -> Bool {
+        guard let originalSnapshot else { return false }
+        load(from: originalSnapshot)
+        return true
+    }
+
+    mutating func addCustomModelID() {
+        let trimmed = newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, draft != nil else { return }
+        if !(draft?.customModelIDs.contains(trimmed) ?? false) {
+            draft?.customModelIDs.append(trimmed)
+        }
+        draft?.disabledModelIDs.removeAll { $0 == trimmed }
+        newCustomModelID = ""
+    }
+
+    mutating func removeCustomModelID(_ modelID: String) {
+        draft?.customModelIDs.removeAll { $0 == modelID }
+        draft?.disabledModelIDs.removeAll { $0 == modelID }
+        if editingAliasModelID == modelID {
+            editingAliasModelID = nil
+            editingAliasText = ""
+        }
+    }
+
+    mutating func toggleModelEnabled(modelID: String) {
+        guard var updated = draft else { return }
+        if let idx = updated.disabledModelIDs.firstIndex(of: modelID) {
+            updated.disabledModelIDs.remove(at: idx)
+        } else {
+            updated.disabledModelIDs.append(modelID)
+        }
+        draft = updated
+    }
+
+    mutating func setAllModelsEnabled(_ enabled: Bool, allIDs: [String]) {
+        guard var updated = draft else { return }
+        updated.disabledModelIDs = enabled ? [] : allIDs
+        draft = updated
+    }
+
+    mutating func beginEditingAlias(for modelID: String, currentAlias: String?) {
+        editingAliasModelID = modelID
+        editingAliasText = currentAlias ?? ""
+    }
+
+    mutating func cancelEditingAlias() {
+        editingAliasModelID = nil
+        editingAliasText = ""
+    }
+
+    mutating func setModelDisplayAlias(_ rawName: String?, forModelID modelID: String) {
+        guard var updated = draft else { return }
+        if let cleaned = ProviderInstanceConfig.nonEmpty(rawName) {
+            updated.modelDisplayNames[modelID] = cleaned
+        } else {
+            updated.modelDisplayNames.removeValue(forKey: modelID)
+        }
+        draft = updated
+        if editingAliasModelID == modelID {
+            editingAliasModelID = nil
+            editingAliasText = ""
+        }
+    }
+
+    mutating func toggleQuotaVisibility(id: String) {
+        guard var copy = draft else { return }
+        if copy.hiddenQuotaItemIDs.contains(id) {
+            copy.hiddenQuotaItemIDs.removeAll { $0 == id }
+        } else {
+            copy.hiddenQuotaItemIDs.append(id)
+        }
+        draft = copy
+    }
+
+    mutating func addEnvironmentVariable() {
+        let key = newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, draft != nil else { return }
+        draft?.environmentOverrides[key] = newEnvValue
+        newEnvKey = ""
+        newEnvValue = ""
+    }
+
+    func externalSyncAction(for instances: [ProviderInstanceConfig]) -> ExternalSyncAction {
+        if let selectedInstanceID,
+           let latest = instances.first(where: { $0.id == selectedInstanceID }) {
+            guard !isDirty, !hasPendingInlineInputs else {
+                return .none
+            }
+            if let originalSnapshot, latest == originalSnapshot {
+                return .none
+            }
+            return .reload(latest)
+        }
+        if let first = instances.first {
+            return .select(first)
+        }
+        if selectedInstanceID == nil && draft == nil && originalSnapshot == nil {
+            return .none
+        }
+        return .clear
+    }
+
+    func validateAndPrepareForSave() -> Result<ProviderInstanceConfig, ValidationError> {
+        guard let currentDraft = draft else {
+            return .failure(.missingDraft)
+        }
+        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedURL.isEmpty {
+            guard let parsed = URL(string: trimmedURL), parsed.scheme != nil else {
+                return .failure(.invalidEndpointURL)
+            }
+        }
+        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedWebsite.isEmpty, Self.normalizedWebsiteURL(from: trimmedWebsite) == nil {
+            return .failure(.invalidWebsiteURL)
+        }
+        let effectiveDraft = applyingPendingAliasEdit(to: currentDraft)
+        if effectiveDraft.kind == .claude, let window = effectiveDraft.autoCompactWindow {
+            if window < 100_000 || window > 1_000_000 {
+                return .failure(.invalidAutoCompactWindow)
+            }
+        }
+        return .success(normalizedForComparison(effectiveDraft))
+    }
+
+    func normalizedForComparison(_ raw: ProviderInstanceConfig) -> ProviderInstanceConfig {
+        var copy = raw
+        copy.label = copy.label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if copy.label.isEmpty { copy.label = copy.kind.displayName }
+        copy.executablePath = ProviderInstanceConfig.nonEmpty(copy.executablePath)
+        copy.isolatedHomePath = ProviderInstanceConfig.nonEmpty(copy.isolatedHomePath)
+        copy.shadowHomePath = ProviderInstanceConfig.nonEmpty(copy.shadowHomePath)
+        copy.apiKey = ProviderInstanceConfig.nonEmpty(copy.apiKey)
+        copy.gcpProject = ProviderInstanceConfig.nonEmpty(copy.gcpProject)
+        copy.gcpLocation = ProviderInstanceConfig.nonEmpty(copy.gcpLocation)
+        copy.idleCompaction = ProviderInstanceConfig.nonEmpty(copy.idleCompaction)
+        copy.serverPassword = ProviderInstanceConfig.nonEmpty(copy.serverPassword)
+        copy.acpSource = ProviderInstanceConfig.nonEmpty(copy.acpSource)
+        copy.acpRegistryAgentID = ProviderInstanceConfig.nonEmpty(copy.acpRegistryAgentID)
+        copy.acpAuthMethodID = ProviderInstanceConfig.nonEmpty(copy.acpAuthMethodID)
+        copy.usageScript = ProviderInstanceConfig.nonEmpty(copy.usageScript)
+        var seenCustom: Set<String> = []
+        copy.customModelIDs = copy.customModelIDs
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty && seenCustom.insert($0).inserted }
+        copy.disabledModelIDs = Array(
+            Set(copy.disabledModelIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        copy.hiddenQuotaItemIDs = Array(
+            Set(copy.hiddenQuotaItemIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+        ).sorted()
+        var cleanAliases: [String: String] = [:]
+        for (k, v) in copy.modelDisplayNames {
+            if let cleaned = ProviderInstanceConfig.nonEmpty(v) {
+                cleanAliases[k] = cleaned
+            }
+        }
+        copy.modelDisplayNames = cleanAliases
+        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if copy.id == draft?.id {
+            copy.endpointURL = trimmedURL.isEmpty ? nil : (URL(string: trimmedURL) ?? copy.endpointURL)
+            copy.websiteURL = trimmedWebsite.isEmpty ? nil : (Self.normalizedWebsiteURL(from: trimmedWebsite) ?? copy.websiteURL)
+        }
+        return copy
+    }
+
+    private func applyingPendingAliasEdit(to config: ProviderInstanceConfig) -> ProviderInstanceConfig {
+        guard let modelID = editingAliasModelID else { return config }
+        var copy = config
+        if let cleaned = ProviderInstanceConfig.nonEmpty(editingAliasText) {
+            copy.modelDisplayNames[modelID] = cleaned
+        } else {
+            copy.modelDisplayNames.removeValue(forKey: modelID)
+        }
+        return copy
+    }
+
+    static func normalizedWebsiteURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("://") {
+            guard let url = URL(string: trimmed), let host = url.host, !host.isEmpty else { return nil }
+            return url
+        }
+        guard trimmed.contains("."), !trimmed.contains(" ") else { return nil }
+        guard let url = URL(string: "https://\(trimmed)"), let host = url.host, !host.isEmpty else { return nil }
+        return url
+    }
+}
+
 /// Master-detail multi-instance settings panel for all 9 `T3ProviderKind` drivers, modeled after `t3code`.
 struct ProvidersSettingsPanel: View {
+    private struct SelectableModelRow: Identifiable {
+        let id: String
+        let name: String
+        let isDefault: Bool
+        let isCustom: Bool
+    }
+
+    private struct QuotaToggleRow: Identifiable {
+        let id: String
+        let title: String
+        let brandIcon: ProviderQuotaIconBrand?
+        let liveValue: String?
+    }
+
     let store: AppStore
     @Bindable var viewModel: AgentWorkspaceViewModel
 
-    @State private var selectedInstanceID: String?
-    @State private var draft: ProviderInstanceConfig?
-    @State private var originalSnapshot: ProviderInstanceConfig?
-    @State private var endpointText = ""
-    @State private var websiteText = ""
-    @State private var launchArgsText = ""
-    @State private var autoCompactText = ""
-
-    @State private var newCustomModelID = ""
-    @State private var editingAliasModelID: String?
-    @State private var editingAliasText = ""
-    @State private var newEnvKey = ""
-    @State private var newEnvValue = ""
+    @State private var draftState = ProviderSettingsDraftState()
 
     @State private var probingInstanceIDs: Set<String> = []
     @State private var localProbedStatuses: [String: ProviderHealthStatus] = [:]
@@ -2302,16 +2579,7 @@ struct ProvidersSettingsPanel: View {
     @State private var agyLoginCoordinator = AntigravityLoginCoordinator()
 
     private var isDirty: Bool {
-        guard let draft, let originalSnapshot else { return false }
-        let originalURL = originalSnapshot.endpointURL?.absoluteString ?? ""
-        if endpointText.trimmingCharacters(in: .whitespacesAndNewlines) != originalURL {
-            return true
-        }
-        let originalWebsite = originalSnapshot.websiteURL?.absoluteString ?? ""
-        if websiteText.trimmingCharacters(in: .whitespacesAndNewlines) != originalWebsite {
-            return true
-        }
-        return normalizedForComparison(draft) != normalizedForComparison(originalSnapshot)
+        draftState.isDirty
     }
 
     var body: some View {
@@ -2335,17 +2603,15 @@ struct ProvidersSettingsPanel: View {
             agyLoginCoordinator.cancelAll()
         }
         .onChange(of: viewModel.providerInstances) { _, instances in
-            if let selectedInstanceID,
-               let latest = instances.first(where: { $0.id == selectedInstanceID }) {
-                if !isDirty {
-                    loadDraft(from: latest)
-                }
-            } else if let first = instances.first {
+            switch draftState.externalSyncAction(for: instances) {
+            case .none:
+                break
+            case .reload(let latest):
+                loadDraft(from: latest)
+            case .select(let first):
                 selectInstance(first)
-            } else {
-                self.selectedInstanceID = nil
-                self.draft = nil
-                self.originalSnapshot = nil
+            case .clear:
+                draftState.clear()
             }
         }
     }
@@ -2371,10 +2637,10 @@ struct ProvidersSettingsPanel: View {
                 viewModel.availableModels = cached
             }
         }
-        if selectedInstanceID == nil, let first = viewModel.providerInstances.first {
+        if draftState.selectedInstanceID == nil, let first = viewModel.providerInstances.first {
             selectInstance(first)
-        } else if let selectedInstanceID,
-                  draft == nil,
+        } else if let selectedInstanceID = draftState.selectedInstanceID,
+                  draftState.draft == nil,
                   let match = viewModel.providerInstances.first(where: { $0.id == selectedInstanceID }) {
             selectInstance(match)
         }
@@ -2441,7 +2707,7 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func masterInstanceRow(_ instance: ProviderInstanceConfig) -> some View {
-        let isSelected = selectedInstanceID == instance.id
+        let isSelected = draftState.selectedInstanceID == instance.id
         let isProbing = probingInstanceIDs.contains(instance.id)
         let status = resolvedStatus(for: instance)
 
@@ -2506,7 +2772,7 @@ struct ProvidersSettingsPanel: View {
 
     @ViewBuilder
     private var detailPane: some View {
-        if let currentDraft = draft {
+        if let currentDraft = draftState.draft {
             VStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
@@ -2549,10 +2815,10 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func detailHeaderCard(_ currentDraft: ProviderInstanceConfig) -> some View {
-        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedURL = draftState.endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveURL = URL(string: trimmedURL) ?? currentDraft.endpointURL
-        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveWebsite = Self.normalizedWebsiteURL(from: trimmedWebsite) ?? currentDraft.websiteURL
+        let trimmedWebsite = draftState.websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveWebsite = ProviderSettingsDraftState.normalizedWebsiteURL(from: trimmedWebsite) ?? currentDraft.websiteURL
         let previewInstance: ProviderInstanceConfig = {
             var copy = currentDraft
             copy.endpointURL = effectiveURL
@@ -2588,10 +2854,9 @@ struct ProvidersSettingsPanel: View {
                                 if let pngData = await EntityIconUtils.pickCustomIconPNGData(
                                     title: L("Choose Provider Icon", "选择 Provider 图标")
                                 ) {
-                                    draft?.customIconData = pngData
-                                    if let updated = draft {
-                                        persistIconAndAliasesIfClean(updated, announce: L("Updated provider icon", "已更新 Provider 图标"))
-                                    }
+                                    draftState.draft?.customIconData = pngData
+                                    feedbackMessage = nil
+                                    feedbackIsError = false
                                 }
                             }
                         } label: {
@@ -2641,10 +2906,9 @@ struct ProvidersSettingsPanel: View {
 
                         if currentDraft.customIconData != nil {
                             Button {
-                                draft?.customIconData = nil
-                                if let updated = draft {
-                                    persistIconAndAliasesIfClean(updated, announce: L("Restored default icon", "已恢复默认图标"))
-                                }
+                                draftState.draft?.customIconData = nil
+                                feedbackMessage = nil
+                                feedbackIsError = false
                             } label: {
                                 Label(L("Reset Icon", "恢复默认"), systemImage: "arrow.counterclockwise")
                                     .font(.ui(size: 10.5, weight: .medium))
@@ -3000,7 +3264,7 @@ struct ProvidersSettingsPanel: View {
         case .anthropicAPI: "https://api.anthropic.com/v1"
         default: "https://..."
         }
-        let urlTrimmed = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let urlTrimmed = draftState.endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasInvalidURL = !urlTrimmed.isEmpty && URL(string: urlTrimmed)?.scheme == nil
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -3016,8 +3280,8 @@ struct ProvidersSettingsPanel: View {
                         TextField(
                             defaultBinaryPlaceholder(for: currentDraft.kind),
                             text: Binding(
-                                get: { draft?.executablePath ?? "" },
-                                set: { draft?.executablePath = ProviderInstanceConfig.nonEmpty($0) }
+                                get: { draftState.draft?.executablePath ?? "" },
+                                set: { draftState.draft?.executablePath = ProviderInstanceConfig.nonEmpty($0) }
                             )
                         )
                         .textFieldStyle(.roundedBorder)
@@ -3026,7 +3290,7 @@ struct ProvidersSettingsPanel: View {
 
                         Button {
                             pickExecutable { path in
-                                draft?.executablePath = path
+                                draftState.draft?.executablePath = path
                             }
                         } label: {
                             Text(L("Browse…", "浏览…"))
@@ -3040,7 +3304,7 @@ struct ProvidersSettingsPanel: View {
 
                         if currentDraft.executablePath != nil {
                             Button {
-                                draft?.executablePath = nil
+                                draftState.draft?.executablePath = nil
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .font(.ui(size: 11.5))
@@ -3055,16 +3319,16 @@ struct ProvidersSettingsPanel: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 AgentSettingsRow(title: endpointTitle) {
-                    TextField(endpointPlaceholder, text: $endpointText)
+                    TextField(endpointPlaceholder, text: $draftState.endpointText)
                         .textFieldStyle(.roundedBorder)
                         .font(.code(11))
                         .frame(width: UI.s(260))
-                        .onChange(of: endpointText) { _, newValue in
+                        .onChange(of: draftState.endpointText) { _, newValue in
                             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                             if trimmed.isEmpty {
-                                draft?.endpointURL = nil
+                                draftState.draft?.endpointURL = nil
                             } else if let parsed = URL(string: trimmed), parsed.scheme != nil {
-                                draft?.endpointURL = parsed
+                                draftState.draft?.endpointURL = parsed
                             }
                         }
                 }
@@ -3076,21 +3340,21 @@ struct ProvidersSettingsPanel: View {
             }
 
             if isHTTPAPI || currentDraft.kind == .acpCustom || currentDraft.isCustomEndpointInstance {
-                let webTrimmed = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let parsedWebsite = Self.normalizedWebsiteURL(from: webTrimmed)
+                let webTrimmed = draftState.websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let parsedWebsite = ProviderSettingsDraftState.normalizedWebsiteURL(from: webTrimmed)
                 let hasInvalidWebsite = !webTrimmed.isEmpty && parsedWebsite == nil
                 VStack(alignment: .leading, spacing: 3) {
                     AgentSettingsRow(title: L("Website URL (Icon)", "官网地址（获取图标）")) {
-                        TextField("https://example.com", text: $websiteText)
+                        TextField("https://example.com", text: $draftState.websiteText)
                             .textFieldStyle(.roundedBorder)
                             .font(.code(11))
                             .frame(width: UI.s(260))
-                            .onChange(of: websiteText) { _, newValue in
+                            .onChange(of: draftState.websiteText) { _, newValue in
                                 let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
                                 if trimmed.isEmpty {
-                                    draft?.websiteURL = nil
-                                } else if let parsed = Self.normalizedWebsiteURL(from: trimmed) {
-                                    draft?.websiteURL = parsed
+                                    draftState.draft?.websiteURL = nil
+                                } else if let parsed = ProviderSettingsDraftState.normalizedWebsiteURL(from: trimmed) {
+                                    draftState.draft?.websiteURL = parsed
                                 }
                             }
                     }
@@ -3121,12 +3385,12 @@ struct ProvidersSettingsPanel: View {
 
             if !isHTTPAPI {
                 AgentSettingsRow(title: L("Launch Arguments", "启动参数")) {
-                    TextField(L("Optional extra CLI flags", "可选额外 CLI 参数"), text: $launchArgsText)
+                    TextField(L("Optional extra CLI flags", "可选额外 CLI 参数"), text: $draftState.launchArgsText)
                         .textFieldStyle(.roundedBorder)
                         .font(.code(11))
                         .frame(width: UI.s(260))
-                        .onChange(of: launchArgsText) { _, newValue in
-                            draft?.customArguments = Self.splitArguments(newValue)
+                        .onChange(of: draftState.launchArgsText) { _, newValue in
+                            draftState.draft?.customArguments = Self.splitArguments(newValue)
                         }
                 }
             }
@@ -3193,23 +3457,23 @@ struct ProvidersSettingsPanel: View {
                     directoryField(placeholder: "~/.claude", keyPath: \.isolatedHomePath)
                 }
                 AgentSettingsRow(title: L("Auto-Compact Window", "自动压缩阈值 (tokens)")) {
-                    TextField(L("e.g. 300000 (100k–1M)", "如 300000 (10万–100万)"), text: $autoCompactText)
+                    TextField(L("e.g. 300000 (100k–1M)", "如 300000 (10万–100万)"), text: $draftState.autoCompactText)
                         .textFieldStyle(.roundedBorder)
                         .font(.code(11))
                         .frame(width: UI.s(260))
-                        .onChange(of: autoCompactText) { _, newValue in
+                        .onChange(of: draftState.autoCompactText) { _, newValue in
                             let digits = newValue.filter(\.isNumber)
                             if digits != newValue {
-                                autoCompactText = digits
+                                draftState.autoCompactText = digits
                             }
-                            draft?.autoCompactWindow = digits.isEmpty ? nil : Int(digits)
+                            draftState.draft?.autoCompactWindow = digits.isEmpty ? nil : Int(digits)
                         }
                 }
                 AgentSettingsRow(title: L("Idle Compaction", "空闲自动压缩")) {
                     Picker("", selection: Binding(
-                        get: { Self.normalizedClaudeIdleUIValue(draft?.idleCompaction) },
+                        get: { Self.normalizedClaudeIdleUIValue(draftState.draft?.idleCompaction) },
                         set: { newValue in
-                            draft?.idleCompaction = newValue.isEmpty ? nil : newValue
+                            draftState.draft?.idleCompaction = newValue.isEmpty ? nil : newValue
                         }
                     )) {
                         Text(L("Use default", "使用默认")).tag("")
@@ -3266,11 +3530,11 @@ struct ProvidersSettingsPanel: View {
                         ],
                         selection: Binding(
                             get: {
-                                let raw = ProviderInstanceConfig.nonEmpty(draft?.acpSource)?.lowercased()
+                                let raw = ProviderInstanceConfig.nonEmpty(draftState.draft?.acpSource)?.lowercased()
                                 return raw == "registry" ? "registry" : "custom"
                             },
                             set: { newValue in
-                                draft?.acpSource = newValue
+                                draftState.draft?.acpSource = newValue
                             }
                         ),
                         fontSize: 11,
@@ -3301,10 +3565,10 @@ struct ProvidersSettingsPanel: View {
                                 Divider()
                                 ForEach(acpRegistryAgents) { agent in
                                     Button {
-                                        draft?.acpSource = "registry"
-                                        draft?.acpRegistryAgentID = agent.id
-                                        if draft?.label == T3ProviderKind.acpCustom.displayName || draft?.label.isEmpty == true {
-                                            draft?.label = agent.name
+                                        draftState.draft?.acpSource = "registry"
+                                        draftState.draft?.acpRegistryAgentID = agent.id
+                                        if draftState.draft?.label == T3ProviderKind.acpCustom.displayName || draftState.draft?.label.isEmpty == true {
+                                            draftState.draft?.label = agent.name
                                         }
                                     } label: {
                                         Text("\(agent.name) (\(agent.id))")
@@ -3358,10 +3622,10 @@ struct ProvidersSettingsPanel: View {
                         ],
                         selection: Binding(
                             get: {
-                                let raw = draft?.apiProtocol ?? .auto
+                                let raw = draftState.draft?.apiProtocol ?? .auto
                                 return raw == .openAIChat ? .openAIChat : .openAIResponses
                             },
-                            set: { draft?.apiProtocol = $0 }
+                            set: { draftState.draft?.apiProtocol = $0 }
                         ),
                         fontSize: 11,
                         horizontalPadding: 9,
@@ -3410,13 +3674,6 @@ struct ProvidersSettingsPanel: View {
         let isLoading = loadingModelsInstanceID == currentDraft.id
         let disabledSet = Set(currentDraft.disabledModelIDs)
 
-        struct SelectableModelRow: Identifiable {
-            let id: String
-            let name: String
-            let isDefault: Bool
-            let isCustom: Bool
-        }
-
         var rows: [SelectableModelRow] = []
         var seenIDs: Set<String> = []
         let customSet = Set(currentDraft.customModelIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
@@ -3441,7 +3698,7 @@ struct ProvidersSettingsPanel: View {
             AgentSettingsSectionHeader(title: L("Models & Visibility", "模型列表与启用控制"))
 
             HStack(spacing: 8) {
-                TextField(L("Add custom model ID (e.g. gpt-5 / claude-sonnet-4-6)", "添加自定义模型 ID"), text: $newCustomModelID)
+                TextField(L("Add custom model ID (e.g. gpt-5 / claude-sonnet-4-6)", "添加自定义模型 ID"), text: $draftState.newCustomModelID)
                     .textFieldStyle(.roundedBorder)
                     .font(.code(11))
                     .onSubmit {
@@ -3458,7 +3715,7 @@ struct ProvidersSettingsPanel: View {
                         .liquidGlassControl(.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(draftState.newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .difHelp(L("Add custom model ID to this provider", "将输入的自定义模型 ID 添加到此 Provider"))
             }
 
@@ -3539,7 +3796,7 @@ struct ProvidersSettingsPanel: View {
                             let isChecked = !disabledSet.contains(row.id)
                             let customAlias = ProviderInstanceConfig.nonEmpty(currentDraft.modelDisplayNames[row.id])
                             let effectiveDisplayName = customAlias ?? row.name
-                            let isEditingAlias = editingAliasModelID == row.id
+                            let isEditingAlias = draftState.editingAliasModelID == row.id
 
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack(spacing: 8) {
@@ -3596,19 +3853,17 @@ struct ProvidersSettingsPanel: View {
 
                                     Button {
                                         if isEditingAlias {
-                                            editingAliasModelID = nil
-                                            editingAliasText = ""
+                                            draftState.cancelEditingAlias()
                                         } else {
-                                            editingAliasModelID = row.id
-                                            editingAliasText = customAlias ?? ""
+                                            draftState.beginEditingAlias(for: row.id, currentAlias: customAlias)
                                         }
                                     } label: {
-                                        Image(systemName: isEditingAlias ? "checkmark.circle.fill" : "pencil")
+                                        Image(systemName: isEditingAlias ? "xmark.circle" : "pencil")
                                             .font(.ui(size: 10, weight: .semibold))
                                             .foregroundStyle(isEditingAlias || customAlias != nil ? Color.difAccent : Color.difText3)
                                     }
                                     .buttonStyle(.plain)
-                                    .help(L("Set custom display name", "自定义显示名称"))
+                                    .help(isEditingAlias ? L("Cancel editing", "取消编辑") : L("Set custom display name", "自定义显示名称"))
 
                                     if customAlias != nil {
                                         Button {
@@ -3637,16 +3892,14 @@ struct ProvidersSettingsPanel: View {
 
                                 if isEditingAlias {
                                     HStack(spacing: 6) {
-                                        TextField(row.name, text: $editingAliasText)
+                                        TextField(row.name, text: $draftState.editingAliasText)
                                             .textFieldStyle(.roundedBorder)
                                             .font(.ui(size: 11))
                                             .onSubmit {
-                                                setModelDisplayAlias(editingAliasText, forModelID: row.id)
-                                                editingAliasModelID = nil
+                                                setModelDisplayAlias(draftState.editingAliasText, forModelID: row.id)
                                             }
                                         Button {
-                                            setModelDisplayAlias(editingAliasText, forModelID: row.id)
-                                            editingAliasModelID = nil
+                                            setModelDisplayAlias(draftState.editingAliasText, forModelID: row.id)
                                         } label: {
                                             Text(L("Apply", "确定"))
                                                 .font(.ui(size: 10.5, weight: .semibold))
@@ -3681,13 +3934,6 @@ struct ProvidersSettingsPanel: View {
         let catalog = ProviderQuotaService.defaultCatalog(for: currentDraft.kind)
         let snapshot = viewModel.quotaByInstanceID[currentDraft.id]
         let fetchedItems = snapshot?.items ?? []
-
-        struct QuotaToggleRow: Identifiable {
-            let id: String
-            let title: String
-            let brandIcon: ProviderQuotaIconBrand?
-            let liveValue: String?
-        }
 
         var rows: [QuotaToggleRow] = []
         var seen: Set<String> = []
@@ -3802,7 +4048,7 @@ struct ProvidersSettingsPanel: View {
                         .foregroundStyle(Color.difText2)
                     Spacer()
                     Button {
-                        draft?.usageScript = ProviderQuotaService.exampleUsageScript()
+                        draftState.draft?.usageScript = ProviderQuotaService.exampleUsageScript()
                     } label: {
                         Text(L("Insert Example", "填入示例"))
                             .font(.ui(size: 10.5, weight: .medium))
@@ -3813,9 +4059,9 @@ struct ProvidersSettingsPanel: View {
                     .buttonStyle(.plain)
                     .difHelp(L("Insert an example shell script returning quota JSON", "插入示例脚本（输出标准配额 JSON 格式）"))
 
-                    if ProviderInstanceConfig.nonEmpty(draft?.usageScript) != nil {
+                    if ProviderInstanceConfig.nonEmpty(draftState.draft?.usageScript) != nil {
                         Button {
-                            draft?.usageScript = nil
+                            draftState.draft?.usageScript = nil
                             usageScriptError = nil
                         } label: {
                             Text(L("Clear", "清空"))
@@ -3831,8 +4077,8 @@ struct ProvidersSettingsPanel: View {
                 }
 
                 TextEditor(text: Binding(
-                    get: { draft?.usageScript ?? "" },
-                    set: { draft?.usageScript = $0.isEmpty ? nil : $0 }
+                    get: { draftState.draft?.usageScript ?? "" },
+                    set: { draftState.draft?.usageScript = $0.isEmpty ? nil : $0 }
                 ))
                 .font(.code(11))
                 .scrollContentBackground(.hidden)
@@ -3860,17 +4106,13 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func toggleQuotaVisibility(id: String) {
-        guard var copy = draft else { return }
-        if copy.hiddenQuotaItemIDs.contains(id) {
-            copy.hiddenQuotaItemIDs.removeAll { $0 == id }
-        } else {
-            copy.hiddenQuotaItemIDs.append(id)
-        }
-        draft = copy
+        draftState.toggleQuotaVisibility(id: id)
+        feedbackMessage = nil
+        feedbackIsError = false
     }
 
     private func testOrRefreshQuota(for currentDraft: ProviderInstanceConfig) {
-        let clean = normalizedForComparison(currentDraft)
+        let clean = draftState.normalizedForComparison(currentDraft)
         testingQuotaInstanceID = clean.id
         usageScriptError = nil
         Task { @MainActor in
@@ -3906,14 +4148,14 @@ struct ProvidersSettingsPanel: View {
                             TextField(
                                 "",
                                 text: Binding(
-                                    get: { draft?.environmentOverrides[key] ?? "" },
-                                    set: { draft?.environmentOverrides[key] = $0 }
+                                    get: { draftState.draft?.environmentOverrides[key] ?? "" },
+                                    set: { draftState.draft?.environmentOverrides[key] = $0 }
                                 )
                             )
                             .textFieldStyle(.roundedBorder)
                             .font(.code(11))
                             Button {
-                                draft?.environmentOverrides.removeValue(forKey: key)
+                                draftState.draft?.environmentOverrides.removeValue(forKey: key)
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.ui(size: 11))
@@ -3927,11 +4169,11 @@ struct ProvidersSettingsPanel: View {
             }
 
             HStack(spacing: 6) {
-                TextField("KEY", text: $newEnvKey)
+                TextField("KEY", text: $draftState.newEnvKey)
                     .textFieldStyle(.roundedBorder)
                     .font(.code(11))
                     .frame(width: UI.s(150))
-                TextField("VALUE", text: $newEnvValue)
+                TextField("VALUE", text: $draftState.newEnvValue)
                     .textFieldStyle(.roundedBorder)
                     .font(.code(11))
                 Button {
@@ -3945,7 +4187,7 @@ struct ProvidersSettingsPanel: View {
                         .liquidGlassControl(.accent, in: Capsule())
                 }
                 .buttonStyle(.plain)
-                .disabled(newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(draftState.newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .difHelp(L("Add environment variable override", "添加新的环境变量覆盖项"))
             }
         }
@@ -3969,24 +4211,32 @@ struct ProvidersSettingsPanel: View {
             .disabled(!canRemove)
             .help(canRemove ? L("Remove this provider instance", "删除当前 Provider 实例") : L("At least one provider instance must remain", "至少保留一个 Provider 实例"))
 
-            if let feedbackMessage {
+            if let feedbackMessage, feedbackIsError {
                 Text(feedbackMessage)
                     .font(.ui(size: 11))
-                    .foregroundStyle(feedbackIsError ? Color.difRemoved : Color.difAdded)
+                    .foregroundStyle(Color.difRemoved)
                     .lineLimit(1)
                     .truncationMode(.tail)
             } else if isDirty {
                 Text(L("Unsaved changes", "有未保存修改"))
                     .font(.ui(size: 11))
                     .foregroundStyle(Color.orange)
+            } else if let feedbackMessage {
+                Text(feedbackMessage)
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difAdded)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
 
             Spacer()
 
-            if isDirty, let originalSnapshot {
+            if isDirty {
                 Button {
-                    loadDraft(from: originalSnapshot)
-                    feedbackMessage = nil
+                    if draftState.revert() {
+                        feedbackMessage = nil
+                        feedbackIsError = false
+                    }
                 } label: {
                     Text(L("Revert", "还原"))
                         .font(.ui(size: 11, weight: .medium))
@@ -3999,7 +4249,7 @@ struct ProvidersSettingsPanel: View {
             }
 
             Button {
-                saveDraft(currentDraft)
+                saveDraft()
             } label: {
                 Text(L("Save Changes", "保存"))
                     .font(.ui(size: 11.5, weight: .semibold))
@@ -4018,73 +4268,16 @@ struct ProvidersSettingsPanel: View {
     // MARK: Actions & Helpers
 
     private func selectInstance(_ instance: ProviderInstanceConfig) {
-        selectedInstanceID = instance.id
         loadDraft(from: instance)
         feedbackMessage = nil
+        feedbackIsError = false
         modelLoadError = nil
         registryError = nil
         usageScriptError = nil
     }
 
     private func loadDraft(from instance: ProviderInstanceConfig) {
-        draft = instance
-        originalSnapshot = instance
-        endpointText = instance.endpointURL?.absoluteString ?? ""
-        websiteText = instance.websiteURL?.absoluteString ?? ""
-        launchArgsText = instance.customArguments.joined(separator: " ")
-        autoCompactText = instance.autoCompactWindow.map(String.init) ?? ""
-        newCustomModelID = ""
-        editingAliasModelID = nil
-        editingAliasText = ""
-        newEnvKey = ""
-        newEnvValue = ""
-    }
-
-    private func normalizedForComparison(_ raw: ProviderInstanceConfig) -> ProviderInstanceConfig {
-        var copy = raw
-        copy.label = copy.label.trimmingCharacters(in: .whitespacesAndNewlines)
-        if copy.label.isEmpty { copy.label = copy.kind.displayName }
-        copy.executablePath = ProviderInstanceConfig.nonEmpty(copy.executablePath)
-        copy.isolatedHomePath = ProviderInstanceConfig.nonEmpty(copy.isolatedHomePath)
-        copy.shadowHomePath = ProviderInstanceConfig.nonEmpty(copy.shadowHomePath)
-        copy.apiKey = ProviderInstanceConfig.nonEmpty(copy.apiKey)
-        copy.gcpProject = ProviderInstanceConfig.nonEmpty(copy.gcpProject)
-        copy.gcpLocation = ProviderInstanceConfig.nonEmpty(copy.gcpLocation)
-        copy.idleCompaction = ProviderInstanceConfig.nonEmpty(copy.idleCompaction)
-        copy.serverPassword = ProviderInstanceConfig.nonEmpty(copy.serverPassword)
-        copy.acpSource = ProviderInstanceConfig.nonEmpty(copy.acpSource)
-        copy.acpRegistryAgentID = ProviderInstanceConfig.nonEmpty(copy.acpRegistryAgentID)
-        copy.acpAuthMethodID = ProviderInstanceConfig.nonEmpty(copy.acpAuthMethodID)
-        copy.usageScript = ProviderInstanceConfig.nonEmpty(copy.usageScript)
-        copy.hiddenQuotaItemIDs = Array(
-            Set(copy.hiddenQuotaItemIDs.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-        ).sorted()
-        var cleanAliases: [String: String] = [:]
-        for (k, v) in copy.modelDisplayNames {
-            if let cleaned = ProviderInstanceConfig.nonEmpty(v) {
-                cleanAliases[k] = cleaned
-            }
-        }
-        copy.modelDisplayNames = cleanAliases
-        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if copy.id == draft?.id {
-            copy.endpointURL = trimmedURL.isEmpty ? nil : (URL(string: trimmedURL) ?? copy.endpointURL)
-            copy.websiteURL = trimmedWebsite.isEmpty ? nil : (Self.normalizedWebsiteURL(from: trimmedWebsite) ?? copy.websiteURL)
-        }
-        return copy
-    }
-
-    private static func normalizedWebsiteURL(from raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.contains("://") {
-            guard let url = URL(string: trimmed), let host = url.host, !host.isEmpty else { return nil }
-            return url
-        }
-        guard trimmed.contains("."), !trimmed.contains(" ") else { return nil }
-        guard let url = URL(string: "https://\(trimmed)"), let host = url.host, !host.isEmpty else { return nil }
-        return url
+        draftState.load(from: instance)
     }
 
     private func addNewInstance(kind: T3ProviderKind) {
@@ -4126,31 +4319,29 @@ struct ProvidersSettingsPanel: View {
         selectInstance(created)
     }
 
-    private func saveDraft(_ currentDraft: ProviderInstanceConfig) {
-        let trimmedURL = endpointText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedURL.isEmpty {
-            guard let parsed = URL(string: trimmedURL), parsed.scheme != nil else {
-                feedbackMessage = L("Invalid URL format", "URL 格式无效")
-                feedbackIsError = true
-                return
-            }
-        }
-        let trimmedWebsite = websiteText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedWebsite.isEmpty, Self.normalizedWebsiteURL(from: trimmedWebsite) == nil {
+    private func saveDraft() {
+        let clean: ProviderInstanceConfig
+        switch draftState.validateAndPrepareForSave() {
+        case .success(let prepared):
+            clean = prepared
+        case .failure(.missingDraft):
+            return
+        case .failure(.invalidEndpointURL):
+            feedbackMessage = L("Invalid URL format", "URL 格式无效")
+            feedbackIsError = true
+            return
+        case .failure(.invalidWebsiteURL):
             feedbackMessage = L("Invalid website URL format", "官网地址格式无效")
             feedbackIsError = true
             return
+        case .failure(.invalidAutoCompactWindow):
+            feedbackMessage = L("Auto-compact window must be 100,000–1,000,000", "自动压缩阈值需在 100,000–1,000,000 之间")
+            feedbackIsError = true
+            return
         }
-        if currentDraft.kind == .claude, let window = currentDraft.autoCompactWindow {
-            if window < 100_000 || window > 1_000_000 {
-                feedbackMessage = L("Auto-compact window must be 100,000–1,000,000", "自动压缩阈值需在 100,000–1,000,000 之间")
-                feedbackIsError = true
-                return
-            }
-        }
-        let clean = normalizedForComparison(currentDraft)
-        saveInstanceToModelAndRegistry(clean, announce: L("Saved changes", "已保存设置"))
+        // Sync draftState before calling saveInstanceToModelAndRegistry so .onChange(of: viewModel.providerInstances) sees matching originalSnapshot.
         loadDraft(from: clean)
+        saveInstanceToModelAndRegistry(clean, announce: L("Saved changes", "已保存设置"))
         if clean.isCustomEndpointInstance, let faviconSourceURL = clean.resolvedFaviconSourceURL {
             Task { @MainActor in
                 _ = await ProviderIconService.shared.fetchFaviconIfNeeded(for: faviconSourceURL, forceRefresh: false)
@@ -4196,9 +4387,7 @@ struct ProvidersSettingsPanel: View {
         if let first = viewModel.providerInstances.first {
             selectInstance(first)
         } else {
-            selectedInstanceID = nil
-            draft = nil
-            originalSnapshot = nil
+            draftState.clear()
         }
         feedbackMessage = L("Removed instance", "已删除实例")
         feedbackIsError = false
@@ -4215,7 +4404,7 @@ struct ProvidersSettingsPanel: View {
 
     private func startAntigravityLogin(for config: ProviderInstanceConfig) {
         guard !AppEnvironment.isAppStore, config.kind == .agy else { return }
-        let clean = normalizedForComparison(config)
+        let clean = draftState.normalizedForComparison(config)
         let session = agyLoginCoordinator.session(for: clean.id)
         feedbackMessage = nil
         feedbackIsError = false
@@ -4231,7 +4420,7 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func probeHealth(for config: ProviderInstanceConfig) {
-        let clean = normalizedForComparison(config)
+        let clean = draftState.normalizedForComparison(config)
         Task {
             await probeHealthAsync(for: clean)
         }
@@ -4279,7 +4468,7 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func fetchModels(for config: ProviderInstanceConfig) {
-        let clean = normalizedForComparison(config)
+        let clean = draftState.normalizedForComparison(config)
         loadingModelsInstanceID = clean.id
         modelLoadError = nil
         Task {
@@ -4322,77 +4511,39 @@ struct ProvidersSettingsPanel: View {
     }
 
     private func addCustomModelID() {
-        let trimmed = newCustomModelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, draft != nil else { return }
-        if !(draft?.customModelIDs.contains(trimmed) ?? false) {
-            draft?.customModelIDs.append(trimmed)
-        }
-        draft?.disabledModelIDs.removeAll { $0 == trimmed }
-        newCustomModelID = ""
-        if let updated = draft {
-            persistVisibilityImmediatelyIfClean(updated)
-        }
+        draftState.addCustomModelID()
+        feedbackMessage = nil
+        feedbackIsError = false
     }
 
     private func removeCustomModelID(_ modelID: String) {
-        draft?.customModelIDs.removeAll { $0 == modelID }
-        draft?.disabledModelIDs.removeAll { $0 == modelID }
-        if let updated = draft {
-            persistVisibilityImmediatelyIfClean(updated)
-        }
+        draftState.removeCustomModelID(modelID)
+        feedbackMessage = nil
+        feedbackIsError = false
     }
 
     private func toggleModelEnabled(modelID: String) {
-        guard var updated = draft else { return }
-        if let idx = updated.disabledModelIDs.firstIndex(of: modelID) {
-            updated.disabledModelIDs.remove(at: idx)
-        } else {
-            updated.disabledModelIDs.append(modelID)
-        }
-        draft = updated
-        persistVisibilityImmediatelyIfClean(updated)
+        draftState.toggleModelEnabled(modelID: modelID)
+        feedbackMessage = nil
+        feedbackIsError = false
     }
 
     private func setAllModelsEnabled(_ enabled: Bool, allIDs: [String]) {
-        guard var updated = draft else { return }
-        updated.disabledModelIDs = enabled ? [] : allIDs
-        draft = updated
-        persistVisibilityImmediatelyIfClean(updated)
-    }
-
-    private func persistVisibilityImmediatelyIfClean(_ updated: ProviderInstanceConfig) {
-        persistIconAndAliasesIfClean(updated, announce: L("Updated model list", "已更新可用模型列表"))
+        draftState.setAllModelsEnabled(enabled, allIDs: allIDs)
+        feedbackMessage = nil
+        feedbackIsError = false
     }
 
     private func setModelDisplayAlias(_ rawName: String?, forModelID modelID: String) {
-        guard var updated = draft else { return }
-        if let cleaned = ProviderInstanceConfig.nonEmpty(rawName) {
-            updated.modelDisplayNames[modelID] = cleaned
-        } else {
-            updated.modelDisplayNames.removeValue(forKey: modelID)
-        }
-        draft = updated
-        persistIconAndAliasesIfClean(updated, announce: L("Updated model display name", "已更新模型显示名称"))
-    }
-
-    private func persistIconAndAliasesIfClean(_ updated: ProviderInstanceConfig, announce: String) {
-        // Only patch icons/visibility/aliases onto the validated originalSnapshot so dirty unsaved fields (e.g. URL/API key) stay uncommitted in draft.
-        if var orig = originalSnapshot {
-            orig.customModelIDs = updated.customModelIDs
-            orig.disabledModelIDs = updated.disabledModelIDs
-            orig.customIconData = updated.customIconData
-            orig.modelDisplayNames = updated.modelDisplayNames
-            originalSnapshot = orig
-            saveInstanceToModelAndRegistry(orig, announce: announce)
-        }
+        draftState.setModelDisplayAlias(rawName, forModelID: modelID)
+        feedbackMessage = nil
+        feedbackIsError = false
     }
 
     private func addEnvironmentVariable() {
-        let key = newEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty, draft != nil else { return }
-        draft?.environmentOverrides[key] = newEnvValue
-        newEnvKey = ""
-        newEnvValue = ""
+        draftState.addEnvironmentVariable()
+        feedbackMessage = nil
+        feedbackIsError = false
     }
 
     private func pickExecutable(onPick: @escaping (String) -> Void) {
@@ -4426,15 +4577,15 @@ struct ProvidersSettingsPanel: View {
 
     private func draftBinding<T>(_ keyPath: WritableKeyPath<ProviderInstanceConfig, T>, fallback: ProviderInstanceConfig) -> Binding<T> {
         Binding(
-            get: { (draft ?? fallback)[keyPath: keyPath] },
-            set: { draft?[keyPath: keyPath] = $0 }
+            get: { (draftState.draft ?? fallback)[keyPath: keyPath] },
+            set: { draftState.draft?[keyPath: keyPath] = $0 }
         )
     }
 
     private func optionalStringBinding(_ keyPath: WritableKeyPath<ProviderInstanceConfig, String?>) -> Binding<String> {
         Binding(
-            get: { draft?[keyPath: keyPath] ?? "" },
-            set: { draft?[keyPath: keyPath] = ProviderInstanceConfig.nonEmpty($0) }
+            get: { draftState.draft?[keyPath: keyPath] ?? "" },
+            set: { draftState.draft?[keyPath: keyPath] = ProviderInstanceConfig.nonEmpty($0) }
         )
     }
 
@@ -4446,7 +4597,7 @@ struct ProvidersSettingsPanel: View {
                 .frame(width: UI.s(188))
             Button {
                 pickDirectory { path in
-                    draft?[keyPath: keyPath] = path
+                    draftState.draft?[keyPath: keyPath] = path
                 }
             } label: {
                 Text(L("Browse…", "浏览…"))
