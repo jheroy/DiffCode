@@ -205,43 +205,51 @@ enum AgentAttachmentImageStore {
         ) != .skip
     }
 
-    /// Reads copied DiffCode user messages, file URLs, or raw bitmap image data from an `NSPasteboard`, persisting a durable copy.
-    static func extractPasteboardAttachments(
-        from pasteboard: NSPasteboard,
-        destinationDirectory: URL? = nil
-    ) -> ClipboardPasteOutcome {
-        let storageDir = destinationDirectory ?? defaultStorageDirectory()
-
-        // First check structured user-message payload copied from a DiffCode bubble so all images
-        // (including multi-image messages) and accompanying text are restored together into any session.
-        if let payload = decodeUserMessagePayload(from: pasteboard) {
-            let restored = restoreCopiedAttachments(payload.attachments, storageDirectory: storageDir)
-            if !restored.isEmpty {
-                let hasText = !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    && !(pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                return hasText ? .attachAlongWithText(restored) : .attachOnly(restored)
-            }
-            if !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return .none
-            }
+    /// Lightweight Sendable snapshot captured synchronously on the main thread from an `NSPasteboard`
+    /// so heavy image scaling, re-encoding, SHA-256 hashing, and disk I/O can run off the main thread.
+    struct PasteboardExtractionSnapshot: Sendable {
+        enum RawPayloadKind: Sendable {
+            case gif
+            case webp
+            case png
+            case jpeg
+            case heic
+            case tiff
         }
 
-        // Check file URLs first: Finder copies place an `.tiff` file icon onto the pasteboard
-        // alongside the actual URL, so handling URLs first prevents turning icons into fake images.
+        let userMessagePayload: CopiedUserMessagePayload?
+        let pasteboardString: String?
+        let fileURLs: [URL]
+        let rawImageDisposition: RawImageDisposition
+        let rawImageData: Data?
+        let rawImageKind: RawPayloadKind?
+    }
+
+    /// Reads only lightweight bytes/metadata from `NSPasteboard` without performing image decoding, scaling, or disk I/O.
+    static func capturePasteboardSnapshot(from pasteboard: NSPasteboard) -> PasteboardExtractionSnapshot? {
+        if let payload = decodeUserMessagePayload(from: pasteboard) {
+            return PasteboardExtractionSnapshot(
+                userMessagePayload: payload,
+                pasteboardString: pasteboard.string(forType: .string),
+                fileURLs: [],
+                rawImageDisposition: .skip,
+                rawImageData: nil,
+                rawImageKind: nil
+            )
+        }
+
         if let fileURLs = pasteboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL], !fileURLs.isEmpty {
-            let attachments = persistFileURLAttachments(fileURLs, storageDirectory: storageDir)
-            if !attachments.isEmpty {
-                return .attachOnly(attachments)
-            }
-            // Non-image files/directories were on the pasteboard (e.g. Finder copy of a folder);
-            // avoid mistaking Finder's icon TIFF for a pasted image when real file URLs exist on disk.
-            let fm = FileManager.default
-            if fileURLs.contains(where: { fm.fileExists(atPath: $0.path) }) {
-                return .none
-            }
+            return PasteboardExtractionSnapshot(
+                userMessagePayload: nil,
+                pasteboardString: nil,
+                fileURLs: fileURLs,
+                rawImageDisposition: .skip,
+                rawImageData: nil,
+                rawImageKind: nil
+            )
         }
 
         let types = Set(pasteboard.types ?? [])
@@ -259,7 +267,7 @@ enum AgentAttachmentImageStore {
             || types.contains(gifType)
             || types.contains(heicType)
             || pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
-        guard hasImageData else { return .none }
+        guard hasImageData else { return nil }
 
         let disposition = shouldAttachRawPasteboardImage(
             plainText: pasteboard.string(forType: .string),
@@ -270,37 +278,110 @@ enum AgentAttachmentImageStore {
             hasURL: pasteboard.data(forType: .URL) != nil
                 || pasteboard.data(forType: NSPasteboard.PasteboardType("public.url")) != nil
         )
-        guard disposition != .skip else { return .none }
+        guard disposition != .skip else { return nil }
 
-        let extractedAttachment: ChatAttachment? = {
+        let rawPair: (Data, PasteboardExtractionSnapshot.RawPayloadKind)? = {
             if let data = pasteboard.data(forType: gifType), !data.isEmpty, data.count <= 8_000_000 {
-                return persistRawImageBytes(data, ext: "gif", displayName: generatedImageName(ext: "gif"), storageDirectory: storageDir)
+                return (data, .gif)
             }
             if let data = pasteboard.data(forType: webpType), !data.isEmpty, data.count <= maxNormalizedByteCount {
-                return persistRawImageBytes(data, ext: "webp", displayName: generatedImageName(ext: "webp"), storageDirectory: storageDir)
+                return (data, .webp)
             }
             if let data = pasteboard.data(forType: pngType), !data.isEmpty {
-                return persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+                return (data, .png)
             }
             if let data = pasteboard.data(forType: jpegType), !data.isEmpty {
-                return persistNormalizedImageData(data, preferredExt: "jpg", displayName: generatedImageName(ext: "jpg"), storageDirectory: storageDir)
+                return (data, .jpeg)
             }
             if let data = pasteboard.data(forType: heicType), !data.isEmpty {
-                return persistNormalizedImageData(data, preferredExt: "jpg", displayName: generatedImageName(ext: "jpg"), storageDirectory: storageDir)
+                return (data, .heic)
             }
             if let data = pasteboard.data(forType: tiffType), !data.isEmpty {
-                return persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+                return (data, .tiff)
             }
             if let image = NSImage(pasteboard: pasteboard), let tiff = image.tiffRepresentation {
-                return persistNormalizedImageData(tiff, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+                return (tiff, .tiff)
             }
             return nil
         }()
 
+        guard let (rawData, rawKind) = rawPair else { return nil }
+        return PasteboardExtractionSnapshot(
+            userMessagePayload: nil,
+            pasteboardString: nil,
+            fileURLs: [],
+            rawImageDisposition: disposition,
+            rawImageData: rawData,
+            rawImageKind: rawKind
+        )
+    }
+
+    /// Processes a previously captured pasteboard snapshot (safe to call on a background task).
+    static func processPasteboardSnapshot(
+        _ snapshot: PasteboardExtractionSnapshot,
+        destinationDirectory: URL? = nil
+    ) -> ClipboardPasteOutcome {
+        let storageDir = destinationDirectory ?? defaultStorageDirectory()
+
+        if let payload = snapshot.userMessagePayload {
+            let restored = restoreCopiedAttachments(payload.attachments, storageDirectory: storageDir)
+            if !restored.isEmpty {
+                let hasText = !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && !(snapshot.pasteboardString?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                return hasText ? .attachAlongWithText(restored) : .attachOnly(restored)
+            }
+            if !payload.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .none
+            }
+        }
+
+        if !snapshot.fileURLs.isEmpty {
+            let attachments = persistFileURLAttachments(snapshot.fileURLs, storageDirectory: storageDir)
+            if !attachments.isEmpty {
+                return .attachOnly(attachments)
+            }
+            let fm = FileManager.default
+            if snapshot.fileURLs.contains(where: { fm.fileExists(atPath: $0.path) }) {
+                return .none
+            }
+        }
+
+        guard snapshot.rawImageDisposition != .skip,
+              let data = snapshot.rawImageData,
+              let kind = snapshot.rawImageKind else {
+            return .none
+        }
+
+        let extractedAttachment: ChatAttachment? = {
+            switch kind {
+            case .gif:
+                return persistRawImageBytes(data, ext: "gif", displayName: generatedImageName(ext: "gif"), storageDirectory: storageDir)
+            case .webp:
+                return persistRawImageBytes(data, ext: "webp", displayName: generatedImageName(ext: "webp"), storageDirectory: storageDir)
+            case .png:
+                return persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+            case .jpeg, .heic:
+                return persistNormalizedImageData(data, preferredExt: "jpg", displayName: generatedImageName(ext: "jpg"), storageDirectory: storageDir)
+            case .tiff:
+                return persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir)
+            }
+        }()
+
         guard let extractedAttachment else { return .none }
-        return disposition == .attachWithText
+        return snapshot.rawImageDisposition == .attachWithText
             ? .attachAlongWithText([extractedAttachment])
             : .attachOnly([extractedAttachment])
+    }
+
+    /// Reads copied DiffCode user messages, file URLs, or raw bitmap image data from an `NSPasteboard`, persisting a durable copy.
+    static func extractPasteboardAttachments(
+        from pasteboard: NSPasteboard,
+        destinationDirectory: URL? = nil
+    ) -> ClipboardPasteOutcome {
+        guard let snapshot = capturePasteboardSnapshot(from: pasteboard) else {
+            return .none
+        }
+        return processPasteboardSnapshot(snapshot, destinationDirectory: destinationDirectory)
     }
 
     private static func restoreCopiedAttachments(
@@ -453,11 +534,29 @@ enum AgentAttachmentImageStore {
         displayName: String,
         storageDirectory: URL
     ) -> ChatAttachment? {
-        try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        let digest = SHA256.hash(data: data).prefix(6).map { String(format: "%02x", $0) }.joined()
-        let id = UUID()
-        let fileName = "\(id.uuidString.prefix(8))-\(digest).\(ext)"
+        let fm = FileManager.default
+        try? fm.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        let fullDigest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let normalizedExt = ext.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        let safeExt = normalizedExt.isEmpty ? "png" : normalizedExt
+        let fileName = "sha256-\(fullDigest).\(safeExt)"
         let targetURL = storageDirectory.appendingPathComponent(fileName, isDirectory: false)
+        let id = UUID()
+
+        // Content-addressed deduplication: reuse existing file on disk without rewriting duplicate bytes.
+        if let attrs = try? fm.attributesOfItem(atPath: targetURL.path),
+           let existingSize = (attrs[.size] as? NSNumber)?.intValue,
+           existingSize == data.count {
+            return ChatAttachment(
+                id: id,
+                kind: .image,
+                name: displayName,
+                path: targetURL.path,
+                mimeType: mimeType(forExtension: safeExt),
+                byteSize: existingSize
+            )
+        }
+
         do {
             try data.write(to: targetURL, options: .atomic)
             return ChatAttachment(
@@ -465,7 +564,7 @@ enum AgentAttachmentImageStore {
                 kind: .image,
                 name: displayName,
                 path: targetURL.path,
-                mimeType: mimeType(forExtension: ext),
+                mimeType: mimeType(forExtension: safeExt),
                 byteSize: data.count
             )
         } catch {
@@ -473,11 +572,60 @@ enum AgentAttachmentImageStore {
         }
     }
 
+    /// Background-safe garbage collector removing unreferenced files older than `graceInterval`
+    /// from the attachment directory while strictly preserving active thread/draft paths and recent files.
+    @discardableResult
+    static func cleanupOrphanedAttachments(
+        in storageDirectory: URL? = nil,
+        referencedPaths: Set<String>,
+        graceInterval: TimeInterval = 24 * 60 * 60,
+        now: Date = Date()
+    ) async -> Int {
+        let storageDir = storageDirectory ?? defaultStorageDirectory()
+        let normalizedReferenced = Set(
+            referencedPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+        )
+        return await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let urls = try? fm.contentsOfDirectory(
+                at: storageDir,
+                includingPropertiesForKeys: [.isRegularFileKey, .creationDateKey, .contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return 0
+            }
+            var removedCount = 0
+            for url in urls {
+                if Task.isCancelled { break }
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .creationDateKey, .contentModificationDateKey]),
+                      values.isRegularFile == true else {
+                    continue
+                }
+                let canonicalPath = url.standardizedFileURL.path
+                if normalizedReferenced.contains(canonicalPath) {
+                    continue
+                }
+                let newestDate = max(
+                    values.contentModificationDate ?? .distantPast,
+                    values.creationDate ?? .distantPast
+                )
+                if graceInterval > 0, now.timeIntervalSince(newestDate) < graceInterval {
+                    continue
+                }
+                if (try? fm.removeItem(at: url)) != nil {
+                    removedCount += 1
+                }
+            }
+            return removedCount
+        }.value
+    }
+
     private static func generatedImageName(ext: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "HHmmss"
-        return "image-\(formatter.string(from: Date())).\(ext)"
+        let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: Date())
+        let h = comps.hour ?? 0
+        let m = comps.minute ?? 0
+        let s = comps.second ?? 0
+        return String(format: "image-%02d%02d%02d.%@", h, m, s, ext)
     }
 
     private static func replaceExtension(of filename: String, with ext: String) -> String {
@@ -544,26 +692,46 @@ enum AgentAttachmentImageStore {
         guard !accepted.isEmpty else { return false }
 
         Task { @MainActor in
-            var resolved: [ChatAttachment] = []
+            enum DroppedPayload: Sendable {
+                case fileURL(URL)
+                case imageData(Data)
+            }
+            var payloads: [DroppedPayload] = []
             for provider in accepted {
                 if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
                    let url = await loadFileURL(from: provider) {
-                    let built = persistFileURLAttachments([url], storageDirectory: storageDir)
-                    resolved.append(contentsOf: built)
+                    payloads.append(.fileURL(url))
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.png.identifier),
-                          let data = await loadData(from: provider, typeIdentifier: UTType.png.identifier),
-                          let att = persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir) {
-                    resolved.append(att)
+                          let data = await loadData(from: provider, typeIdentifier: UTType.png.identifier) {
+                    payloads.append(.imageData(data))
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.tiff.identifier),
-                          let data = await loadData(from: provider, typeIdentifier: UTType.tiff.identifier),
-                          let att = persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir) {
-                    resolved.append(att)
+                          let data = await loadData(from: provider, typeIdentifier: UTType.tiff.identifier) {
+                    payloads.append(.imageData(data))
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
-                          let data = await loadData(from: provider, typeIdentifier: UTType.image.identifier),
-                          let att = persistNormalizedImageData(data, preferredExt: "png", displayName: generatedImageName(ext: "png"), storageDirectory: storageDir) {
-                    resolved.append(att)
+                          let data = await loadData(from: provider, typeIdentifier: UTType.image.identifier) {
+                    payloads.append(.imageData(data))
                 }
             }
+            guard !payloads.isEmpty else { return }
+            let resolved: [ChatAttachment] = await Task.detached(priority: .userInitiated) {
+                var builtAll: [ChatAttachment] = []
+                for payload in payloads {
+                    switch payload {
+                    case .fileURL(let url):
+                        builtAll.append(contentsOf: persistFileURLAttachments([url], storageDirectory: storageDir))
+                    case .imageData(let data):
+                        if let att = persistNormalizedImageData(
+                            data,
+                            preferredExt: "png",
+                            displayName: generatedImageName(ext: "png"),
+                            storageDirectory: storageDir
+                        ) {
+                            builtAll.append(att)
+                        }
+                    }
+                }
+                return builtAll
+            }.value
             if !resolved.isEmpty {
                 completion(resolved)
             }
@@ -604,13 +772,36 @@ enum AgentAttachmentImageStore {
 @MainActor
 final class AgentImageThumbnailCache {
     static let shared = AgentImageThumbnailCache()
+    nonisolated static let thumbCostLimitBytes = 64 * 1024 * 1024
+    nonisolated static let fullCostLimitBytes = 128 * 1024 * 1024
+    nonisolated static let fullMaxPixelDimension = 3840
 
     private let thumbCache = NSCache<NSString, NSImage>()
     private let fullCache = NSCache<NSString, NSImage>()
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    var thumbTotalCostLimit: Int { thumbCache.totalCostLimit }
+    var fullTotalCostLimit: Int { fullCache.totalCostLimit }
 
     private init() {
         thumbCache.countLimit = 240
-        fullCache.countLimit = 48
+        thumbCache.totalCostLimit = Self.thumbCostLimitBytes
+        fullCache.countLimit = 32
+        fullCache.totalCostLimit = Self.fullCostLimitBytes
+
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let flags = source.data
+                self.fullCache.removeAllObjects()
+                if flags.contains(.critical) {
+                    self.thumbCache.removeAllObjects()
+                }
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
     }
 
     func cachedThumbnail(for path: String, maxPixel: Int) -> NSImage? {
@@ -619,6 +810,18 @@ final class AgentImageThumbnailCache {
 
     func cachedFullImage(for path: String) -> NSImage? {
         fullCache.object(forKey: "f:\(path)" as NSString)
+    }
+
+    func cachedOrSynchronouslyDecodedThumbnail(for path: String, maxPixel: Int) -> NSImage? {
+        let key = "t:\(maxPixel):\(path)" as NSString
+        if let existing = thumbCache.object(forKey: key) {
+            return existing
+        }
+        guard let decoded = Self.decodeImageOffMainThread(atPath: path, maxPixel: maxPixel) else {
+            return nil
+        }
+        thumbCache.setObject(decoded, forKey: key, cost: Self.estimatedBitmapBytes(for: decoded))
+        return decoded
     }
 
     func loadThumbnail(for path: String, maxPixel: Int) async -> NSImage? {
@@ -630,7 +833,7 @@ final class AgentImageThumbnailCache {
             Self.decodeImageOffMainThread(atPath: path, maxPixel: maxPixel)
         }.value
         if let image {
-            thumbCache.setObject(image, forKey: key)
+            thumbCache.setObject(image, forKey: key, cost: Self.estimatedBitmapBytes(for: image))
         }
         return image
     }
@@ -644,33 +847,55 @@ final class AgentImageThumbnailCache {
             Self.decodeFullImageOffMainThread(atPath: path)
         }.value
         if let image {
-            fullCache.setObject(image, forKey: key)
+            fullCache.setObject(image, forKey: key, cost: Self.estimatedBitmapBytes(for: image))
         }
         return image
     }
 
-    private nonisolated static func decodeImageOffMainThread(atPath path: String, maxPixel: Int) -> NSImage? {
+    func clearAll() {
+        thumbCache.removeAllObjects()
+        fullCache.removeAllObjects()
+    }
+
+    nonisolated static func estimatedBitmapBytes(for image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return max(1, rep.pixelsWide * rep.pixelsHigh * 4)
+        }
+        let w = max(1, Int(ceil(image.size.width)))
+        let h = max(1, Int(ceil(image.size.height)))
+        return max(1, w * h * 4)
+    }
+
+    nonisolated static func decodeImageOffMainThread(atPath path: String, maxPixel: Int) -> NSImage? {
         let url = URL(fileURLWithPath: path)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return NSImage(contentsOf: url)
+            return nil
         }
+        let targetMaxPixel: Int = {
+            let requested = max(64, maxPixel)
+            if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let w = props[kCGImagePropertyPixelWidth] as? Int,
+               let h = props[kCGImagePropertyPixelHeight] as? Int,
+               max(w, h) > 0 {
+                return min(requested, max(w, h))
+            }
+            return requested
+        }()
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixel),
+            kCGImageSourceThumbnailMaxPixelSize: max(1, targetMaxPixel),
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
             return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
         }
-        return NSImage(contentsOf: url)
+        return nil
     }
 
     private nonisolated static func decodeFullImageOffMainThread(atPath path: String) -> NSImage? {
-        let url = URL(fileURLWithPath: path)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return NSImage(contentsOf: url)
+        decodeImageOffMainThread(atPath: path, maxPixel: fullMaxPixelDimension)
     }
 }
 
@@ -682,14 +907,19 @@ struct AgentAttachmentImageContentView: View {
     var contentMode: ContentMode = .fill
 
     @State private var loadedImage: NSImage?
+    @State private var loadedKey: String?
     @State private var didFail: Bool = false
 
     private var pathKey: String {
         attachment.path ?? attachment.id.uuidString
     }
 
+    private var taskKey: String {
+        "\(attachment.id.uuidString):\(pathKey):\(maxPixel):\(fullResolution)"
+    }
+
     private var activeImage: NSImage? {
-        if let loadedImage { return loadedImage }
+        if let loadedImage, loadedKey == taskKey { return loadedImage }
         guard let path = attachment.path else { return nil }
         return fullResolution
             ? AgentImageThumbnailCache.shared.cachedFullImage(for: path)
@@ -725,9 +955,12 @@ struct AgentAttachmentImageContentView: View {
                 }
             }
         }
-        .task(id: "\(pathKey):\(maxPixel):\(fullResolution)") {
+        .task(id: taskKey) {
+            let expectedKey = taskKey
             didFail = false
             guard let path = attachment.path else {
+                loadedImage = nil
+                loadedKey = nil
                 didFail = true
                 return
             }
@@ -735,14 +968,21 @@ struct AgentAttachmentImageContentView: View {
                 ? AgentImageThumbnailCache.shared.cachedFullImage(for: path)
                 : AgentImageThumbnailCache.shared.cachedThumbnail(for: path, maxPixel: maxPixel) {
                 loadedImage = cached
+                loadedKey = expectedKey
                 return
             }
+            loadedImage = nil
+            loadedKey = nil
             let decoded = fullResolution
                 ? await AgentImageThumbnailCache.shared.loadFullImage(for: path)
                 : await AgentImageThumbnailCache.shared.loadThumbnail(for: path, maxPixel: maxPixel)
+            guard !Task.isCancelled else { return }
             if let decoded {
                 loadedImage = decoded
+                loadedKey = expectedKey
             } else {
+                loadedImage = nil
+                loadedKey = nil
                 didFail = true
             }
         }
@@ -1206,34 +1446,28 @@ enum ImageReferencePillRenderer {
         NSFont.monospacedSystemFont(ofSize: 11.0 * fontScale, weight: .semibold)
     }
 
+    private static func rawTextAndLimit(
+        reference: ImageReference,
+        resolvedIndex: Int?,
+        fontScale: CGFloat
+    ) -> (text: String, maxWidth: CGFloat?) {
+        if let idx = resolvedIndex ?? reference.index {
+            return ("#\(idx)", nil)
+        }
+        return (reference.name.isEmpty ? "Image" : reference.name, 140 * fontScale)
+    }
+
     static func displayLabelAndWidth(
         reference: ImageReference,
         resolvedIndex: Int?,
         fontScale: CGFloat
     ) -> (title: String, textWidth: CGFloat) {
-        let font = pillFont(fontScale: fontScale)
-        let attrs: [NSAttributedString.Key: Any] = [.font: font]
-        if let idx = resolvedIndex ?? reference.index {
-            let label = "#\(idx)"
-            let w = (label as NSString).size(withAttributes: attrs).width
-            return (label, ceil(w))
-        }
-        let maxTextWidth = 140 * fontScale
-        let raw = reference.name.isEmpty ? "Image" : reference.name
-        let fullWidth = (raw as NSString).size(withAttributes: attrs).width
-        if fullWidth <= maxTextWidth {
-            return (raw, ceil(fullWidth))
-        }
-        var end = raw.count
-        while end > 1 {
-            let candidate = String(raw.prefix(end)) + "…"
-            let w = (candidate as NSString).size(withAttributes: attrs).width
-            if w <= maxTextWidth {
-                return (candidate, ceil(w))
-            }
-            end -= 1
-        }
-        return ("…", ceil(("…" as NSString).size(withAttributes: attrs).width))
+        let pair = rawTextAndLimit(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
+        return InlineComposerPillRenderer.truncatedTextAndWidth(
+            text: pair.text,
+            maxTextWidth: pair.maxWidth,
+            font: pillFont(fontScale: fontScale)
+        )
     }
 
     static func size(
@@ -1241,18 +1475,19 @@ enum ImageReferencePillRenderer {
         resolvedIndex: Int?,
         fontScale: CGFloat
     ) -> NSSize {
-        let font = pillFont(fontScale: fontScale)
-        let (_, textWidth) = displayLabelAndWidth(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
-        let iconSize = 10.5 * fontScale
-        let hPad = 5.5 * fontScale
-        let gap = 3.5 * fontScale
-        let width = hPad * 2 + iconSize + gap + textWidth
-        let height = ceil(font.ascender - font.descender) + 4
-        return NSSize(width: width, height: height)
+        let pair = rawTextAndLimit(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
+        return InlineComposerPillRenderer.size(
+            text: pair.text,
+            maxTextWidth: pair.maxWidth,
+            font: pillFont(fontScale: fontScale),
+            iconSize: 10.5 * fontScale,
+            horizontalPadding: 5.5 * fontScale,
+            gap: 3.5 * fontScale
+        )
     }
 
     static func baselineOffset(fontScale: CGFloat) -> CGFloat {
-        pillFont(fontScale: fontScale).descender - 1.5
+        InlineComposerPillRenderer.baselineOffset(font: pillFont(fontScale: fontScale))
     }
 
     static func draw(
@@ -1262,49 +1497,25 @@ enum ImageReferencePillRenderer {
         fontScale: CGFloat,
         isDark: Bool
     ) {
-        let fillColor = NSColor.systemBlue.withAlphaComponent(isDark ? 0.24 : 0.13)
-        let strokeColor = NSColor.systemBlue.withAlphaComponent(isDark ? 0.56 : 0.38)
-        let fgColor = isDark ? NSColor(hex: 0x93C5FD) : NSColor(hex: 0x1D4ED8)
-
-        let pillRect = rect.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: pillRect, xRadius: 5.5, yRadius: 5.5)
-        fillColor.setFill()
-        path.fill()
-        strokeColor.setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
-
-        let hPad = 5.5 * fontScale
-        let iconSize = 10.5 * fontScale
-        let gap = 3.5 * fontScale
-
-        if let symbol = NSImage(systemSymbolName: "photo.fill", accessibilityDescription: nil) {
-            let config = NSImage.SymbolConfiguration(pointSize: 9.0 * fontScale, weight: .semibold)
-            let configured = symbol.withSymbolConfiguration(config) ?? symbol
-            configured.isTemplate = true
-            let iconRect = NSRect(
-                x: pillRect.minX + hPad,
-                y: pillRect.midY - iconSize * 0.5,
-                width: iconSize,
-                height: iconSize
+        let pair = rawTextAndLimit(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
+        InlineComposerPillRenderer.draw(
+            in: rect,
+            style: .init(
+                text: pair.text,
+                suffix: "",
+                maxTextWidth: pair.maxWidth,
+                font: pillFont(fontScale: fontScale),
+                symbolName: "photo.fill",
+                symbolPointSize: 9.0 * fontScale,
+                iconSize: 10.5 * fontScale,
+                horizontalPadding: 5.5 * fontScale,
+                gap: 3.5 * fontScale,
+                cornerRadius: 5.5,
+                fillColor: NSColor.systemBlue.withAlphaComponent(isDark ? 0.24 : 0.13),
+                strokeColor: NSColor.systemBlue.withAlphaComponent(isDark ? 0.56 : 0.38),
+                foregroundColor: isDark ? NSColor(hex: 0x93C5FD) : NSColor(hex: 0x1D4ED8)
             )
-            fgColor.set()
-            configured.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
-        }
-
-        let (title, _) = displayLabelAndWidth(reference: reference, resolvedIndex: resolvedIndex, fontScale: fontScale)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: pillFont(fontScale: fontScale),
-            .foregroundColor: fgColor,
-        ]
-        let textSize = (title as NSString).size(withAttributes: attrs)
-        let textRect = NSRect(
-            x: pillRect.minX + hPad + iconSize + gap,
-            y: pillRect.midY - textSize.height * 0.5,
-            width: textSize.width,
-            height: textSize.height
         )
-        (title as NSString).draw(in: textRect, withAttributes: attrs)
     }
 
     static func renderPillImage(
@@ -1342,8 +1553,7 @@ struct AgentImageLightboxOverlay: View {
     @State private var panOffset: CGSize = .zero
     @State private var dragBaseOffset: CGSize = .zero
     @State private var copiedImage = false
-    @State private var hostWindow: NSWindow?
-    @State private var keyMonitorBox = LightboxKeyMonitorBox()
+    @State private var keyController = ModalOverlayKeyController()
 
     private var images: [ChatAttachment] { target.attachments }
 
@@ -1374,6 +1584,7 @@ struct AgentImageLightboxOverlay: View {
                             fullResolution: true,
                             contentMode: .fit
                         )
+                        .id(attachment.id)
                         .scaleEffect(zoomScale)
                         .offset(panOffset)
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
@@ -1445,29 +1656,20 @@ struct AgentImageLightboxOverlay: View {
             }
         }
         .background(
-            LightboxWindowBridge { win in
-                if hostWindow !== win {
-                    hostWindow = win
-                }
-                updateKeyHandler()
+            ModalOverlayKeyBridge(
+                controller: keyController,
+                resignTextViewFirstResponderOnAttach: true
+            ) { event in
+                handleKeyDown(event)
             }
         )
         .onAppear {
             currentIndex = target.clampedInitialIndex
             resetZoom()
-            updateKeyHandler()
-            installKeyMonitor()
         }
         .onChange(of: target.id) { _, _ in
             currentIndex = target.clampedInitialIndex
             resetZoom()
-            updateKeyHandler()
-        }
-        .onChange(of: currentIndex) { _, _ in
-            updateKeyHandler()
-        }
-        .onDisappear {
-            removeKeyMonitor()
         }
     }
 
@@ -1628,96 +1830,30 @@ struct AgentImageLightboxOverlay: View {
         }
     }
 
-    private func updateKeyHandler() {
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
         let count = images.count
-        let windowRef = hostWindow
-        keyMonitorBox.onKeyDown = { [onDismiss] event in
-            let expectedWindow = windowRef ?? NSApp.keyWindow
-            guard let expectedWindow, event.window === expectedWindow else {
-                return false
-            }
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            switch event.keyCode {
-            case 53 where mods.isEmpty: // Esc
-                onDismiss()
-                return true
-            case 123 where mods.isEmpty && count > 1: // Left Arrow
-                stepImage(-1)
-                return true
-            case 124 where mods.isEmpty && count > 1: // Right Arrow
-                stepImage(1)
-                return true
-            case 24 where mods.isEmpty || mods == .shift || mods == .command: // = / +
-                adjustZoom(0.5)
-                return true
-            case 27 where mods.isEmpty || mods == .command: // -
-                adjustZoom(-0.5)
-                return true
-            case 29 where mods.isEmpty || mods == .command: // 0
-                resetZoom()
-                return true
-            default:
-                return false
-            }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        switch event.keyCode {
+        case 53 where mods.isEmpty: // Esc
+            onDismiss()
+            return true
+        case 123 where mods.isEmpty && count > 1: // Left Arrow
+            stepImage(-1)
+            return true
+        case 124 where mods.isEmpty && count > 1: // Right Arrow
+            stepImage(1)
+            return true
+        case 24 where mods.isEmpty || mods == .shift || mods == .command: // = / +
+            adjustZoom(0.5)
+            return true
+        case 27 where mods.isEmpty || mods == .command: // -
+            adjustZoom(-0.5)
+            return true
+        case 29 where mods.isEmpty || mods == .command: // 0
+            resetZoom()
+            return true
+        default:
+            return false
         }
-    }
-
-    private func installKeyMonitor() {
-        removeKeyMonitor()
-        let box = keyMonitorBox
-        box.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let consumed = MainActor.assumeIsolated {
-                box.handle(event)
-            }
-            return consumed ? nil : event
-        }
-    }
-
-    private func removeKeyMonitor() {
-        keyMonitorBox.removeMonitor()
-    }
-}
-
-@MainActor
-private final class LightboxKeyMonitorBox {
-    var monitor: Any?
-    var onKeyDown: ((NSEvent) -> Bool)?
-
-    func handle(_ event: NSEvent) -> Bool {
-        onKeyDown?(event) ?? false
-    }
-
-    func removeMonitor() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-    }
-}
-
-private struct LightboxWindowBridge: NSViewRepresentable {
-    let onWindowAttached: @MainActor (NSWindow?) -> Void
-
-    final class ProbeView: NSView {
-        var onWindowAttached: (@MainActor (NSWindow?) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window, window.firstResponder is NSTextView {
-                window.makeFirstResponder(nil)
-            }
-            onWindowAttached?(window)
-        }
-    }
-
-    func makeNSView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.onWindowAttached = onWindowAttached
-        return view
-    }
-
-    func updateNSView(_ nsView: ProbeView, context: Context) {
-        nsView.onWindowAttached = onWindowAttached
-        nsView.onWindowAttached?(nsView.window)
     }
 }

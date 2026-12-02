@@ -251,7 +251,7 @@ struct AlmaUserBubbleSnapshotView: View {
                 HStack(spacing: 6) {
                     ForEach(imageAttachments) { attachment in
                         if let path = attachment.path,
-                           let image = NSImage(contentsOfFile: path) {
+                           let image = AgentImageThumbnailCache.shared.cachedOrSynchronouslyDecodedThumbnail(for: path, maxPixel: 256) {
                             Image(nsImage: image)
                                 .resizable()
                                 .aspectRatio(contentMode: .fill)

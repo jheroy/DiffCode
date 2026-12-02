@@ -149,8 +149,20 @@ enum EntityIconUtils {
         return normalizePNGData(from: rawData)
     }
 
-    private static let renderedBitmapCacheLock = NSLock()
-    nonisolated(unsafe) private static var renderedBitmapCache: [String: NSImage] = [:]
+    // NSCache is documented thread-safe for concurrent get/set operations.
+    private nonisolated(unsafe) static let renderedBitmapCache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
+    fileprivate static func estimatedImageCost(_ image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return max(1, rep.pixelsWide * rep.pixelsHigh * 4)
+        }
+        return max(1, Int(ceil(image.size.width * image.size.height)) * 4)
+    }
 
     /// Computes tight non-transparent artwork bounds (in pixel space of `cgImage`, CoreGraphics bottom-left origin)
     /// when a square/app-icon PNG carries uniform transparent outer margin/drop-shadow padding.
@@ -227,13 +239,10 @@ enum EntityIconUtils {
         var hasher = SHA256()
         hasher.update(data: data)
         let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
-        let cacheKey = "\(digestHex):\(qSize):\(cornerRadiusFraction):\(trimTransparentMargins)"
-        renderedBitmapCacheLock.lock()
-        if let cached = renderedBitmapCache[cacheKey] {
-            renderedBitmapCacheLock.unlock()
+        let cacheKey = "\(digestHex):\(qSize):\(cornerRadiusFraction):\(trimTransparentMargins)" as NSString
+        if let cached = renderedBitmapCache.object(forKey: cacheKey) {
             return cached
         }
-        renderedBitmapCacheLock.unlock()
 
         guard let rawSource = NSImage(data: data),
               rawSource.size.width > 0,
@@ -277,20 +286,20 @@ enum EntityIconUtils {
             NSGraphicsContext.restoreGraphicsState()
         }
 
-        renderedBitmapCacheLock.lock()
-        if renderedBitmapCache.count > 256 {
-            renderedBitmapCache.removeAll(keepingCapacity: true)
-        }
-        renderedBitmapCache[cacheKey] = result
-        renderedBitmapCacheLock.unlock()
+        renderedBitmapCache.setObject(result, forKey: cacheKey, cost: estimatedImageCost(result))
         return result
     }
 
     /// Renders a rounded colored monogram `NSImage` sized cleanly for both macOS `NSMenu` rows and SwiftUI pills.
     static func monogramNSImage(label: String, seed: String, url: URL? = nil, pointSize: CGFloat = 16) -> NSImage {
-        let bg = paletteColor(seed: seed)
+        let qSize = (max(10, pointSize) * 2).rounded() / 2
         let letter = monogramText(for: label, url: url)
-        return renderBitmapIcon(pointSize: pointSize) { rect in
+        let cacheKey = "mono:\(seed):\(letter):\(qSize)" as NSString
+        if let cached = renderedBitmapCache.object(forKey: cacheKey) {
+            return cached
+        }
+        let bg = paletteColor(seed: seed)
+        let rendered = renderBitmapIcon(pointSize: qSize) { rect in
             let radius = rect.width * 0.25
             let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
             bg.setFill()
@@ -309,6 +318,8 @@ enum EntityIconUtils {
             )
             attrStr.draw(at: origin)
         }
+        renderedBitmapCache.setObject(rendered, forKey: cacheKey, cost: estimatedImageCost(rendered))
+        return rendered
     }
 
     /// Renders the icon matching `ProjectAvatarView` at `pointSize` for menus and sidebar lists.
@@ -330,12 +341,15 @@ enum EntityIconUtils {
         return monogramNSImage(label: name, seed: repoPath ?? name, pointSize: pointSize)
     }
 
-    /// Allocates a high-DPI (`64x64`px) bitmap `NSImage` whose logical size is `pointSize x pointSize`
-    /// so macOS `NSMenuItem.image` renders razor-sharp without enlarging menu rows.
+    /// Allocates a Retina-matched (up to 2x) bitmap `NSImage` whose logical size is `pointSize x pointSize`
+    /// so macOS `NSMenuItem.image` renders razor-sharp with 75% lower VRAM footprint than 4x rasterization.
     fileprivate static func renderBitmapIcon(pointSize: CGFloat, draw: (NSRect) -> Void) -> NSImage {
         let clampedPoint = max(10, pointSize)
-        let scale = 4
-        let pixelSide = max(32, Int((clampedPoint * CGFloat(scale)).rounded()))
+        let backingScale: CGFloat = Thread.isMainThread
+            ? MainActor.assumeIsolated { NSScreen.main?.backingScaleFactor ?? 2.0 }
+            : 2.0
+        let scale = max(1, min(2, Int(ceil(backingScale))))
+        let pixelSide = max(16, Int((clampedPoint * CGFloat(scale)).rounded()))
         let rect = NSRect(x: 0, y: 0, width: CGFloat(pixelSide), height: CGFloat(pixelSide))
 
         guard let rep = NSBitmapImageRep(
@@ -353,8 +367,7 @@ enum EntityIconUtils {
             return NSImage(size: NSSize(width: clampedPoint, height: clampedPoint))
         }
         // Keep rep.size equal to pixel dimensions while drawing into pixel-space `rect`,
-        // then scale rep.size down to `clampedPoint` so AppKit treats it as a 4x Retina bitmap
-        // instead of applying the 4x scale transform during drawing (which cropped to bottom-left 1/4).
+        // then scale rep.size down to `clampedPoint` so AppKit treats it as a native Retina bitmap.
         rep.size = NSSize(width: CGFloat(pixelSide), height: CGFloat(pixelSide))
 
         NSGraphicsContext.saveGraphicsState()
@@ -383,11 +396,35 @@ final class ProviderIconService {
 
     private(set) var faviconRevision: Int = 0
 
-    @ObservationIgnored private var memoryImages: [String: NSImage] = [:]
-    @ObservationIgnored private var memoryFaviconData: [String: Data] = [:]
+    @ObservationIgnored private let memoryImages: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+    @ObservationIgnored private let memoryFaviconData: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 8 * 1024 * 1024
+        return cache
+    }()
+    @ObservationIgnored private var faviconImageKeysByHost: [String: Set<String>] = [:]
+    @ObservationIgnored private var diskLoadedHosts: Set<String> = []
+    @ObservationIgnored private var diskLoadingHosts: Set<String> = []
     @ObservationIgnored private var inFlightHosts: Set<String> = []
     @ObservationIgnored private var negativeAttemptDates: [String: Date] = [:]
     @ObservationIgnored private let faviconDirURL: URL
+
+    private func cachedMemoryImage(forKey key: String) -> NSImage? {
+        memoryImages.object(forKey: key as NSString)
+    }
+
+    private func setMemoryImage(_ image: NSImage, forKey key: String, faviconHost: String? = nil) {
+        memoryImages.setObject(image, forKey: key as NSString, cost: EntityIconUtils.estimatedImageCost(image))
+        if let faviconHost {
+            faviconImageKeysByHost[faviconHost, default: []].insert(key)
+        }
+    }
 
     private init() {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
@@ -423,7 +460,7 @@ final class ProviderIconService {
         if let customData = instance?.customIconData, !customData.isEmpty {
             let hash = Self.sha256Hex(customData)
             let key = "custom:\(hash):\(quantizedSize)"
-            if let cached = memoryImages[key] {
+            if let cached = cachedMemoryImage(forKey: key) {
                 return cached
             }
             if let rendered = EntityIconUtils.menuSizedNSImage(
@@ -431,7 +468,7 @@ final class ProviderIconService {
                 pointSize: quantizedSize,
                 cornerRadiusFraction: 0.24
             ) {
-                memoryImages[key] = rendered
+                setMemoryImage(rendered, forKey: key)
                 return rendered
             }
         }
@@ -439,9 +476,9 @@ final class ProviderIconService {
         if let instance, instance.isCustomEndpointInstance {
             let faviconSourceURL = instance.resolvedFaviconSourceURL
             if let host = Self.canonicalHost(for: faviconSourceURL) {
-                if let faviconData = cachedFaviconData(forHost: host) {
+                if let faviconData = cachedFaviconDataInMemoryOrScheduleLoad(forHost: host, sourceURL: faviconSourceURL) {
                     let key = "fav:\(host):\(Self.sha256Hex(faviconData)):\(quantizedSize)"
-                    if let cached = memoryImages[key] {
+                    if let cached = cachedMemoryImage(forKey: key) {
                         return cached
                     }
                     if let rendered = EntityIconUtils.menuSizedNSImage(
@@ -449,17 +486,15 @@ final class ProviderIconService {
                         pointSize: quantizedSize,
                         cornerRadiusFraction: 0.24
                     ) {
-                        memoryImages[key] = rendered
+                        setMemoryImage(rendered, forKey: key, faviconHost: host)
                         return rendered
                     }
-                } else {
-                    triggerAutoFaviconFetchIfNeeded(for: faviconSourceURL)
                 }
             }
             let label = instance.label
             let seed = faviconSourceURL?.host ?? instance.endpointURL?.host ?? instance.id
             let monoKey = "mono:\(seed):\(label):\(quantizedSize)"
-            if let cached = memoryImages[monoKey] {
+            if let cached = cachedMemoryImage(forKey: monoKey) {
                 return cached
             }
             let rendered = EntityIconUtils.monogramNSImage(
@@ -468,22 +503,22 @@ final class ProviderIconService {
                 url: faviconSourceURL,
                 pointSize: quantizedSize
             )
-            memoryImages[monoKey] = rendered
+            setMemoryImage(rendered, forKey: monoKey)
             return rendered
         }
 
         let brandKey = "brand:\(kind.rawValue):\(quantizedSize)"
-        if let cached = memoryImages[brandKey] {
+        if let cached = cachedMemoryImage(forKey: brandKey) {
             return cached
         }
         let brand = Self.renderOfficialBrandIcon(for: kind, pointSize: quantizedSize)
-        memoryImages[brandKey] = brand
+        setMemoryImage(brand, forKey: brandKey)
         return brand
     }
 
     func hasCachedFavicon(for url: URL?) -> Bool {
         guard let host = Self.canonicalHost(for: url) else { return false }
-        return cachedFaviconData(forHost: host) != nil
+        return cachedFaviconDataInMemoryOrScheduleLoad(forHost: host, sourceURL: nil) != nil
     }
 
     func isFetchingFavicon(for url: URL?) -> Bool {
@@ -500,8 +535,25 @@ final class ProviderIconService {
         guard let url, let host = Self.canonicalHost(for: url) else {
             return false
         }
-        if !forceRefresh, cachedFaviconData(forHost: host) != nil {
+        if !forceRefresh, let inMem = memoryFaviconData.object(forKey: host as NSString), inMem.length > 0 {
             return true
+        }
+        if !forceRefresh {
+            let fileURL = faviconFileURL(forHost: host)
+            let diskData: Data? = await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: fileURL.path),
+                      let data = try? Data(contentsOf: fileURL),
+                      !data.isEmpty else {
+                    return nil
+                }
+                return data
+            }.value
+            diskLoadedHosts.insert(host)
+            if let diskData {
+                memoryFaviconData.setObject(diskData as NSData, forKey: host as NSString, cost: diskData.count)
+                faviconRevision &+= 1
+                return true
+            }
         }
         if inFlightHosts.contains(host) {
             return false
@@ -560,27 +612,59 @@ final class ProviderIconService {
         }
     }
 
-    private func cachedFaviconData(forHost host: String) -> Data? {
-        if let inMem = memoryFaviconData[host] {
-            return inMem
+    /// Purely non-blocking memory lookup on the main thread; misses schedule an off-main disk read
+    /// and fall back to network fetch only when no cached file exists on disk.
+    private func cachedFaviconDataInMemoryOrScheduleLoad(forHost host: String, sourceURL: URL?) -> Data? {
+        if let inMem = memoryFaviconData.object(forKey: host as NSString), inMem.length > 0 {
+            return inMem as Data
         }
-        let url = faviconFileURL(forHost: host)
-        guard FileManager.default.fileExists(atPath: url.path),
-              let data = try? Data(contentsOf: url),
-              !data.isEmpty else {
+        if diskLoadedHosts.contains(host) {
+            if let sourceURL {
+                triggerAutoFaviconFetchIfNeeded(for: sourceURL)
+            }
             return nil
         }
-        memoryFaviconData[host] = data
-        return data
+        guard diskLoadingHosts.insert(host).inserted else {
+            return nil
+        }
+        let fileURL = faviconFileURL(forHost: host)
+        Task { @MainActor [weak self] in
+            let loaded: Data? = await Task.detached(priority: .utility) {
+                guard FileManager.default.fileExists(atPath: fileURL.path),
+                      let data = try? Data(contentsOf: fileURL),
+                      !data.isEmpty else {
+                    return nil
+                }
+                return data
+            }.value
+            guard let self else { return }
+            self.diskLoadingHosts.remove(host)
+            self.diskLoadedHosts.insert(host)
+            if let loaded {
+                self.memoryFaviconData.setObject(loaded as NSData, forKey: host as NSString, cost: loaded.count)
+                self.faviconRevision &+= 1
+            } else if let sourceURL {
+                self.triggerAutoFaviconFetchIfNeeded(for: sourceURL)
+            }
+        }
+        return nil
     }
 
     private func storeFaviconData(_ pngData: Data, forHost host: String) {
-        memoryFaviconData[host] = pngData
+        memoryFaviconData.setObject(pngData as NSData, forKey: host as NSString, cost: pngData.count)
+        diskLoadedHosts.insert(host)
         negativeAttemptDates.removeValue(forKey: host)
-        memoryImages = memoryImages.filter { !$0.key.hasPrefix("fav:\(host):") }
+        if let keys = faviconImageKeysByHost.removeValue(forKey: host) {
+            for key in keys {
+                memoryImages.removeObject(forKey: key as NSString)
+            }
+        }
+        let dirURL = faviconDirURL
         let fileURL = faviconFileURL(forHost: host)
-        try? FileManager.default.createDirectory(at: faviconDirURL, withIntermediateDirectories: true)
-        try? pngData.write(to: fileURL, options: .atomic)
+        Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            try? pngData.write(to: fileURL, options: .atomic)
+        }
         faviconRevision &+= 1
     }
 
@@ -721,12 +805,14 @@ final class ProviderIconService {
 
     private static let geminiSparkleSVGPath = "M12 0C12 6.627 6.627 12 0 12C6.627 12 12 17.373 12 24C12 17.373 17.373 12 24 12C17.373 12 12 6.627 12 0Z"
 
+    private static let openAIBloomSVGPath = "M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z"
+
     /// Crisp standalone model-family glyph rendered for quota pills (no text needed for Gemini/Claude).
     @MainActor
     func quotaBrandNSImage(for brand: ProviderQuotaIconBrand, size: CGFloat = 12) -> NSImage {
         let quantized = (size * 2).rounded() / 2
         let key = "quota-glyph:\(brand.rawValue):\(quantized)"
-        if let cached = memoryImages[key] {
+        if let cached = cachedMemoryImage(forKey: key) {
             return cached
         }
         let img = EntityIconUtils.renderBitmapIcon(pointSize: quantized) { rect in
@@ -783,7 +869,7 @@ final class ProviderIconService {
                 fallback?.draw(in: rect)
             }
         }
-        memoryImages[key] = img
+        setMemoryImage(img, forKey: key)
         return img
     }
 
@@ -852,7 +938,7 @@ final class ProviderIconService {
                 SVGIconRenderer.draw(
                     paths: [
                         SVGPathSpec(
-                            d: "M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z",
+                            d: Self.openAIBloomSVGPath,
                             color: .white,
                             evenOdd: true
                         ),
@@ -867,7 +953,7 @@ final class ProviderIconService {
                 SVGIconRenderer.draw(
                     paths: [
                         SVGPathSpec(
-                            d: "M252.794 108.802C289.191 99.0484 326.265 110.305 351.148 135.135C385.113 126.072 422.85 134.862 449.492 161.505C476.136 188.149 484.925 225.888 475.862 259.85V259.854C500.696 284.735 511.95 321.81 502.198 358.207C492.447 394.602 464.161 421.084 430.215 430.217C421.083 464.162 394.603 492.448 358.206 502.199C321.812 511.951 284.734 500.693 259.852 475.864C225.887 484.927 188.15 476.137 161.507 449.495C134.864 422.851 126.073 385.111 135.136 351.149C110.304 326.266 99.0496 289.192 108.801 252.795C118.552 216.4 146.84 189.918 180.784 180.785C189.917 146.841 216.396 118.553 252.794 108.802ZM374.292 407.145C374.292 411.271 372.092 415.086 368.517 417.148L283.723 466.102C302.487 480.585 327.555 486.459 352.217 479.852C386.997 470.532 410.068 439.312 410.555 405.006V317.717C410.555 315.08 409.125 312.621 406.843 311.303L374.292 292.509V407.145ZM251.868 415.897C248.296 417.959 243.893 417.959 240.317 415.897L155.526 366.942C152.366 390.436 159.811 415.08 177.866 433.136H177.863C203.325 458.594 241.896 462.962 271.85 446.232L347.449 402.586C349.735 401.268 351.148 398.8 351.148 396.163V358.579L251.868 415.897ZM368.602 220.628C366.319 219.309 363.474 219.318 361.191 220.637L328.641 239.431L427.921 296.749C431.496 298.811 433.697 302.627 433.697 306.752V404.661C455.622 395.654 473.244 376.881 479.851 352.218C489.169 317.442 473.668 281.85 444.201 264.274L368.602 220.628ZM177.303 206.34C155.377 215.348 137.756 234.122 131.148 258.783C121.832 293.561 137.331 329.153 166.799 346.727L242.398 390.373C244.68 391.692 247.525 391.684 249.807 390.366L282.357 371.572L183.078 314.253C179.504 312.189 177.303 308.375 177.303 304.251V206.34ZM259.849 279.145V331.858L305.5 358.213L351.15 331.858V279.145L305.5 252.789L259.849 279.145ZM327.276 144.9C308.512 130.418 283.445 124.543 258.782 131.15C224.002 140.471 200.931 171.691 200.445 205.995V293.286C200.445 295.923 201.875 298.381 204.158 299.7L236.707 318.493V203.856C236.707 199.731 238.909 195.916 242.483 193.853L327.276 144.9ZM433.137 177.867C407.675 152.407 369.103 148.038 339.149 164.769L263.55 208.415C261.265 209.734 259.852 212.202 259.852 214.838V252.423L359.132 195.105C362.703 193.041 367.108 193.041 370.682 195.105L455.473 244.06C458.635 220.567 451.189 195.922 433.135 177.867H433.137Z",
+                            d: Self.openAIBloomSVGPath,
                             color: .white,
                             evenOdd: true
                         ),
@@ -1341,8 +1427,187 @@ struct AlignedMenuPlainChoiceRow: View {
 
 // MARK: - Unified Provider & Model Menu (Composer, Settings AI Tasks, AI Grouping)
 
+/// Shared reasoning / thinking effort picker reused across the Agent composer, UnifiedProviderModelPicker,
+/// and Agent Settings defaults panel so option menus, symbols, and labels stay consistent.
+struct UnifiedReasoningEffortPicker: View {
+    enum LabelStyle {
+        case composerCapsule
+        case settingsRow(showLeadingIcon: Bool = true, fixedWidth: CGFloat? = nil)
+        case compactCard
+    }
+
+    var choices: [(value: String, label: String)]
+    var currentValue: String?
+    var autoOptionTitle: String? = nil
+    var autoLabelFallback: String = L("Auto", "自动")
+    var showIconsInMenu: Bool = true
+    var style: LabelStyle = .settingsRow()
+    var tooltip: String = L("Reasoning / Thought Level", "思考 / 推理深度")
+    var onSelect: (String?) -> Void
+
+    static func symbolName(for value: String) -> String {
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "off", "none":
+            return "nosign"
+        case "minimal", "min":
+            return "circle.dotted"
+        case "low":
+            return "tortoise"
+        case "medium", "med":
+            return "brain"
+        case "high":
+            return "bolt.fill"
+        case "xhigh", "very_high", "very-high", "veryhigh", "max":
+            return "sparkles"
+        default:
+            return "brain"
+        }
+    }
+
+    private var normalizedCurrentValue: String? {
+        guard let raw = ProviderInstanceConfig.nonEmpty(currentValue) else { return nil }
+        return choices.first(where: { $0.value.caseInsensitiveCompare(raw) == .orderedSame })?.value ?? raw
+    }
+
+    private var currentDisplayLabel: String {
+        guard let active = normalizedCurrentValue else {
+            return autoLabelFallback
+        }
+        return AgentModelDisplayHelpers.friendlyReasoningLabel(
+            active,
+            fallback: choices.first(where: { $0.value.caseInsensitiveCompare(active) == .orderedSame })?.label
+        )
+    }
+
+    var body: some View {
+        Menu {
+            if let autoOptionTitle {
+                if showIconsInMenu {
+                    AlignedMenuChoiceRow(
+                        title: autoOptionTitle,
+                        isSelected: normalizedCurrentValue == nil
+                    ) {
+                        onSelect(nil)
+                    } icon: {
+                        Image(systemName: "brain")
+                    }
+                } else {
+                    AlignedMenuPlainChoiceRow(
+                        title: autoOptionTitle,
+                        isSelected: normalizedCurrentValue == nil
+                    ) {
+                        onSelect(nil)
+                    }
+                }
+                Divider()
+            }
+
+            ForEach(choices, id: \.value) { choice in
+                let isSelected = normalizedCurrentValue?.caseInsensitiveCompare(choice.value) == .orderedSame
+                if showIconsInMenu {
+                    AlignedMenuChoiceRow(
+                        title: choice.label,
+                        isSelected: isSelected
+                    ) {
+                        onSelect(choice.value)
+                    } icon: {
+                        Image(systemName: Self.symbolName(for: choice.value))
+                    }
+                } else {
+                    AlignedMenuPlainChoiceRow(
+                        title: choice.label,
+                        isSelected: isSelected
+                    ) {
+                        onSelect(choice.value)
+                    }
+                }
+            }
+        } label: {
+            pickerLabel
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize(horizontal: isHorizontalFixedSize, vertical: true)
+        .difHelp(tooltip)
+    }
+
+    private var isHorizontalFixedSize: Bool {
+        switch style {
+        case .composerCapsule, .compactCard:
+            return true
+        case .settingsRow(_, let fixedWidth):
+            return fixedWidth == nil
+        }
+    }
+
+    @ViewBuilder
+    private var pickerLabel: some View {
+        switch style {
+        case .composerCapsule:
+            HStack(spacing: 3.5) {
+                Image(systemName: "brain")
+                    .font(.ui(size: 9.5, weight: .semibold))
+                    .foregroundStyle(Color.difText2)
+                Text(currentDisplayLabel)
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: UI.s(22))
+            .liquidGlassControl(.neutral, in: Capsule())
+
+        case .settingsRow(let showLeadingIcon, let fixedWidth):
+            HStack(spacing: fixedWidth != nil ? 6 : 4) {
+                if showLeadingIcon {
+                    Image(systemName: "brain")
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(normalizedCurrentValue != nil ? Color.difAccent : Color.difText2)
+                }
+                Text(currentDisplayLabel)
+                    .font(.ui(size: fixedWidth != nil ? 11.5 : 11, weight: fixedWidth != nil ? .regular : .medium))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                if fixedWidth != nil {
+                    Spacer(minLength: 4)
+                }
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.ui(size: fixedWidth != nil ? 9.5 : 8.5, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+            }
+            .padding(.horizontal, fixedWidth != nil ? 9 : 8)
+            .frame(width: fixedWidth, height: fixedWidth != nil ? UI.s(24) : nil)
+            .frame(minHeight: fixedWidth == nil ? UI.s(24) : nil)
+            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(Color.difHairline, lineWidth: fixedWidth != nil ? 0.75 : 1)
+            )
+
+        case .compactCard:
+            HStack(spacing: 4) {
+                Image(systemName: "brain")
+                    .font(.ui(size: 10, weight: .medium))
+                    .foregroundStyle(normalizedCurrentValue != nil ? Color.difAccent : Color.difText2)
+                Text(currentDisplayLabel)
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.difText)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.ui(size: 8.5, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+            }
+            .padding(.horizontal, 7)
+            .frame(minHeight: UI.s(23))
+            .background(RoundedRectangle(cornerRadius: 5.5, style: .continuous).fill(Color.difChip))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                    .strokeBorder(Color.difHairline, lineWidth: 1)
+            )
+        }
+    }
+}
+
 /// Shared menu helper rendering `[Provider Icon] [Custom/Resolved Model Display Name]` pills and
-/// consistent aligned checkmark submenus across Agent Composer, Settings AI Tasks, and AI Grouping.
+/// consistent aligned checkmark submenus across Agent Composer, Settings AI Tasks, Thread Auto-Title, and AI Grouping.
 struct UnifiedProviderModelPicker: View {
     enum LabelStyle {
         case capsule
@@ -1358,18 +1623,39 @@ struct UnifiedProviderModelPicker: View {
     var isRefreshing: Bool = false
     var showRefreshButton: Bool = true
     var showReasoningPicker: Bool = true
+    var followDefaultTitle: String? = nil
+    var isFollowingDefault: Bool = false
+    var onSelectFollowDefault: (() -> Void)? = nil
+    var fixedWidth: CGFloat? = nil
+    var showProviderPrefixInSummary: Bool = false
+    var tooltipOverride: String? = nil
     var onSelect: (ModelSelection) -> Void
     var onRefresh: (() -> Void)? = nil
     var onManageProviders: (() -> Void)? = nil
 
     private var iconService: ProviderIconService { .shared }
 
+    nonisolated static func resolveBaseDescriptor(
+        provider: T3ProviderKind,
+        modelID: String?,
+        availableModels: [ProviderModelDescriptor]
+    ) -> ProviderModelDescriptor? {
+        let scoped = availableModels.filter { $0.provider == provider }
+        let baseModels = AgentModelDisplayHelpers.baseModels(from: scoped, selectedModelID: nil)
+        return AgentModelDisplayHelpers.matchingBaseDescriptor(
+            selectedID: modelID,
+            provider: provider,
+            baseModels: baseModels,
+            rawAvailableModels: scoped
+        ) ?? baseModels.first(where: \.isDefault) ?? baseModels.first
+    }
+
     var body: some View {
         let enabledInstances = instances.filter(\.isEnabled)
         let activeInstance = resolveActiveInstance(in: enabledInstances)
         let resolvedDescriptor = resolveBaseDescriptor()
         let labelText = resolvePillModelLabel(activeInstance: activeInstance)
-        let tooltipText = resolveFullTooltip(activeInstance: activeInstance, modelDisplay: labelText)
+        let tooltipText = tooltipOverride ?? resolveFullTooltip(activeInstance: activeInstance, modelDisplay: labelText)
         let reasoningChoices = resolveReasoningChoices(descriptor: resolvedDescriptor)
 
         HStack(spacing: 6) {
@@ -1382,7 +1668,7 @@ struct UnifiedProviderModelPicker: View {
             .fixedSize(horizontal: style == .capsule, vertical: true)
             .difHelp(tooltipText)
 
-            if showReasoningPicker && !reasoningChoices.isEmpty {
+            if showReasoningPicker && !isFollowingDefault && !reasoningChoices.isEmpty {
                 reasoningMenu(descriptor: resolvedDescriptor, choices: reasoningChoices)
             }
 
@@ -1414,101 +1700,36 @@ struct UnifiedProviderModelPicker: View {
         choices: [(value: String, label: String)]
     ) -> some View {
         let currentEffort = AgentModelDisplayHelpers.resolvedReasoningEffort(for: selection, descriptor: descriptor)
-        let currentLabel = currentEffort.map { effort in
-            AgentModelDisplayHelpers.friendlyReasoningLabel(
-                effort,
-                fallback: choices.first(where: { $0.value.caseInsensitiveCompare(effort) == .orderedSame })?.label
-            )
-        } ?? L("Auto", "自动")
-
-        Menu {
-            AlignedMenuChoiceRow(
-                title: L("Auto (Default)", "自动（默认）"),
-                isSelected: ProviderInstanceConfig.nonEmpty(currentEffort) == nil
-            ) {
-                var updated = AgentModelDisplayHelpers.normalizedBaseSelection(selection, availableModels: availableModels)
-                updated.reasoningEffort = nil
-                if let optID = AgentModelDisplayHelpers.thinkingOption(in: descriptor)?.id {
-                    updated.options.removeAll { $0.optionID == optID }
-                }
-                onSelect(updated)
-            } icon: {
-                Image(systemName: "brain")
-            }
-
-            Divider()
-
-            ForEach(choices, id: \.value) { choice in
-                let isSelected = currentEffort?.caseInsensitiveCompare(choice.value) == .orderedSame
-                AlignedMenuChoiceRow(
-                    title: choice.label,
-                    isSelected: isSelected
-                ) {
-                    var updated = AgentModelDisplayHelpers.normalizedBaseSelection(selection, availableModels: availableModels)
-                    updated.reasoningEffort = choice.value
-                    if let optID = AgentModelDisplayHelpers.thinkingOption(in: descriptor)?.id {
-                        updated.options.removeAll { $0.optionID == optID }
-                        updated.options.append(ProviderOptionSelection(optionID: optID, value: choice.value))
-                    }
-                    onSelect(updated)
-                } icon: {
-                    Image(systemName: reasoningSymbol(for: choice.value))
+        UnifiedReasoningEffortPicker(
+            choices: choices,
+            currentValue: currentEffort,
+            autoOptionTitle: L("Auto (Default)", "自动（默认）"),
+            autoLabelFallback: L("Auto", "自动"),
+            showIconsInMenu: true,
+            style: style == .compactCard ? .compactCard : .settingsRow(showLeadingIcon: true, fixedWidth: nil)
+        ) { nextEffort in
+            var updated = AgentModelDisplayHelpers.normalizedBaseSelection(selection, availableModels: availableModels)
+            updated.reasoningEffort = nextEffort
+            if let optID = AgentModelDisplayHelpers.thinkingOption(in: descriptor)?.id {
+                updated.options.removeAll { $0.optionID == optID }
+                if let nextEffort {
+                    updated.options.append(ProviderOptionSelection(optionID: optID, value: nextEffort))
                 }
             }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "brain")
-                    .font(.ui(size: style == .compactCard ? 10 : 10.5, weight: .medium))
-                    .foregroundStyle(currentEffort != nil ? Color.difAccent : Color.difText2)
-                Text(currentLabel)
-                    .font(.ui(size: style == .compactCard ? 10.5 : 11, weight: .medium))
-                    .foregroundStyle(Color.difText)
-                    .lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.ui(size: 8.5, weight: .semibold))
-                    .foregroundStyle(Color.difText3)
-            }
-            .padding(.horizontal, style == .compactCard ? 7 : 8)
-            .frame(minHeight: UI.s(style == .compactCard ? 23 : 24))
-            .background(RoundedRectangle(cornerRadius: style == .compactCard ? 5.5 : 6, style: .continuous).fill(Color.difChip))
-            .overlay(
-                RoundedRectangle(cornerRadius: style == .compactCard ? 5.5 : 6, style: .continuous)
-                    .strokeBorder(Color.difHairline, lineWidth: 1)
-            )
+            onSelect(updated)
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .difHelp(L("Reasoning / Thought Level", "思考 / 推理深度"))
     }
 
     private func resolveBaseDescriptor() -> ProviderModelDescriptor? {
-        let scoped = availableModels.filter { $0.provider == selection.provider }
-        let baseModels = AgentModelDisplayHelpers.baseModels(from: scoped, selectedModelID: nil)
-        return AgentModelDisplayHelpers.matchingBaseDescriptor(
-            selectedID: selection.modelID,
+        Self.resolveBaseDescriptor(
             provider: selection.provider,
-            baseModels: baseModels,
-            rawAvailableModels: scoped
-        ) ?? baseModels.first(where: \.isDefault) ?? baseModels.first
+            modelID: selection.modelID,
+            availableModels: availableModels
+        )
     }
 
     private func resolveReasoningChoices(descriptor: ProviderModelDescriptor?) -> [(value: String, label: String)] {
         AgentModelDisplayHelpers.reasoningChoices(for: descriptor, provider: selection.provider)
-    }
-
-    private func reasoningSymbol(for value: String) -> String {
-        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "off", "none", "minimal", "min":
-            return "bolt.fill"
-        case "low":
-            return "gauge.with.dots.needle.0percent"
-        case "medium", "med":
-            return "gauge.with.dots.needle.50percent"
-        case "high":
-            return "gauge.with.dots.needle.67percent"
-        default:
-            return "gauge.with.dots.needle.100percent"
-        }
     }
 
     @ViewBuilder
@@ -1516,7 +1737,7 @@ struct UnifiedProviderModelPicker: View {
         switch style {
         case .capsule:
             HStack(spacing: 5) {
-                ProviderIconView(instance: activeInstance, kind: selection.provider, size: 13)
+                leadingIcon(activeInstance: activeInstance, size: 13)
                 Text(title)
                     .font(.ui(size: 10.5, weight: .medium))
                     .foregroundStyle(Color.difText)
@@ -1530,28 +1751,29 @@ struct UnifiedProviderModelPicker: View {
 
         case .settingsRow:
             HStack(spacing: 6) {
-                ProviderIconView(instance: activeInstance, kind: selection.provider, size: 14)
+                leadingIcon(activeInstance: activeInstance, size: fixedWidth != nil ? 13 : 14)
                 Text(title)
-                    .font(.ui(size: 11.5, weight: .medium))
+                    .font(.ui(size: 11.5, weight: fixedWidth != nil ? .regular : .medium))
                     .foregroundStyle(Color.difText)
                     .lineLimit(1)
-                    .truncationMode(.tail)
+                    .truncationMode(fixedWidth != nil ? .middle : .tail)
                 Spacer(minLength: 4)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.ui(size: 9, weight: .semibold))
+                    .font(.ui(size: fixedWidth != nil ? 9.5 : 9, weight: .semibold))
                     .foregroundStyle(Color.difText3)
             }
             .padding(.horizontal, 9)
-            .frame(minWidth: UI.s(210), maxWidth: UI.s(265), minHeight: UI.s(24))
+            .frame(width: fixedWidth, height: fixedWidth != nil ? UI.s(24) : nil)
+            .frame(minWidth: fixedWidth == nil ? UI.s(210) : nil, maxWidth: fixedWidth == nil ? UI.s(265) : nil, minHeight: fixedWidth == nil ? UI.s(24) : nil)
             .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.difHairline, lineWidth: 1)
+                    .strokeBorder(Color.difHairline, lineWidth: fixedWidth != nil ? 0.75 : 1)
             )
 
         case .compactCard:
             HStack(spacing: 5) {
-                ProviderIconView(instance: activeInstance, kind: selection.provider, size: 13)
+                leadingIcon(activeInstance: activeInstance, size: 13)
                 Text(title)
                     .font(.ui(size: 11, weight: .medium))
                     .foregroundStyle(Color.difText)
@@ -1573,11 +1795,34 @@ struct UnifiedProviderModelPicker: View {
     }
 
     @ViewBuilder
+    private func leadingIcon(activeInstance: ProviderInstanceConfig?, size: CGFloat) -> some View {
+        if isFollowingDefault {
+            Image(systemName: "sparkles")
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difAccent)
+        } else {
+            ProviderIconView(instance: activeInstance, kind: selection.provider, size: size)
+        }
+    }
+
+    @ViewBuilder
     private func menuContent(enabledInstances: [ProviderInstanceConfig]) -> some View {
         let configuredLoaded = !instances.isEmpty
         let kindsToShow: [T3ProviderKind] = configuredLoaded
             ? T3ProviderKind.allCases.filter { kind in enabledInstances.contains(where: { $0.kind == kind }) }
             : T3ProviderKind.allCases
+
+        if let followDefaultTitle, let onSelectFollowDefault {
+            AlignedMenuChoiceRow(
+                title: followDefaultTitle,
+                isSelected: isFollowingDefault
+            ) {
+                onSelectFollowDefault()
+            } icon: {
+                Image(systemName: "sparkles")
+            }
+            Divider()
+        }
 
         if let onRefresh {
             Button {
@@ -1607,7 +1852,7 @@ struct UnifiedProviderModelPicker: View {
                 let health = availableProviders.first(where: { $0.provider == kind })
 
                 if kindInstances.count > 1 {
-                    let isKindSelected = selection.provider == kind
+                    let isKindSelected = !isFollowingDefault && selection.provider == kind
                     Menu {
                         ForEach(kindInstances) { instance in
                             instanceMenuEntry(
@@ -1628,7 +1873,8 @@ struct UnifiedProviderModelPicker: View {
                 } else {
                     let singleInstance = kindInstances.first
                     let instID = singleInstance?.id
-                    let isSelectedInstance = selection.provider == kind
+                    let isSelectedInstance = !isFollowingDefault
+                        && selection.provider == kind
                         && (selection.instanceID == nil || instID == nil || selection.instanceID == instID)
                     instanceMenuEntry(
                         instance: singleInstance,
@@ -1744,12 +1990,21 @@ struct UnifiedProviderModelPicker: View {
     }
 
     private func resolvePillModelLabel(activeInstance: ProviderInstanceConfig?) -> String {
+        if isFollowingDefault, let followDefaultTitle {
+            return followDefaultTitle
+        }
+        let instancePrefix = showProviderPrefixInSummary
+            ? "\(activeInstance?.label ?? selection.provider.displayName) · "
+            : ""
         if let resolved = AgentModelDisplayHelpers.resolvedModelDisplayName(
             for: selection,
             instance: activeInstance,
             availableModels: availableModels
         ) {
-            return resolved
+            return instancePrefix + resolved
+        }
+        if showProviderPrefixInSummary {
+            return instancePrefix + L("Default", "默认")
         }
         let baseModels = AgentModelDisplayHelpers.baseModels(
             from: availableModels.filter { $0.provider == selection.provider },

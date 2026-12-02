@@ -180,7 +180,16 @@ struct RootView: View {
             }
             return true
         }
-        .sheet(item: $agentWorkspace.pendingRollbackTurnTarget) { target in
+        .sheet(
+            item: Binding(
+                get: {
+                    agentWorkspace.layoutMode != .detachedWindow ? agentWorkspace.pendingRollbackTurnTarget : nil
+                },
+                set: { newValue in
+                    agentWorkspace.pendingRollbackTurnTarget = newValue
+                }
+            )
+        ) { target in
             AlmaRollbackFilesSheet(
                 turnNumber: target.turnNumber,
                 files: target.turn.changedFiles,

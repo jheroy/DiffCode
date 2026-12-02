@@ -2339,11 +2339,11 @@ struct SettingsView: View {
             }
         }
         .task {
-            // Fonts installed since the last time show too.
-            async let monoList = Task.detached(priority: .userInitiated) { MonospaceFonts.installed() }.value
-            async let allList = Task.detached(priority: .userInitiated) { SystemFonts.installed() }.value
-            families = await monoList
-            allFontFamilies = await allList
+            // Scan installed families incrementally on the main actor so AppKit `NSFont` is never called concurrently off-main.
+            let fontLists = await SystemFonts.loadInstalledFontFamiliesIncrementally()
+            guard !Task.isCancelled else { return }
+            families = fontLists.monospace
+            allFontFamilies = fontLists.all
             if !AppEnvironment.isAppStore {
                 store.startAgentServicesIfNeeded()
                 await store.refreshAgentAvailability(forceRefresh: false)

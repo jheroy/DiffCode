@@ -214,4 +214,148 @@ final class StandaloneWindowGroupingTests: XCTestCase {
         XCTAssertEqual(groups.count, 1)
         XCTAssertEqual(groups[0].threads.map(\.id), [thread.id])
     }
+
+    func testSidebarSummaryIgnoresStreamingBodyAndUpdatesOnMetadataAndDraftEmptyToggle() {
+        let vm = AgentWorkspaceViewModel()
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_040)
+        var thread = AgentThreadRecord(
+            title: "Streaming Session",
+            turns: [
+                AgentTurnRecord(
+                    userMessage: "Analyze",
+                    assistantMarkdown: "chunk-0",
+                    thinkingText: "think-0",
+                    status: .running,
+                    startedAt: baseDate
+                )
+            ],
+            isRunning: true,
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        vm.threads = [thread]
+        vm.selectedThreadID = thread.id
+
+        let initialSummaries = vm.sidebarActiveThreads
+        XCTAssertEqual(initialSummaries.count, 1)
+        XCTAssertEqual(initialSummaries[0].title, "Streaming Session")
+        XCTAssertTrue(initialSummaries[0].isRunning)
+
+        // Simulating high-frequency streaming text/thinking/tool deltas within the same minute bucket
+        // must keep sidebarActiveThreads completely unchanged.
+        for i in 1...20 {
+            thread.turns[0].assistantMarkdown += "\nstreaming line \(i)"
+            thread.turns[0].thinkingText += " step \(i)"
+            thread.updatedAt = baseDate.addingTimeInterval(Double(i) * 0.05)
+            vm.threads = [thread]
+            XCTAssertEqual(vm.sidebarActiveThreads, initialSummaries)
+        }
+
+        // Metadata changes (title / running state) update sidebar summaries immediately.
+        thread.title = "Renamed Session"
+        thread.isRunning = false
+        thread.turns[0].status = .completed
+        vm.threads = [thread]
+        XCTAssertNotEqual(vm.sidebarActiveThreads, initialSummaries)
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.title, "Renamed Session")
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.isRunning, false)
+        XCTAssertEqual(vm.sidebarActiveThreads.first?.latestTurnStatus, .completed)
+
+        // Unsent draft membership toggles only on empty <-> non-empty transitions.
+        XCTAssertFalse(vm.sidebarThreadIDsWithUnsentDraft.contains(thread.id))
+        vm.draftText = "h"
+        XCTAssertEqual(vm.sidebarThreadIDsWithUnsentDraft, [thread.id])
+        vm.draftText = "hello world"
+        XCTAssertEqual(vm.sidebarThreadIDsWithUnsentDraft, [thread.id])
+        vm.draftText = "   "
+        XCTAssertTrue(vm.sidebarThreadIDsWithUnsentDraft.isEmpty)
+
+        // Removing a thread prunes per-thread scroll/composer/changed-files caches cleanly.
+        vm.recordTimelineScrollMemory(
+            AgentWorkspaceViewModel.TimelineScrollMemory(offsetY: 120, wasAtBottom: false),
+            for: thread.id
+        )
+        vm.unsentComposerByThreadID[thread.id] = ("saved draft", [])
+        _ = vm.aggregatedChangedFiles(for: thread)
+        vm.threads = []
+        XCTAssertTrue(vm.sidebarActiveThreads.isEmpty)
+        XCTAssertNil(vm.timelineScrollMemoryByThreadID[thread.id])
+        XCTAssertNil(vm.unsentComposerByThreadID[thread.id])
+    }
+
+    func testSwarmBoardDerivedIndexBuildsLookupMapsAndFiltersAccurately() {
+        let members = [
+            SwarmMemberSnapshot(name: "worker-b", conversationID: "conv-b", role: "worker", phase: "working"),
+            SwarmMemberSnapshot(name: "coordinator", conversationID: "conv-coord", role: "coordinator", phase: "waiting"),
+            SwarmMemberSnapshot(name: "old-helper", conversationID: "conv-old", role: "worker", phase: "killed", killed: true),
+            SwarmMemberSnapshot(name: "worker-a", conversationID: "conv-a", role: "worker", phase: "waiting"),
+        ]
+        let messages = [
+            SwarmBoardMessage(
+                seq: 3,
+                agent: "worker-b",
+                text: "@coordinator [done] finished #1",
+                channel: "perf",
+                mentions: ["coordinator"],
+                referencedSeqs: [1],
+                inferredParentSeq: 1,
+                statusTag: "done"
+            ),
+            SwarmBoardMessage(
+                seq: 1,
+                agent: "coordinator",
+                text: "@worker-b please optimize sidebar",
+                channel: "perf",
+                mentions: ["worker-b"]
+            ),
+            SwarmBoardMessage(
+                seq: 2,
+                agent: "worker-a",
+                text: "@coordinator [blocked] need schema",
+                channel: "main",
+                mentions: ["coordinator"],
+                statusTag: "blocked"
+            ),
+        ]
+        let board = SwarmBoardState(
+            swarmID: "swarm-test",
+            title: "Perf Swarm",
+            members: members,
+            messages: messages
+        )
+        let subagents = [
+            AgentThreadRecord.SubagentEntry(
+                id: "sub-1",
+                title: "worker-b",
+                status: .running,
+                prompt: "Optimize sidebar",
+                childSessionID: "conv-b",
+                turnID: UUID()
+            )
+        ]
+
+        let fullIndex = SwarmBoardDerivedIndex.build(
+            boardState: board,
+            subagentEntries: subagents
+        )
+        XCTAssertEqual(fullIndex.orderedMembers.map(\.name), ["coordinator", "worker-b", "worker-a", "old-helper"])
+        XCTAssertEqual(fullIndex.membersByNormalizedName["worker-b"]?.conversationID, "conv-b")
+        XCTAssertEqual(fullIndex.allMessagesBySeq.count, 3)
+        XCTAssertEqual(fullIndex.filteredMessages.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(fullIndex.distinctChannels, ["perf", "main"])
+        XCTAssertTrue(fullIndex.shouldShowChannelPills)
+        XCTAssertEqual(fullIndex.rootSeqByMessageSeq[3], 1)
+        XCTAssertTrue(fullIndex.subagentSessionIDs.contains("conv-b"))
+
+        let filteredByMemberAndChannel = SwarmBoardDerivedIndex.build(
+            boardState: board,
+            subagentEntries: subagents,
+            selectedMemberName: "worker-b",
+            selectedTopic: .channel("perf"),
+            statusFilter: .done,
+            searchQuery: "finished"
+        )
+        XCTAssertEqual(filteredByMemberAndChannel.filteredMessages.map(\.seq), [3])
+        XCTAssertEqual(filteredByMemberAndChannel.filteredMessageSeqs, [3])
+    }
 }

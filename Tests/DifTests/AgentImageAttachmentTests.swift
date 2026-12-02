@@ -682,4 +682,182 @@ final class AgentImageAttachmentTests: XCTestCase {
         vm.warnIfCodexSteeringWithImages([img])
         XCTAssertNil(vm.standaloneToastMessage)
     }
+
+    @MainActor
+    func testThumbnailCacheCostLimitsAndOffMainDecode() async throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let imgURL = dir.appendingPathComponent("sample-offmain.png")
+        try makeSamplePNGData(width: 120, height: 80).write(to: imgURL)
+
+        let cache = AgentImageThumbnailCache.shared
+        cache.clearAll()
+        XCTAssertEqual(cache.thumbTotalCostLimit, AgentImageThumbnailCache.thumbCostLimitBytes)
+        XCTAssertEqual(cache.fullTotalCostLimit, AgentImageThumbnailCache.fullCostLimitBytes)
+        XCTAssertEqual(cache.thumbTotalCostLimit, 64 * 1024 * 1024)
+        XCTAssertEqual(cache.fullTotalCostLimit, 128 * 1024 * 1024)
+
+        let thumb = await cache.loadThumbnail(for: imgURL.path, maxPixel: 96)
+        XCTAssertNotNil(thumb)
+        XCTAssertNotNil(cache.cachedThumbnail(for: imgURL.path, maxPixel: 96))
+
+        let full = await cache.loadFullImage(for: imgURL.path)
+        XCTAssertNotNil(full)
+        XCTAssertNotNil(cache.cachedFullImage(for: imgURL.path))
+        if let full {
+            XCTAssertGreaterThanOrEqual(AgentImageThumbnailCache.estimatedBitmapBytes(for: full), 120 * 80 * 4)
+        }
+        cache.clearAll()
+    }
+
+    func testSHA256DeduplicationAndSafeOrphanCleanup() async throws {
+        let sourceDir = try makeTempDir()
+        let storageDir = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(at: sourceDir)
+            try? FileManager.default.removeItem(at: storageDir)
+        }
+
+        let pngBytes = try makeSamplePNGData(width: 40, height: 30)
+        let srcA = sourceDir.appendingPathComponent("copy-a.png")
+        let srcB = sourceDir.appendingPathComponent("copy-b.png")
+        try pngBytes.write(to: srcA)
+        try pngBytes.write(to: srcB)
+
+        let persistedA = AgentAttachmentImageStore.persistFileURLAttachments([srcA], storageDirectory: storageDir)
+        let persistedB = AgentAttachmentImageStore.persistFileURLAttachments([srcB], storageDirectory: storageDir)
+        XCTAssertEqual(persistedA.count, 1)
+        XCTAssertEqual(persistedB.count, 1)
+        let pathA = try XCTUnwrap(persistedA[0].path)
+        let pathB = try XCTUnwrap(persistedB[0].path)
+        XCTAssertEqual(pathA, pathB)
+        XCTAssertNotEqual(persistedA[0].id, persistedB[0].id)
+        XCTAssertTrue(URL(fileURLWithPath: pathA).lastPathComponent.hasPrefix("sha256-"))
+
+        let filesAfterDedup = try FileManager.default.contentsOfDirectory(atPath: storageDir.path)
+        XCTAssertEqual(filesAfterDedup.count, 1)
+
+        // Add one stale unreferenced file (48h old) and one recent unreferenced file (1h old).
+        let now = Date()
+        let staleOrphan = storageDir.appendingPathComponent("sha256-stale-orphan.png")
+        let recentOrphan = storageDir.appendingPathComponent("sha256-recent-orphan.png")
+        try pngBytes.write(to: staleOrphan)
+        try pngBytes.write(to: recentOrphan)
+        let staleDate = now.addingTimeInterval(-48 * 3600)
+        let recentDate = now.addingTimeInterval(-3600)
+        try FileManager.default.setAttributes(
+            [.creationDate: staleDate, .modificationDate: staleDate],
+            ofItemAtPath: staleOrphan.path
+        )
+        try FileManager.default.setAttributes(
+            [.creationDate: recentDate, .modificationDate: recentDate],
+            ofItemAtPath: recentOrphan.path
+        )
+        // Also backdate the referenced file to ensure referencedPaths always wins over age.
+        try FileManager.default.setAttributes(
+            [.creationDate: staleDate, .modificationDate: staleDate],
+            ofItemAtPath: pathA
+        )
+
+        let removed = await AgentAttachmentImageStore.cleanupOrphanedAttachments(
+            in: storageDir,
+            referencedPaths: [pathA],
+            graceInterval: 24 * 3600,
+            now: now
+        )
+        XCTAssertEqual(removed, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staleOrphan.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recentOrphan.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pathA))
+    }
+
+    @MainActor
+    func testAppendWithUndoDuplicatePasteDoesNotRemoveExistingAttachment() {
+        let target = NSObject()
+        let undoManager = UndoManager()
+        let existing = ChatAttachment(kind: .image, name: "keep.png", path: "/tmp/keep.png", mimeType: "image/png", byteSize: 42)
+        let added = ChatAttachment(kind: .image, name: "new.png", path: "/tmp/new.png", mimeType: "image/png", byteSize: 64)
+        var attachments: [ChatAttachment] = [existing]
+        let binding = Binding(get: { attachments }, set: { attachments = $0 })
+
+        // Re-appending an already-present attachment together with a fresh one must only undo the fresh item.
+        undoManager.beginUndoGrouping()
+        AlmaComposerAttachmentUndo.appendWithUndo(
+            [existing, added],
+            target: target,
+            undoManager: undoManager,
+            attachments: binding
+        )
+        undoManager.endUndoGrouping()
+        XCTAssertEqual(attachments.map(\.id), [existing.id, added.id])
+
+        undoManager.undo()
+        XCTAssertEqual(attachments.map(\.id), [existing.id])
+
+        undoManager.redo()
+        XCTAssertEqual(attachments.map(\.id), [existing.id, added.id])
+
+        // Appending only duplicate items must not push a no-op undo action.
+        undoManager.removeAllActions()
+        AlmaComposerAttachmentUndo.appendWithUndo(
+            [existing],
+            target: target,
+            undoManager: undoManager,
+            attachments: binding
+        )
+        XCTAssertFalse(undoManager.canUndo)
+    }
+
+    @MainActor
+    func testEmptyTextSelectAllDeleteRemovesAttachmentsWithUndo() {
+        _ = NSApplication.shared
+        let textView = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 240, height: 80))
+        textView.allowsUndo = true
+        let img1 = ChatAttachment(kind: .image, name: "a.png", path: "/tmp/a.png", mimeType: "image/png", byteSize: 10)
+        let img2 = ChatAttachment(kind: .image, name: "b.png", path: "/tmp/b.png", mimeType: "image/png", byteSize: 20)
+        var attachments = [img1, img2]
+        let binding = Binding(get: { attachments }, set: { attachments = $0 })
+        textView.attachmentsProvider = { attachments }
+        textView.onClearAttachmentsWithUndo = { tv in
+            AlmaComposerAttachmentUndo.clearAllWithUndo(target: tv, undoManager: tv.undoManager, attachments: binding)
+        }
+
+        textView.selectAll(nil)
+        XCTAssertTrue(textView.isEntireComposerSelectedForAttachments())
+
+        textView.deleteBackward(nil)
+        XCTAssertTrue(attachments.isEmpty)
+        XCTAssertFalse(textView.isEntireComposerSelectedForAttachments())
+
+        textView.undoManager?.undo()
+        XCTAssertEqual(attachments.map(\.id), [img1.id, img2.id])
+    }
+
+    @MainActor
+    func testModalOverlayKeyControllerZeroRetainCycleAndMonitorCleanup() {
+        _ = NSApplication.shared
+        weak var weakController: ModalOverlayKeyController?
+        do {
+            let controller = ModalOverlayKeyController()
+            weakController = controller
+            controller.onKeyDown = { _ in false }
+            controller.installMonitorIfNeeded()
+            XCTAssertTrue(controller.isMonitorInstalled)
+        }
+        // Releasing the controller must not be retained by the NSEvent local monitor closure.
+        XCTAssertNil(weakController)
+    }
+
+    @MainActor
+    func testEntityIconRenderScaleAndMonogramCache() {
+        let first = EntityIconUtils.monogramNSImage(label: "DiffCode", seed: "seed-scale-test", pointSize: 16)
+        let second = EntityIconUtils.monogramNSImage(label: "DiffCode", seed: "seed-scale-test", pointSize: 16)
+        XCTAssertTrue(first === second)
+        if let rep = first.representations.first {
+            // Bounded to <= 2x backing scale instead of fixed 4x rasterization.
+            XCTAssertLessThanOrEqual(rep.pixelsWide, 32)
+            XCTAssertLessThanOrEqual(rep.pixelsHigh, 32)
+        }
+    }
 }

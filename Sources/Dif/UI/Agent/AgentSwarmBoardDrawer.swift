@@ -312,6 +312,225 @@ enum SwarmBoardFormatting {
     }
 }
 
+// MARK: - Precomputed Derived Index (Eliminates Per-Card O(N^2) Rebuilds)
+
+/// Precomputed member/message lookup tables, filtered streams, and thread trees for a single
+/// Swarm Board frame so `ForEach` rows perform O(1) dictionary/set lookups instead of O(N) rebuilds per card.
+struct SwarmBoardDerivedIndex: Equatable, Sendable {
+    let orderedMembers: [SwarmMemberSnapshot]
+    let membersByNormalizedName: [String: SwarmMemberSnapshot]
+    let allMessagesBySeq: [Int: SwarmBoardMessage]
+    let distinctChannels: [String]
+    let shouldShowChannelPills: Bool
+    let filteredMessages: [SwarmBoardMessage]
+    let filteredMessageSeqs: Set<Int>
+    let threadGroups: [SwarmBoardTreeBuilder.ThreadGroup]
+    let rootSeqByMessageSeq: [Int: Int]
+    let subagentSessionIDs: Set<String>
+
+    static func build(
+        boardState: SwarmBoardState,
+        subagentEntries: [AgentThreadRecord.SubagentEntry] = [],
+        selectedMemberName: String? = nil,
+        selectedTopic: SwarmBoardTopicFilter = .all,
+        statusFilter: SwarmBoardStatusFilter = .all,
+        searchQuery: String = ""
+    ) -> SwarmBoardDerivedIndex {
+        let orderedMembers = boardState.members.enumerated().sorted { lhs, rhs in
+            let lCoord = SwarmBoardFormatting.isCoordinatorMember(lhs.element)
+            let rCoord = SwarmBoardFormatting.isCoordinatorMember(rhs.element)
+            if lCoord != rCoord { return lCoord }
+            let lKilled = SwarmBoardFormatting.isKilledMember(lhs.element)
+            let rKilled = SwarmBoardFormatting.isKilledMember(rhs.element)
+            if lKilled != rKilled { return !lKilled }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+
+        var membersByNormalizedName: [String: SwarmMemberSnapshot] = [:]
+        membersByNormalizedName.reserveCapacity(boardState.members.count)
+        for member in boardState.members {
+            membersByNormalizedName[SwarmBoardFormatting.normalizeAgentName(member.name)] = member
+        }
+
+        let sortedMessages = boardState.messages.sorted { $0.seq < $1.seq }
+        var allMessagesBySeq: [Int: SwarmBoardMessage] = [:]
+        allMessagesBySeq.reserveCapacity(sortedMessages.count)
+        var seenChannels: Set<String> = []
+        var distinctChannels: [String] = []
+        for message in sortedMessages {
+            allMessagesBySeq[message.seq] = message
+            if let raw = message.channel?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty {
+                let key = raw.lowercased()
+                if seenChannels.insert(key).inserted {
+                    distinctChannels.append(raw)
+                }
+            }
+        }
+        let shouldShowChannelPills = distinctChannels.count > 1
+            || distinctChannels.contains(where: { $0.lowercased() != "main" })
+
+        let normalizedSelectedMember = selectedMemberName.map(SwarmBoardFormatting.normalizeAgentName)
+        let planThreads = boardState.plan?.threads ?? []
+        let activeTopicThreadID: String?
+        let activeTopicAllowedMembers: Set<String>?
+        let activeTopicChannelLower: String?
+        switch selectedTopic {
+        case .all:
+            activeTopicThreadID = nil
+            activeTopicAllowedMembers = nil
+            activeTopicChannelLower = nil
+        case .thread(let threadID):
+            activeTopicThreadID = threadID.lowercased()
+            if let thread = planThreads.first(where: { $0.id == threadID }) {
+                activeTopicAllowedMembers = Set(thread.tasks.map(SwarmBoardFormatting.normalizeAgentName))
+            } else {
+                activeTopicAllowedMembers = nil
+            }
+            activeTopicChannelLower = nil
+        case .channel(let channelName):
+            activeTopicThreadID = nil
+            activeTopicAllowedMembers = nil
+            activeTopicChannelLower = channelName.lowercased()
+        }
+
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let numericQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
+
+        var filteredMessages: [SwarmBoardMessage] = []
+        filteredMessages.reserveCapacity(sortedMessages.count)
+        var filteredMessageSeqs: Set<Int> = []
+        filteredMessageSeqs.reserveCapacity(sortedMessages.count)
+
+        for message in sortedMessages {
+            if let target = normalizedSelectedMember {
+                let sender = SwarmBoardFormatting.normalizeAgentName(message.agent)
+                let mentioned = message.mentions.contains {
+                    SwarmBoardFormatting.normalizeAgentName($0) == target
+                }
+                if sender != target && !mentioned {
+                    continue
+                }
+            }
+
+            if let topicThreadLower = activeTopicThreadID, let allowedMembers = activeTopicAllowedMembers {
+                let msgChannel = message.channel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if allowedMembers.isEmpty {
+                    if msgChannel != topicThreadLower {
+                        continue
+                    }
+                } else {
+                    let sender = SwarmBoardFormatting.normalizeAgentName(message.agent)
+                    let mentioned = message.mentions.contains {
+                        allowedMembers.contains(SwarmBoardFormatting.normalizeAgentName($0))
+                    }
+                    if !allowedMembers.contains(sender) && !mentioned && msgChannel != topicThreadLower {
+                        continue
+                    }
+                }
+            } else if let channelLower = activeTopicChannelLower {
+                let msgChannel = message.channel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+                if msgChannel != channelLower {
+                    continue
+                }
+            }
+
+            switch statusFilter {
+            case .all:
+                break
+            case .done:
+                if !SwarmBoardFormatting.isDoneMessage(message) {
+                    continue
+                }
+            case .alert:
+                if !SwarmBoardFormatting.isAlertMessage(message) {
+                    continue
+                }
+            }
+
+            if !query.isEmpty {
+                let seqString = "#\(message.seq)"
+                let matchesSeq = seqString == query || (!numericQuery.isEmpty && String(message.seq) == numericQuery)
+                let matchesText = message.text.localizedCaseInsensitiveContains(query)
+                let matchesAgent = message.agent.localizedCaseInsensitiveContains(query)
+                let matchesTag = message.statusTag?.localizedCaseInsensitiveContains(query) == true
+                let matchesChannel = message.channel?.localizedCaseInsensitiveContains(query) == true
+                let matchesMention = message.mentions.contains { $0.localizedCaseInsensitiveContains(query) }
+                if !matchesSeq && !matchesText && !matchesAgent && !matchesTag && !matchesChannel && !matchesMention {
+                    continue
+                }
+            }
+
+            filteredMessages.append(message)
+            filteredMessageSeqs.insert(message.seq)
+        }
+
+        let threadGroups = SwarmBoardTreeBuilder.buildThreads(from: filteredMessages)
+        let rootSeqByMessageSeq = SwarmBoardTreeBuilder.rootSeqMap(from: threadGroups)
+        let subagentSessionIDs = Set(subagentEntries.compactMap(\.childSessionID))
+
+        return SwarmBoardDerivedIndex(
+            orderedMembers: orderedMembers,
+            membersByNormalizedName: membersByNormalizedName,
+            allMessagesBySeq: allMessagesBySeq,
+            distinctChannels: distinctChannels,
+            shouldShowChannelPills: shouldShowChannelPills,
+            filteredMessages: filteredMessages,
+            filteredMessageSeqs: filteredMessageSeqs,
+            threadGroups: threadGroups,
+            rootSeqByMessageSeq: rootSeqByMessageSeq,
+            subagentSessionIDs: subagentSessionIDs
+        )
+    }
+}
+
+@MainActor
+private final class SwarmBoardDerivedIndexCache {
+    private struct CacheKey: Equatable {
+        let boardState: SwarmBoardState
+        let subagentEntries: [AgentThreadRecord.SubagentEntry]
+        let selectedMemberName: String?
+        let selectedTopic: SwarmBoardTopicFilter
+        let statusFilter: SwarmBoardStatusFilter
+        let searchQuery: String
+    }
+
+    private var lastKey: CacheKey?
+    private var lastIndex: SwarmBoardDerivedIndex?
+
+    func resolve(
+        boardState: SwarmBoardState,
+        subagentEntries: [AgentThreadRecord.SubagentEntry],
+        selectedMemberName: String?,
+        selectedTopic: SwarmBoardTopicFilter,
+        statusFilter: SwarmBoardStatusFilter,
+        searchQuery: String
+    ) -> SwarmBoardDerivedIndex {
+        let key = CacheKey(
+            boardState: boardState,
+            subagentEntries: subagentEntries,
+            selectedMemberName: selectedMemberName,
+            selectedTopic: selectedTopic,
+            statusFilter: statusFilter,
+            searchQuery: searchQuery
+        )
+        if let lastKey, lastKey == key, let lastIndex {
+            return lastIndex
+        }
+        let built = SwarmBoardDerivedIndex.build(
+            boardState: boardState,
+            subagentEntries: subagentEntries,
+            selectedMemberName: selectedMemberName,
+            selectedTopic: selectedTopic,
+            statusFilter: statusFilter,
+            searchQuery: searchQuery
+        )
+        self.lastKey = key
+        self.lastIndex = built
+        return built
+    }
+}
+
 // MARK: - Main Drawer View
 
 /// Forum-style drawer inspecting a Swarm session's shared board, plan goal, roster, and reply threads.
@@ -338,6 +557,7 @@ struct AgentSwarmBoardDrawer: View {
     @State private var expandedBodySeqs: Set<Int> = []
     @State private var highlightedSeq: Int? = nil
     @State private var highlightGeneration: Int = 0
+    @State private var derivedCache = SwarmBoardDerivedIndexCache()
     @FocusState private var isSearchFieldFocused: Bool
 
     init(
@@ -369,60 +589,23 @@ struct AgentSwarmBoardDrawer: View {
         return trimmed.isEmpty ? "Swarm Board" : trimmed
     }
 
-    private var orderedMembers: [SwarmMemberSnapshot] {
-        boardState.members.enumerated().sorted { lhs, rhs in
-            let lCoord = SwarmBoardFormatting.isCoordinatorMember(lhs.element)
-            let rCoord = SwarmBoardFormatting.isCoordinatorMember(rhs.element)
-            if lCoord != rCoord { return lCoord }
-            let lKilled = SwarmBoardFormatting.isKilledMember(lhs.element)
-            let rKilled = SwarmBoardFormatting.isKilledMember(rhs.element)
-            if lKilled != rKilled { return !lKilled }
-            return lhs.offset < rhs.offset
-        }.map(\.element)
-    }
-
-    private var membersByNormalizedName: [String: SwarmMemberSnapshot] {
-        var dict: [String: SwarmMemberSnapshot] = [:]
-        for member in boardState.members {
-            dict[SwarmBoardFormatting.normalizeAgentName(member.name)] = member
-        }
-        return dict
-    }
-
-    private var allMessagesBySeq: [Int: SwarmBoardMessage] {
-        var dict: [Int: SwarmBoardMessage] = [:]
-        dict.reserveCapacity(boardState.messages.count)
-        for message in boardState.messages {
-            dict[message.seq] = message
-        }
-        return dict
-    }
-
     private var planThreads: [SwarmPlanThread] {
         boardState.plan?.threads ?? []
     }
 
-    private var distinctChannels: [String] {
-        var seen: Set<String> = []
-        var channels: [String] = []
-        for message in boardState.messages {
-            guard let raw = message.channel?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty else { continue }
-            let key = raw.lowercased()
-            if seen.insert(key).inserted {
-                channels.append(raw)
-            }
-        }
-        return channels
+    private func currentDerivedIndex() -> SwarmBoardDerivedIndex {
+        derivedCache.resolve(
+            boardState: boardState,
+            subagentEntries: subagentEntries,
+            selectedMemberName: selectedMemberName,
+            selectedTopic: selectedTopic,
+            statusFilter: statusFilter,
+            searchQuery: searchQuery
+        )
     }
 
-    private var shouldShowChannelPills: Bool {
-        distinctChannels.count > 1
-            || distinctChannels.contains(where: { $0.lowercased() != "main" })
-    }
-
-    private var shouldShowTopicBar: Bool {
-        !planThreads.isEmpty || shouldShowChannelPills
+    private func shouldShowTopicBar(derived: SwarmBoardDerivedIndex) -> Bool {
+        !planThreads.isEmpty || derived.shouldShowChannelPills
     }
 
     private var hasGoalSection: Bool {
@@ -438,108 +621,25 @@ struct AgentSwarmBoardDrawer: View {
             || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var filteredMessages: [SwarmBoardMessage] {
-        let sorted = boardState.messages.sorted { $0.seq < $1.seq }
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-
-        return sorted.filter { message in
-            if let selectedMemberName {
-                let target = SwarmBoardFormatting.normalizeAgentName(selectedMemberName)
-                let sender = SwarmBoardFormatting.normalizeAgentName(message.agent)
-                let mentioned = message.mentions.contains {
-                    SwarmBoardFormatting.normalizeAgentName($0) == target
-                }
-                if sender != target && !mentioned {
-                    return false
-                }
-            }
-
-            switch selectedTopic {
-            case .all:
-                break
-            case .thread(let threadID):
-                if let thread = planThreads.first(where: { $0.id == threadID }) {
-                    let allowedMembers = Set(thread.tasks.map(SwarmBoardFormatting.normalizeAgentName))
-                    if allowedMembers.isEmpty {
-                        let msgChannel = message.channel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if msgChannel != threadID.lowercased() {
-                            return false
-                        }
-                    } else {
-                        let sender = SwarmBoardFormatting.normalizeAgentName(message.agent)
-                        let mentioned = message.mentions.contains {
-                            allowedMembers.contains(SwarmBoardFormatting.normalizeAgentName($0))
-                        }
-                        let msgChannel = message.channel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                        if !allowedMembers.contains(sender) && !mentioned && msgChannel != threadID.lowercased() {
-                            return false
-                        }
-                    }
-                }
-            case .channel(let channelName):
-                let msgChannel = message.channel?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-                if msgChannel != channelName.lowercased() {
-                    return false
-                }
-            }
-
-            switch statusFilter {
-            case .all:
-                break
-            case .done:
-                if !SwarmBoardFormatting.isDoneMessage(message) {
-                    return false
-                }
-            case .alert:
-                if !SwarmBoardFormatting.isAlertMessage(message) {
-                    return false
-                }
-            }
-
-            if !query.isEmpty {
-                let seqString = "#\(message.seq)"
-                let numericQuery = query.hasPrefix("#") ? String(query.dropFirst()) : query
-                let matchesSeq = seqString == query || (!numericQuery.isEmpty && String(message.seq) == numericQuery)
-                let matchesText = message.text.localizedCaseInsensitiveContains(query)
-                let matchesAgent = message.agent.localizedCaseInsensitiveContains(query)
-                let matchesTag = message.statusTag?.localizedCaseInsensitiveContains(query) == true
-                let matchesChannel = message.channel?.localizedCaseInsensitiveContains(query) == true
-                let matchesMention = message.mentions.contains { $0.localizedCaseInsensitiveContains(query) }
-                if !matchesSeq && !matchesText && !matchesAgent && !matchesTag && !matchesChannel && !matchesMention {
-                    return false
-                }
-            }
-
-            return true
-        }
-    }
-
-    private var threadGroups: [SwarmBoardTreeBuilder.ThreadGroup] {
-        SwarmBoardTreeBuilder.buildThreads(from: filteredMessages)
-    }
-
-    private var rootSeqByMessageSeq: [Int: Int] {
-        SwarmBoardTreeBuilder.rootSeqMap(from: threadGroups)
-    }
-
     // MARK: Body
 
     var body: some View {
+        let derived = currentDerivedIndex()
         VStack(alignment: .leading, spacing: 0) {
-            headerBar
+            headerBar(derived: derived)
             hairlineDivider
 
-            if hasGoalSection || !orderedMembers.isEmpty {
-                goalAndRosterSection
+            if hasGoalSection || !derived.orderedMembers.isEmpty {
+                goalAndRosterSection(derived: derived)
                 hairlineDivider
             }
 
-            if shouldShowTopicBar || !boardState.messages.isEmpty {
-                filterToolbarSection
+            if shouldShowTopicBar(derived: derived) || !boardState.messages.isEmpty {
+                filterToolbarSection(derived: derived)
                 hairlineDivider
             }
 
-            boardBodyContent
+            boardBodyContent(derived: derived)
         }
         .background(isCompactOverlay ? Color.clear : Color.difPanel)
     }
@@ -552,9 +652,9 @@ struct AgentSwarmBoardDrawer: View {
 
     // MARK: Header Bar
 
-    private var headerBar: some View {
+    private func headerBar(derived: SwarmBoardDerivedIndex) -> some View {
         let totalCount = boardState.messages.count
-        let visibleCount = filteredMessages.count
+        let visibleCount = derived.filteredMessages.count
         let countLabel = hasActiveFilters && totalCount > 0
             ? "\(visibleCount)/\(totalCount)"
             : "\(totalCount)"
@@ -623,7 +723,7 @@ struct AgentSwarmBoardDrawer: View {
 
     // MARK: Goal & Member Roster
 
-    private var goalAndRosterSection: some View {
+    private func goalAndRosterSection(derived: SwarmBoardDerivedIndex) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if hasGoalSection, let plan = boardState.plan {
                 SwarmBoardGoalCard(
@@ -633,14 +733,14 @@ struct AgentSwarmBoardDrawer: View {
                 )
             }
 
-            if !orderedMembers.isEmpty {
+            if !derived.orderedMembers.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(orderedMembers) { member in
+                        ForEach(derived.orderedMembers) { member in
                             SwarmBoardMemberPill(
                                 member: member,
                                 isSelected: isMemberSelected(member),
-                                canOpenSession: canOpenMemberSession(member),
+                                canOpenSession: canOpenMemberSession(member, derived: derived),
                                 isDark: dark,
                                 onToggleFilter: {
                                     toggleMemberFilter(member.name)
@@ -662,9 +762,9 @@ struct AgentSwarmBoardDrawer: View {
 
     // MARK: Topic / Channel & Status Filter Bar
 
-    private var filterToolbarSection: some View {
+    private func filterToolbarSection(derived: SwarmBoardDerivedIndex) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if shouldShowTopicBar {
+            if shouldShowTopicBar(derived: derived) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {
                         topicFilterPill(
@@ -689,8 +789,8 @@ struct AgentSwarmBoardDrawer: View {
                             }
                         }
 
-                        if shouldShowChannelPills {
-                            ForEach(distinctChannels, id: \.self) { channel in
+                        if derived.shouldShowChannelPills {
+                            ForEach(derived.distinctChannels, id: \.self) { channel in
                                 topicFilterPill(
                                     title: "#\(channel)",
                                     tooltip: L("Filter by channel #\(channel)", "按频道 #\(channel) 筛选"),
@@ -853,7 +953,7 @@ struct AgentSwarmBoardDrawer: View {
     // MARK: Board Messages Scroll Area
 
     @ViewBuilder
-    private var boardBodyContent: some View {
+    private func boardBodyContent(derived: SwarmBoardDerivedIndex) -> some View {
         if boardState.messages.isEmpty {
             EmptyListState(
                 symbol: "bubble.left.and.exclamationmark.bubble.right",
@@ -863,7 +963,7 @@ struct AgentSwarmBoardDrawer: View {
                     "Swarm 成员在共享论坛发布的消息会实时显示在这里。"
                 )
             )
-        } else if filteredMessages.isEmpty {
+        } else if derived.filteredMessages.isEmpty {
             VStack(spacing: 10) {
                 EmptyListState(
                     symbol: "line.3.horizontal.decrease.circle",
@@ -896,17 +996,19 @@ struct AgentSwarmBoardDrawer: View {
                     ScrollView(.vertical, showsIndicators: true) {
                         LazyVStack(alignment: .leading, spacing: 10) {
                             if viewMode == .threaded {
-                                ForEach(threadGroups) { group in
+                                ForEach(derived.threadGroups) { group in
                                     threadGroupView(
                                         group: group,
+                                        derived: derived,
                                         availableWidth: availableContentWidth,
                                         scrollProxy: proxy
                                     )
                                 }
                             } else {
-                                ForEach(filteredMessages) { message in
+                                ForEach(derived.filteredMessages) { message in
                                     messageCardView(
                                         message: message,
+                                        derived: derived,
                                         availableWidth: availableContentWidth,
                                         replyCount: 0,
                                         isRepliesCollapsed: false,
@@ -922,12 +1024,12 @@ struct AgentSwarmBoardDrawer: View {
                     }
                     .onAppear {
                         if let initial = initialHighlightedSeq {
-                            jumpToMessage(seq: initial, proxy: proxy)
+                            jumpToMessage(seq: initial, proxy: proxy, derived: derived)
                         }
                     }
                     .onChange(of: initialHighlightedSeq) { _, newSeq in
                         if let newSeq {
-                            jumpToMessage(seq: newSeq, proxy: proxy)
+                            jumpToMessage(seq: newSeq, proxy: proxy, derived: currentDerivedIndex())
                         }
                     }
                 }
@@ -938,6 +1040,7 @@ struct AgentSwarmBoardDrawer: View {
     @ViewBuilder
     private func threadGroupView(
         group: SwarmBoardTreeBuilder.ThreadGroup,
+        derived: SwarmBoardDerivedIndex,
         availableWidth: CGFloat,
         scrollProxy: ScrollViewProxy
     ) -> some View {
@@ -945,6 +1048,7 @@ struct AgentSwarmBoardDrawer: View {
         VStack(alignment: .leading, spacing: 6) {
             messageCardView(
                 message: group.root,
+                derived: derived,
                 availableWidth: availableWidth,
                 replyCount: group.replies.count,
                 isRepliesCollapsed: isCollapsed,
@@ -967,6 +1071,7 @@ struct AgentSwarmBoardDrawer: View {
                         let indent = CGFloat(reply.visualIndentLevel) * indentUnit
                         messageCardView(
                             message: reply.message,
+                            derived: derived,
                             availableWidth: max(140, availableWidth - indent),
                             replyCount: 0,
                             isRepliesCollapsed: false,
@@ -1003,6 +1108,7 @@ struct AgentSwarmBoardDrawer: View {
 
     private func messageCardView(
         message: SwarmBoardMessage,
+        derived: SwarmBoardDerivedIndex,
         availableWidth: CGFloat,
         replyCount: Int,
         isRepliesCollapsed: Bool,
@@ -1010,18 +1116,18 @@ struct AgentSwarmBoardDrawer: View {
         scrollProxy: ScrollViewProxy
     ) -> some View {
         let normalizedAgent = SwarmBoardFormatting.normalizeAgentName(message.agent)
-        let member = membersByNormalizedName[normalizedAgent]
+        let member = derived.membersByNormalizedName[normalizedAgent]
         let isCoordinator = member.map(SwarmBoardFormatting.isCoordinatorMember)
             ?? (normalizedAgent == "coordinator")
-        let canPreviewSender = canOpenSession(forAgentName: message.agent, member: member)
+        let canPreviewSender = canOpenSession(forAgentName: message.agent, member: member, derived: derived)
 
         return SwarmBoardMessageCard(
             message: message,
-            allMessagesBySeq: allMessagesBySeq,
+            allMessagesBySeq: derived.allMessagesBySeq,
             isCoordinator: isCoordinator,
             canOpenSenderSession: canPreviewSender,
             senderConversationID: member?.conversationID,
-            showChannelPill: shouldShowChannelPills,
+            showChannelPill: derived.shouldShowChannelPills,
             replyCount: replyCount,
             isRepliesCollapsed: isRepliesCollapsed,
             isBodyExpanded: expandedBodySeqs.contains(message.seq),
@@ -1043,7 +1149,7 @@ struct AgentSwarmBoardDrawer: View {
                 onOpenMemberSession?(message.agent, member?.conversationID)
             },
             onJumpToSeq: { targetSeq in
-                jumpToMessage(seq: targetSeq, proxy: scrollProxy)
+                jumpToMessage(seq: targetSeq, proxy: scrollProxy, derived: derived)
             },
             onSelectMention: { mention in
                 toggleMemberFilter(mention)
@@ -1061,11 +1167,15 @@ struct AgentSwarmBoardDrawer: View {
             == SwarmBoardFormatting.normalizeAgentName(member.name)
     }
 
-    private func canOpenMemberSession(_ member: SwarmMemberSnapshot) -> Bool {
-        canOpenSession(forAgentName: member.name, member: member)
+    private func canOpenMemberSession(_ member: SwarmMemberSnapshot, derived: SwarmBoardDerivedIndex) -> Bool {
+        canOpenSession(forAgentName: member.name, member: member, derived: derived)
     }
 
-    private func canOpenSession(forAgentName name: String, member: SwarmMemberSnapshot?) -> Bool {
+    private func canOpenSession(
+        forAgentName name: String,
+        member: SwarmMemberSnapshot?,
+        derived: SwarmBoardDerivedIndex
+    ) -> Bool {
         guard onOpenMemberSession != nil,
               let convID = member?.conversationID?.trimmingCharacters(in: .whitespacesAndNewlines),
               !convID.isEmpty else {
@@ -1076,7 +1186,7 @@ struct AgentSwarmBoardDrawer: View {
         if !isCoordinator {
             return true
         }
-        return subagentEntries.contains { $0.childSessionID == convID }
+        return derived.subagentSessionIDs.contains(convID)
     }
 
     private func toggleMemberFilter(_ rawName: String) {
@@ -1104,12 +1214,12 @@ struct AgentSwarmBoardDrawer: View {
         "swarm-board-msg-\(seq)"
     }
 
-    private func jumpToMessage(seq targetSeq: Int, proxy: ScrollViewProxy) {
-        guard allMessagesBySeq[targetSeq] != nil else { return }
+    private func jumpToMessage(seq targetSeq: Int, proxy: ScrollViewProxy, derived: SwarmBoardDerivedIndex) {
+        guard derived.allMessagesBySeq[targetSeq] != nil else { return }
 
         var needsLayoutYield = false
 
-        if !filteredMessages.contains(where: { $0.seq == targetSeq }) {
+        if !derived.filteredMessageSeqs.contains(targetSeq) {
             selectedMemberName = nil
             selectedTopic = .all
             statusFilter = .all
@@ -1118,12 +1228,18 @@ struct AgentSwarmBoardDrawer: View {
         }
 
         if viewMode == .threaded {
-            let fullGroups = SwarmBoardTreeBuilder.buildThreads(from: boardState.messages)
-            let fullRootMap = SwarmBoardTreeBuilder.rootSeqMap(from: fullGroups)
-            if let rootSeq = rootSeqByMessageSeq[targetSeq] ?? fullRootMap[targetSeq],
-               collapsedRootSeqs.contains(rootSeq) {
-                collapsedRootSeqs.remove(rootSeq)
-                needsLayoutYield = true
+            if let rootSeq = derived.rootSeqByMessageSeq[targetSeq] {
+                if collapsedRootSeqs.contains(rootSeq) {
+                    collapsedRootSeqs.remove(rootSeq)
+                    needsLayoutYield = true
+                }
+            } else {
+                let fullGroups = SwarmBoardTreeBuilder.buildThreads(from: boardState.messages)
+                let fullRootMap = SwarmBoardTreeBuilder.rootSeqMap(from: fullGroups)
+                if let rootSeq = fullRootMap[targetSeq], collapsedRootSeqs.contains(rootSeq) {
+                    collapsedRootSeqs.remove(rootSeq)
+                    needsLayoutYield = true
+                }
             }
         }
 

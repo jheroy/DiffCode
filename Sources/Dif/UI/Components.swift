@@ -312,15 +312,279 @@ class UndoIsolatedTextView: NSTextView {
     }
 }
 
-extension View {
-    /// Clears AppKit's shared window `UndoManager` when SwiftUI tears down a `TextEditor`,
-    /// preventing deallocated `NSTextStorage` instances from leaving dangling undo targets.
-    func clearSharedWindowUndoOnDisappear() -> some View {
-        onDisappear {
-            for window in NSApp.windows {
-                window.undoManager?.removeAllActions()
+private struct ScopedWindowUndoCleaner: NSViewRepresentable {
+    final class Coordinator {
+        weak var hostWindow: NSWindow?
+    }
+
+    final class ProbeView: NSView {
+        weak var coordinator: Coordinator?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                coordinator?.hostWindow = window
             }
         }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.coordinator = context.coordinator
+        if let window = nsView.window {
+            context.coordinator.hostWindow = window
+        }
+    }
+
+    static func dismantleNSView(_ nsView: ProbeView, coordinator: Coordinator) {
+        let targetWindow = nsView.window ?? coordinator.hostWindow
+        targetWindow?.undoManager?.removeAllActions()
+        coordinator.hostWindow = nil
+        nsView.coordinator = nil
+    }
+}
+
+extension View {
+    /// Clears only the owning window's shared AppKit `UndoManager` when SwiftUI tears down a `TextEditor`,
+    /// preventing deallocated `NSTextStorage` instances from leaving dangling undo targets without wiping unrelated windows.
+    func clearSharedWindowUndoOnDisappear() -> some View {
+        background(ScopedWindowUndoCleaner())
+    }
+}
+
+/// Leak-free local key-down monitor controller scoped to a single hosting `NSWindow`.
+/// Holds only a `weak` window reference, captures `[weak self]` inside the AppKit event monitor,
+/// and guarantees monitor removal in `dismantleNSView`, `viewDidMoveToWindow(nil)`, and `deinit`.
+@MainActor
+final class ModalOverlayKeyController {
+    weak var hostWindow: NSWindow?
+    var onKeyDown: ((NSEvent) -> Bool)?
+    private nonisolated(unsafe) var monitor: Any?
+
+    var isMonitorInstalled: Bool { monitor != nil }
+
+    init() {}
+
+    deinit {
+        if let token = monitor {
+            monitor = nil
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(token)
+            } else {
+                nonisolated(unsafe) let detachedToken = token
+                DispatchQueue.main.async {
+                    NSEvent.removeMonitor(detachedToken)
+                }
+            }
+        }
+    }
+
+    func installMonitorIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self else { return event }
+            let consumed = MainActor.assumeIsolated {
+                self.handle(event)
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    func removeMonitor() {
+        if let token = monitor {
+            NSEvent.removeMonitor(token)
+            monitor = nil
+        }
+    }
+
+    func handle(_ event: NSEvent) -> Bool {
+        let expectedWindow = hostWindow ?? NSApp?.keyWindow
+        guard let expectedWindow, event.window === expectedWindow else {
+            return false
+        }
+        return onKeyDown?(event) ?? false
+    }
+}
+
+/// Passive bridge attaching a `ModalOverlayKeyController` to its hosting `NSWindow` without mutating SwiftUI `@State` during `updateNSView`.
+struct ModalOverlayKeyBridge: NSViewRepresentable {
+    let controller: ModalOverlayKeyController
+    var resignTextViewFirstResponderOnAttach: Bool = false
+    var onKeyDown: @MainActor (NSEvent) -> Bool
+
+    final class ProbeView: NSView {
+        weak var controller: ModalOverlayKeyController?
+        var resignTextViewFirstResponderOnAttach: Bool = false
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let controller else { return }
+            controller.hostWindow = window
+            if let window {
+                if resignTextViewFirstResponderOnAttach, window.firstResponder is NSTextView {
+                    window.makeFirstResponder(nil)
+                }
+                controller.installMonitorIfNeeded()
+            } else {
+                controller.removeMonitor()
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.controller = controller
+        view.resignTextViewFirstResponderOnAttach = resignTextViewFirstResponderOnAttach
+        controller.onKeyDown = onKeyDown
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        nsView.controller = controller
+        nsView.resignTextViewFirstResponderOnAttach = resignTextViewFirstResponderOnAttach
+        controller.onKeyDown = onKeyDown
+        controller.hostWindow = nsView.window
+        if nsView.window != nil {
+            controller.installMonitorIfNeeded()
+        }
+    }
+
+    static func dismantleNSView(_ nsView: ProbeView, coordinator: ()) {
+        nsView.controller?.removeMonitor()
+        nsView.controller?.onKeyDown = nil
+        nsView.controller?.hostWindow = nil
+        nsView.controller = nil
+    }
+}
+
+/// Unified AppKit measurement and drawing helper for inline composer pill `NSTextAttachmentCell`s
+/// (citations, side-chat context links, session references, and image references).
+enum InlineComposerPillRenderer {
+    struct Style {
+        let text: String
+        let suffix: String
+        let maxTextWidth: CGFloat?
+        let font: NSFont
+        let symbolName: String
+        let symbolPointSize: CGFloat
+        let iconSize: CGFloat
+        let horizontalPadding: CGFloat
+        let gap: CGFloat
+        let cornerRadius: CGFloat
+        let fillColor: NSColor
+        let strokeColor: NSColor
+        let foregroundColor: NSColor
+    }
+
+    nonisolated static func isDarkAppearance(in controlView: NSView?) -> Bool {
+        guard let controlView else { return false }
+        if Thread.isMainThread {
+            return MainActor.assumeIsolated {
+                controlView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            }
+        }
+        return false
+    }
+
+    nonisolated static func truncatedTextAndWidth(
+        text: String,
+        suffix: String = "",
+        maxTextWidth: CGFloat?,
+        font: NSFont
+    ) -> (title: String, textWidth: CGFloat) {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        let full = text + suffix
+        let fullWidth = (full as NSString).size(withAttributes: attrs).width
+        guard let maxTextWidth, fullWidth > maxTextWidth else {
+            return (full, ceil(fullWidth))
+        }
+        var end = max(1, text.count)
+        while end > 1 {
+            let candidate = String(text.prefix(end)) + "…" + suffix
+            let w = (candidate as NSString).size(withAttributes: attrs).width
+            if w <= maxTextWidth {
+                return (candidate, ceil(w))
+            }
+            end -= 1
+        }
+        let fallback = "…" + suffix
+        return (fallback, ceil((fallback as NSString).size(withAttributes: attrs).width))
+    }
+
+    nonisolated static func size(
+        text: String,
+        suffix: String = "",
+        maxTextWidth: CGFloat?,
+        font: NSFont,
+        iconSize: CGFloat,
+        horizontalPadding: CGFloat,
+        gap: CGFloat
+    ) -> NSSize {
+        let (_, textWidth) = truncatedTextAndWidth(
+            text: text,
+            suffix: suffix,
+            maxTextWidth: maxTextWidth,
+            font: font
+        )
+        let width = horizontalPadding * 2 + iconSize + gap + textWidth
+        let height = ceil(font.ascender - font.descender) + 4
+        return NSSize(width: width, height: height)
+    }
+
+    nonisolated static func baselineOffset(font: NSFont) -> CGFloat {
+        font.descender - 1.5
+    }
+
+    nonisolated static func draw(in rect: NSRect, style: Style) {
+        let pillRect = rect.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: pillRect, xRadius: style.cornerRadius, yRadius: style.cornerRadius)
+        style.fillColor.setFill()
+        path.fill()
+        style.strokeColor.setStroke()
+        path.lineWidth = 0.75
+        path.stroke()
+
+        if let symbol = NSImage(systemSymbolName: style.symbolName, accessibilityDescription: nil) {
+            let config = NSImage.SymbolConfiguration(pointSize: style.symbolPointSize, weight: .semibold)
+            let configured = symbol.withSymbolConfiguration(config) ?? symbol
+            configured.isTemplate = true
+            let iconRect = NSRect(
+                x: pillRect.minX + style.horizontalPadding,
+                y: pillRect.midY - style.iconSize * 0.5,
+                width: style.iconSize,
+                height: style.iconSize
+            )
+            style.foregroundColor.set()
+            configured.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+
+        let (title, _) = truncatedTextAndWidth(
+            text: style.text,
+            suffix: style.suffix,
+            maxTextWidth: style.maxTextWidth,
+            font: style.font
+        )
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: style.font,
+            .foregroundColor: style.foregroundColor,
+        ]
+        let textSize = (title as NSString).size(withAttributes: attrs)
+        let textRect = NSRect(
+            x: pillRect.minX + style.horizontalPadding + style.iconSize + style.gap,
+            y: pillRect.midY - textSize.height * 0.5,
+            width: textSize.width,
+            height: textSize.height
+        )
+        (title as NSString).draw(in: textRect, withAttributes: attrs)
     }
 }
 
@@ -2440,9 +2704,12 @@ private final class DelayedHoverTooltipPresenter {
 
     private var panel: NSPanel?
     private var currentOwnerID: UUID?
+    private var notificationObservers: [NSObjectProtocol] = []
+    private var interactionMonitor: Any?
 
     func show(text: String, anchorScreenRect: NSRect, ownerID: UUID, parentWindow: NSWindow) {
         currentOwnerID = ownerID
+        installDismissObservers(for: parentWindow)
 
         let hosting = NSHostingView(rootView: DelayedHoverTooltipPillView(text: text))
         hosting.wantsLayer = true
@@ -2497,6 +2764,45 @@ private final class DelayedHoverTooltipPresenter {
     func hide(ownerID: UUID? = nil) {
         if let ownerID, currentOwnerID != ownerID { return }
         currentOwnerID = nil
+        removeDismissObservers()
         panel?.orderOut(nil)
+    }
+
+    private func installDismissObservers(for parentWindow: NSWindow) {
+        removeDismissObservers()
+        let nc = NotificationCenter.default
+        let dismiss: @Sendable (Notification) -> Void = { _ in
+            Task { @MainActor in
+                DelayedHoverTooltipPresenter.shared.hide()
+            }
+        }
+        notificationObservers = [
+            nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSApplication.didHideNotification, object: nil, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSWindow.didResignKeyNotification, object: parentWindow, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSWindow.willCloseNotification, object: parentWindow, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSWindow.willMiniaturizeNotification, object: parentWindow, queue: .main, using: dismiss),
+            nc.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: nil, queue: .main, using: dismiss),
+        ]
+        interactionMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.scrollWheel, .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
+        ) { event in
+            MainActor.assumeIsolated {
+                DelayedHoverTooltipPresenter.shared.hide()
+            }
+            return event
+        }
+    }
+
+    private func removeDismissObservers() {
+        let nc = NotificationCenter.default
+        for observer in notificationObservers {
+            nc.removeObserver(observer)
+        }
+        notificationObservers.removeAll()
+        if let monitor = interactionMonitor {
+            NSEvent.removeMonitor(monitor)
+            interactionMonitor = nil
+        }
     }
 }

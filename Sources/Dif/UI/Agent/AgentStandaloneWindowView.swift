@@ -71,13 +71,8 @@ struct AgentStandaloneWindowView: View {
                 centerWorkspaceColumn
                     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
 
-                if showInspectorDrawer {
-                    Spacer().frame(width: IslandStyle.gap)
-                    rightInspectorDrawer
-                        .frame(width: 280)
-                        .islandCard(background: .difSidebar)
-                } else if viewModel.isSwarmBoardDrawerPresented,
-                          let boardState = viewModel.effectiveSwarmBoardState(for: thread) {
+                if viewModel.isSwarmBoardDrawerPresented,
+                   let boardState = viewModel.effectiveSwarmBoardState(for: thread) {
                     let parentThread = viewModel.effectiveSwarmParentThread(for: thread)
                     ResizeHandle(
                         width: $viewModel.swarmBoardDrawerWidth,
@@ -105,9 +100,15 @@ struct AgentStandaloneWindowView: View {
                             }
                         }
                     )
+                    .id(thread?.id)
                     .frame(width: CGFloat(viewModel.swarmBoardDrawerWidth))
                     .islandCard(background: .difSidebar)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
+                } else if showInspectorDrawer {
+                    Spacer().frame(width: IslandStyle.gap)
+                    rightInspectorDrawer
+                        .frame(width: 280)
+                        .islandCard(background: .difSidebar)
                 }
             }
             .padding(IslandStyle.outerPadding)
@@ -161,7 +162,16 @@ struct AgentStandaloneWindowView: View {
             .padding(16)
             .frame(width: 340)
         }
-        .sheet(item: $viewModel.pendingRollbackTurnTarget) { target in
+        .sheet(
+            item: Binding(
+                get: {
+                    viewModel.layoutMode == .detachedWindow ? viewModel.pendingRollbackTurnTarget : nil
+                },
+                set: { newValue in
+                    viewModel.pendingRollbackTurnTarget = newValue
+                }
+            )
+        ) { target in
             AlmaRollbackFilesSheet(
                 turnNumber: target.turnNumber,
                 files: target.turn.changedFiles,
@@ -180,12 +190,23 @@ struct AgentStandaloneWindowView: View {
                 }
             )
         }
+        .onChange(of: viewModel.isSwarmBoardDrawerPresented) { _, presented in
+            if presented && showInspectorDrawer {
+                showInspectorDrawer = false
+            }
+        }
         .onChange(of: viewModel.connectSheetToken) { _, _ in
+            guard viewModel.layoutMode == .detachedWindow else { return }
             showConnectSheet = true
         }
         .onChange(of: viewModel.schedulesSheetToken) { _, _ in
+            guard viewModel.layoutMode == .detachedWindow else { return }
             schedulesInitialTab = .schedules
             showSchedulesSkillsSheet = true
+        }
+        .onDisappear {
+            viewModel.isMainComposerFocused = false
+            viewModel.isSideChatComposerFocused = false
         }
         .overlay {
             if viewModel.layoutMode == .detachedWindow,
@@ -681,7 +702,7 @@ struct AgentStandaloneWindowView: View {
                 }
             } label: {
                 HStack(spacing: 6) {
-                    let hasUnsent = viewModel.hasUnsentInput(for: item.id)
+                    let hasUnsent = viewModel.sidebarThreadIDsWithUnsentDraft.contains(item.id)
                     if let pendingInput = item.pendingInputKind {
                         AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                     } else if item.isRunning {

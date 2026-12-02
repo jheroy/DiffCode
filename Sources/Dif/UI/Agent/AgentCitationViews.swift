@@ -27,90 +27,46 @@ final class CitationReferenceAttachmentCell: NSTextAttachmentCell {
         !(citation.comment?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
-    private nonisolated func displayLabelAndWidth() -> (title: String, textWidth: CGFloat) {
-        let maxTextWidth = 230 * fontScale
-        let attrs: [NSAttributedString.Key: Any] = [.font: pillFont]
-        let commentSuffix = hasComment ? " · ✎" : ""
-        let raw = citation.chipTitle + commentSuffix
-        let fullWidth = (raw as NSString).size(withAttributes: attrs).width
-        if fullWidth <= maxTextWidth {
-            return (raw, ceil(fullWidth))
-        }
-        var end = max(1, raw.count - commentSuffix.count)
-        while end > 1 {
-            let candidate = String(raw.prefix(end)) + "…" + commentSuffix
-            let w = (candidate as NSString).size(withAttributes: attrs).width
-            if w <= maxTextWidth {
-                return (candidate, ceil(w))
-            }
-            end -= 1
-        }
-        return ("…" + commentSuffix, ceil((("…" + commentSuffix) as NSString).size(withAttributes: attrs).width))
-    }
-
     override func cellSize() -> NSSize {
-        let font = pillFont
-        let (_, textWidth) = displayLabelAndWidth()
-        let iconSize = 10 * fontScale
-        let hPad = 6 * fontScale
-        let gap = 4 * fontScale
-        let width = hPad * 2 + iconSize + gap + textWidth
-        let height = ceil(font.ascender - font.descender) + 4
-        return NSSize(width: width, height: height)
+        InlineComposerPillRenderer.size(
+            text: citation.chipTitle,
+            suffix: hasComment ? " · ✎" : "",
+            maxTextWidth: 230 * fontScale,
+            font: pillFont,
+            iconSize: 10 * fontScale,
+            horizontalPadding: 6 * fontScale,
+            gap: 4 * fontScale
+        )
     }
 
     override func cellBaselineOffset() -> NSPoint {
-        NSPoint(x: 0, y: pillFont.descender - 1.5)
+        NSPoint(x: 0, y: InlineComposerPillRenderer.baselineOffset(font: pillFont))
     }
 
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
-        let isDark = controlView?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let isDark = InlineComposerPillRenderer.isDarkAppearance(in: controlView)
         let baseColor = hasComment ? NSColor.systemOrange : NSColor.controlAccentColor
-        let fillColor = baseColor.withAlphaComponent(isDark ? 0.22 : 0.12)
-        let strokeColor = baseColor.withAlphaComponent(isDark ? 0.52 : 0.38)
         let fgColor = isDark
             ? (hasComment ? NSColor(hex: 0xFDBA74) : NSColor(hex: 0x93C5FD))
             : (hasComment ? NSColor(hex: 0xC2410C) : NSColor(hex: 0x1D4ED8))
-
-        let pillRect = cellFrame.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: pillRect, xRadius: 5.5, yRadius: 5.5)
-        fillColor.setFill()
-        path.fill()
-        strokeColor.setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
-
-        let hPad = 6 * fontScale
-        let iconSize = 10 * fontScale
-        let gap = 4 * fontScale
-
-        if let symbol = NSImage(systemSymbolName: "quote.opening", accessibilityDescription: nil) {
-            let config = NSImage.SymbolConfiguration(pointSize: 9.0 * fontScale, weight: .semibold)
-            let configured = symbol.withSymbolConfiguration(config) ?? symbol
-            configured.isTemplate = true
-            let iconRect = NSRect(
-                x: pillRect.minX + hPad,
-                y: pillRect.midY - iconSize * 0.5,
-                width: iconSize,
-                height: iconSize
+        InlineComposerPillRenderer.draw(
+            in: cellFrame,
+            style: .init(
+                text: citation.chipTitle,
+                suffix: hasComment ? " · ✎" : "",
+                maxTextWidth: 230 * fontScale,
+                font: pillFont,
+                symbolName: "quote.opening",
+                symbolPointSize: 9.0 * fontScale,
+                iconSize: 10 * fontScale,
+                horizontalPadding: 6 * fontScale,
+                gap: 4 * fontScale,
+                cornerRadius: 5.5,
+                fillColor: baseColor.withAlphaComponent(isDark ? 0.22 : 0.12),
+                strokeColor: baseColor.withAlphaComponent(isDark ? 0.52 : 0.38),
+                foregroundColor: fgColor
             )
-            fgColor.set()
-            configured.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
-        }
-
-        let (title, _) = displayLabelAndWidth()
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: pillFont,
-            .foregroundColor: fgColor,
-        ]
-        let textSize = (title as NSString).size(withAttributes: attrs)
-        let textRect = NSRect(
-            x: pillRect.minX + hPad + iconSize + gap,
-            y: pillRect.midY - textSize.height * 0.5,
-            width: textSize.width,
-            height: textSize.height
         )
-        (title as NSString).draw(in: textRect, withAttributes: attrs)
     }
 }
 
@@ -151,86 +107,45 @@ final class ThreadContextAttachmentCell: NSTextAttachmentCell {
         NSFont.systemFont(ofSize: 11.5 * fontScale, weight: .semibold)
     }
 
-    private nonisolated func displayLabelAndWidth() -> (title: String, textWidth: CGFloat) {
-        let maxTextWidth = 220 * fontScale
-        let attrs: [NSAttributedString.Key: Any] = [.font: pillFont]
-        let raw = reference.title.isEmpty ? "Side Chat" : reference.title
-        let fullWidth = (raw as NSString).size(withAttributes: attrs).width
-        if fullWidth <= maxTextWidth {
-            return (raw, ceil(fullWidth))
-        }
-        var end = raw.count
-        while end > 1 {
-            let candidate = String(raw.prefix(end)) + "…"
-            let w = (candidate as NSString).size(withAttributes: attrs).width
-            if w <= maxTextWidth {
-                return (candidate, ceil(w))
-            }
-            end -= 1
-        }
-        return ("…", ceil(("…" as NSString).size(withAttributes: attrs).width))
+    private nonisolated var rawTitle: String {
+        reference.title.isEmpty ? "Side Chat" : reference.title
     }
 
     override func cellSize() -> NSSize {
-        let font = pillFont
-        let (_, textWidth) = displayLabelAndWidth()
-        let iconSize = 10.5 * fontScale
-        let hPad = 6 * fontScale
-        let gap = 4 * fontScale
-        let width = hPad * 2 + iconSize + gap + textWidth
-        let height = ceil(font.ascender - font.descender) + 4
-        return NSSize(width: width, height: height)
+        InlineComposerPillRenderer.size(
+            text: rawTitle,
+            maxTextWidth: 220 * fontScale,
+            font: pillFont,
+            iconSize: 10.5 * fontScale,
+            horizontalPadding: 6 * fontScale,
+            gap: 4 * fontScale
+        )
     }
 
     override func cellBaselineOffset() -> NSPoint {
-        NSPoint(x: 0, y: pillFont.descender - 1.5)
+        NSPoint(x: 0, y: InlineComposerPillRenderer.baselineOffset(font: pillFont))
     }
 
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
-        let isDark = controlView?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let fillColor = NSColor.systemIndigo.withAlphaComponent(isDark ? 0.24 : 0.13)
-        let strokeColor = NSColor.systemIndigo.withAlphaComponent(isDark ? 0.54 : 0.38)
-        let fgColor = isDark ? NSColor(hex: 0xA5B4FC) : NSColor(hex: 0x4338CA)
-
-        let pillRect = cellFrame.insetBy(dx: 0.5, dy: 0.5)
-        let path = NSBezierPath(roundedRect: pillRect, xRadius: 5.5, yRadius: 5.5)
-        fillColor.setFill()
-        path.fill()
-        strokeColor.setStroke()
-        path.lineWidth = 0.75
-        path.stroke()
-
-        let hPad = 6 * fontScale
-        let iconSize = 10.5 * fontScale
-        let gap = 4 * fontScale
-
-        if let symbol = NSImage(systemSymbolName: "bubble.left.and.bubble.right.fill", accessibilityDescription: nil) {
-            let config = NSImage.SymbolConfiguration(pointSize: 9.0 * fontScale, weight: .semibold)
-            let configured = symbol.withSymbolConfiguration(config) ?? symbol
-            configured.isTemplate = true
-            let iconRect = NSRect(
-                x: pillRect.minX + hPad,
-                y: pillRect.midY - iconSize * 0.5,
-                width: iconSize,
-                height: iconSize
+        let isDark = InlineComposerPillRenderer.isDarkAppearance(in: controlView)
+        InlineComposerPillRenderer.draw(
+            in: cellFrame,
+            style: .init(
+                text: rawTitle,
+                suffix: "",
+                maxTextWidth: 220 * fontScale,
+                font: pillFont,
+                symbolName: "bubble.left.and.bubble.right.fill",
+                symbolPointSize: 9.0 * fontScale,
+                iconSize: 10.5 * fontScale,
+                horizontalPadding: 6 * fontScale,
+                gap: 4 * fontScale,
+                cornerRadius: 5.5,
+                fillColor: NSColor.systemIndigo.withAlphaComponent(isDark ? 0.24 : 0.13),
+                strokeColor: NSColor.systemIndigo.withAlphaComponent(isDark ? 0.54 : 0.38),
+                foregroundColor: isDark ? NSColor(hex: 0xA5B4FC) : NSColor(hex: 0x4338CA)
             )
-            fgColor.set()
-            configured.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
-        }
-
-        let (title, _) = displayLabelAndWidth()
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: pillFont,
-            .foregroundColor: fgColor,
-        ]
-        let textSize = (title as NSString).size(withAttributes: attrs)
-        let textRect = NSRect(
-            x: pillRect.minX + hPad + iconSize + gap,
-            y: pillRect.midY - textSize.height * 0.5,
-            width: textSize.width,
-            height: textSize.height
         )
-        (title as NSString).draw(in: textRect, withAttributes: attrs)
     }
 }
 
@@ -351,7 +266,17 @@ struct AlmaComposerCitationCommentSheet: View {
         .padding(11)
         .frame(width: 340)
         .onAppear {
+            draftComment = citation.comment ?? ""
             commentFocused = true
+        }
+        .onChange(of: citation.id) { _, _ in
+            draftComment = citation.comment ?? ""
+        }
+        .onChange(of: citation.comment) { _, updated in
+            let next = updated ?? ""
+            if draftComment != next {
+                draftComment = next
+            }
         }
         .onExitCommand {
             onDismiss()

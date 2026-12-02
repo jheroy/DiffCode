@@ -282,8 +282,7 @@ struct AgentChangedFilesReviewResultOverlay: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var copied = false
-    @State private var keyMonitorBox = OverlayEscapeKeyMonitorBox()
-    @State private var hostWindow: NSWindow?
+    @State private var keyController = ModalOverlayKeyController()
 
     var body: some View {
         let dark = colorScheme == .dark
@@ -359,33 +358,20 @@ struct AgentChangedFilesReviewResultOverlay: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .background(
-            OverlayHostWindowBridge { win in
-                if hostWindow !== win {
-                    hostWindow = win
-                }
-                keyMonitorBox.onEscape = { [weak win] eventWindow in
-                    if let win, let eventWindow, win !== eventWindow {
-                        return false
-                    }
+            ModalOverlayKeyBridge(
+                controller: keyController,
+                resignTextViewFirstResponderOnAttach: true
+            ) { event in
+                let composing = (event.window?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+                guard !composing else { return false }
+                let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                if event.keyCode == 53, mods.isEmpty {
                     onDismiss()
                     return true
                 }
+                return false
             }
         )
-        .onAppear {
-            let capturedWindow = hostWindow
-            keyMonitorBox.onEscape = { [weak capturedWindow] eventWindow in
-                if let capturedWindow, let eventWindow, capturedWindow !== eventWindow {
-                    return false
-                }
-                onDismiss()
-                return true
-            }
-            keyMonitorBox.installIfNeeded()
-        }
-        .onDisappear {
-            keyMonitorBox.removeMonitor()
-        }
     }
 
     private func headerBar(dark: Bool, compactHeader: Bool) -> some View {
@@ -505,8 +491,7 @@ struct AgentChangedFilesCommitMessageOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var draftMessage: String
     @State private var copied = false
-    @State private var keyMonitorBox = OverlayEscapeKeyMonitorBox()
-    @State private var hostWindow: NSWindow?
+    @State private var keyController = ModalOverlayKeyController()
 
     init(
         threadTitle: String,
@@ -571,8 +556,14 @@ struct AgentChangedFilesCommitMessageOverlay: View {
                             .padding(10)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .almaGlassWell(.codeWell, cornerRadius: 10)
+                            .clearSharedWindowUndoOnDisappear()
                             .onChange(of: draftMessage) { _, updated in
                                 onMessageChange(updated)
+                            }
+                            .onChange(of: initialMessage) { _, updated in
+                                if draftMessage != updated {
+                                    draftMessage = updated
+                                }
                             }
 
                         if !filePaths.isEmpty {
@@ -678,39 +669,21 @@ struct AgentChangedFilesCommitMessageOverlay: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .background(
-            OverlayHostWindowBridge { win in
-                if hostWindow !== win {
-                    hostWindow = win
-                }
-                keyMonitorBox.onEscape = { [weak win] eventWindow in
-                    if let win, let eventWindow, win !== eventWindow {
-                        return false
-                    }
-                    if !isCommitting {
-                        onDismiss()
-                        return true
-                    }
-                    return false
-                }
-            }
-        )
-        .onAppear {
-            let capturedWindow = hostWindow
-            keyMonitorBox.onEscape = { [weak capturedWindow] eventWindow in
-                if let capturedWindow, let eventWindow, capturedWindow !== eventWindow {
-                    return false
-                }
-                if !isCommitting {
+            ModalOverlayKeyBridge(
+                controller: keyController,
+                resignTextViewFirstResponderOnAttach: false
+            ) { event in
+                guard !isCommitting else { return false }
+                let composing = (event.window?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+                guard !composing else { return false }
+                let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+                if event.keyCode == 53, mods.isEmpty {
                     onDismiss()
                     return true
                 }
                 return false
             }
-            keyMonitorBox.installIfNeeded()
-        }
-        .onDisappear {
-            keyMonitorBox.removeMonitor()
-        }
+        )
     }
 
     private var headerBar: some View {
@@ -768,62 +741,5 @@ struct AgentChangedFilesCommitMessageOverlay: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-    }
-}
-
-// MARK: - Shared Escape Key & Window Helpers for Result Overlays
-
-private struct OverlayHostWindowBridge: NSViewRepresentable {
-    let onWindowChange: (NSWindow?) -> Void
-
-    func makeNSView(context: Context) -> BridgeView {
-        let view = BridgeView()
-        view.onWindowChange = onWindowChange
-        return view
-    }
-
-    func updateNSView(_ nsView: BridgeView, context: Context) {
-        nsView.onWindowChange = onWindowChange
-        if nsView.window != nil {
-            DispatchQueue.main.async {
-                onWindowChange(nsView.window)
-            }
-        }
-    }
-
-    final class BridgeView: NSView {
-        var onWindowChange: ((NSWindow?) -> Void)?
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            let win = window
-            DispatchQueue.main.async { [weak self] in
-                self?.onWindowChange?(win)
-            }
-        }
-    }
-}
-
-@MainActor
-private final class OverlayEscapeKeyMonitorBox {
-    var onEscape: ((NSWindow?) -> Bool)?
-    private var monitor: Any?
-
-    func installIfNeeded() {
-        guard monitor == nil else { return }
-        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard event.keyCode == 53 else { return event }
-            if self?.onEscape?(event.window) == true {
-                return nil
-            }
-            return event
-        }
-    }
-
-    func removeMonitor() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
     }
 }

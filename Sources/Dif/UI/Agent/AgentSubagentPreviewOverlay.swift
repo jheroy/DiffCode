@@ -75,8 +75,7 @@ struct AgentSubagentPreviewOverlay: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var copiedMarkdown = false
-    @State private var hostWindow: NSWindow?
-    @State private var keyMonitorBox = SubagentPreviewKeyMonitorBox()
+    @State private var keyController = ModalOverlayKeyController()
 
     private var parentThread: AgentThreadRecord? {
         guard let pid = target.parentThreadID else { return nil }
@@ -286,23 +285,15 @@ struct AgentSubagentPreviewOverlay: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .background(
-            SubagentPreviewWindowBridge { win in
-                if hostWindow !== win {
-                    hostWindow = win
-                }
-                updateKeyHandler()
+            ModalOverlayKeyBridge(
+                controller: keyController,
+                resignTextViewFirstResponderOnAttach: true
+            ) { event in
+                handleKeyDown(event)
             }
         )
-        .onAppear {
-            updateKeyHandler()
-            installKeyMonitor()
-        }
         .onChange(of: target.id) { _, _ in
             copiedMarkdown = false
-            updateKeyHandler()
-        }
-        .onDisappear {
-            keyMonitorBox.removeMonitor()
         }
     }
 
@@ -621,80 +612,18 @@ struct AgentSubagentPreviewOverlay: View {
         return "\(mins)m\(rem)s"
     }
 
-    private func updateKeyHandler() {
-        let windowRef = hostWindow
-        keyMonitorBox.onKeyDown = { [weak viewModel, onDismiss] event in
-            let expectedWindow = windowRef ?? NSApp.keyWindow
-            guard let expectedWindow, event.window === expectedWindow else {
-                return false
-            }
-            // Let the image lightbox above handle Esc first if open.
-            if viewModel?.activeImagePreview != nil {
-                return false
-            }
-            let composing = (event.window?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
-            guard !composing else { return false }
-            let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            if event.keyCode == 53, mods.isEmpty {
-                onDismiss()
-                return true
-            }
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        // Let the image lightbox above handle Esc first if open.
+        if viewModel.activeImagePreview != nil {
             return false
         }
-    }
-
-    private func installKeyMonitor() {
-        keyMonitorBox.removeMonitor()
-        let box = keyMonitorBox
-        box.monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            let consumed = MainActor.assumeIsolated {
-                box.handle(event)
-            }
-            return consumed ? nil : event
+        let composing = (event.window?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+        guard !composing else { return false }
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.keyCode == 53, mods.isEmpty {
+            onDismiss()
+            return true
         }
-    }
-}
-
-@MainActor
-private final class SubagentPreviewKeyMonitorBox {
-    var monitor: Any?
-    var onKeyDown: ((NSEvent) -> Bool)?
-
-    func handle(_ event: NSEvent) -> Bool {
-        onKeyDown?(event) ?? false
-    }
-
-    func removeMonitor() {
-        if let monitor {
-            NSEvent.removeMonitor(monitor)
-            self.monitor = nil
-        }
-    }
-}
-
-private struct SubagentPreviewWindowBridge: NSViewRepresentable {
-    let onWindowAttached: @MainActor (NSWindow?) -> Void
-
-    final class ProbeView: NSView {
-        var onWindowAttached: (@MainActor (NSWindow?) -> Void)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window, window.firstResponder is NSTextView {
-                window.makeFirstResponder(nil)
-            }
-            onWindowAttached?(window)
-        }
-    }
-
-    func makeNSView(context: Context) -> ProbeView {
-        let view = ProbeView()
-        view.onWindowAttached = onWindowAttached
-        return view
-    }
-
-    func updateNSView(_ nsView: ProbeView, context: Context) {
-        nsView.onWindowAttached = onWindowAttached
-        nsView.onWindowAttached?(nsView.window)
+        return false
     }
 }

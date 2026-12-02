@@ -315,8 +315,12 @@ struct AlmaRollbackFilesSheet: View {
 
         if file.isUntracked && file.statusCode.uppercased() == "A" {
             let fileURL = repoURL.appendingPathComponent(file.path, isDirectory: false)
-            if let data = try? Data(contentsOf: fileURL) {
-                return formatAddedBlobPreview(data, path: file.path)
+            if let handle = try? FileHandle(forReadingFrom: fileURL) {
+                defer { try? handle.close() }
+                if let data = try? handle.read(upToCount: 128_000) {
+                    let totalBytes = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.intValue
+                    return formatAddedBlobPreview(data, path: file.path, totalByteSize: totalBytes)
+                }
             }
             return ""
         }
@@ -332,9 +336,10 @@ struct AlmaRollbackFilesSheet: View {
         return ""
     }
 
-    private static func formatAddedBlobPreview(_ data: Data, path: String) -> String {
+    private static func formatAddedBlobPreview(_ data: Data, path: String, totalByteSize: Int? = nil) -> String {
+        let reportedBytes = totalByteSize ?? data.count
         guard !data.contains(0), let text = String(data: data.prefix(128 * 1024), encoding: .utf8) else {
-            return L("Binary file added (\(data.count) bytes)", "新增二进制文件（\(data.count) 字节）")
+            return L("Binary file added (\(reportedBytes) bytes)", "新增二进制文件（\(reportedBytes) 字节）")
         }
         let bodyLines = text.split(separator: "\n", omittingEmptySubsequences: false).prefix(250).map { "+\($0)" }
         return (["--- /dev/null", "+++ b/\(path)"] + bodyLines).joined(separator: "\n")

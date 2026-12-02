@@ -938,6 +938,33 @@ enum SystemFonts {
             .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
 
+    /// Scans all visible and monospace font families in a single main-actor pass, yielding between
+    /// small batches so AppKit `NSFont` APIs are never touched concurrently off the main thread
+    /// and the Settings sheet stays responsive.
+    @MainActor
+    static func loadInstalledFontFamiliesIncrementally(batchSize: Int = 32) async -> (all: [String], monospace: [String]) {
+        let rawFamilies = (CTFontManagerCopyAvailableFontFamilyNames() as? [String] ?? [])
+            .filter { !$0.hasPrefix(".") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let stride = max(8, batchSize)
+        var all: [String] = []
+        var monospace: [String] = []
+        all.reserveCapacity(rawFamilies.count)
+        for (index, family) in rawFamilies.enumerated() {
+            if Task.isCancelled { break }
+            if let font = regular(family, size: 12) {
+                all.append(family)
+                if MonospaceFonts.isMonospaced(font) {
+                    monospace.append(family)
+                }
+            }
+            if (index + 1) % stride == 0 {
+                await Task.yield()
+            }
+        }
+        return (all, monospace)
+    }
+
     /// Parses a family's installed static members from `NSFontManager` (cached in memory).
     static func familyMembers(of family: String) -> [FamilyMember] {
         FontResolutionCache.shared.cachedFamilyMembers(of: family) {

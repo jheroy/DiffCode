@@ -37,7 +37,10 @@ private struct AgentSettingsRow<Content: View>: View {
     }
 }
 
-private enum AgentSettingsQRHelper {
+@MainActor
+enum AgentQRCodeHelper {
+    private static let sharedCIContext = CIContext()
+
     static func makeImage(from text: String, size: CGFloat) -> NSImage? {
         guard let data = text.data(using: .utf8),
               let filter = CIFilter(name: "CIQRCodeGenerator") else {
@@ -48,52 +51,23 @@ private enum AgentSettingsQRHelper {
         guard let output = filter.outputImage else { return nil }
         let scale = max(1, floor(size / max(1, output.extent.width)))
         let scaled = output.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cgImage = sharedCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
     }
 }
 
 private enum AgentSettingsThoughtOptions {
-    static func resolvedModelDescriptor(
-        provider: T3ProviderKind,
-        modelID: String?,
-        availableModels: [ProviderModelDescriptor]
-    ) -> ProviderModelDescriptor? {
-        let scoped = availableModels.filter { $0.provider == provider }
-        let baseModels = AgentModelDisplayHelpers.baseModels(from: scoped, selectedModelID: nil)
-        return AgentModelDisplayHelpers.matchingBaseDescriptor(
-            selectedID: modelID,
-            provider: provider,
-            baseModels: baseModels,
-            rawAvailableModels: scoped
-        ) ?? baseModels.first(where: \.isDefault) ?? baseModels.first
-    }
-
     static func choices(
         provider: T3ProviderKind,
         modelID: String?,
         availableModels: [ProviderModelDescriptor]
     ) -> [(value: String, label: String)] {
-        let descriptor = resolvedModelDescriptor(
+        let descriptor = UnifiedProviderModelPicker.resolveBaseDescriptor(
             provider: provider,
             modelID: modelID,
             availableModels: availableModels
         )
         return AgentModelDisplayHelpers.reasoningChoices(for: descriptor, provider: provider)
-    }
-
-    static func displayLabel(
-        for raw: String?,
-        choices: [(value: String, label: String)]
-    ) -> String {
-        guard let raw = ProviderInstanceConfig.nonEmpty(raw) else {
-            return L("Provider Default", "跟随模型默认")
-        }
-        return AgentModelDisplayHelpers.friendlyReasoningLabel(
-            raw,
-            fallback: choices.first(where: { $0.value.caseInsensitiveCompare(raw) == .orderedSame })?.label
-        )
     }
 }
 
@@ -114,8 +88,8 @@ struct ThreadTitleSettingsSection: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
 
     var body: some View {
-        let enabledInstances = viewModel.providerInstances.filter(\.isEnabled)
         let currentSelection = settings.threadTitleModelSelection
+        let fallbackSelection = currentSelection ?? settings.defaultAgentModelSelection
 
         VStack(alignment: .leading, spacing: 10) {
             AgentSettingsSectionHeader(title: L("Thread Auto-Title", "会话自动标题"))
@@ -141,99 +115,32 @@ struct ThreadTitleSettingsSection: View {
             }
 
             if settings.autoGenerateThreadTitles {
-                let selectedInstance: ProviderInstanceConfig? = {
-                    guard let currentSelection else { return nil }
-                    if let instID = currentSelection.instanceID,
-                       let exact = enabledInstances.first(where: { $0.id == instID && $0.kind == currentSelection.provider }) {
-                        return exact
-                    }
-                    return enabledInstances.first(where: { $0.kind == currentSelection.provider })
-                }()
-
                 AgentSettingsRow(title: L("Title model", "标题生成模型")) {
-                    HStack(spacing: 6) {
-                        Menu {
-                            AlignedMenuChoiceRow(
-                                title: L("Follow Active Thread Model", "跟随当前会话模型"),
-                                isSelected: currentSelection == nil
-                            ) {
-                                settings.threadTitleModelSelection = nil
-                                settings.save()
-                            } icon: {
-                                Image(systemName: "sparkles")
-                            }
-
-                            Divider()
-
-                            if viewModel.providerInstances.isEmpty {
-                                ForEach(T3ProviderKind.allCases) { kind in
-                                    titleProviderMenuItem(
-                                        instance: nil,
-                                        kind: kind,
-                                        instanceID: nil,
-                                        label: kind.displayName,
-                                        customModelIDs: [],
-                                        disabledModelIDs: [],
-                                        currentSelection: currentSelection
-                                    )
-                                }
-                            } else if enabledInstances.isEmpty {
-                                Text(L("No enabled providers (enable one in Providers)", "暂无已启用的 Provider（请先在 Provider 设置中启用）"))
-                            } else {
-                                ForEach(enabledInstances) { instance in
-                                    let displayTitle = instance.label == instance.kind.displayName
-                                        ? instance.label
-                                        : "\(instance.label) (\(instance.kind.displayName))"
-                                    titleProviderMenuItem(
-                                        instance: instance,
-                                        kind: instance.kind,
-                                        instanceID: instance.id,
-                                        label: displayTitle,
-                                        customModelIDs: instance.customModelIDs,
-                                        disabledModelIDs: instance.disabledModelIDs,
-                                        currentSelection: currentSelection
-                                    )
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                if let currentSelection {
-                                    ProviderIconView(
-                                        instance: selectedInstance,
-                                        kind: currentSelection.provider,
-                                        size: 13
-                                    )
-                                } else {
-                                    Image(systemName: "sparkles")
-                                        .font(.ui(size: 11))
-                                        .foregroundStyle(Color.difAccent)
-                                }
-                                Text(titleModelSummary(currentSelection, instances: enabledInstances))
-                                    .font(.ui(size: 11.5))
-                                    .foregroundStyle(Color.difText)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 4)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText3)
-                            }
-                            .padding(.horizontal, 9)
-                            .frame(width: UI.s(260), height: UI.s(24))
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
-                        }
-                        .menuStyle(.borderlessButton)
-                        .difHelp(L("Select model used to generate thread titles", "选择用于自动生成会话标题的 AI 模型"))
-
-                        IconButton(
-                            symbol: "arrow.clockwise",
-                            help: L("Refresh providers & models", "刷新 Provider 与模型"),
-                            size: 11.5
-                        ) {
+                    UnifiedProviderModelPicker(
+                        selection: fallbackSelection,
+                        instances: viewModel.providerInstances,
+                        availableModels: viewModel.availableModels,
+                        availableProviders: viewModel.availableProviders,
+                        style: .settingsRow,
+                        showRefreshButton: true,
+                        showReasoningPicker: false,
+                        followDefaultTitle: L("Follow Active Thread Model", "跟随当前会话模型"),
+                        isFollowingDefault: currentSelection == nil,
+                        onSelectFollowDefault: {
+                            settings.threadTitleModelSelection = nil
+                            settings.save()
+                        },
+                        fixedWidth: UI.s(260),
+                        showProviderPrefixInSummary: true,
+                        tooltipOverride: L("Select model used to generate thread titles", "选择用于自动生成会话标题的 AI 模型"),
+                        onSelect: { updated in
+                            settings.threadTitleModelSelection = updated
+                            settings.save()
+                        },
+                        onRefresh: {
                             viewModel.onRefreshProviders?()
                         }
-                    }
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
@@ -292,138 +199,6 @@ struct ThreadTitleSettingsSection: View {
             }
         }
     }
-
-    @ViewBuilder
-    private func titleProviderMenuItem(
-        instance: ProviderInstanceConfig?,
-        kind: T3ProviderKind,
-        instanceID: String?,
-        label: String,
-        customModelIDs: [String],
-        disabledModelIDs: [String],
-        currentSelection: ModelSelection?
-    ) -> some View {
-        let disabledSet = Set(disabledModelIDs)
-        let baseModels = AgentModelDisplayHelpers.baseModels(
-            from: viewModel.availableModels.filter { $0.provider == kind && !disabledSet.contains($0.id) },
-            selectedModelID: nil
-        )
-        let extraCustomIDs = customModelIDs
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { customID in
-                !customID.isEmpty
-                    && !disabledSet.contains(customID)
-                    && !baseModels.contains(where: { $0.id == customID })
-            }
-        let isMatchingInstance = currentSelection?.provider == kind
-            && (instanceID == nil || currentSelection?.instanceID == nil || currentSelection?.instanceID == instanceID)
-        let providerNSImage = ProviderIconService.shared.iconNSImage(for: instance, kind: kind, size: 16)
-
-        if baseModels.isEmpty && extraCustomIDs.isEmpty {
-            AlignedMenuChoiceRow(
-                title: label,
-                isSelected: isMatchingInstance && currentSelection?.modelID == nil
-            ) {
-                settings.threadTitleModelSelection = ModelSelection(
-                    provider: kind,
-                    instanceID: instanceID,
-                    modelID: nil
-                )
-                settings.save()
-            } icon: {
-                Image(nsImage: providerNSImage)
-            }
-        } else {
-            Menu {
-                AlignedMenuChoiceRow(
-                    title: L("Provider Default", "Provider 默认模型"),
-                    isSelected: isMatchingInstance && currentSelection?.modelID == nil
-                ) {
-                    settings.threadTitleModelSelection = ModelSelection(
-                        provider: kind,
-                        instanceID: instanceID,
-                        modelID: nil
-                    )
-                    settings.save()
-                } icon: {
-                    Image(nsImage: providerNSImage)
-                }
-
-                Divider()
-
-                ForEach(baseModels) { model in
-                    let resolvedName = instance?.displayName(forModelID: model.id, defaultName: model.name) ?? model.name
-                    let isModelSelected = isMatchingInstance && AgentModelDisplayHelpers.isModelMatch(
-                        model,
-                        selectedID: currentSelection?.modelID,
-                        availableModels: viewModel.availableModels
-                    )
-                    AlignedMenuChoiceRow(
-                        title: resolvedName,
-                        isSelected: isModelSelected
-                    ) {
-                        var updated = ModelSelection(
-                            provider: kind,
-                            instanceID: instanceID,
-                            modelID: model.id,
-                            reasoningEffort: currentSelection?.provider == kind ? currentSelection?.reasoningEffort : nil,
-                            options: currentSelection?.provider == kind ? (currentSelection?.options ?? []) : []
-                        )
-                        updated = AgentModelDisplayHelpers.normalizedBaseSelection(updated, availableModels: viewModel.availableModels)
-                        settings.threadTitleModelSelection = updated
-                        settings.save()
-                    } icon: {
-                        Image(nsImage: providerNSImage)
-                    }
-                }
-
-                ForEach(extraCustomIDs, id: \.self) { customID in
-                    let resolvedCustom = instance?.displayName(forModelID: customID, defaultName: customID) ?? customID
-                    let rowTitle = resolvedCustom == customID ? "\(customID) (\(L("custom", "自定义")))" : resolvedCustom
-                    AlignedMenuChoiceRow(
-                        title: rowTitle,
-                        isSelected: isMatchingInstance && currentSelection?.modelID == customID
-                    ) {
-                        settings.threadTitleModelSelection = ModelSelection(
-                            provider: kind,
-                            instanceID: instanceID,
-                            modelID: customID
-                        )
-                        settings.save()
-                    } icon: {
-                        Image(nsImage: providerNSImage)
-                    }
-                }
-            } label: {
-                Label {
-                    Text(isMatchingInstance ? "\(label) ✓" : label)
-                } icon: {
-                    Image(nsImage: providerNSImage)
-                }
-            }
-        }
-    }
-
-    private func titleModelSummary(
-        _ selection: ModelSelection?,
-        instances: [ProviderInstanceConfig]
-    ) -> String {
-        guard let selection else {
-            return L("Follow Active Thread Model", "跟随当前会话模型")
-        }
-        let instance = selection.instanceID
-            .flatMap { id in instances.first(where: { $0.id == id && $0.kind == selection.provider }) }
-            ?? instances.first(where: { $0.kind == selection.provider })
-        let instanceLabel = instance?.label ?? selection.provider.displayName
-        if let resolved = AgentModelDisplayHelpers.resolvedModelDisplayName(
-            for: selection,
-            instance: instance,
-            availableModels: viewModel.availableModels
-        ) {
-            return "\(instanceLabel) · \(resolved)"
-        }
-        return "\(instanceLabel) · \(L("Default", "默认"))"
-    }
 }
 
 // MARK: - Unified Agent Settings Panel
@@ -468,35 +243,6 @@ struct AgentSettingsPanel: View {
     @Bindable var viewModel: AgentWorkspaceViewModel
 
     @AppStorage("settings.agentSubSection") private var selectedSectionRaw: String = Section.defaults.rawValue
-
-    // Skills & Personas state
-    @State private var skillQuery = ""
-    @State private var expandedSkillID: String?
-    @State private var loadedSkillBodies: [String: String] = [:]
-    @State private var personaQuery = ""
-    @State private var expandedPersonaID: String?
-    @State private var personaFeedback: String?
-
-    // Schedule draft fields
-    @State private var newTaskName = ""
-    @State private var newTaskKind: ScheduleKind = .interval
-    @State private var newIntervalMinutes = "30"
-    @State private var newFixedHHMM = "09:00"
-    @State private var newOnceDate = Date().addingTimeInterval(3600)
-    @State private var newCronExpr = "0 9 * * 1-5"
-    @State private var newThreadMode: ScheduleThreadMode = .newThread
-    @State private var newRuntimeMode: RuntimeMode = .readOnly
-    @State private var newIsHeartbeat = false
-    @State private var newPrompt = ""
-
-    // Connect / Relay / Notify draft fields
-    @State private var selectedNotifyChannel: DirectNotifyChannel = .bark
-    @State private var connectPortText: String = ""
-    @State private var relayDraft: RelayConfiguration = RelayConfiguration()
-    @State private var notifyDrafts: [DirectNotifyConfig] = DirectNotifyChannel.allCases.map {
-        DirectNotifyConfig(channel: $0)
-    }
-    @State private var routingDraft: NotificationRoutingConfig = NotificationRoutingConfig()
     @State private var editingCustomDefaultModelID = false
 
     private var activeSection: Section {
@@ -519,15 +265,26 @@ struct AgentSettingsPanel: View {
                     case .defaults:
                         defaultsSection
                     case .schedules:
-                        schedulesSection
+                        AgentSchedulesSettingsContent(
+                            viewModel: viewModel,
+                            defaultModelSelection: settings.defaultAgentModelSelection
+                        )
                     case .skills:
-                        skillsSection
+                        AgentSkillsSettingsContent(viewModel: viewModel)
                     case .personas:
-                        personasSection
+                        AgentPersonasSettingsContent(
+                            viewModel: viewModel,
+                            settings: settings,
+                            showDefaultControls: true
+                        )
                     case .connect:
-                        connectSection
+                        AgentConnectSettingsContent(
+                            viewModel: viewModel,
+                            settings: settings,
+                            showServerStatusCard: true
+                        )
                     case .permissions:
-                        permissionsSection
+                        AgentPermissionsSettingsContent(viewModel: viewModel)
                     }
                 }
                 .padding(18)
@@ -535,21 +292,6 @@ struct AgentSettingsPanel: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            syncLocalDraftsFromSettings()
-        }
-        .onChange(of: settings.relayConfigJSON) { _, _ in
-            relayDraft = settings.relayConfiguration
-        }
-        .onChange(of: settings.directNotifyConfigsJSON) { _, _ in
-            notifyDrafts = settings.directNotifyConfigs
-        }
-        .onChange(of: settings.notifyRouteBySystemIdle) { _, _ in
-            routingDraft = settings.notificationRoutingConfig
-        }
-        .onChange(of: settings.notifyIdleThresholdSeconds) { _, _ in
-            routingDraft = settings.notificationRoutingConfig
-        }
         .task {
             guard !AppEnvironment.isAppStore else { return }
             store.startAgentServicesIfNeeded()
@@ -558,13 +300,6 @@ struct AgentSettingsPanel: View {
             }
             viewModel.onRefreshTCCPermissions?()
         }
-    }
-
-    private func syncLocalDraftsFromSettings() {
-        connectPortText = settings.connectPort > 0 ? String(settings.connectPort) : ""
-        relayDraft = settings.relayConfiguration
-        notifyDrafts = settings.directNotifyConfigs
-        routingDraft = settings.notificationRoutingConfig
     }
 
     // MARK: Left Sub-Section Navigation
@@ -964,47 +699,21 @@ struct AgentSettingsPanel: View {
                             guard let raw = settings.defaultAgentThoughtLevel else { return nil }
                             return thoughtChoices.first(where: { $0.value.caseInsensitiveCompare(raw) == .orderedSame })?.value
                         }()
-                        Menu {
-                            AlignedMenuPlainChoiceRow(
-                                title: L("Provider Default", "跟随模型默认"),
-                                isSelected: currentValidThought == nil
-                            ) {
-                                settings.defaultAgentThoughtLevel = nil
-                                settings.save()
-                                if viewModel.selectedThread == nil {
-                                    viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                }
+                        UnifiedReasoningEffortPicker(
+                            choices: thoughtChoices,
+                            currentValue: currentValidThought,
+                            autoOptionTitle: L("Provider Default", "跟随模型默认"),
+                            autoLabelFallback: L("Provider Default", "跟随模型默认"),
+                            showIconsInMenu: false,
+                            style: .settingsRow(showLeadingIcon: false, fixedWidth: UI.s(236)),
+                            tooltip: L("Choose default thinking/reasoning effort", "选择默认思考深度 / 推理强度")
+                        ) { selected in
+                            settings.defaultAgentThoughtLevel = selected
+                            settings.save()
+                            if viewModel.selectedThread == nil {
+                                viewModel.selectedModelSelection = settings.defaultAgentModelSelection
                             }
-                            Divider()
-                            ForEach(thoughtChoices, id: \.value) { choice in
-                                AlignedMenuPlainChoiceRow(
-                                    title: choice.label,
-                                    isSelected: currentValidThought?.caseInsensitiveCompare(choice.value) == .orderedSame
-                                ) {
-                                    settings.defaultAgentThoughtLevel = choice.value
-                                    settings.save()
-                                    if viewModel.selectedThread == nil {
-                                        viewModel.selectedModelSelection = settings.defaultAgentModelSelection
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Text(AgentSettingsThoughtOptions.displayLabel(for: currentValidThought, choices: thoughtChoices))
-                                    .font(.ui(size: 11.5))
-                                    .foregroundStyle(Color.difText)
-                                Spacer(minLength: 4)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.ui(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(Color.difText3)
-                            }
-                            .padding(.horizontal, 9)
-                            .frame(width: UI.s(236), height: UI.s(24))
-                            .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
-                            .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
                         }
-                        .menuStyle(.borderlessButton)
-                        .difHelp(L("Choose default thinking/reasoning effort", "选择默认思考深度 / 推理强度"))
                     }
                 }
 
@@ -1146,10 +855,27 @@ struct AgentSettingsPanel: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
+}
 
-    // MARK: 2. Schedules & Heartbeat Section
+// MARK: - Shared Agent Settings & Sheet Content Views
 
-    private var schedulesSection: some View {
+/// Shared Schedules & Heartbeat management content reused by both `AgentSettingsPanel` and `SchedulesAndSkillsSheet`.
+struct AgentSchedulesSettingsContent: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    var defaultModelSelection: ModelSelection
+
+    @State private var newTaskName = ""
+    @State private var newTaskKind: ScheduleKind = .interval
+    @State private var newIntervalMinutes = "30"
+    @State private var newFixedHHMM = "09:00"
+    @State private var newOnceDate = Date().addingTimeInterval(3600)
+    @State private var newCronExpr = "0 9 * * 1-5"
+    @State private var newThreadMode: ScheduleThreadMode = .newThread
+    @State private var newRuntimeMode: RuntimeMode = .readOnly
+    @State private var newIsHeartbeat = false
+    @State private var newPrompt = ""
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             AgentSettingsSectionHeader(title: L("Create Scheduled Task / Heartbeat", "新建定时任务 / Heartbeat"))
 
@@ -1354,7 +1080,7 @@ struct AgentSettingsPanel: View {
             threadMode: newThreadMode,
             repoRootPath: viewModel.activeRepoOrWorktreeRoot,
             prompt: trimmedPrompt,
-            modelSelection: settings.defaultAgentModelSelection,
+            modelSelection: defaultModelSelection,
             runtimeMode: newRuntimeMode,
             isHeartbeat: newIsHeartbeat
         )
@@ -1362,10 +1088,17 @@ struct AgentSettingsPanel: View {
         newTaskName = ""
         newPrompt = ""
     }
+}
 
-    // MARK: 3. Skills Section
+/// Shared Skills browser & toggle content reused by both `AgentSettingsPanel` and `SchedulesAndSkillsSheet`.
+struct AgentSkillsSettingsContent: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
 
-    private var skillsSection: some View {
+    @State private var skillQuery = ""
+    @State private var expandedSkillID: String?
+    @State private var loadedSkillBodies: [String: String] = [:]
+
+    var body: some View {
         let filtered = viewModel.discoveredSkills.filter {
             skillQuery.isEmpty
                 || $0.name.localizedCaseInsensitiveContains(skillQuery)
@@ -1503,10 +1236,19 @@ struct AgentSettingsPanel: View {
         case .almaDir: return "~/.config/alma/skills"
         }
     }
+}
 
-    // MARK: 4. Personas Section
+/// Shared Personas browser & switcher content reused by both `AgentSettingsPanel` and `SchedulesAndSkillsSheet`.
+struct AgentPersonasSettingsContent: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    @Bindable var settings: Settings
+    var showDefaultControls: Bool = true
 
-    private var personasSection: some View {
+    @State private var personaQuery = ""
+    @State private var expandedPersonaID: String?
+    @State private var personaFeedback: String?
+
+    var body: some View {
         let activeThreadPersonaID = viewModel.selectedThread?.personaID ?? viewModel.selectedPersonaID ?? viewModel.activePersona?.id
         let configuredDefaultID = settings.defaultAgentPersonaID ?? viewModel.availablePersonas.first(where: \.isDefault)?.id
         let customPersonasDir = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
@@ -1648,27 +1390,29 @@ struct AgentSettingsPanel: View {
 
                             VStack(alignment: .trailing, spacing: 5) {
                                 HStack(spacing: 6) {
-                                    Button {
-                                        settings.defaultAgentPersonaID = persona.id
-                                        settings.save()
-                                        viewModel.selectedPersonaID = persona.id
-                                    } label: {
-                                        Text(isDefault ? L("Default", "已默认") : L("Set Default", "设为默认"))
-                                            .font(.ui(size: 10.5, weight: .medium))
-                                            .foregroundStyle(isDefault ? Color.difText3 : Color.difText)
-                                            .padding(.horizontal, 8)
-                                            .frame(height: UI.s(22))
-                                            .liquidGlassControl(.neutral, in: Capsule())
+                                    if showDefaultControls {
+                                        Button {
+                                            settings.defaultAgentPersonaID = persona.id
+                                            settings.save()
+                                            viewModel.selectedPersonaID = persona.id
+                                        } label: {
+                                            Text(isDefault ? L("Default", "已默认") : L("Set Default", "设为默认"))
+                                                .font(.ui(size: 10.5, weight: .medium))
+                                                .foregroundStyle(isDefault ? Color.difText3 : Color.difText)
+                                                .padding(.horizontal, 8)
+                                                .frame(height: UI.s(22))
+                                                .liquidGlassControl(.neutral, in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(isDefault)
+                                        .difHelp(isDefault ? L("Already the default persona", "当前已是默认人设") : L("Set as default persona for new threads", "设为新会话的默认人设"))
                                     }
-                                    .buttonStyle(.plain)
-                                    .disabled(isDefault)
-                                    .difHelp(isDefault ? L("Already the default persona", "当前已是默认人设") : L("Set as default persona for new threads", "设为新会话的默认人设"))
 
                                     Button {
                                         viewModel.selectedPersonaID = persona.id
                                         viewModel.onSetThreadPersona?(viewModel.selectedThread?.id, persona.id)
                                     } label: {
-                                        Text(isActive ? L("Active", "当前使用") : L("Apply Thread", "应用到当前会话"))
+                                        Text(isActive ? L("Active", "当前使用") : (showDefaultControls ? L("Apply Thread", "应用到当前会话") : L("Use Persona", "启用此人设")))
                                             .font(.ui(size: 10.5, weight: .semibold))
                                             .foregroundStyle(isActive ? Color.difAdded : Color.difAccent)
                                             .padding(.horizontal, 9)
@@ -1708,78 +1452,101 @@ struct AgentSettingsPanel: View {
             }
         }
     }
+}
 
-    // MARK: 5. T3 Connect, Relay & Direct Notify Section
+/// Shared T3 Connect QR pairing, endpoints, paired devices, Cloud Relay, Smart Routing, and Direct Notify content
+/// reused by both `AgentSettingsPanel` and `ConnectPairingSheet`.
+struct AgentConnectSettingsContent: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    @Bindable var settings: Settings
+    var showServerStatusCard: Bool = true
 
-    private var connectSection: some View {
+    @State private var selectedNotifyChannel: DirectNotifyChannel = .bark
+    @State private var connectPortText: String = ""
+    @State private var relayDraft: RelayConfiguration = RelayConfiguration()
+    @State private var notifyDrafts: [DirectNotifyConfig] = DirectNotifyChannel.allCases.map {
+        DirectNotifyConfig(channel: $0)
+    }
+    @State private var routingDraft: NotificationRoutingConfig = NotificationRoutingConfig()
+
+    private func syncDrafts() {
+        connectPortText = settings.connectPort > 0 ? String(settings.connectPort) : ""
+        relayDraft = settings.relayConfiguration
+        notifyDrafts = settings.directNotifyConfigs
+        routingDraft = settings.notificationRoutingConfig
+    }
+
+    var body: some View {
         let endpoints = viewModel.connectQRInfo?.endpoints ?? viewModel.connectEndpoints
         let pendingDevices = viewModel.pairedDevices.filter { !$0.isApproved }
         let approvedDevices = viewModel.pairedDevices.filter(\.isApproved)
         let notifyIndex = notifyDrafts.firstIndex(where: { $0.channel == selectedNotifyChannel })
 
         return VStack(alignment: .leading, spacing: 14) {
-            AgentSettingsSectionHeader(title: L("T3 Connect Server", "T3 Connect 服务"))
+            if showServerStatusCard {
+                AgentSettingsSectionHeader(title: L("T3 Connect Server", "T3 Connect 服务"))
 
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 12) {
-                    Circle()
-                        .fill(viewModel.isConnectRunning ? Color.difAdded : Color.difText3.opacity(0.45))
-                        .frame(width: 7, height: 7)
-                    Text(viewModel.isConnectRunning ? L("Connect Server Active", "Connect 服务运行中") : L("Connect Server Stopped", "Connect 服务未启动"))
-                        .font(.ui(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.difText)
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { viewModel.isConnectRunning },
-                        set: { viewModel.onToggleConnectServer?($0) }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                }
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 12) {
+                        Circle()
+                            .fill(viewModel.isConnectRunning ? Color.difAdded : Color.difText3.opacity(0.45))
+                            .frame(width: 7, height: 7)
+                        Text(viewModel.isConnectRunning ? L("Connect Server Active", "Connect 服务运行中") : L("Connect Server Stopped", "Connect 服务未启动"))
+                            .font(.ui(size: 12, weight: .semibold))
+                            .foregroundStyle(Color.difText)
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { viewModel.isConnectRunning },
+                            set: { viewModel.onToggleConnectServer?($0) }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
 
-                HStack(spacing: 14) {
-                    Toggle(L("Auto-start on launch", "启动时自动开启"), isOn: Binding(
-                        get: { settings.connectAutoStart },
-                        set: { newValue in
-                            settings.connectAutoStart = newValue
-                            settings.save()
-                        }
-                    ))
-                    .font(.ui(size: 11.5))
-
-                    Spacer()
-
-                    HStack(spacing: 6) {
-                        Text(L("Port", "端口"))
-                            .font(.ui(size: 11.5))
-                            .foregroundStyle(Color.difText2)
-                        TextField(L("Auto (0)", "自动"), text: $connectPortText)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.code(11))
-                            .frame(width: UI.s(76))
-                            .onChange(of: connectPortText) { _, newValue in
-                                let digits = newValue.filter(\.isNumber)
-                                if digits != newValue {
-                                    connectPortText = digits
-                                }
-                                let parsed = min(65535, max(0, Int(digits) ?? 0))
-                                if settings.connectPort != parsed {
-                                    settings.connectPort = parsed
-                                    settings.save()
-                                }
+                    HStack(spacing: 14) {
+                        Toggle(L("Auto-start on launch", "启动时自动开启"), isOn: Binding(
+                            get: { settings.connectAutoStart },
+                            set: { newValue in
+                                settings.connectAutoStart = newValue
+                                settings.save()
                             }
+                        ))
+                        .font(.ui(size: 11.5))
+
+                        Spacer()
+
+                        HStack(spacing: 6) {
+                            Text(L("Port", "端口"))
+                                .font(.ui(size: 11.5))
+                                .foregroundStyle(Color.difText2)
+                            TextField(L("Auto (0)", "自动"), text: $connectPortText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.code(11))
+                                .frame(width: UI.s(76))
+                                .onChange(of: connectPortText) { _, newValue in
+                                    let digits = newValue.filter(\.isNumber)
+                                    if digits != newValue {
+                                        connectPortText = digits
+                                    }
+                                    let parsed = min(65535, max(0, Int(digits) ?? 0))
+                                    if settings.connectPort != parsed {
+                                        settings.connectPort = parsed
+                                        settings.save()
+                                    }
+                                }
+                        }
                     }
                 }
+                .padding(11)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
             }
-            .padding(11)
-            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
 
             HStack(alignment: .top, spacing: 14) {
                 Group {
                     if let qr = viewModel.connectQRInfo,
-                       let image = AgentSettingsQRHelper.makeImage(from: qr.pairingURL, size: 140) {
+                       let image = AgentQRCodeHelper.makeImage(from: qr.pairingURL, size: 140) {
                         Image(nsImage: image)
                             .interpolation(.none)
                             .resizable()
@@ -2118,6 +1885,21 @@ struct AgentSettingsPanel: View {
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
             }
         }
+        .onAppear {
+            syncDrafts()
+        }
+        .onChange(of: settings.relayConfigJSON) { _, _ in
+            relayDraft = settings.relayConfiguration
+        }
+        .onChange(of: settings.directNotifyConfigsJSON) { _, _ in
+            notifyDrafts = settings.directNotifyConfigs
+        }
+        .onChange(of: settings.notifyRouteBySystemIdle) { _, _ in
+            routingDraft = settings.notificationRoutingConfig
+        }
+        .onChange(of: settings.notifyIdleThresholdSeconds) { _, _ in
+            routingDraft = settings.notificationRoutingConfig
+        }
     }
 
     private func deviceRow(_ device: ConnectedClientDevice) -> some View {
@@ -2177,10 +1959,13 @@ struct AgentSettingsPanel: View {
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.difPanel))
         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.difHairline, lineWidth: 0.75))
     }
+}
 
-    // MARK: 6. macOS TCC Permissions Section
+/// Shared macOS TCC permissions inspector content reused by both `AgentSettingsPanel` and `SchedulesAndSkillsSheet`.
+struct AgentPermissionsSettingsContent: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
 
-    private var permissionsSection: some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 AgentSettingsSectionHeader(title: L("macOS TCC & System Permissions", "macOS TCC 与系统权限"))
@@ -2299,9 +2084,19 @@ private final class AntigravityLoginSession {
     var inlineValidationError: String?
     var copiedLink = false
 
-    @ObservationIgnored private var loginTask: Task<Void, Never>?
-    @ObservationIgnored private var copyResetTask: Task<Void, Never>?
-    @ObservationIgnored private var codeContinuation: CheckedContinuation<String?, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var loginTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var copyResetTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var codeContinuation: CheckedContinuation<String?, Never>?
+
+    deinit {
+        let cont = codeContinuation
+        codeContinuation = nil
+        cont?.resume(returning: nil)
+        loginTask?.cancel()
+        loginTask = nil
+        copyResetTask?.cancel()
+        copyResetTask = nil
+    }
 
     var isActive: Bool {
         switch phase {
@@ -2419,11 +2214,25 @@ private final class AntigravityLoginSession {
     }
 
     private func waitForSubmittedCode() async -> String? {
-        await withCheckedContinuation { cont in
-            if let prior = codeContinuation {
-                prior.resume(returning: nil)
+        if Task.isCancelled { return nil }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: nil)
+                    return
+                }
+                if let prior = codeContinuation {
+                    prior.resume(returning: nil)
+                }
+                codeContinuation = cont
             }
-            codeContinuation = cont
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let cont = self.codeContinuation
+                self.codeContinuation = nil
+                cont?.resume(returning: nil)
+            }
         }
     }
 }

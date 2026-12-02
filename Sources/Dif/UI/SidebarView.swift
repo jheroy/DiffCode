@@ -13,11 +13,11 @@ struct SidebarView: View {
     var body: some View {
         let rows = store.projectRows
         let activeByProject = AppEnvironment.isAppStore
-            ? [UUID: [AgentThreadRecord]]()
-            : Self.activeThreadsByProjectID(projects: store.projects, threads: store.agentWorkspace.threads)
+            ? [UUID: [SidebarThreadSummary]]()
+            : Self.activeThreadSummariesByProjectID(projects: store.projects, threads: store.agentWorkspace.sidebarActiveThreads)
         let unlinkedActive = AppEnvironment.isAppStore
-            ? [AgentThreadRecord]()
-            : Self.unlinkedActiveThreads(projects: store.projects, threads: store.agentWorkspace.threads)
+            ? [SidebarThreadSummary]()
+            : Self.unlinkedActiveThreadSummaries(projects: store.projects, threads: store.agentWorkspace.sidebarActiveThreads)
         let draftsByProject = AppEnvironment.isAppStore
             ? [UUID: [AgentDraftThread]]()
             : Self.draftsByProjectID(projects: store.projects, drafts: store.agentWorkspace.visibleDraftThreads)
@@ -29,7 +29,7 @@ struct SidebarView: View {
             return $0 + (activeByProject[pid]?.count ?? 0) + (draftsByProject[pid]?.count ?? 0)
         } + unlinkedActive.count + unlinkedDrafts.count
         let showSettledIsland = !AppEnvironment.isAppStore
-            && (!store.projects.isEmpty || !unlinkedActive.isEmpty || !unlinkedDrafts.isEmpty || !store.agentWorkspace.settledThreads.isEmpty)
+            && (!store.projects.isEmpty || !unlinkedActive.isEmpty || !unlinkedDrafts.isEmpty || !store.agentWorkspace.sidebarSettledThreads.isEmpty)
             && !store.gitMissing
             && !(store.currentProject?.needsAccess ?? false)
 
@@ -144,9 +144,9 @@ struct SidebarView: View {
 
     private func projects(
         rows: [ProjectTree.Row],
-        activeByProject: [UUID: [AgentThreadRecord]],
+        activeByProject: [UUID: [SidebarThreadSummary]],
         draftsByProject: [UUID: [AgentDraftThread]],
-        unlinkedActiveThreads: [AgentThreadRecord],
+        unlinkedActiveThreads: [SidebarThreadSummary],
         unlinkedDrafts: [AgentDraftThread]
     ) -> some View {
         ScrollView {
@@ -206,8 +206,7 @@ struct SidebarView: View {
                                         depth: row.depth,
                                         isWorktreeOwner: project.worktreeOf != nil,
                                         continuingWorktreeTrunkOwnerDepth: continuingTrunkOwnerDepth,
-                                        isSelected: store.agentWorkspace.selectedThread == nil
-                                            && store.agentWorkspace.activeDraftID == draft.id
+                                        isSelected: store.agentWorkspace.activeDraftID == draft.id
                                     )
                                     .frame(height: Self.threadRowHeight)
                                 }
@@ -240,8 +239,7 @@ struct SidebarView: View {
                                     project: nil,
                                     draft: draft,
                                     depth: 0,
-                                    isSelected: store.agentWorkspace.selectedThread == nil
-                                        && store.agentWorkspace.activeDraftID == draft.id
+                                    isSelected: store.agentWorkspace.activeDraftID == draft.id
                                 )
                                 .frame(height: Self.threadRowHeight)
                             }
@@ -326,7 +324,7 @@ struct SidebarView: View {
         item: ProjectRowItem,
         allRows: [ProjectTree.Row],
         projects: [Project],
-        activeByProject: [UUID: [AgentThreadRecord]],
+        activeByProject: [UUID: [SidebarThreadSummary]],
         draftsByProject: [UUID: [AgentDraftThread]]
     ) -> Bool {
         if !(activeByProject[item.project.id]?.isEmpty ?? true) || !(draftsByProject[item.project.id]?.isEmpty ?? true) {
@@ -408,13 +406,15 @@ struct SidebarView: View {
         return (byID, byPath)
     }
 
-    static func owningProject(
-        for thread: AgentThreadRecord,
+    private static func owningProject(
+        projectID: UUID?,
+        worktreePath: String?,
+        repoRootPath: String?,
         byID: [UUID: Project],
         byPath: [String: Project]
     ) -> Project? {
-        let wtMatch = canonicalPath(thread.worktreePath).flatMap { byPath[$0] }
-        if let pid = thread.projectID, let idMatch = byID[pid] {
+        let wtMatch = canonicalPath(worktreePath).flatMap { byPath[$0] }
+        if let pid = projectID, let idMatch = byID[pid] {
             // Prefer a more specific child worktree/subproject when the thread's worktreePath matches one directly.
             if let wtMatch, wtMatch.id != idMatch.id,
                wtMatch.worktreeOf == idMatch.id || wtMatch.url.path.hasPrefix(idMatch.url.path + "/") {
@@ -425,10 +425,38 @@ struct SidebarView: View {
         if let wtMatch {
             return wtMatch
         }
-        if let repoPath = canonicalPath(thread.repoRootPath), let repoMatch = byPath[repoPath] {
+        if let repoPath = canonicalPath(repoRootPath), let repoMatch = byPath[repoPath] {
             return repoMatch
         }
         return nil
+    }
+
+    static func owningProject(
+        for thread: AgentThreadRecord,
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> Project? {
+        owningProject(
+            projectID: thread.projectID,
+            worktreePath: thread.worktreePath,
+            repoRootPath: thread.repoRootPath,
+            byID: byID,
+            byPath: byPath
+        )
+    }
+
+    static func owningProject(
+        for thread: SidebarThreadSummary,
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> Project? {
+        owningProject(
+            projectID: thread.projectID,
+            worktreePath: thread.worktreePath,
+            repoRootPath: thread.repoRootPath,
+            byID: byID,
+            byPath: byPath
+        )
     }
 
     /// Assigns each active (unsettled, non-archived, non-child) thread to at most one owning `Project`,
@@ -450,6 +478,16 @@ struct SidebarView: View {
         return grouped
     }
 
+    static func activeThreadSummariesByProjectID(projects: [Project], threads: [SidebarThreadSummary]) -> [UUID: [SidebarThreadSummary]] {
+        let (byID, byPath) = projectLookup(for: projects)
+        var grouped: [UUID: [SidebarThreadSummary]] = [:]
+        for thread in threads where !thread.isSettled && !thread.isArchived && !thread.origin.isChildThread {
+            guard let owner = owningProject(for: thread, byID: byID, byPath: byPath) else { continue }
+            grouped[owner.id, default: []].append(thread)
+        }
+        return grouped
+    }
+
     static func unlinkedActiveThreads(projects: [Project], threads: [AgentThreadRecord]) -> [AgentThreadRecord] {
         let (byID, byPath) = projectLookup(for: projects)
         return threads
@@ -459,6 +497,14 @@ struct SidebarView: View {
                 if lhs.isPinned != rhs.isPinned { return lhs.isPinned && !rhs.isPinned }
                 return lhs.updatedAt > rhs.updatedAt
             }
+    }
+
+    static func unlinkedActiveThreadSummaries(projects: [Project], threads: [SidebarThreadSummary]) -> [SidebarThreadSummary] {
+        let (byID, byPath) = projectLookup(for: projects)
+        return threads.filter { thread in
+            !thread.isSettled && !thread.isArchived && !thread.origin.isChildThread
+                && owningProject(for: thread, byID: byID, byPath: byPath) == nil
+        }
     }
 
     static func owningDraftProject(
@@ -511,6 +557,33 @@ struct SidebarView: View {
         let threads: [AgentThreadRecord]
     }
 
+    struct SettledThreadSummaryProjectGroup: Identifiable {
+        let id: String
+        let project: Project?
+        let title: String
+        let threads: [SidebarThreadSummary]
+    }
+
+    private static func rootOwningProject(
+        owner: Project?,
+        repoRootPath: String?,
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> Project? {
+        guard let owner else {
+            return nil
+        }
+        if let parentID = owner.worktreeOf, let parent = byID[parentID] {
+            return parent
+        }
+        if let repoPath = canonicalPath(repoRootPath),
+           let rootMatch = byPath[repoPath],
+           rootMatch.worktreeOf == nil {
+            return rootMatch
+        }
+        return owner
+    }
+
     /// Resolves the root repository `Project` for `thread` (collapsing linked worktrees under their parent repository).
     static func rootOwningProject(
         for thread: AgentThreadRecord,
@@ -518,18 +591,26 @@ struct SidebarView: View {
         byID: [UUID: Project],
         byPath: [String: Project]
     ) -> Project? {
-        guard let owner = owningProject(for: thread, byID: byID, byPath: byPath) else {
-            return nil
-        }
-        if let parentID = owner.worktreeOf, let parent = byID[parentID] {
-            return parent
-        }
-        if let repoPath = canonicalPath(thread.repoRootPath),
-           let rootMatch = byPath[repoPath],
-           rootMatch.worktreeOf == nil {
-            return rootMatch
-        }
-        return owner
+        rootOwningProject(
+            owner: owningProject(for: thread, byID: byID, byPath: byPath),
+            repoRootPath: thread.repoRootPath,
+            byID: byID,
+            byPath: byPath
+        )
+    }
+
+    static func rootOwningProject(
+        for thread: SidebarThreadSummary,
+        projects: [Project],
+        byID: [UUID: Project],
+        byPath: [String: Project]
+    ) -> Project? {
+        rootOwningProject(
+            owner: owningProject(for: thread, byID: byID, byPath: byPath),
+            repoRootPath: thread.repoRootPath,
+            byID: byID,
+            byPath: byPath
+        )
     }
 
     /// Groups settled threads by their owning root repository project (or fallback directory/other label),
@@ -538,20 +619,59 @@ struct SidebarView: View {
         _ threads: [AgentThreadRecord],
         projects: [Project]
     ) -> [SettledThreadProjectGroup] {
+        groupSettledItems(
+            threads,
+            projects: projects,
+            projectID: \.projectID,
+            worktreePath: \.worktreePath,
+            repoRootPath: \.repoRootPath,
+            makeGroup: SettledThreadProjectGroup.init
+        )
+    }
+
+    static func groupSettledThreadSummaries(
+        _ threads: [SidebarThreadSummary],
+        projects: [Project]
+    ) -> [SettledThreadSummaryProjectGroup] {
+        groupSettledItems(
+            threads,
+            projects: projects,
+            projectID: \.projectID,
+            worktreePath: \.worktreePath,
+            repoRootPath: \.repoRootPath,
+            makeGroup: SettledThreadSummaryProjectGroup.init
+        )
+    }
+
+    private static func groupSettledItems<Item, Group>(
+        _ items: [Item],
+        projects: [Project],
+        projectID: (Item) -> UUID?,
+        worktreePath: (Item) -> String?,
+        repoRootPath: (Item) -> String?,
+        makeGroup: (String, Project?, String, [Item]) -> Group
+    ) -> [Group] {
         let (byID, byPath) = projectLookup(for: projects)
-        var bucketsByKey: [String: [AgentThreadRecord]] = [:]
+        var bucketsByKey: [String: [Item]] = [:]
         var projectByKey: [String: Project] = [:]
         var titleByKey: [String: String] = [:]
         var orderedUnattachedKeys: [String] = []
 
-        for thread in threads {
-            if let rootProject = rootOwningProject(for: thread, projects: projects, byID: byID, byPath: byPath) {
+        for item in items {
+            let owner = owningProject(
+                projectID: projectID(item),
+                worktreePath: worktreePath(item),
+                repoRootPath: repoRootPath(item),
+                byID: byID,
+                byPath: byPath
+            )
+            if let rootProject = rootOwningProject(owner: owner, repoRootPath: repoRootPath(item), byID: byID, byPath: byPath) {
                 let key = "project:\(rootProject.id.uuidString)"
                 projectByKey[key] = rootProject
                 titleByKey[key] = rootProject.name
-                bucketsByKey[key, default: []].append(thread)
+                bucketsByKey[key, default: []].append(item)
             } else {
-                let fallbackPath = canonicalPath(thread.repoRootPath) ?? canonicalPath(thread.worktreePath)
+                let fallbackPath = canonicalPath(repoRootPath(item)) ?? canonicalPath(worktreePath(item))
                 let key: String
                 let title: String
                 if let fallbackPath, !fallbackPath.isEmpty {
@@ -565,32 +685,32 @@ struct SidebarView: View {
                     orderedUnattachedKeys.append(key)
                     titleByKey[key] = title
                 }
-                bucketsByKey[key, default: []].append(thread)
+                bucketsByKey[key, default: []].append(item)
             }
         }
 
-        var groups: [SettledThreadProjectGroup] = []
+        var groups: [Group] = []
         var emittedKeys: Set<String> = []
         for project in projects where project.worktreeOf == nil {
             let key = "project:\(project.id.uuidString)"
             if let list = bucketsByKey[key], !list.isEmpty {
-                groups.append(SettledThreadProjectGroup(id: key, project: project, title: project.name, threads: list))
+                groups.append(makeGroup(key, project, project.name, list))
                 emittedKeys.insert(key)
             }
         }
         for key in projectByKey.keys.sorted() where !emittedKeys.contains(key) {
             if let list = bucketsByKey[key], !list.isEmpty, let proj = projectByKey[key] {
-                groups.append(SettledThreadProjectGroup(id: key, project: proj, title: proj.name, threads: list))
+                groups.append(makeGroup(key, proj, proj.name, list))
                 emittedKeys.insert(key)
             }
         }
         for key in orderedUnattachedKeys where !emittedKeys.contains(key) {
             if let list = bucketsByKey[key], !list.isEmpty {
-                groups.append(SettledThreadProjectGroup(
-                    id: key,
-                    project: nil,
-                    title: titleByKey[key] ?? L("Other Threads", "其他会话"),
-                    threads: list
+                groups.append(makeGroup(
+                    key,
+                    nil,
+                    titleByKey[key] ?? L("Other Threads", "其他会话"),
+                    list
                 ))
             }
         }
@@ -1296,7 +1416,7 @@ private struct SidebarDraftThreadRow: View {
 
 private struct SidebarActiveThreadRow: View {
     let project: Project?
-    let thread: AgentThreadRecord
+    let thread: SidebarThreadSummary
     var depth: Int
     var isWorktreeOwner: Bool = false
     var continuingWorktreeTrunkOwnerDepth: Int? = nil
@@ -1305,17 +1425,13 @@ private struct SidebarActiveThreadRow: View {
     @Environment(AppStore.self) private var store
     @State private var hovering = false
 
-    private var liveThread: AgentThreadRecord {
-        thread
-    }
-
     private var isWaiting: Bool {
-        liveThread.latestTurnStatus == .waitingApproval
+        thread.latestTurnStatus == .waitingApproval
     }
 
     var body: some View {
-        let current = liveThread
-        let hasUnsentDraft = store.agentWorkspace.hasUnsentInput(for: current.id)
+        let current = thread
+        let hasUnsentDraft = store.agentWorkspace.sidebarThreadIDsWithUnsentDraft.contains(current.id)
         let indent = SidebarTreeGeometry.sessionIndent(ownerDepth: depth, isWorktreeOwner: isWorktreeOwner)
 
         ZStack(alignment: .leading) {
@@ -1329,7 +1445,7 @@ private struct SidebarActiveThreadRow: View {
         HStack(spacing: 6) {
             Button(action: openThread) {
                 HStack(spacing: 6) {
-                    statusIndicator
+                    statusIndicator(hasUnsentDraft: hasUnsentDraft)
                         .frame(width: UI.s(14), height: UI.s(14))
 
                     Text(current.title)
@@ -1345,13 +1461,12 @@ private struct SidebarActiveThreadRow: View {
                             .help(L("Has unsent draft input", "有未发送的草稿内容"))
                     }
 
-                    let subagents = current.subagentEntries
-                    if !subagents.isEmpty {
-                        let liveCount = subagents.filter(\.status.isActive).count
+                    if current.subagentCount > 0 {
+                        let liveCount = current.activeSubagentCount
                         HStack(spacing: 2.5) {
                             Image(systemName: "point.3.connected.trianglepath.dotted")
                                 .font(.ui(size: 8.5, weight: .semibold))
-                            Text("\(subagents.count)")
+                            Text("\(current.subagentCount)")
                                 .font(.code(9))
                         }
                         .foregroundStyle(liveCount > 0 ? Color.indigo : Color.difText3)
@@ -1360,7 +1475,7 @@ private struct SidebarActiveThreadRow: View {
                         .background(
                             Capsule().fill((liveCount > 0 ? Color.indigo : Color.difText3).opacity(0.14))
                         )
-                        .help(L("\(subagents.count) subagent session(s)", "\(subagents.count) 个 Subagent 会话"))
+                        .help(L("\(current.subagentCount) subagent session(s)", "\(current.subagentCount) 个 Subagent 会话"))
                     }
 
                     Spacer(minLength: 4)
@@ -1421,8 +1536,10 @@ private struct SidebarActiveThreadRow: View {
             }
 
             Button {
-                AgentSnapshotClipboard.copySessionMetadata(current)
-                store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+                if let record = store.agentWorkspace.thread(forID: current.id) {
+                    AgentSnapshotClipboard.copySessionMetadata(record)
+                    store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+                }
             } label: {
                 Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
             }
@@ -1471,13 +1588,13 @@ private struct SidebarActiveThreadRow: View {
     }
 
     @ViewBuilder
-    private var statusIndicator: some View {
-        let current = liveThread
+    private func statusIndicator(hasUnsentDraft: Bool) -> some View {
+        let current = thread
         if let pendingInput = current.pendingInputKind {
             AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
         } else if current.isRunning {
-            AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: current))
-        } else if store.agentWorkspace.hasUnsentInput(for: current.id) {
+            AlmaWorkingDotGrid(phase: current.dotIndicatorPhase)
+        } else if hasUnsentDraft {
             Image(systemName: "square.and.pencil")
                 .font(.ui(size: 10.5, weight: .semibold))
                 .foregroundStyle(Color.orange)
@@ -1501,7 +1618,7 @@ private struct SidebarActiveThreadRow: View {
     }
 
     private func openThread() {
-        SidebarView.openThread(liveThread.id, in: project, store: store)
+        SidebarView.openThread(thread.id, in: project, store: store)
     }
 }
 
@@ -1512,8 +1629,8 @@ private struct SidebarSettledThreadsPanel: View {
     @State private var searchText = ""
     @State private var collapsedGroupKeys: Set<String> = []
 
-    private var filteredThreads: [AgentThreadRecord] {
-        let source = store.agentWorkspace.settledThreads
+    private var filteredThreads: [SidebarThreadSummary] {
+        let source = store.agentWorkspace.sidebarSettledThreads
         let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return source }
         let (byID, byPath) = SidebarView.projectLookup(for: store.projects)
@@ -1532,7 +1649,7 @@ private struct SidebarSettledThreadsPanel: View {
     }
 
     var body: some View {
-        let allSettled = store.agentWorkspace.settledThreads
+        let allSettled = store.agentWorkspace.sidebarSettledThreads
         let items = filteredThreads
         let (byID, byPath) = SidebarView.projectLookup(for: store.projects)
 
@@ -1613,7 +1730,7 @@ private struct SidebarSettledThreadsPanel: View {
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         if groupByProject {
-                            let groups = SidebarView.groupSettledThreads(items, projects: store.projects)
+                            let groups = SidebarView.groupSettledThreadSummaries(items, projects: store.projects)
                             ForEach(groups) { group in
                                 let isCollapsed = collapsedGroupKeys.contains(group.id)
                                 settledGroupHeader(group, isCollapsed: isCollapsed)
@@ -1665,7 +1782,7 @@ private struct SidebarSettledThreadsPanel: View {
         }
     }
 
-    private func settledGroupHeader(_ group: SidebarView.SettledThreadProjectGroup, isCollapsed: Bool) -> some View {
+    private func settledGroupHeader(_ group: SidebarView.SettledThreadSummaryProjectGroup, isCollapsed: Bool) -> some View {
         Button {
             withAnimation(.almaDisclosureSpring) {
                 if isCollapsed {
@@ -1716,7 +1833,7 @@ private struct SidebarSettledThreadsPanel: View {
         .difHelp(isCollapsed ? L("Expand settled threads in \(group.title)", "展开 \(group.title) 的已收尾会话") : L("Collapse settled threads in \(group.title)", "折叠 \(group.title) 的已收尾会话"))
     }
 
-    private func subtitle(for thread: AgentThreadRecord, owner: Project?, omitRootProjectName: Bool) -> String {
+    private func subtitle(for thread: SidebarThreadSummary, owner: Project?, omitRootProjectName: Bool) -> String {
         var parts: [String] = []
         if let owner {
             let rootName = owner.worktreeOf.flatMap { store.project($0)?.name }
@@ -1751,7 +1868,7 @@ private struct SidebarSettledThreadsPanel: View {
 }
 
 private struct SidebarSettledThreadRow: View {
-    let thread: AgentThreadRecord
+    let thread: SidebarThreadSummary
     let ownerProject: Project?
     let iconProject: Project?
     let subtitle: String
@@ -1792,7 +1909,7 @@ private struct SidebarSettledThreadRow: View {
                         if let pendingInput = thread.pendingInputKind {
                             AlmaPendingInputStatusIcon(kind: pendingInput, size: 11)
                         } else if thread.isRunning {
-                            AlmaWorkingDotGrid(phase: AlmaDotIndicatorPhase.resolve(for: thread))
+                            AlmaWorkingDotGrid(phase: thread.dotIndicatorPhase)
                         } else if let name = fallbackProjectName {
                             ProjectAvatar(
                                 name: name,
@@ -1853,7 +1970,6 @@ private struct SidebarSettledThreadRow: View {
                 .strokeBorder(isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear), lineWidth: 0.75)
         )
         .onHover { hovering = $0 }
-        .help(subtitle.isEmpty ? thread.title : "\(thread.title)\n\(subtitle)")
         .contextMenu {
             Button {
                 openThread()
@@ -1869,8 +1985,10 @@ private struct SidebarSettledThreadRow: View {
             }
 
             Button {
-                AgentSnapshotClipboard.copySessionMetadata(thread)
-                store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+                if let record = store.agentWorkspace.thread(forID: thread.id) {
+                    AgentSnapshotClipboard.copySessionMetadata(record)
+                    store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+                }
             } label: {
                 Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
             }

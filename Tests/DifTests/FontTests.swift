@@ -521,4 +521,14 @@ final class FontTests: XCTestCase {
         XCTAssertEqual(reloaded.activeMarkdownBrightnessPreset, .balanced)
         XCTAssertFalse(reloaded.hasCustomMarkdownTextBrightness)
     }
+
+    @MainActor
+    func testIncrementalMainActorFontDiscoveryMatchesSyncLists() async {
+        let incremental = await SystemFonts.loadInstalledFontFamiliesIncrementally(batchSize: 16)
+        XCTAssertEqual(incremental.all, SystemFonts.installed())
+        XCTAssertEqual(incremental.monospace, MonospaceFonts.installed())
+        XCTAssertFalse(incremental.all.contains { $0.hasPrefix(".") })
+        XCTAssertFalse(incremental.monospace.contains { $0.hasPrefix(".") })
+        XCTAssertTrue(incremental.monospace.contains("Menlo"))
+    }
 }
