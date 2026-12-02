@@ -98,13 +98,22 @@ actor ConnectVCSService {
     private var prCacheMisses: Int = 0
     private let generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)?
     private let onRepoMutated: (@Sendable (_ cwd: String) async -> Void)?
+    private let autoFetchCoordinator: GitAutoFetchCoordinator
+    private let shouldAutoFetch: @Sendable () async -> Bool
+    private let pollIntervalNs: UInt64
 
     init(
         generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)? = nil,
-        onRepoMutated: (@Sendable (_ cwd: String) async -> Void)? = nil
+        onRepoMutated: (@Sendable (_ cwd: String) async -> Void)? = nil,
+        autoFetchCoordinator: GitAutoFetchCoordinator = .shared,
+        shouldAutoFetch: @escaping @Sendable () async -> Bool = { true },
+        pollIntervalNs: UInt64 = ConnectVCSService.fallbackPollIntervalNs
     ) {
         self.generateCommitMessageHook = generateCommitMessageHook
         self.onRepoMutated = onRepoMutated
+        self.autoFetchCoordinator = autoFetchCoordinator
+        self.shouldAutoFetch = shouldAutoFetch
+        self.pollIntervalNs = max(10_000_000, pollIntervalNs)
     }
 
     func prCacheStats() -> (hits: Int, misses: Int) {
@@ -619,7 +628,8 @@ actor ConnectVCSService {
     func computeRemoteStatus(
         cwd: String,
         refreshUpstream: Bool = false,
-        forceRefreshPR: Bool = false
+        forceRefreshPR: Bool = false,
+        bypassAutoFetchRateLimit: Bool = false
     ) async -> JSONValue {
         let canonical = Self.canonicalCwd(cwd)
         let dir = URL(fileURLWithPath: canonical, isDirectory: true)
@@ -628,17 +638,27 @@ actor ConnectVCSService {
         }
         let worktreeRoot = repoInfo.worktreeRoot
         let currentBranch = await Self.currentBranchName(in: worktreeRoot)
-        let remotes = await Self.listRemotes(in: worktreeRoot)
+        let remoteEndpoints = await GitRemoteInspector.fetchRemotes(in: worktreeRoot)
+        let remotes = remoteEndpoints.map(\.name)
         let defaultBranch = await Self.resolveDefaultBranch(in: worktreeRoot, remotes: remotes)
 
-        if refreshUpstream, !remotes.isEmpty, let currentBranch, Self.isSafeGitRef(currentBranch) {
-            let primaryRemote = remotes.contains("origin") ? "origin" : (remotes.first ?? "origin")
-            _ = try? await Git.run(
-                ["fetch", "--quiet", "--no-tags", "--", primaryRemote, currentBranch],
-                in: worktreeRoot,
-                okStatuses: [0, 1, 128],
-                environment: Self.nonInteractiveGitEnv
-            )
+        if refreshUpstream,
+           !remoteEndpoints.isEmpty,
+           let targetRemote = await GitRemoteInspector.preferredRemoteName(in: worktreeRoot, remotes: remoteEndpoints) {
+            let allowFetch: Bool
+            if bypassAutoFetchRateLimit {
+                allowFetch = true
+            } else {
+                allowFetch = await shouldAutoFetch()
+            }
+            if allowFetch {
+                _ = await autoFetchCoordinator.fetch(
+                    in: worktreeRoot,
+                    targetRemote: targetRemote,
+                    prune: false,
+                    bypassRateLimit: bypassAutoFetchRateLimit
+                )
+            }
         }
 
         var hasUpstream = false
@@ -681,10 +701,12 @@ actor ConnectVCSService {
             }
         }
 
+        let hasGitHubRemote = remoteEndpoints.contains(where: \.isGitHub)
         let prJSON = await lookupCachedOpenPR(
             in: worktreeRoot,
             branch: currentBranch,
-            forceRefresh: forceRefreshPR
+            forceRefresh: forceRefreshPR,
+            hasGitHubRemote: hasGitHubRemote
         )
 
         return .object([
@@ -699,7 +721,8 @@ actor ConnectVCSService {
     private func lookupCachedOpenPR(
         in worktreeRoot: URL,
         branch: String?,
-        forceRefresh: Bool
+        forceRefresh: Bool,
+        hasGitHubRemote: Bool = true
     ) async -> JSONValue {
         guard let branch, !branch.isEmpty, Self.isSafeGitRef(branch) else {
             return .null
@@ -713,8 +736,30 @@ actor ConnectVCSService {
             return cached.value
         }
         prCacheMisses += 1
-        let fetched = await Self.lookupOpenPRForCurrentBranch(in: worktreeRoot, branch: branch)
+
+        // Skip `gh pr view` completely on non-GitHub remotes (e.g. self-hosted GitLab).
+        guard hasGitHubRemote else {
+            prCacheByKey[cacheKey] = CachedPRLookup(value: .null, fetchedAt: now)
+            trimPRCacheIfNeeded()
+            return .null
+        }
+
+        if !forceRefresh, await autoFetchCoordinator.isGitHubHostRateLimited("github.com") {
+            return prCacheByKey[cacheKey]?.value ?? .null
+        }
+
+        let lookup = await Self.lookupOpenPRForCurrentBranchWithDiagnostics(in: worktreeRoot, branch: branch)
+        if let errMsg = lookup.rateLimitError {
+            await autoFetchCoordinator.recordExternalGitHubRateLimit(host: "github.com", message: errMsg)
+            return prCacheByKey[cacheKey]?.value ?? .null
+        }
+        let fetched = lookup.value
         prCacheByKey[cacheKey] = CachedPRLookup(value: fetched, fetchedAt: Date())
+        trimPRCacheIfNeeded()
+        return fetched
+    }
+
+    private func trimPRCacheIfNeeded() {
         if prCacheByKey.count > Self.maxPRCacheEntries {
             let overflow = prCacheByKey.count - Self.maxPRCacheEntries
             let oldest = prCacheByKey
@@ -725,16 +770,25 @@ actor ConnectVCSService {
                 prCacheByKey.removeValue(forKey: key)
             }
         }
-        return fetched
     }
 
     static func detectSourceControlProvider(gitCommonDir: URL) -> JSONValue? {
         guard let urlOut = try? String(
             contentsOf: gitCommonDir.appendingPathComponent("config"),
             encoding: .utf8
-        ), urlOut.lowercased().contains("github.com") else {
+        ) else {
             return nil
         }
+        let hasGitHubURL = urlOut
+            .split(whereSeparator: \.isNewline)
+            .contains { line in
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                guard trimmed.lowercased().hasPrefix("url") else { return false }
+                guard let eqIdx = trimmed.firstIndex(of: "=") else { return false }
+                let rawURL = String(trimmed[trimmed.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+                return GitRemoteHostClassifier.classify(url: rawURL).isGitHub
+            }
+        guard hasGitHubURL else { return nil }
         return .object([
             "kind": .string("github"),
             "label": .string("GitHub"),
@@ -742,14 +796,31 @@ actor ConnectVCSService {
     }
 
     private static func lookupOpenPRForCurrentBranch(in worktreeRoot: URL, branch: String?) async -> JSONValue {
+        await lookupOpenPRForCurrentBranchWithDiagnostics(in: worktreeRoot, branch: branch).value
+    }
+
+    private static func lookupOpenPRForCurrentBranchWithDiagnostics(
+        in worktreeRoot: URL,
+        branch: String?
+    ) async -> (value: JSONValue, rateLimitError: String?) {
         guard let branch, !branch.isEmpty, isSafeGitRef(branch), let ghPath = resolveExecutable("gh") else {
-            return .null
+            return (.null, nil)
         }
-        guard let out = try? await runProcessString(
-            executable: ghPath,
-            args: ["pr", "view", branch, "--json", "number,title,url,baseRefName,headRefName,state,isDraft,updatedAt"],
-            cwd: worktreeRoot
-        ), let data = out.data(using: .utf8),
+        let out: String
+        do {
+            out = try await runProcessString(
+                executable: ghPath,
+                args: ["pr", "view", branch, "--json", "number,title,url,baseRefName,headRefName,state,isDraft,updatedAt"],
+                cwd: worktreeRoot
+            )
+        } catch {
+            let msg = error.localizedDescription
+            if GitAutoFetchCoordinator.isRateLimitErrorMessage(msg) {
+                return (.null, msg)
+            }
+            return (.null, nil)
+        }
+        guard let data = out.data(using: .utf8),
               let json = try? JSONDecoder().decode(JSONValue.self, from: data),
               let obj = json.objectValue,
               let number = obj["number"]?.intValue, number > 0,
@@ -757,7 +828,7 @@ actor ConnectVCSService {
               let url = obj["url"]?.stringValue,
               let baseRef = obj["baseRefName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
               let headRef = obj["headRefName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
-            return .null
+            return (.null, nil)
         }
         let rawState = (obj["state"]?.stringValue ?? "OPEN").lowercased()
         let state: String
@@ -780,7 +851,7 @@ actor ConnectVCSService {
         if let updatedAt = obj["updatedAt"]?.stringValue {
             prObj["updatedAt"] = .string(updatedAt)
         }
-        return .object(prObj)
+        return (.object(prObj), nil)
     }
 
     private static func mergeLocalAndRemoteStatus(local: JSONValue, remote: JSONValue) -> JSONValue {
@@ -826,6 +897,17 @@ actor ConnectVCSService {
             lastRemoteJSON: includeRemote ? remote : nil
         )
         await ensureWatcherAndPollTask(for: canonical)
+        if includeRemote {
+            Task { [weak self] in
+                guard let self else { return }
+                await self.broadcastUpdate(
+                    for: canonical,
+                    refreshRemote: true,
+                    forceRefreshPR: false,
+                    bypassAutoFetchRateLimit: false
+                )
+            }
+        }
 
         return StatusSubscription(
             initialSnapshot: initialSnapshot,
@@ -913,15 +995,33 @@ actor ConnectVCSService {
         }
 
         if pollTasksByCwd[cwd] == nil {
-            // Low-frequency fallback timer (30s) handles external/remote transitions without 2.5s git+gh storms.
+            // Low-frequency periodic timer checks remote updates for `includeRemote` subscribers;
+            // GitHub remotes remain guarded by cooldown/backoff while non-GitHub remotes fetch freely.
+            let sleepNs = pollIntervalNs
             pollTasksByCwd[cwd] = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: Self.fallbackPollIntervalNs)
+                    try? await Task.sleep(nanoseconds: sleepNs)
                     if Task.isCancelled { break }
-                    await self?.broadcastUpdate(for: cwd, refreshRemote: false)
+                    await self?.handlePeriodicPoll(for: cwd)
                 }
             }
         }
+    }
+
+    private func handlePeriodicPoll(for cwd: String) async {
+        let wantsRemote = statusObserversByCwd[cwd]?.values.contains(where: \.includeRemote) ?? false
+        let allowAutoFetch: Bool
+        if wantsRemote {
+            allowAutoFetch = await shouldAutoFetch()
+        } else {
+            allowAutoFetch = false
+        }
+        await broadcastUpdate(
+            for: cwd,
+            refreshRemote: allowAutoFetch,
+            forceRefreshPR: false,
+            bypassAutoFetchRateLimit: false
+        )
     }
 
     private func scheduleDebouncedWatcherUpdate(for cwd: String) {
@@ -983,7 +1083,13 @@ actor ConnectVCSService {
         }
     }
 
-    private func broadcastUpdate(for rawCwd: String, refreshRemote: Bool, notifyHost: Bool = false) async {
+    private func broadcastUpdate(
+        for rawCwd: String,
+        refreshRemote: Bool,
+        forceRefreshPR: Bool? = nil,
+        bypassAutoFetchRateLimit: Bool = false,
+        notifyHost: Bool = false
+    ) async {
         let cwd = Self.canonicalCwd(rawCwd)
         if notifyHost {
             await onRepoMutated?(cwd)
@@ -1007,7 +1113,12 @@ actor ConnectVCSService {
             }
             let wantsRemote = statusObserversByCwd[cwd]?.values.contains(where: \.includeRemote) ?? false
             if wantsRemote {
-                remote = await computeRemoteStatus(cwd: cwd, refreshUpstream: refreshRemote, forceRefreshPR: refreshRemote)
+                remote = await computeRemoteStatus(
+                    cwd: cwd,
+                    refreshUpstream: refreshRemote,
+                    forceRefreshPR: forceRefreshPR ?? refreshRemote,
+                    bypassAutoFetchRateLimit: bypassAutoFetchRateLimit
+                )
             }
         } else if hasBranch {
             branchStatus = await computeBranchStatus(cwd: cwd)
@@ -1025,10 +1136,15 @@ actor ConnectVCSService {
             throw ConnectVCSError.gitCommand(operation: "vcs.refreshStatus", command: "git status", cwd: "", detail: "Missing cwd.")
         }
         let localOnly = obj["localOnly"]?.boolValue ?? false
-        let forceRefreshPR = obj["forceRefresh"]?.boolValue ?? false
+        let forceRefresh = obj["forceRefresh"]?.boolValue ?? false
         let canonical = Self.canonicalCwd(rawCwd)
         let local = await computeLocalStatus(cwd: canonical, includeBranchChanges: true)
-        let remote = await computeRemoteStatus(cwd: canonical, refreshUpstream: !localOnly, forceRefreshPR: forceRefreshPR)
+        let remote = await computeRemoteStatus(
+            cwd: canonical,
+            refreshUpstream: !localOnly,
+            forceRefreshPR: forceRefresh,
+            bypassAutoFetchRateLimit: forceRefresh
+        )
         let branchStatus: JSONValue = .object([
             "refName": local["refName"] ?? .null,
             "isRepo": local["isRepo"] ?? .bool(false),

@@ -236,6 +236,7 @@ extension AppStore {
         runActivity(L("Fetching…", "正在获取…"), cancellable: true, in: project) { [weak self] in
             do {
                 try await Git.fetch(in: project.url)
+                await GitAutoFetchCoordinator.shared.clearBackoff(in: project.url)
                 let counts = try? await Git.runString(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"], in: project.url)
                 guard let self else { return }
                 self.afterBranchesChanged(project)

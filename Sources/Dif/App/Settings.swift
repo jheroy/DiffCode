@@ -276,6 +276,32 @@ final class Settings {
     /// Automatically open the 3-way merge window whenever Git stops at merge/rebase/cherry-pick/stash conflicts.
     var autoOpenThreeWayMerge: Bool
 
+    /// How often background auto-fetch checks remotes while the window is visible.
+    enum AutoFetchInterval: Int, CaseIterable, Sendable {
+        case seconds30 = 30
+        case minute1 = 60
+        case minutes2 = 120
+        case minutes5 = 300
+        case minutes15 = 900
+
+        var duration: TimeInterval { TimeInterval(rawValue) }
+
+        var title: String {
+            switch self {
+            case .seconds30: return L("30 sec", "30 秒")
+            case .minute1: return L("1 min", "1 分钟")
+            case .minutes2: return L("2 min", "2 分钟")
+            case .minutes5: return L("5 min", "5 分钟")
+            case .minutes15: return L("15 min", "15 分钟")
+            }
+        }
+    }
+
+    /// Automatically fetches remote commits in the background (GitHub remotes apply cooldown/backoff; non-GitHub remotes do not).
+    var autoFetchEnabled: Bool
+    /// Interval between background auto-fetch checks when enabled.
+    var autoFetchInterval: AutoFetchInterval
+
     /// How cross-file LSP jumps open a target file that has Git changes.
     enum LSPJumpOpenMode: String, CaseIterable, Sendable {
         case file
@@ -947,6 +973,13 @@ final class Settings {
         renderMarkdownPreview = defaults.bool(forKey: "renderMarkdownPreview")
         keepGlassWhenInactive = defaults.object(forKey: "keepGlassWhenInactive") as? Bool ?? true
         autoOpenThreeWayMerge = defaults.object(forKey: "autoOpenThreeWayMerge") as? Bool ?? true
+        autoFetchEnabled = defaults.object(forKey: "autoFetchEnabled") as? Bool ?? true
+        if let rawFetchInterval = defaults.object(forKey: "autoFetchIntervalSeconds") as? Int,
+           let parsedFetchInterval = AutoFetchInterval(rawValue: rawFetchInterval) {
+            autoFetchInterval = parsedFetchInterval
+        } else {
+            autoFetchInterval = .seconds30
+        }
         lspJumpOpenMode = LSPJumpOpenMode(rawValue: defaults.string(forKey: "lspJumpOpenMode") ?? "") ?? .file
         if let rawTimeout = defaults.object(forKey: "lspIdleTimeoutSeconds") as? Int,
            let parsedTimeout = LSPIdleTimeout(rawValue: rawTimeout) {
@@ -1280,6 +1313,8 @@ final class Settings {
         snapshot["renderMarkdownPreview"] = .bool(renderMarkdownPreview)
         snapshot["keepGlassWhenInactive"] = .bool(keepGlassWhenInactive)
         snapshot["autoOpenThreeWayMerge"] = .bool(autoOpenThreeWayMerge)
+        snapshot["autoFetchEnabled"] = .bool(autoFetchEnabled)
+        snapshot["autoFetchIntervalSeconds"] = .int(autoFetchInterval.rawValue)
         snapshot["lspJumpOpenMode"] = .string(lspJumpOpenMode.rawValue)
         snapshot["lspIdleTimeoutSeconds"] = .int(lspIdleTimeout.rawValue)
         snapshot["aiCommitProvider"] = .string(aiCommitProvider.rawValue)
@@ -1408,6 +1443,8 @@ final class Settings {
         persistIfChanged(.bool(renderMarkdownPreview), forKey: "renderMarkdownPreview")
         persistIfChanged(.bool(keepGlassWhenInactive), forKey: "keepGlassWhenInactive")
         persistIfChanged(.bool(autoOpenThreeWayMerge), forKey: "autoOpenThreeWayMerge")
+        persistIfChanged(.bool(autoFetchEnabled), forKey: "autoFetchEnabled")
+        persistIfChanged(.int(autoFetchInterval.rawValue), forKey: "autoFetchIntervalSeconds")
         persistIfChanged(.string(lspJumpOpenMode.rawValue), forKey: "lspJumpOpenMode")
         persistIfChanged(.int(lspIdleTimeout.rawValue), forKey: "lspIdleTimeoutSeconds")
         persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiCommitProvider")

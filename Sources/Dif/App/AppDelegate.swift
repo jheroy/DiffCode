@@ -208,6 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         store.settings.save()
+        store.stopAutoFetch()
         store.flushAllPersistedAIGroups()
         store.flushAllPersistedLogStates()
         store.terminals.terminateAll()

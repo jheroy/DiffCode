@@ -242,6 +242,10 @@ final class AppStore {
     }
     @ObservationIgnored private var toastWork: DispatchWorkItem?
     @ObservationIgnored private var memoryTimer: Timer?
+    @ObservationIgnored private var autoFetchTimer: Timer?
+    @ObservationIgnored private var autoFetchTimerInterval: TimeInterval = 0
+    @ObservationIgnored private var autoFetchSweepTask: Task<Void, Never>?
+    @ObservationIgnored private var autoFetchTargetTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private weak var responderBeforePopup: NSResponder?
     @ObservationIgnored private var panelsBeforeMaximize: (sidebar: Bool, list: Bool)?
 
@@ -374,7 +378,172 @@ final class AppStore {
             updateMemoryReadout()
         }
         terminals.updatePolling()
+        updateAutoFetchTimer()
         if visible { windowBecameVisible() }
+    }
+
+    func applyAutoFetchSettings() {
+        updateAutoFetchTimer()
+        if settings.autoFetchEnabled, isWindowVisible {
+            scheduleAutoFetchVisibleProjects()
+        } else if !settings.autoFetchEnabled {
+            stopAutoFetch()
+        }
+    }
+
+    func stopAutoFetch() {
+        autoFetchTimer?.invalidate()
+        autoFetchTimer = nil
+        autoFetchTimerInterval = 0
+        autoFetchSweepTask?.cancel()
+        autoFetchSweepTask = nil
+        for task in autoFetchTargetTasks.values { task.cancel() }
+        autoFetchTargetTasks.removeAll()
+    }
+
+    private func updateAutoFetchTimer() {
+        let needed = isWindowVisible && settings.autoFetchEnabled && !gitMissing
+        let interval = settings.autoFetchInterval.duration
+        if needed {
+            if autoFetchTimer != nil && autoFetchTimerInterval == interval {
+                return
+            }
+            autoFetchTimer?.invalidate()
+            let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.scheduleAutoFetchVisibleProjects() }
+            }
+            timer.tolerance = min(5, max(1, interval * 0.15))
+            RunLoop.main.add(timer, forMode: .common)
+            autoFetchTimer = timer
+            autoFetchTimerInterval = interval
+        } else if let timer = autoFetchTimer {
+            timer.invalidate()
+            autoFetchTimer = nil
+            autoFetchTimerInterval = 0
+        }
+    }
+
+    private static func commonDirKey(for rootURL: URL) -> String {
+        if let local = Git.resolveLocalGitDirectories(in: rootURL) {
+            return local.commonDir.standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        return rootURL.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private func eligibleAutoFetchTargets(prioritizing preferred: Project?) -> [(commonDirKey: String, rootURL: URL)] {
+        var ordered: [Project] = []
+        ordered.reserveCapacity(projects.count)
+        if let preferred {
+            ordered.append(preferred)
+        }
+        for p in projects where p.id != preferred?.id {
+            ordered.append(p)
+        }
+
+        var seenKeys = Set<String>()
+        var targets: [(commonDirKey: String, rootURL: URL)] = []
+        for project in ordered {
+            guard !project.needsAccess,
+                  !project.isDormant,
+                  project.activity == nil,
+                  FileManager.default.fileExists(atPath: project.url.path) else { continue }
+            let key = Self.commonDirKey(for: project.url)
+            guard seenKeys.insert(key).inserted else { continue }
+            targets.append((key, project.url))
+        }
+        return targets
+    }
+
+    /// Triggers background auto-fetch for all visible non-dormant repositories (prioritizing the selected one).
+    func scheduleAutoFetchVisibleProjects() {
+        guard settings.autoFetchEnabled,
+              !gitMissing,
+              isWindowVisible,
+              autoFetchSweepTask == nil else { return }
+        let targets = eligibleAutoFetchTargets(prioritizing: currentProject)
+        guard !targets.isEmpty else { return }
+
+        autoFetchSweepTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.autoFetchSweepTask = nil }
+
+            let maxConcurrent = 2
+            var index = 0
+            await withTaskGroup(of: (String, GitAutoFetchCoordinator.RepoAutoFetchResult).self) { group in
+                let initialCount = min(maxConcurrent, targets.count)
+                for _ in 0..<initialCount {
+                    let target = targets[index]
+                    index += 1
+                    group.addTask {
+                        let result = await GitAutoFetchCoordinator.shared.fetch(
+                            in: target.rootURL,
+                            targetRemote: nil,
+                            prune: true,
+                            bypassRateLimit: false
+                        )
+                        return (target.commonDirKey, result)
+                    }
+                }
+                while let (commonDirKey, result) = await group.next() {
+                    if Task.isCancelled { break }
+                    self.handleAutoFetchCompletion(commonDirKey: commonDirKey, result: result)
+                    if index < targets.count {
+                        let nextTarget = targets[index]
+                        index += 1
+                        group.addTask {
+                            let nextResult = await GitAutoFetchCoordinator.shared.fetch(
+                                in: nextTarget.rootURL,
+                                targetRemote: nil,
+                                prune: true,
+                                bypassRateLimit: false
+                            )
+                            return (nextTarget.commonDirKey, nextResult)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Triggers background auto-fetch for a single project (e.g., on project/worktree switch).
+    func scheduleAutoFetch(for project: Project) {
+        guard settings.autoFetchEnabled,
+              !gitMissing,
+              !project.needsAccess,
+              !project.isDormant,
+              project.activity == nil,
+              FileManager.default.fileExists(atPath: project.url.path) else { return }
+        let commonDirKey = Self.commonDirKey(for: project.url)
+        guard autoFetchTargetTasks[commonDirKey] == nil else { return }
+        let rootURL = project.url
+        autoFetchTargetTasks[commonDirKey] = Task { @MainActor [weak self] in
+            defer { self?.autoFetchTargetTasks.removeValue(forKey: commonDirKey) }
+            let result = await GitAutoFetchCoordinator.shared.fetch(
+                in: rootURL,
+                targetRemote: nil,
+                prune: true,
+                bypassRateLimit: false
+            )
+            guard let self, !Task.isCancelled else { return }
+            self.handleAutoFetchCompletion(commonDirKey: commonDirKey, result: result)
+        }
+    }
+
+    private func handleAutoFetchCompletion(commonDirKey: String, result: GitAutoFetchCoordinator.RepoAutoFetchResult) {
+        guard result.didUpdateRefs else { return }
+        for project in projects where !project.needsAccess && !project.isDormant {
+            guard Self.commonDirKey(for: project.url) == commonDirKey else { continue }
+            if project.tab == .log && project.logAllBranches {
+                project.logStale = true
+            }
+            project.refresh()
+            if popup == .gitGraph, gitGraph.projectID == project.id {
+                gitGraph.reload()
+            }
+            if !AppEnvironment.isAppStore {
+                refreshBranchesForAgent(at: project.url.path)
+            }
+        }
     }
 
     private func updateMemoryReadout() {
@@ -412,6 +581,7 @@ final class AppStore {
     /// Refreshes deferred while the window was hidden run now, plus any visible project whose git metadata
     /// updated while occluded or coalesced (probed off the main thread to avoid foreground hitching).
     func windowBecameVisible() {
+        scheduleAutoFetchVisibleProjects()
         var probes: [Project.GitMetadataRefreshProbe] = []
         probes.reserveCapacity(projects.count)
         for project in projects {
@@ -1223,6 +1393,7 @@ final class AppStore {
         }
         updateDormancy()
         worktree.refresh()
+        scheduleAutoFetch(for: worktree)
         if !hadSavedStateForTarget {
             applyEmptyChangesLogDefaultIfNeeded(in: worktree)
         }
@@ -1259,6 +1430,7 @@ final class AppStore {
         }
         updateDormancy()
         project.refresh()
+        scheduleAutoFetch(for: project)
         if !hadSavedStateForTarget {
             applyEmptyChangesLogDefaultIfNeeded(in: project)
         }

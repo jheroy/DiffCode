@@ -5400,6 +5400,9 @@ extension AppStore {
             onRepoMutated: { @MainActor [weak self] cwd in
                 self?.refreshProjectsMatchingWorkspacePath(cwd)
             },
+            shouldAutoFetch: { @MainActor [weak self] in
+                self?.settings.autoFetchEnabled ?? true
+            },
             getTurnDiff: { threadID, fromTurnCount, toTurnCount in
                 await Self.computeTurnDiff(
                     orchestration: coordinator.orchestration,
