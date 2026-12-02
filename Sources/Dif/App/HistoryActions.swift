@@ -590,6 +590,39 @@ extension AppStore {
         })
         if !AppEnvironment.isAppStore {
             let targets = menuCommits(commit, picked: project.selectedCommitIDs, in: project.commits)
+            let presets = settings.effectiveReviewPromptPresets
+            if project.isReviewingCommits {
+                menu.addItem(ClosureMenuItem(L("Cancel Code Review", "取消代码审查")) { [weak self] in
+                    self?.cancelAIReview(in: project)
+                })
+            } else {
+                let reviewTitle = targets.count == 1
+                    ? L("Review Commit with AI", "使用 AI 审查此提交")
+                    : L("Review \(targets.count) Commits with AI", "使用 AI 审查这 \(targets.count) 个提交")
+                if presets.count > 1 {
+                    let parentItem = NSMenuItem(title: reviewTitle, action: nil, keyEquivalent: "")
+                    let sub = NSMenu()
+                    let defaultID = settings.defaultReviewPromptPresetID
+                    for preset in presets {
+                        let label = preset.id == defaultID
+                            ? L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）")
+                            : preset.displayName
+                        sub.addItem(ClosureMenuItem(label) { [weak self] in
+                            self?.reviewCommits(targets, in: project, promptPreset: preset)
+                        })
+                    }
+                    sub.addItem(.separator())
+                    sub.addItem(ClosureMenuItem(L("Manage Review Prompts…", "管理审查提示词…")) { [weak self] in
+                        self?.openReviewPromptSettings()
+                    })
+                    parentItem.submenu = sub
+                    menu.addItem(parentItem)
+                } else {
+                    menu.addItem(ClosureMenuItem(reviewTitle) { [weak self] in
+                        self?.reviewCommits(targets, in: project)
+                    })
+                }
+            }
             let title = targets.count == 1
                 ? L("Group Commit with AI", "使用 AI 分组此提交")
                 : L("Group \(targets.count) Commits with AI", "使用 AI 分组这 \(targets.count) 个提交")

@@ -941,6 +941,128 @@ final class AICodeReviewerTests: XCTestCase {
             XCTFail("Expected .executionFailed for authenticationRequired")
         }
     }
+
+    func testCustomPromptPresetsPlaceholderSubstitutionAndAutoLinkFallback() {
+        let repoRoot = URL(fileURLWithPath: "/tmp/demo-repo")
+        let file = AIReviewDiffFile(
+            path: "Sources/Auth.swift",
+            oldPath: nil,
+            kind: .modified,
+            summaryLine: "- [M] `Sources/Auth.swift` (+3 / -1, 1 hunk)",
+            header: "### File: Sources/Auth.swift [modified]",
+            body: "@@ -1,1 +1,3 @@\n+[L12] let token = issue()",
+            hunkCount: 1,
+            firstTargetLine: 12
+        )
+        let payload = AIReviewPayload(
+            title: "工作区未提交变更",
+            scopeContextLines: ["审查范围：工作区全部未提交变更"],
+            files: [file],
+            totalHunks: 1,
+            revisionSummary: "main @ abc1234"
+        )
+
+        // 1. Custom template with explicit placeholders substitutes them directly without duplicate fallback block.
+        let withPlaceholders = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: true,
+            promptTemplate: "安全审查：{{report_title}}\n根目录：{{repo_root}}\n示例：{{example_link}}"
+        )
+        XCTAssertTrue(withPlaceholders.contains("安全审查：工作区未提交变更"))
+        XCTAssertTrue(withPlaceholders.contains("根目录：/tmp/demo-repo"))
+        XCTAssertTrue(withPlaceholders.contains("Sources/Auth.swift:12"))
+        XCTAssertFalse(withPlaceholders.contains("## 仓库路径与文件定位链接参考"))
+
+        // 2. Concise custom prompt without placeholders automatically appends repository link reference.
+        let concisePrompt = AICodeReviewer.buildPrompt(
+            payload: payload,
+            repoRoot: repoRoot,
+            isChinese: true,
+            promptTemplate: "只检查并发安全、竞态和内存泄漏。"
+        )
+        XCTAssertTrue(concisePrompt.contains("只检查并发安全、竞态和内存泄漏。"))
+        XCTAssertTrue(concisePrompt.contains("## 仓库路径与文件定位链接参考"))
+        XCTAssertTrue(concisePrompt.contains("/tmp/demo-repo"))
+        XCTAssertTrue(concisePrompt.contains("Sources/Auth.swift:12"))
+
+        // 3. Metadata header includes prompt name when provided.
+        let report = AICodeReviewer.withMetadataHeader(
+            "# 代码审查报告：测试\n\n正文",
+            repoName: "demo-repo",
+            scopeTitle: "工作区未提交变更",
+            revisionSummary: "main @ abc1234",
+            promptName: "安全专项审查",
+            provider: .claude,
+            model: "claude-sonnet-4-6",
+            fileCount: 1,
+            hunkCount: 1,
+            isChinese: true
+        )
+        XCTAssertTrue(report.contains("**提示词**：`安全专项审查`"))
+    }
+
+    @MainActor
+    func testReviewPromptPresetsPersistenceCRUDAndDefaultFallback() throws {
+        let suiteName = "DifTests.ReviewPrompts.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.effectiveReviewPromptPresets.count, 1)
+        let builtInID = settings.effectiveReviewPromptPresets[0].id
+        XCTAssertEqual(settings.defaultReviewPromptPresetID, builtInID)
+
+        // Add second preset and customize both.
+        let security = settings.addReviewPromptPreset(name: "安全审查", prompt: "重点审查鉴权与注入漏洞")
+        XCTAssertEqual(settings.effectiveReviewPromptPresets.count, 2)
+        settings.setDefaultReviewPromptPreset(id: security.id)
+        XCTAssertEqual(settings.defaultReviewPromptPreset.id, security.id)
+        XCTAssertEqual(settings.reviewPromptPreset(id: security.id).prompt, "重点审查鉴权与注入漏洞")
+
+        // Reload from persisted defaults.
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.effectiveReviewPromptPresets.count, 2)
+        XCTAssertEqual(reloaded.defaultReviewPromptPresetID, security.id)
+        XCTAssertEqual(reloaded.defaultReviewPromptPreset.name, "安全审查")
+
+        // Deleting default falls back to remaining preset; deleting the last preset is prevented.
+        reloaded.deleteReviewPromptPreset(id: security.id)
+        XCTAssertEqual(reloaded.effectiveReviewPromptPresets.count, 1)
+        XCTAssertEqual(reloaded.defaultReviewPromptPresetID, builtInID)
+        reloaded.deleteReviewPromptPreset(id: builtInID)
+        XCTAssertEqual(reloaded.effectiveReviewPromptPresets.count, 1)
+    }
+
+    func testCommitsScopeCollectsHistoryCommitDiff() async throws {
+        let repo = try makeRepo(prefix: "dif-history-commit-review")
+        try writeFile("Core.swift", content: "let v = 1\n", in: repo)
+        try runGit(["add", "-A"], in: repo)
+        try runGit(["commit", "-q", "-m", "initial"], in: repo)
+        let firstSHA = try runGit(["rev-parse", "HEAD"], in: repo)
+
+        try writeFile("Core.swift", content: "let v = 2\nlet w = 3\n", in: repo)
+        try runGit(["add", "-A"], in: repo)
+        try runGit(["commit", "-q", "-m", "feat: update v and add w"], in: repo)
+        let secondSHA = try runGit(["rev-parse", "HEAD"], in: repo)
+
+        let commitsSource = AIHunkGroupingSource.CommitsSource(
+            commitHashes: [secondSHA],
+            oldestParentHash: firstSHA,
+            isNonContiguous: false,
+            primarySubject: "feat: update v and add w",
+            skippedMergeCount: 0,
+            fileSteps: [:]
+        )
+        let scope = AIReviewScope.commits(
+            commitsSource,
+            files: [FileChange(path: "Core.swift", oldPath: nil, kind: .modified, additions: 2, deletions: 1)]
+        )
+        let payload = try await AICodeReviewer.collectDiff(repoRoot: repo, scope: scope, isChinese: true)
+        XCTAssertEqual(payload.fileCount, 1)
+        XCTAssertEqual(payload.revisionSummary, String(secondSHA.prefix(7)))
+        XCTAssertTrue(payload.files[0].body.contains("let w = 3"))
+    }
 }
 
 private final class SpyStructuredSession: T3ProviderSession, @unchecked Sendable {

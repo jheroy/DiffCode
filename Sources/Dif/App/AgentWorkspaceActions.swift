@@ -2726,8 +2726,8 @@ extension AppStore {
             self?.startThreadChangedFilesCommitMessage(threadID: threadID, files: files)
         }
 
-        agentWorkspace.onReviewChangedFiles = { [weak self] threadID, files in
-            self?.startThreadChangedFilesReview(threadID: threadID, files: files)
+        agentWorkspace.onReviewChangedFiles = { [weak self] threadID, files, promptPreset in
+            self?.startThreadChangedFilesReview(threadID: threadID, files: files, promptPreset: promptPreset)
         }
 
         agentWorkspace.onCommitChangedFilesWithMessage = { [weak self] threadID, files, message in
@@ -5972,12 +5972,17 @@ extension AppStore {
         }
     }
 
-    func startThreadChangedFilesReview(threadID: UUID, files: [TurnChangedFile]) {
+    func startThreadChangedFilesReview(
+        threadID: UUID,
+        files: [TurnChangedFile],
+        promptPreset: AIReviewPromptPreset? = nil
+    ) {
         let selection = settings.aiTaskModelSelection(for: .review)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
         let providerLabel = selection.provider.displayName
         let isChinese = Localization.isChinese
+        let preset = promptPreset ?? settings.defaultReviewPromptPreset
 
         runChangedFilesAITask(
             threadID: threadID,
@@ -6005,6 +6010,8 @@ extension AppStore {
                 modelSelection: selection,
                 providerDisplayName: providerLabel,
                 isChinese: isChinese,
+                promptTemplate: preset.prompt,
+                promptName: preset.displayName,
                 persistSession: false
             )
             try Task.checkCancellation()
@@ -6015,7 +6022,11 @@ extension AppStore {
                     fileURL: result.fileURL,
                     filePaths: scoped.changes.map(\.path),
                     modelLabel: modelLabel,
-                    finishedAt: Date()
+                    promptName: result.promptName ?? preset.displayName,
+                    hunkCount: result.hunkCount,
+                    provider: selection.provider.rawValue,
+                    modelID: result.model ?? model,
+                    finishedAt: result.generatedAt
                 )
             }
             self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to inspect", "AI 审查已完成，点击状态即可查看结果"))

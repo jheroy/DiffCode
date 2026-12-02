@@ -394,6 +394,10 @@ final class Settings {
     var aiGroupingBlacklists: [String: [String]]
     /// Customizable commit message format specification used for AI commit generation.
     var commitMessageFormat: String
+    /// Configurable code review prompt presets (at least one preset is always kept).
+    var reviewPromptPresets: [AIReviewPromptPreset]
+    /// Preferred default code review prompt preset ID used when triggering review without explicit selection.
+    var defaultReviewPromptPresetID: UUID
 
     /// Controls default disclosure behavior for agent tool cards and thinking blocks.
     enum AgentToolDisclosureMode: String, CaseIterable, Codable, Sendable {
@@ -1035,6 +1039,23 @@ final class Settings {
         } else {
             commitMessageFormat = Self.defaultCommitMessageFormat
         }
+        let decodedReviewPresets: [AIReviewPromptPreset] = {
+            guard let rawJSON = defaults.string(forKey: "aiReviewPromptPresetsJSON"),
+                  !rawJSON.isEmpty,
+                  let data = rawJSON.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode([AIReviewPromptPreset].self, from: data),
+                  !decoded.isEmpty else {
+                return [AICodeReviewer.defaultPromptPreset(isChinese: Localization.isChinese)]
+            }
+            return decoded
+        }()
+        reviewPromptPresets = decodedReviewPresets
+        if let savedDefaultID = defaults.string(forKey: "aiDefaultReviewPromptPresetID").flatMap(UUID.init(uuidString:)),
+           decodedReviewPresets.contains(where: { $0.id == savedDefaultID }) {
+            defaultReviewPromptPresetID = savedDefaultID
+        } else {
+            defaultReviewPromptPresetID = decodedReviewPresets[0].id
+        }
         projectsHeight = (defaults.object(forKey: "projectsHeight") as? Double).map { max(0, $0) }
         listVisible = defaults.object(forKey: "listVisible") as? Bool ?? false
         agentPaneVisible = AppEnvironment.isAppStore ? false : defaults.bool(forKey: "agentPaneVisible")
@@ -1347,6 +1368,8 @@ final class Settings {
         snapshot["aiGroupingBlacklists"] = .stringArrayDict(aiGroupingBlacklists)
         snapshot["aiAgentProvider"] = .string(aiCommitProvider.rawValue)
         snapshot["commitMessageFormat"] = currentCommitMessageFormatPersistedValue()
+        snapshot["aiReviewPromptPresetsJSON"] = currentReviewPromptPresetsPersistedValue()
+        snapshot["aiDefaultReviewPromptPresetID"] = .string(defaultReviewPromptPresetID.uuidString)
         snapshot["projectsHeight"] = optionalDoublePersistedValue(projectsHeight)
         snapshot["listVisible"] = .bool(listVisible)
         snapshot["agentPaneVisible"] = .bool(agentPaneVisible)
@@ -1478,6 +1501,8 @@ final class Settings {
         // Keep legacy key aligned with commit provider for downgrade compatibility.
         persistIfChanged(.string(aiCommitProvider.rawValue), forKey: "aiAgentProvider")
         persistIfChanged(currentCommitMessageFormatPersistedValue(), forKey: "commitMessageFormat")
+        persistIfChanged(currentReviewPromptPresetsPersistedValue(), forKey: "aiReviewPromptPresetsJSON")
+        persistIfChanged(.string(defaultReviewPromptPresetID.uuidString), forKey: "aiDefaultReviewPromptPresetID")
         persistIfChanged(optionalDoublePersistedValue(projectsHeight), forKey: "projectsHeight")
         persistIfChanged(.bool(listVisible), forKey: "listVisible")
         persistIfChanged(.bool(agentPaneVisible), forKey: "agentPaneVisible")
@@ -1538,6 +1563,95 @@ final class Settings {
     /// Restores the AI commit message format template to its built-in default and persists it.
     func resetCommitMessageFormat() {
         commitMessageFormat = Self.defaultCommitMessageFormat
+        save()
+    }
+
+    // MARK: - Code Review Prompt Presets
+
+    private func currentReviewPromptPresetsPersistedValue() -> PersistedValue {
+        let presets = effectiveReviewPromptPresets
+        guard let encoded = Self.encodeStableJSON(presets) else { return .removed }
+        return .string(encoded)
+    }
+
+    /// Always returns at least one review prompt preset.
+    var effectiveReviewPromptPresets: [AIReviewPromptPreset] {
+        if reviewPromptPresets.isEmpty {
+            return [AICodeReviewer.defaultPromptPreset(isChinese: Localization.isChinese)]
+        }
+        return reviewPromptPresets
+    }
+
+    /// The default review prompt preset used when invoking review without choosing a specific preset.
+    var defaultReviewPromptPreset: AIReviewPromptPreset {
+        let presets = effectiveReviewPromptPresets
+        return presets.first(where: { $0.id == defaultReviewPromptPresetID }) ?? presets[0]
+    }
+
+    /// Resolves a review prompt preset by `id`, falling back to `defaultReviewPromptPreset`.
+    func reviewPromptPreset(id: UUID?) -> AIReviewPromptPreset {
+        guard let id else { return defaultReviewPromptPreset }
+        return effectiveReviewPromptPresets.first(where: { $0.id == id }) ?? defaultReviewPromptPreset
+    }
+
+    /// Appends a new review prompt preset and persists settings.
+    @discardableResult
+    func addReviewPromptPreset(name: String? = nil, prompt: String? = nil) -> AIReviewPromptPreset {
+        if reviewPromptPresets.isEmpty {
+            reviewPromptPresets = [AICodeReviewer.defaultPromptPreset(isChinese: Localization.isChinese)]
+        }
+        let nextIndex = reviewPromptPresets.count + 1
+        let resolvedName = name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? name!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : L("Review Prompt \(nextIndex)", "审查提示词 \(nextIndex)")
+        let resolvedPrompt = prompt ?? AICodeReviewer.defaultPromptTemplate(isChinese: Localization.isChinese)
+        let created = AIReviewPromptPreset(
+            id: UUID(),
+            name: resolvedName,
+            prompt: resolvedPrompt,
+            isBuiltInDefault: false
+        )
+        reviewPromptPresets.append(created)
+        save()
+        return created
+    }
+
+    /// Updates an existing review prompt preset in place and persists settings.
+    func updateReviewPromptPreset(_ updated: AIReviewPromptPreset) {
+        if let idx = reviewPromptPresets.firstIndex(where: { $0.id == updated.id }) {
+            reviewPromptPresets[idx] = updated
+            save()
+        }
+    }
+
+    /// Deletes the review prompt preset with `id` (keeping at least one preset) and persists settings.
+    func deleteReviewPromptPreset(id: UUID) {
+        guard reviewPromptPresets.count > 1,
+              let idx = reviewPromptPresets.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        reviewPromptPresets.remove(at: idx)
+        if defaultReviewPromptPresetID == id || !reviewPromptPresets.contains(where: { $0.id == defaultReviewPromptPresetID }) {
+            defaultReviewPromptPresetID = reviewPromptPresets[0].id
+        }
+        save()
+    }
+
+    /// Marks `id` as the default review prompt preset and persists settings.
+    func setDefaultReviewPromptPreset(id: UUID) {
+        guard reviewPromptPresets.contains(where: { $0.id == id }) else { return }
+        defaultReviewPromptPresetID = id
+        save()
+    }
+
+    /// Restores the specified preset's prompt body (and built-in name if applicable) to the built-in default template.
+    func resetReviewPromptPresetToDefault(id: UUID) {
+        guard let idx = reviewPromptPresets.firstIndex(where: { $0.id == id }) else { return }
+        let isChinese = Localization.isChinese
+        reviewPromptPresets[idx].prompt = AICodeReviewer.defaultPromptTemplate(isChinese: isChinese)
+        if reviewPromptPresets[idx].isBuiltInDefault {
+            reviewPromptPresets[idx].name = isChinese ? "默认代码审查" : "Standard Review"
+        }
         save()
     }
 

@@ -456,6 +456,79 @@ final class T3CodeFeaturesTests: XCTestCase {
         XCTAssertEqual(att?.reference.title, "Fix Auth Session")
     }
 
+    @MainActor
+    func testReviewReportMetadataCopyPasteIntoAnotherSession() throws {
+        let projectID = UUID()
+        let repoRoot = URL(fileURLWithPath: "/tmp/review-repo")
+        let reportURL = URL(fileURLWithPath: "/tmp/reviews/20261202-working-tree.md")
+        let conv = AgentConversation(
+            projectID: projectID,
+            repoRoot: repoRoot,
+            kind: .review,
+            reviewTarget: .workingTree,
+            title: "工作区未提交变更",
+            provider: .claude,
+            model: "claude-sonnet-4-6",
+            toolAccess: .readOnly,
+            initialUserPromptDisplay: "工作区未提交变更"
+        )
+        conv.reportFileURL = reportURL
+        conv.remoteSessionID = "review-remote-1"
+        conv.reviewScopeTitle = "工作区未提交变更"
+        conv.reviewRevisionSummary = "main @ 1a2b3c4"
+        conv.reviewPromptName = "安全审查"
+        conv.reviewFileCount = 2
+        conv.reviewHunkCount = 5
+        conv.reviewChangedFiles = ["Sources/Auth.swift", "Sources/API.swift"]
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        let copiedRef = AgentSnapshotClipboard.copyReviewReportMetadata(conv, pasteboard: pb)
+        XCTAssertTrue(copiedRef.isReviewReport)
+        XCTAssertEqual(copiedRef.reportFilePath, reportURL.standardizedFileURL.path)
+        XCTAssertEqual(copiedRef.reviewPromptName, "安全审查")
+
+        // Pasteboard holds structured session reference flavor + readable JSON fallback.
+        let sessionData = try XCTUnwrap(pb.data(forType: AgentSnapshotClipboard.sessionReferencePasteboardType))
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(SessionReference.self, from: sessionData)
+        XCTAssertEqual(decoded.id, copiedRef.id)
+        XCTAssertEqual(decoded.kind, .reviewReport)
+        XCTAssertEqual(decoded.title, copiedRef.title)
+        XCTAssertEqual(decoded.repoRootPath, copiedRef.repoRootPath)
+        XCTAssertEqual(decoded.reportFilePath, reportURL.standardizedFileURL.path)
+        XCTAssertEqual(decoded.reviewScope, "工作区未提交变更")
+        XCTAssertEqual(decoded.reviewRevision, "main @ 1a2b3c4")
+        XCTAssertEqual(decoded.reviewPromptName, "安全审查")
+        XCTAssertEqual(decoded.reviewFileCount, 2)
+        XCTAssertEqual(decoded.reviewHunkCount, 5)
+        XCTAssertEqual(decoded.reviewChangedFiles, ["Sources/Auth.swift", "Sources/API.swift"])
+        XCTAssertEqual(decoded.providerSessionID, "review-remote-1")
+        let plainJSON = try XCTUnwrap(pb.string(forType: .string))
+        XCTAssertTrue(plainJSON.contains("review_report"))
+        XCTAssertTrue(plainJSON.contains(reportURL.standardizedFileURL.path))
+
+        // Composer round-trip & prompt context expansion include report file path and reading guidance.
+        let token = SessionReferenceCodec.encodeToken(decoded)
+        let rawComposer = "请基于 \(token) 修复里面的严重问题"
+        let tv = AlmaComposerEditor.TextView(frame: NSRect(x: 0, y: 0, width: 320, height: 60))
+        tv.isRichText = true
+        tv.isEditable = true
+        tv.setProgrammaticSerializedText(rawComposer)
+        XCTAssertEqual(tv.serializedSessionText(), rawComposer)
+
+        let extracted = AgentPromptContextEnvelope.extract(from: rawComposer)
+        let fullPrompt = try XCTUnwrap(extracted.fullPrompt)
+        XCTAssertTrue(fullPrompt.contains("[Referenced Sessions Metadata]"))
+        XCTAssertTrue(fullPrompt.contains("review_report"))
+        XCTAssertTrue(fullPrompt.contains(reportURL.standardizedFileURL.path))
+        XCTAssertTrue(fullPrompt.contains("安全审查"))
+        XCTAssertTrue(fullPrompt.contains("Sources/Auth.swift"))
+        XCTAssertTrue(fullPrompt.contains("Read the Markdown report at `reportFilePath`"))
+    }
+
     // MARK: - 5. Click Worktree Changes Badge -> Open & Navigate to Changes Page
 
     @MainActor

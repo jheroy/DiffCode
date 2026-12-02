@@ -42,6 +42,7 @@ private struct AgentConversationBody: View {
     @Environment(AppStore.self) private var store
     @State private var composerFocused = false
     @State private var composerFocusToken = 1
+    @State private var copiedMetadata = false
 
     private var projectConversations: [AgentConversation] {
         store.projects.first(where: { $0.id == conversation.projectID })?.agentConversations ?? [conversation]
@@ -169,6 +170,37 @@ private struct AgentConversationBody: View {
                 .background(RoundedRectangle(cornerRadius: 4.5, style: .continuous).fill(Color.difChip))
 
             Spacer(minLength: 8)
+
+            if conversation.kind == .review {
+                Button {
+                    AgentSnapshotClipboard.copyReviewReportMetadata(conversation)
+                    copiedMetadata = true
+                    store.showToast(
+                        L("Review report metadata copied — paste into any session to continue chatting",
+                          "已复制审查报告元数据，可粘贴到其他会话继续对话")
+                    )
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                        copiedMetadata = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedMetadata ? "checkmark" : "doc.on.doc")
+                            .font(.ui(size: 10, weight: .semibold))
+                        Text(copiedMetadata ? L("Copied", "已复制") : L("Copy Metadata", "复制元数据"))
+                            .font(.ui(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(copiedMetadata ? Color.difAdded : Color.difText2)
+                    .padding(.horizontal, 8)
+                    .frame(height: UI.s(22))
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(copiedMetadata ? Color.difAdded.opacity(0.14) : Color.difChip)
+                    )
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Copy review report metadata to paste into another Agent session for follow-up chat",
+                           "复制审查报告元数据，粘贴到其他 Agent 会话中即可带上下文继续对话"))
+            }
 
             if conversation.reportFileURL != nil {
                 Button {

@@ -390,12 +390,17 @@ struct AIGroupPanel: View {
                                     canDelete: !project.isCommittingGroup,
                                     isReviewing: project.isReviewing(groupID: group.id),
                                     reviewHelp: groupReviewHelp(group: group, isReviewing: project.isReviewing(groupID: group.id)),
+                                    reviewPromptPresets: store.settings.effectiveReviewPromptPresets,
+                                    defaultReviewPromptPresetID: store.settings.defaultReviewPromptPresetID,
                                     reviewConversation: rowConv,
                                     onSelect: {
                                         store.selectAIGroup(group, in: project, openFirstFile: true)
                                     },
-                                    onReview: {
-                                        store.reviewGroup(group, in: session, project: project)
+                                    onReview: { preset in
+                                        store.reviewGroup(group, in: session, project: project, promptPreset: preset)
+                                    },
+                                    onManageReviewPrompts: {
+                                        store.openReviewPromptSettings()
                                     },
                                     onOpenStream: rowConv.map { conv in
                                         { store.openAgentConversation(conv) }
@@ -703,16 +708,18 @@ private struct AIGroupSessionBar: View {
                                 .matchedGeometryEffect(id: session.id, in: sessionNamespace, isSource: true)
                                 .contextMenu {
                                     let isReviewingSession = project.isReviewing(sessionID: session.id)
-                                    Button {
-                                        store.reviewAIGroupSession(session, in: project)
-                                    } label: {
-                                        Label(
-                                            isReviewingSession
-                                                ? L("Cancel Code Review", "取消代码审查")
-                                                : L("Review Grouping Session with AI", "AI 审查此分组集"),
-                                            systemImage: "doc.text.magnifyingglass"
-                                        )
-                                    }
+                                    AIReviewContextMenuItems(
+                                        title: L("Review Grouping Session with AI", "AI 审查此分组集"),
+                                        isReviewing: isReviewingSession,
+                                        promptPresets: store.settings.effectiveReviewPromptPresets,
+                                        defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                                        onReview: { preset in
+                                            store.reviewAIGroupSession(session, in: project, promptPreset: preset)
+                                        },
+                                        onManagePrompts: {
+                                            store.openReviewPromptSettings()
+                                        }
+                                    )
 
                                     Divider()
 
@@ -859,9 +866,12 @@ private struct AIGroupRow: View {
     let canDelete: Bool
     let isReviewing: Bool
     let reviewHelp: String
+    let reviewPromptPresets: [AIReviewPromptPreset]
+    let defaultReviewPromptPresetID: UUID?
     let reviewConversation: AgentConversation?
     let onSelect: () -> Void
-    let onReview: () -> Void
+    let onReview: (AIReviewPromptPreset?) -> Void
+    let onManageReviewPrompts: () -> Void
     let onOpenStream: (() -> Void)?
     let onDelete: () -> Void
     let onDeleteSession: () -> Void
@@ -889,7 +899,15 @@ private struct AIGroupRow: View {
                         isDisabled: !isReviewing && group.files.isEmpty,
                         compactIconOnly: true,
                         help: reviewHelp,
-                        action: onReview
+                        promptPresets: reviewPromptPresets,
+                        defaultPromptPresetID: defaultReviewPromptPresetID,
+                        onSelectPreset: { preset in
+                            onReview(preset)
+                        },
+                        onManagePrompts: onManageReviewPrompts,
+                        action: {
+                            onReview(nil)
+                        }
                     )
                 }
 
@@ -962,15 +980,15 @@ private struct AIGroupRow: View {
             if !$0 { hoveringDelete = false }
         }
         .contextMenu {
-            Button(action: onReview) {
-                Label(
-                    isReviewing
-                        ? L("Cancel Code Review", "取消代码审查")
-                        : L("Review Group with AI", "AI 审查此分组"),
-                    systemImage: "doc.text.magnifyingglass"
-                )
-            }
-            .disabled(!isReviewing && group.files.isEmpty)
+            AIReviewContextMenuItems(
+                title: L("Review Group with AI", "AI 审查此分组"),
+                isReviewing: isReviewing,
+                isDisabled: group.files.isEmpty,
+                promptPresets: reviewPromptPresets,
+                defaultPromptPresetID: defaultReviewPromptPresetID,
+                onReview: onReview,
+                onManagePrompts: onManageReviewPrompts
+            )
             Divider()
             Button(role: .destructive, action: onDelete) {
                 Label(L("Delete Group", "删除此分组"), systemImage: "trash")
@@ -1053,7 +1071,15 @@ private struct AIGroupChangesPane: View {
                             ? L("Generating code review report for “\(group.name)” with \(agentDesc)… Click to cancel",
                                 "正在使用 \(agentDesc) 生成分组「\(group.name)」的代码审查报告… 点击取消")
                             : L("Review “\(group.name)” with \(agentDesc) and open Markdown report",
-                                "使用 \(agentDesc) 审查分组「\(group.name)」并生成打开 Markdown 报告")
+                                "使用 \(agentDesc) 审查分组「\(group.name)」并生成打开 Markdown 报告"),
+                        promptPresets: store.settings.effectiveReviewPromptPresets,
+                        defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                        onSelectPreset: { preset in
+                            store.reviewGroup(group, in: session, project: project, promptPreset: preset)
+                        },
+                        onManagePrompts: {
+                            store.openReviewPromptSettings()
+                        }
                     ) {
                         store.reviewGroup(group, in: session, project: project)
                     }

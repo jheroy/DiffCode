@@ -245,6 +245,7 @@ final class Project: Identifiable {
     enum AIReviewTarget: Equatable, Hashable, Sendable {
         case workingTree
         case comparison
+        case commits
         case group(UUID)
         case session(UUID)
     }
@@ -292,6 +293,7 @@ final class Project: Identifiable {
     var isReviewingChanges: Bool {
         activeReviewTarget == .workingTree || activeReviewTarget == .comparison
     }
+    var isReviewingCommits: Bool { activeReviewTarget == .commits }
     func isReviewing(groupID: UUID) -> Bool { activeReviewTarget == .group(groupID) }
     func isReviewing(sessionID: UUID) -> Bool { activeReviewTarget == .session(sessionID) }
 

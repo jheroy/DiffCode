@@ -101,6 +101,12 @@ final class AgentConversation: Identifiable {
     let toolAccess: AgentToolAccess
     var remoteSessionID: String?
     var reportFileURL: URL?
+    var reviewScopeTitle: String?
+    var reviewRevisionSummary: String?
+    var reviewPromptName: String?
+    var reviewFileCount: Int?
+    var reviewHunkCount: Int?
+    var reviewChangedFiles: [String] = []
     var turns: [AgentConversationTurn]
     var status: AgentConversationStatus
     var draftMessage: String = ""

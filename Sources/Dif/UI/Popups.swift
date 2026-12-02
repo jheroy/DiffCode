@@ -3411,6 +3411,10 @@ struct SettingsView: View {
                     )
                     .clearSharedWindowUndoOnDisappear()
             }
+
+            Divider().overlay(Color.difHairline)
+
+            AIReviewPromptPresetsSection(settings: settings)
         }
     }
 
@@ -3916,5 +3920,205 @@ private struct SearchableFontPopoverContent: View {
             return Font(ns as CTFont)
         }
         return .ui(size: 12)
+    }
+}
+
+/// Manages multiple customizable AI Code Review prompt presets inside Settings → AI.
+private struct AIReviewPromptPresetsSection: View {
+    @Bindable var settings: Settings
+    @State private var selectedPresetID: UUID?
+
+    private var presets: [AIReviewPromptPreset] {
+        settings.effectiveReviewPromptPresets
+    }
+
+    private var activePreset: AIReviewPromptPreset {
+        if let selectedPresetID,
+           let matched = presets.first(where: { $0.id == selectedPresetID }) {
+            return matched
+        }
+        return settings.defaultReviewPromptPreset
+    }
+
+    var body: some View {
+        let current = activePreset
+        let isDefaultPreset = current.id == settings.defaultReviewPromptPresetID
+        let defaultTemplate = AICodeReviewer.defaultPromptTemplate(isChinese: Localization.isChinese)
+        let isDefaultBody = current.prompt == defaultTemplate
+        let canDelete = presets.count > 1
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(L("Code Review Prompts", "代码审查提示词"))
+                    .font(.ui(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.difText)
+                Text(L("\(presets.count) preset(s)", "共 \(presets.count) 套"))
+                    .font(.ui(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.difText3)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difChip))
+                Spacer()
+                Button {
+                    let created = settings.addReviewPromptPreset()
+                    selectedPresetID = created.id
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "plus")
+                            .font(.ui(size: 10, weight: .bold))
+                        Text(L("Add Prompt", "新增提示词"))
+                            .font(.ui(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difSelection))
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Add another code review prompt preset", "新增一套代码审查提示词"))
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(presets) { preset in
+                        let isSelected = preset.id == current.id
+                        let isDefault = preset.id == settings.defaultReviewPromptPresetID
+                        Button {
+                            selectedPresetID = preset.id
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isDefault {
+                                    Image(systemName: "star.fill")
+                                        .font(.ui(size: 9))
+                                        .foregroundStyle(isSelected ? Color.difAccent : Color.orange)
+                                }
+                                Text(preset.displayName)
+                                    .font(.ui(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? Color.difAccent : Color.difText2)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(isSelected ? Color.difSelection : Color.difChip)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(isSelected ? Color.difAccent.opacity(0.55) : Color.difHairline, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    TextField(
+                        L("Prompt name", "提示词名称"),
+                        text: Binding(
+                            get: { activePreset.name },
+                            set: { newValue in
+                                var copy = activePreset
+                                copy.name = newValue
+                                settings.updateReviewPromptPreset(copy)
+                            }
+                        )
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.ui(size: 12))
+
+                    if isDefaultPreset {
+                        HStack(spacing: 3) {
+                            Image(systemName: "star.fill")
+                                .font(.ui(size: 9))
+                            Text(L("Default", "默认"))
+                                .font(.ui(size: 11, weight: .medium))
+                        }
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difSelection))
+                    } else {
+                        Button {
+                            settings.setDefaultReviewPromptPreset(id: current.id)
+                        } label: {
+                            Text(L("Set Default", "设为默认"))
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difText2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difChip))
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Use this prompt by default when running code review", "将此提示词设为默认审查提示词"))
+                    }
+
+                    Button {
+                        settings.resetReviewPromptPresetToDefault(id: current.id)
+                    } label: {
+                        Text(L("Reset Default", "恢复默认"))
+                            .font(.ui(size: 11, weight: .medium))
+                            .foregroundStyle(isDefaultBody ? Color.difText3 : Color.difAccent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difChip))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isDefaultBody)
+                    .difHelp(L("Restore this preset to the built-in review prompt template", "将当前提示词正文恢复为内置默认审查模板"))
+
+                    if canDelete {
+                        Button {
+                            let deletingID = current.id
+                            settings.deleteReviewPromptPreset(id: deletingID)
+                            selectedPresetID = settings.effectiveReviewPromptPresets.first?.id
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.ui(size: 11, weight: .medium))
+                                .foregroundStyle(Color.difRemoved)
+                                .frame(width: UI.s(24), height: UI.s(22))
+                                .background(RoundedRectangle(cornerRadius: 5, style: .continuous).fill(Color.difRemoved.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
+                        .difHelp(L("Delete this review prompt preset", "删除这套审查提示词"))
+                    }
+                }
+
+                TextEditor(
+                    text: Binding(
+                        get: { activePreset.prompt },
+                        set: { newValue in
+                            var copy = activePreset
+                            copy.prompt = newValue
+                            settings.updateReviewPromptPreset(copy)
+                        }
+                    )
+                )
+                .font(.ui(size: 11.5, design: .monospaced))
+                .scrollContentBackground(.hidden)
+                .padding(6)
+                .frame(height: UI.s(180))
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(Color.difChip))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.difHairline, lineWidth: 1)
+                )
+                .clearSharedWindowUndoOnDisappear()
+
+                Text(L("When multiple presets are configured, clicking Review lets you choose one. Repository path, clickable file links, review context, and line-numbered diffs are attached automatically (optional placeholders: {{report_title}}, {{repo_root}}, {{example_link}}).",
+                       "配置多套提示词后，点击「审查」按钮可直接选择其中一套执行。系统会自动附加仓库路径、可点击文件链接、审查上下文与带行号 Diff（也支持可选占位符：{{report_title}}、{{repo_root}}、{{example_link}}）。"))
+                    .font(.ui(size: 11))
+                    .foregroundStyle(Color.difText3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear {
+            if selectedPresetID == nil {
+                selectedPresetID = settings.defaultReviewPromptPresetID
+            }
+        }
     }
 }

@@ -78,7 +78,15 @@ struct CommitPanel: View {
                         isReviewing: isReviewing,
                         isDisabled: reviewDisabled,
                         compactIconOnly: false,
-                        help: aiReviewHelp(isReviewing: isReviewing, hasChanges: !project.changes.isEmpty, hasChecked: !included.isEmpty)
+                        help: aiReviewHelp(isReviewing: isReviewing, hasChanges: !project.changes.isEmpty, hasChecked: !included.isEmpty),
+                        promptPresets: store.settings.effectiveReviewPromptPresets,
+                        defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                        onSelectPreset: { preset in
+                            store.reviewWorkingTreeChanges(in: project, promptPreset: preset)
+                        },
+                        onManagePrompts: {
+                            store.openReviewPromptSettings()
+                        }
                     ) {
                         store.reviewWorkingTreeChanges(in: project)
                     }

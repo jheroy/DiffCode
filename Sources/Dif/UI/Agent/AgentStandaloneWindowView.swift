@@ -1164,7 +1164,10 @@ struct AgentStandaloneWindowView: View {
                         { viewModel.onGenerateChangedFilesCommitMessage?(currentThread.id, changedFiles) }
                     },
                     onReview: thread.map { currentThread in
-                        { viewModel.onReviewChangedFiles?(currentThread.id, changedFiles) }
+                        { preset in viewModel.onReviewChangedFiles?(currentThread.id, changedFiles, preset) }
+                    },
+                    onManageReviewPrompts: {
+                        viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
                     },
                     onOpenReviewResult: thread.map { currentThread in
                         { viewModel.activeChangedFilesAIOverlay = .review(threadID: currentThread.id) }

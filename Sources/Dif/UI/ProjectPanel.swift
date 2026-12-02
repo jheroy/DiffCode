@@ -537,8 +537,13 @@ struct ComparisonList: View {
                 } else {
                     ComparisonBanner(
                         comparison: comparison,
-                        onReviewWithAI: AppEnvironment.isAppStore ? nil : {
-                            store.reviewComparisonChanges(in: project, comparison: comparison)
+                        onReviewWithAI: AppEnvironment.isAppStore ? nil : { preset in
+                            store.reviewComparisonChanges(in: project, comparison: comparison, promptPreset: preset)
+                        },
+                        reviewPromptPresets: store.settings.effectiveReviewPromptPresets,
+                        defaultReviewPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                        onManageReviewPrompts: {
+                            store.openReviewPromptSettings()
                         },
                         isReviewing: project.activeReviewTarget == .comparison,
                         isReviewDisabled: project.activeReviewTarget != .comparison && (project.isLoadingCompare || project.compareChanges.isEmpty),
@@ -697,7 +702,10 @@ struct ComparisonList: View {
 /// What the Changes tab compares with, over its list.
 private struct ComparisonBanner: View {
     var comparison: Comparison
-    var onReviewWithAI: (() -> Void)? = nil
+    var onReviewWithAI: ((AIReviewPromptPreset?) -> Void)? = nil
+    var reviewPromptPresets: [AIReviewPromptPreset] = []
+    var defaultReviewPromptPresetID: UUID? = nil
+    var onManageReviewPrompts: (() -> Void)? = nil
     var isReviewing: Bool = false
     var isReviewDisabled: Bool = false
     var reviewHelp: String = ""
@@ -736,7 +744,15 @@ private struct ComparisonBanner: View {
                     isDisabled: isReviewDisabled,
                     compactIconOnly: false,
                     help: reviewHelp,
-                    action: onReviewWithAI
+                    promptPresets: reviewPromptPresets,
+                    defaultPromptPresetID: defaultReviewPromptPresetID,
+                    onSelectPreset: { preset in
+                        onReviewWithAI(preset)
+                    },
+                    onManagePrompts: onManageReviewPrompts,
+                    action: {
+                        onReviewWithAI(nil)
+                    }
                 )
                 if let reviewConversation {
                     AgentStreamPillButton(
@@ -835,7 +851,15 @@ private struct StashBanner: View {
                             ? L("Generating code review report with \(agentDesc)… Click to cancel",
                                 "正在使用 \(agentDesc) 生成代码审查报告… 点击取消")
                             : L("Review stash changes with \(agentDesc) and open Markdown report",
-                                "使用 \(agentDesc) 审查此 Stash 变更并生成打开 Markdown 报告")
+                                "使用 \(agentDesc) 审查此 Stash 变更并生成打开 Markdown 报告"),
+                        promptPresets: store.settings.effectiveReviewPromptPresets,
+                        defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                        onSelectPreset: { preset in
+                            store.reviewChanges(in: project, promptPreset: preset)
+                        },
+                        onManagePrompts: {
+                            store.openReviewPromptSettings()
+                        }
                     ) {
                         store.reviewChanges(in: project)
                     }
@@ -1750,6 +1774,44 @@ private struct CommitDetail: View {
             }
             Spacer(minLength: 4)
             if !AppEnvironment.isAppStore {
+                let isReviewingCommits = project.isReviewingCommits
+                let reviewDisabled = !isReviewingCommits && (project.isLoadingCommit || project.selectedCommits.isEmpty || project.commitFiles.isEmpty)
+                let agentDesc = store.aiReviewAgentDescription()
+                let commitCount = project.selectedCommits.count
+                AIReviewPillButton(
+                    isReviewing: isReviewingCommits,
+                    isDisabled: reviewDisabled,
+                    compactIconOnly: false,
+                    help: isReviewingCommits
+                        ? L("Generating code review report for selected commits with \(agentDesc)… Click to cancel",
+                            "正在使用 \(agentDesc) 生成所选提交的代码审查报告… 点击取消")
+                        : (commitCount <= 1
+                            ? L("Review selected commit with \(agentDesc) and open Markdown report",
+                                "使用 \(agentDesc) 审查当前提交并生成打开 Markdown 报告")
+                            : L("Review \(commitCount) selected commits with \(agentDesc) and open Markdown report",
+                                "使用 \(agentDesc) 审查所选 \(commitCount) 个提交并生成打开 Markdown 报告")),
+                    promptPresets: store.settings.effectiveReviewPromptPresets,
+                    defaultPromptPresetID: store.settings.defaultReviewPromptPresetID,
+                    onSelectPreset: { preset in
+                        store.reviewCommits(project.selectedCommits, in: project, promptPreset: preset)
+                    },
+                    onManagePrompts: {
+                        store.openReviewPromptSettings()
+                    }
+                ) {
+                    store.reviewCommits(project.selectedCommits, in: project)
+                }
+                if let reviewConv = project.reviewConversation(for: .commits) {
+                    AgentStreamPillButton(
+                        isRunning: reviewConv.isRunning,
+                        hasError: reviewConv.hasFailed,
+                        compactIconOnly: false,
+                        help: L("Open AI review conversation stream and continue chat",
+                                "打开 AI 审查对话流并继续对话")
+                    ) {
+                        store.openAgentConversation(reviewConv)
+                    }
+                }
                 let groupDisabled = project.isLoadingCommit || project.selectedCommits.isEmpty || project.commitFiles.isEmpty
                 Button {
                     store.generateCommitsAIGroups(for: project, commits: project.selectedCommits)

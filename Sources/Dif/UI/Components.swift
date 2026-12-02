@@ -1773,70 +1773,174 @@ struct IconButton: View {
 }
 
 /// Compact pill or icon button used to trigger or cancel an AI Code Review run.
+/// When multiple review prompt presets are configured (and `isReviewing == false`), clicking opens a menu to choose a preset.
 struct AIReviewPillButton: View {
     var isReviewing: Bool
     var isDisabled: Bool = false
     var compactIconOnly: Bool = false
     var help: String
+    var promptPresets: [AIReviewPromptPreset] = []
+    var defaultPromptPresetID: UUID? = nil
+    var onSelectPreset: ((AIReviewPromptPreset) -> Void)? = nil
+    var onManagePrompts: (() -> Void)? = nil
     var action: () -> Void
     @State private var hovering = false
 
+    private var showsPresetMenu: Bool {
+        !isReviewing && !isDisabled && promptPresets.count > 1 && onSelectPreset != nil
+    }
+
     var body: some View {
-        Button(action: action) {
-            Group {
-                if compactIconOnly {
-                    ZStack {
-                        if isReviewing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.48)
-                                .frame(width: UI.s(11), height: UI.s(11))
-                        } else {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(.ui(size: 10.5, weight: .medium))
-                                .foregroundStyle(isDisabled ? Color.difText3.opacity(0.45) : Color.difAccent)
+        Group {
+            if showsPresetMenu, let onSelectPreset {
+                Menu {
+                    Section(L("Choose Review Prompt", "选择审查提示词")) {
+                        ForEach(promptPresets) { preset in
+                            Button {
+                                onSelectPreset(preset)
+                            } label: {
+                                if preset.id == defaultPromptPresetID {
+                                    Label(
+                                        L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）"),
+                                        systemImage: "star.fill"
+                                    )
+                                } else {
+                                    Label(preset.displayName, systemImage: "doc.text.magnifyingglass")
+                                }
+                            }
                         }
                     }
-                    .frame(width: UI.s(22), height: UI.s(20))
-                    .liquidGlassControl(
-                        isReviewing || (hovering && !isDisabled) ? .accent : .neutral,
-                        in: Capsule(),
-                        interactive: !isDisabled
-                    )
-                } else {
-                    HStack(spacing: 3.5) {
-                        if isReviewing {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.48)
-                                .frame(width: UI.s(10), height: UI.s(10))
-                            Text(L("Reviewing…", "审查中…"))
-                                .font(.ui(size: 10.5, weight: .medium))
-                        } else {
-                            Image(systemName: "doc.text.magnifyingglass")
-                                .font(.ui(size: 10, weight: .semibold))
-                            Text(L("Review", "审查"))
-                                .font(.ui(size: 10.5, weight: .medium))
+                    if let onManagePrompts {
+                        Divider()
+                        Button {
+                            onManagePrompts()
+                        } label: {
+                            Label(L("Manage Review Prompts…", "管理审查提示词…"), systemImage: "slider.horizontal.3")
                         }
                     }
-                    .lineLimit(1)
-                    .fixedSize()
-                    .foregroundStyle(isDisabled ? Color.difText3.opacity(0.45) : Color.difAccent)
-                    .padding(.horizontal, 8)
-                    .frame(height: UI.s(20))
-                    .liquidGlassControl(
-                        isDisabled ? .neutral : .accent,
-                        in: Capsule(),
-                        interactive: !isDisabled
-                    )
+                } label: {
+                    buttonLabel(showChevron: !compactIconOnly)
                 }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            } else {
+                Button(action: action) {
+                    buttonLabel(showChevron: false)
+                }
+                .buttonStyle(.plain)
             }
         }
-        .buttonStyle(.plain)
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.55 : 1)
         .onHover { hovering = $0 }
         .help(help)
+    }
+
+    @ViewBuilder
+    private func buttonLabel(showChevron: Bool) -> some View {
+        if compactIconOnly {
+            ZStack {
+                if isReviewing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.48)
+                        .frame(width: UI.s(11), height: UI.s(11))
+                } else {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(isDisabled ? Color.difText3.opacity(0.45) : Color.difAccent)
+                }
+            }
+            .frame(width: UI.s(22), height: UI.s(20))
+            .liquidGlassControl(
+                isReviewing || (hovering && !isDisabled) ? .accent : .neutral,
+                in: Capsule(),
+                interactive: !isDisabled
+            )
+        } else {
+            HStack(spacing: 3.5) {
+                if isReviewing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.48)
+                        .frame(width: UI.s(10), height: UI.s(10))
+                    Text(L("Reviewing…", "审查中…"))
+                        .font(.ui(size: 10.5, weight: .medium))
+                } else {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.ui(size: 10, weight: .semibold))
+                    Text(L("Review", "审查"))
+                        .font(.ui(size: 10.5, weight: .medium))
+                    if showChevron {
+                        Image(systemName: "chevron.down")
+                            .font(.ui(size: 7.5, weight: .bold))
+                            .opacity(0.75)
+                    }
+                }
+            }
+            .lineLimit(1)
+            .fixedSize()
+            .foregroundStyle(isDisabled ? Color.difText3.opacity(0.45) : Color.difAccent)
+            .padding(.horizontal, 8)
+            .frame(height: UI.s(20))
+            .liquidGlassControl(
+                isDisabled ? .neutral : .accent,
+                in: Capsule(),
+                interactive: !isDisabled
+            )
+        }
+    }
+}
+
+/// Context-menu items for triggering AI Code Review (single button when 1 preset exists, submenu when multiple exist).
+struct AIReviewContextMenuItems: View {
+    var title: String
+    var cancelTitle: String = L("Cancel Code Review", "取消代码审查")
+    var isReviewing: Bool
+    var isDisabled: Bool = false
+    var promptPresets: [AIReviewPromptPreset]
+    var defaultPromptPresetID: UUID?
+    var onReview: (AIReviewPromptPreset?) -> Void
+    var onManagePrompts: (() -> Void)? = nil
+
+    var body: some View {
+        if isReviewing || promptPresets.count <= 1 {
+            Button {
+                onReview(nil)
+            } label: {
+                Label(isReviewing ? cancelTitle : title, systemImage: "doc.text.magnifyingglass")
+            }
+            .disabled(!isReviewing && isDisabled)
+        } else {
+            Menu {
+                ForEach(promptPresets) { preset in
+                    Button {
+                        onReview(preset)
+                    } label: {
+                        if preset.id == defaultPromptPresetID {
+                            Label(
+                                L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）"),
+                                systemImage: "star.fill"
+                            )
+                        } else {
+                            Label(preset.displayName, systemImage: "doc.text.magnifyingglass")
+                        }
+                    }
+                }
+                if let onManagePrompts {
+                    Divider()
+                    Button {
+                        onManagePrompts()
+                    } label: {
+                        Label(L("Manage Review Prompts…", "管理审查提示词…"), systemImage: "slider.horizontal.3")
+                    }
+                }
+            } label: {
+                Label(title, systemImage: "doc.text.magnifyingglass")
+            }
+            .disabled(isDisabled)
+        }
     }
 }
 

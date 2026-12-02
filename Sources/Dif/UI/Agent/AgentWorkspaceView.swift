@@ -582,7 +582,7 @@ final class AgentWorkspaceViewModel {
     var onOpenTurnChangedFileDiff: ((TurnChangedFile) -> Void)?
     var onAICommitChangedFiles: ((UUID, [TurnChangedFile]) -> Void)?
     var onGenerateChangedFilesCommitMessage: ((UUID, [TurnChangedFile]) -> Void)?
-    var onReviewChangedFiles: ((UUID, [TurnChangedFile]) -> Void)?
+    var onReviewChangedFiles: ((UUID, [TurnChangedFile], AIReviewPromptPreset?) -> Void)?
     var onCommitChangedFilesWithMessage: ((UUID, [TurnChangedFile], String) -> Void)?
     var onCancelChangedFilesAIReview: ((UUID) -> Void)?
     var onCancelChangedFilesCommitMessage: ((UUID) -> Void)?
@@ -2693,7 +2693,10 @@ struct AgentWorkspaceView: View {
                         { viewModel.onGenerateChangedFilesCommitMessage?(currentThread.id, changedFiles) }
                     },
                     onReview: thread.map { currentThread in
-                        { viewModel.onReviewChangedFiles?(currentThread.id, changedFiles) }
+                        { preset in viewModel.onReviewChangedFiles?(currentThread.id, changedFiles, preset) }
+                    },
+                    onManageReviewPrompts: {
+                        viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
                     },
                     onOpenReviewResult: thread.map { currentThread in
                         { viewModel.activeChangedFilesAIOverlay = .review(threadID: currentThread.id) }
@@ -4230,17 +4233,46 @@ func makeAgentChangedFilesAIOverlay(
 
     switch target {
     case .review(let threadID):
-        if case let .completed(markdown, fileURL, filePaths, modelLabel, _) = state.review {
+        if case let .completed(markdown, fileURL, filePaths, modelLabel, promptName, hunkCount, provider, modelID, finishedAt) = state.review {
+            let resolvedRepoRoot = targetThread?.worktreePath ?? targetThread?.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot
+            let resolvedTitle = targetThread?.title ?? ""
             AgentChangedFilesReviewResultOverlay(
-                threadTitle: targetThread?.title ?? "",
-                repoRootPath: targetThread?.worktreePath ?? targetThread?.repoRootPath ?? viewModel.activeRepoOrWorktreeRoot,
+                threadTitle: resolvedTitle,
+                repoRootPath: resolvedRepoRoot,
                 markdown: markdown,
                 fileURL: fileURL,
                 filePaths: filePaths,
                 modelLabel: modelLabel,
+                promptName: promptName,
                 onDismiss: { viewModel.activeChangedFilesAIOverlay = nil },
-                onRerunReview: {
-                    viewModel.onReviewChangedFiles?(threadID, files)
+                onRerunReview: { preset in
+                    viewModel.onReviewChangedFiles?(threadID, files, preset)
+                },
+                onManageReviewPrompts: {
+                    viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
+                },
+                onCopyMetadata: {
+                    let ref = SessionReference.reviewReport(
+                        id: threadID,
+                        title: resolvedTitle.isEmpty ? L("Changed Files Review", "变更文件审查") : resolvedTitle,
+                        projectID: targetThread?.projectID,
+                        repoRootPath: resolvedRepoRoot,
+                        reportFilePath: fileURL?.standardizedFileURL.path,
+                        reviewScope: resolvedTitle.isEmpty ? L("Changed Files", "变更文件") : resolvedTitle,
+                        reviewPromptName: promptName,
+                        provider: provider,
+                        modelID: modelID ?? modelLabel,
+                        providerSessionID: targetThread?.providerSessionID,
+                        fileCount: filePaths.count,
+                        hunkCount: hunkCount,
+                        changedFiles: filePaths,
+                        generatedAt: finishedAt
+                    )
+                    AgentSnapshotClipboard.copySessionReference(ref)
+                    viewModel.showStandaloneToast(
+                        L("Review report metadata copied — paste into any session to continue chatting",
+                          "已复制审查报告元数据，可粘贴到其他会话继续对话")
+                    )
                 },
                 onOpenReportFile: viewModel.onOpenReviewReportFile,
                 onOpenURL: viewModel.onOpenLink
@@ -4292,7 +4324,8 @@ struct AgentChangedFilesPopoverButton: View {
     let onOpenDiff: (TurnChangedFile) -> Void
     var onAICommit: (() -> Void)? = nil
     var onGenerateCommitMessage: (() -> Void)? = nil
-    var onReview: (() -> Void)? = nil
+    var onReview: ((AIReviewPromptPreset?) -> Void)? = nil
+    var onManageReviewPrompts: (() -> Void)? = nil
     var onOpenReviewResult: (() -> Void)? = nil
     var onOpenCommitMessageEditor: (() -> Void)? = nil
 
@@ -4446,35 +4479,86 @@ struct AgentChangedFilesPopoverButton: View {
                     }
 
                     if let onReview {
-                        Button {
-                            isPresented = false
-                            if isReviewReady, let onOpenReviewResult {
-                                onOpenReviewResult()
-                            } else {
-                                onReview()
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                if isReviewRunning {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                        .scaleEffect(0.55)
-                                        .frame(width: 10, height: 10)
-                                } else {
-                                    Image(systemName: isReviewReady ? "checkmark.shield.fill" : "checkmark.shield")
-                                        .font(.ui(size: 10, weight: .semibold))
+                        let presets = Settings.shared.effectiveReviewPromptPresets
+                        let defaultPresetID = Settings.shared.defaultReviewPromptPresetID
+                        if !isReviewReady && !isReviewRunning && presets.count > 1 {
+                            Menu {
+                                Section(L("Choose Review Prompt", "选择审查提示词")) {
+                                    ForEach(presets) { preset in
+                                        Button {
+                                            isPresented = false
+                                            onReview(preset)
+                                        } label: {
+                                            if preset.id == defaultPresetID {
+                                                Label(
+                                                    L("\(preset.displayName) (Default)", "\(preset.displayName)（默认）"),
+                                                    systemImage: "star.fill"
+                                                )
+                                            } else {
+                                                Label(preset.displayName, systemImage: "doc.text.magnifyingglass")
+                                            }
+                                        }
+                                    }
                                 }
-                                Text(isReviewReady ? L("View Review", "查看审查") : L("Review", "审查"))
-                                    .font(.ui(size: 10.5, weight: .medium))
+                                if let onManageReviewPrompts {
+                                    Divider()
+                                    Button {
+                                        isPresented = false
+                                        onManageReviewPrompts()
+                                    } label: {
+                                        Label(L("Manage Review Prompts…", "管理审查提示词…"), systemImage: "slider.horizontal.3")
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "checkmark.shield")
+                                        .font(.ui(size: 10, weight: .semibold))
+                                    Text(L("Review", "审查"))
+                                        .font(.ui(size: 10.5, weight: .medium))
+                                    Image(systemName: "chevron.down")
+                                        .font(.ui(size: 7.5, weight: .bold))
+                                        .opacity(0.75)
+                                }
+                                .foregroundStyle(Color.difText)
+                                .padding(.horizontal, 9)
+                                .frame(height: UI.s(24))
+                                .liquidGlassControl(.neutral, in: Capsule())
                             }
-                            .foregroundStyle(isReviewReady ? Color.difAdded : Color.difText)
-                            .padding(.horizontal, 9)
-                            .frame(height: UI.s(24))
-                            .liquidGlassControl(.neutral, in: Capsule())
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .difHelp(L("Choose a prompt preset to run AI code review in background for these files", "选择审查提示词并在后台对本会话修改的文件执行 AI 代码审查"))
+                        } else {
+                            Button {
+                                isPresented = false
+                                if isReviewReady, let onOpenReviewResult {
+                                    onOpenReviewResult()
+                                } else {
+                                    onReview(nil)
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isReviewRunning {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.55)
+                                            .frame(width: 10, height: 10)
+                                    } else {
+                                        Image(systemName: isReviewReady ? "checkmark.shield.fill" : "checkmark.shield")
+                                            .font(.ui(size: 10, weight: .semibold))
+                                    }
+                                    Text(isReviewReady ? L("View Review", "查看审查") : L("Review", "审查"))
+                                        .font(.ui(size: 10.5, weight: .medium))
+                                }
+                                .foregroundStyle(isReviewReady ? Color.difAdded : Color.difText)
+                                .padding(.horizontal, 9)
+                                .frame(height: UI.s(24))
+                                .liquidGlassControl(.neutral, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isReviewRunning)
+                            .difHelp(L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
                         }
-                        .buttonStyle(.plain)
-                        .disabled(isReviewRunning)
-                        .difHelp(L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
                     }
                 }
                 .padding(.horizontal, 10)
@@ -12710,6 +12794,7 @@ final class SessionReferenceAttachmentCell: NSTextAttachmentCell {
 
     override func draw(withFrame cellFrame: NSRect, in controlView: NSView?) {
         let isDark = InlineComposerPillRenderer.isDarkAppearance(in: controlView)
+        let isReview = reference.isReviewReport
         InlineComposerPillRenderer.draw(
             in: cellFrame,
             style: .init(
@@ -12717,15 +12802,17 @@ final class SessionReferenceAttachmentCell: NSTextAttachmentCell {
                 suffix: "",
                 maxTextWidth: 220 * fontScale,
                 font: pillFont,
-                symbolName: "bubble.left.fill",
+                symbolName: isReview ? "doc.text.magnifyingglass" : "bubble.left.fill",
                 symbolPointSize: 9.5 * fontScale,
                 iconSize: 10 * fontScale,
                 horizontalPadding: 6 * fontScale,
                 gap: 4 * fontScale,
                 cornerRadius: 5.5,
-                fillColor: NSColor.systemTeal.withAlphaComponent(isDark ? 0.22 : 0.14),
-                strokeColor: NSColor.systemTeal.withAlphaComponent(isDark ? 0.50 : 0.40),
-                foregroundColor: isDark ? NSColor(hex: 0x5EEAD4) : NSColor(hex: 0x0F766E)
+                fillColor: (isReview ? NSColor.systemIndigo : NSColor.systemTeal).withAlphaComponent(isDark ? 0.22 : 0.14),
+                strokeColor: (isReview ? NSColor.systemIndigo : NSColor.systemTeal).withAlphaComponent(isDark ? 0.50 : 0.40),
+                foregroundColor: isReview
+                    ? (isDark ? NSColor(hex: 0xA5B4FC) : NSColor(hex: 0x4338CA))
+                    : (isDark ? NSColor(hex: 0x5EEAD4) : NSColor(hex: 0x0F766E))
             )
         )
     }
