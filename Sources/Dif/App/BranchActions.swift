@@ -674,6 +674,7 @@ extension AppStore {
                     if project.aiGroupSessions.contains(where: \.isCommittable) {
                         self.clearWorkingTreeAIGroups(for: project)
                     }
+                    self.cleanupWorkingTreeScopeThreads(in: project)
                 }
                 let postClashes = await Git.conflictedPaths(in: project.url)
                 if !postClashes.isEmpty {

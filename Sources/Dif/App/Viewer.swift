@@ -314,13 +314,23 @@ final class ViewerModel: CodeCanvasDelegate {
         var markdownPreviewScroll: MarkdownPreviewScrollState? = nil
     }
 
+    /// Per-file in-memory CodeCanvas viewport state retained across file and project switches for the current app session.
+    struct FileViewportState: Equatable, Sendable {
+        var scrollOrigin: CGPoint?
+        var caret: TextPosition?
+        var focusedHunk: Int?
+        var expandedFoldSegments: Set<Int>
+    }
+
     @ObservationIgnored var pendingWorktreeRestore: PendingWorktreeRestore?
     @ObservationIgnored private var lastDetachedState: PendingWorktreeRestore?
+    /// In-memory last viewport position per opened file/diff across all projects (cleared only on app restart).
+    @ObservationIgnored var fileViewportMemory: [String: FileViewportState] = [:]
+    /// Viewport key waiting for `CodeScrollContainer.whenLaidOut` to finish initial positioning before live capture is trusted.
+    @ObservationIgnored private var pendingViewportRestoreKey: String?
     /// Per-file scroll memory for rendered Markdown previews (keyed by canonical file path), covering project switches,
     /// file-to-file switches, and preview <-> plain-text toggles.
     @ObservationIgnored var markdownPreviewScrollMemory: [String: MarkdownPreviewScrollState] = [:]
-    @ObservationIgnored private var markdownPreviewScrollOrder: [String] = []
-    private static let maxMarkdownPreviewScrollEntries = 64
     /// Live synchronous scroll-state provider registered by the currently mounted `MarkdownFilePreviewView`.
     @ObservationIgnored var activeMarkdownScrollProvider: (() -> (documentKey: String, state: MarkdownPreviewScrollState)?)?
     /// Canonical document key matching the currently loaded `document` (updated in `apply`, never stale during async loads).
@@ -446,6 +456,67 @@ final class ViewerModel: CodeCanvasDelegate {
         LSPURI.canonicalFileURL(request.fileURL).path
     }
 
+    static func fileViewportKey(for request: DiffRequest, groupHunks: GroupHunkFilter? = nil) -> String? {
+        if groupHunks != nil {
+            return nil
+        }
+        let canonicalFile = LSPURI.canonicalFileURL(request.fileURL).path
+        let canonicalRoot = LSPURI.canonicalFileURL(request.root).path
+        switch request.source {
+        case .file, .externalFile:
+            return "file:\(canonicalFile)"
+        case .worktree(let base):
+            return "worktree:\(base):\(canonicalRoot):\(request.path)"
+        case .commit(let hash, let parent):
+            return "commit:\(hash):\(parent ?? ""):\(canonicalRoot):\(request.path)"
+        case .commitSteps(let steps):
+            let stepKey = steps.map { "\($0.hash):\($0.path)" }.joined(separator: ",")
+            return "commitSteps:\(stepKey):\(canonicalRoot):\(request.path)"
+        }
+    }
+
+    /// Captures and stores the active file/diff's CodeCanvas & Markdown preview viewport state in session memory.
+    @discardableResult
+    func recordCurrentViewportToMemory() -> FileViewportState? {
+        guard let req = request else { return nil }
+        if isShowingRenderedMarkdown {
+            captureActiveMarkdownPreviewScroll()
+        }
+        guard let key = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks) else {
+            return nil
+        }
+        if let container,
+           !isLoading,
+           document != nil,
+           pendingCanvasSync == nil,
+           pendingViewportRestoreKey != key,
+           pendingWorktreeRestore?.request != req,
+           container.bounds.height > 20,
+           container.bounds.width > 20 {
+            let state = FileViewportState(
+                scrollOrigin: container.scrollOrigin,
+                caret: isTextDocument ? currentCaretPosition() : nil,
+                focusedHunk: focusedHunk,
+                expandedFoldSegments: expandedFoldSegments
+            )
+            fileViewportMemory[key] = state
+            return state
+        }
+        if let detached = lastDetachedState,
+           detached.request == req,
+           detached.scrollOrigin != nil || detached.caret != nil || detached.focusedHunk != nil || !detached.expandedFoldSegments.isEmpty {
+            let state = FileViewportState(
+                scrollOrigin: detached.scrollOrigin,
+                caret: detached.caret,
+                focusedHunk: detached.focusedHunk,
+                expandedFoldSegments: detached.expandedFoldSegments
+            )
+            fileViewportMemory[key] = state
+            return state
+        }
+        return fileViewportMemory[key]
+    }
+
     func recordMarkdownPreviewScroll(_ state: MarkdownPreviewScrollState, forKey key: String) {
         guard !key.isEmpty, state.offsetY.isFinite else { return }
         let normalized = MarkdownPreviewScrollState(
@@ -454,14 +525,6 @@ final class ViewerModel: CodeCanvasDelegate {
             anchorRowDeltaY: state.anchorRowDeltaY.isFinite ? state.anchorRowDeltaY : 0
         )
         markdownPreviewScrollMemory[key] = normalized
-        if let idx = markdownPreviewScrollOrder.firstIndex(of: key) {
-            markdownPreviewScrollOrder.remove(at: idx)
-        }
-        markdownPreviewScrollOrder.append(key)
-        if markdownPreviewScrollOrder.count > Self.maxMarkdownPreviewScrollEntries {
-            let oldest = markdownPreviewScrollOrder.removeFirst()
-            markdownPreviewScrollMemory.removeValue(forKey: oldest)
-        }
     }
 
     /// Synchronously captures the currently visible rendered Markdown preview scroll position (if mounted and settled).
@@ -504,6 +567,9 @@ final class ViewerModel: CodeCanvasDelegate {
 
     func setMarkdownRendered(_ enabled: Bool) {
         if enabled {
+            if !isShowingRenderedMarkdown, !isLoading, document != nil, pendingCanvasSync == nil {
+                recordCurrentViewportToMemory()
+            }
             if editor?.isDirty == true {
                 saveEdits()
             }
@@ -571,6 +637,11 @@ final class ViewerModel: CodeCanvasDelegate {
                 container?.canvas.focusedHunk = previousFocus
             }
         } else {
+            if pendingLine == nil,
+               !doc.isGroupFiltered,
+               let req = request {
+                pendingViewportRestoreKey = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks)
+            }
             position(doc)
         }
         refreshLineDiff()
@@ -792,6 +863,15 @@ final class ViewerModel: CodeCanvasDelegate {
         }
         if let restore = pendingWorktreeRestore, restore.request == self.request {
             expandedFoldSegments = restore.expandedFoldSegments
+        } else if pendingWorktreeRestore == nil,
+                  pendingLine == nil,
+                  !landOnLastHunk,
+                  pendingRawHunkFocus == nil,
+                  document?.isGroupFiltered != true,
+                  let req = request,
+                  let key = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks),
+                  let saved = fileViewportMemory[key] {
+            expandedFoldSegments = saved.expandedFoldSegments
         }
         lastDetachedState = nil
         container.show(document, mode: canvasMode, preserveScroll: false)
@@ -802,7 +882,12 @@ final class ViewerModel: CodeCanvasDelegate {
         }
         container.canvas.editor = editor
         container.canvas.isLSPEnabled = isCurrentDocumentLSPEnabled
-        if let doc = document, !isLoading { position(doc) }
+        if let doc = document, !isLoading {
+            if pendingLine == nil, !doc.isGroupFiltered, let req = request {
+                pendingViewportRestoreKey = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks)
+            }
+            position(doc)
+        }
         refreshLineDiff()
         observeFocusChanges()
     }
@@ -814,14 +899,30 @@ final class ViewerModel: CodeCanvasDelegate {
             if let req = request, !isLoading, document != nil {
                 let mdScroll = captureActiveMarkdownPreviewScroll()
                 let hasSyncedCanvas = pendingCanvasSync == nil
+                let key = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks)
+                let canTrustLiveCanvas = hasSyncedCanvas
+                    && candidate.bounds.height > 20
+                    && candidate.bounds.width > 20
+                    && key.map { $0 != pendingViewportRestoreKey } ?? true
+                    && pendingWorktreeRestore?.request != req
+                let liveOrigin = canTrustLiveCanvas ? candidate.scrollOrigin : nil
+                let liveCaret = (canTrustLiveCanvas && isTextDocument) ? currentCaretPosition() : nil
                 lastDetachedState = PendingWorktreeRestore(
                     request: req,
-                    scrollOrigin: hasSyncedCanvas ? candidate.scrollOrigin : nil,
-                    caret: (hasSyncedCanvas && isTextDocument) ? currentCaretPosition() : nil,
+                    scrollOrigin: liveOrigin,
+                    caret: liveCaret,
                     focusedHunk: focusedHunk,
                     expandedFoldSegments: expandedFoldSegments,
                     markdownPreviewScroll: mdScroll
                 )
+                if let key, canTrustLiveCanvas {
+                    fileViewportMemory[key] = FileViewportState(
+                        scrollOrigin: liveOrigin,
+                        caret: liveCaret,
+                        focusedHunk: focusedHunk,
+                        expandedFoldSegments: expandedFoldSegments
+                    )
+                }
             }
             container = nil
         }
@@ -847,12 +948,28 @@ final class ViewerModel: CodeCanvasDelegate {
             return markdownPreviewScrollMemory[mdKey]
         }()
 
-        if let container, !isLoading, document != nil {
+        let viewportKey = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks)
+        let canTrustLiveCanvas = (container?.bounds.height ?? 0) > 20
+            && (container?.bounds.width ?? 0) > 20
+            && viewportKey.map { $0 != pendingViewportRestoreKey } ?? true
+            && pendingWorktreeRestore?.request != req
+
+        if let container, !isLoading, document != nil, canTrustLiveCanvas {
             let hasSyncedCanvas = pendingCanvasSync == nil
+            let liveOrigin = hasSyncedCanvas ? container.scrollOrigin : nil
+            let liveCaret = (hasSyncedCanvas && isTextDocument) ? currentCaretPosition() : nil
+            if let viewportKey, hasSyncedCanvas {
+                fileViewportMemory[viewportKey] = FileViewportState(
+                    scrollOrigin: liveOrigin,
+                    caret: liveCaret,
+                    focusedHunk: focusedHunk,
+                    expandedFoldSegments: expandedFoldSegments
+                )
+            }
             return PendingWorktreeRestore(
                 request: req,
-                scrollOrigin: hasSyncedCanvas ? container.scrollOrigin : nil,
-                caret: (hasSyncedCanvas && isTextDocument) ? currentCaretPosition() : nil,
+                scrollOrigin: liveOrigin,
+                caret: liveCaret,
                 focusedHunk: focusedHunk,
                 expandedFoldSegments: expandedFoldSegments,
                 markdownPreviewScroll: capturedMDScroll
@@ -866,6 +983,16 @@ final class ViewerModel: CodeCanvasDelegate {
             if pending.markdownPreviewScroll == nil { pending.markdownPreviewScroll = capturedMDScroll }
             return pending
         }
+        if let viewportKey, let remembered = fileViewportMemory[viewportKey] {
+            return PendingWorktreeRestore(
+                request: req,
+                scrollOrigin: remembered.scrollOrigin,
+                caret: remembered.caret,
+                focusedHunk: remembered.focusedHunk,
+                expandedFoldSegments: remembered.expandedFoldSegments,
+                markdownPreviewScroll: capturedMDScroll
+            )
+        }
         return PendingWorktreeRestore(
             request: req,
             scrollOrigin: nil,
@@ -876,27 +1003,45 @@ final class ViewerModel: CodeCanvasDelegate {
         )
     }
 
-    private func applyWorktreeRestore(_ restore: PendingWorktreeRestore, doc: DiffDocument, in container: CodeScrollContainer) {
-        expandedFoldSegments = restore.expandedFoldSegments
+    private func applyViewportState(
+        scrollOrigin: CGPoint?,
+        caret: TextPosition?,
+        focusedHunk targetHunk: Int?,
+        expandedFoldSegments targetFolds: Set<Int>,
+        doc: DiffDocument,
+        in container: CodeScrollContainer
+    ) {
+        expandedFoldSegments = targetFolds
         container.canvas.setFolding(enabled: settings.collapseUnchanged, expandedSegments: expandedFoldSegments)
-        if let hunk = restore.focusedHunk, hunk < doc.hunks.count {
+        if let hunk = targetHunk, hunk < doc.hunks.count {
             focusedHunk = hunk
             container.canvas.focusedHunk = hunk
         } else {
             focusedHunk = nil
             container.canvas.focusedHunk = nil
         }
-        if case .text = doc.content, !doc.right.lines.isEmpty, let caret = restore.caret {
+        if case .text = doc.content, !doc.right.lines.isEmpty, let caret {
             let clampedRow = max(0, min(caret.row, doc.right.lines.count - 1))
             let maxCol = (doc.right.lines[clampedRow] as NSString).length
             let clampedCol = max(0, min(caret.column, maxCol))
             container.canvas.placeCaret(line: clampedRow, column: clampedCol)
             refreshLineDiff(side: .right, line: clampedRow)
         }
-        if let origin = restore.scrollOrigin {
+        if let origin = scrollOrigin {
             container.restoreScrollOrigin(origin)
             detachedFromFocus = true
         }
+    }
+
+    private func applyWorktreeRestore(_ restore: PendingWorktreeRestore, doc: DiffDocument, in container: CodeScrollContainer) {
+        applyViewportState(
+            scrollOrigin: restore.scrollOrigin,
+            caret: restore.caret,
+            focusedHunk: restore.focusedHunk,
+            expandedFoldSegments: restore.expandedFoldSegments,
+            doc: doc,
+            in: container
+        )
     }
 
     /// Current right-pane caret position (0-based line, 0-based UTF-16 column).
@@ -980,12 +1125,19 @@ final class ViewerModel: CodeCanvasDelegate {
             let nextURL = LSPURI.canonicalFileURL(request.fileURL)
             if prevURL != nextURL {
                 captureActiveMarkdownPreviewScroll()
+                recordCurrentViewportToMemory()
                 let pos = currentCaretPosition()
                 onWillSwitchFile?(previousRequest, pos.row, pos.column)
-            } else if let line {
-                let pos = currentCaretPosition()
-                if line != pos.row + 1 {
-                    onRecordJump?(pos.row, pos.column)
+            } else {
+                if previousRequest != request || loadedGroupHunks != highlightedGroupHunks {
+                    captureActiveMarkdownPreviewScroll()
+                    recordCurrentViewportToMemory()
+                }
+                if let line {
+                    let pos = currentCaretPosition()
+                    if line != pos.row + 1 {
+                        onRecordJump?(pos.row, pos.column)
+                    }
                 }
             }
         }
@@ -1036,6 +1188,7 @@ final class ViewerModel: CodeCanvasDelegate {
 
     func clear() {
         captureActiveMarkdownPreviewScroll()
+        recordCurrentViewportToMemory()
         saveEdits()
         documentLoadGeneration &+= 1
         onDocumentContextChanged?()
@@ -1064,6 +1217,7 @@ final class ViewerModel: CodeCanvasDelegate {
         changedSymbols = []
         loadedGroupHunks = nil
         pendingRawHunkFocus = nil
+        pendingViewportRestoreKey = nil
         isLoading = false
         hunkCount = 0
         focusedHunk = nil
@@ -1091,6 +1245,7 @@ final class ViewerModel: CodeCanvasDelegate {
         if lastDetachedState?.request != request {
             lastDetachedState = nil
         }
+        pendingViewportRestoreKey = nil
         // Leaving the text, or reading it again: what was typed goes to the file first.
         saveEdits()
         documentLoadGeneration &+= 1
@@ -1183,8 +1338,17 @@ final class ViewerModel: CodeCanvasDelegate {
             doc.semanticOptions.collapseUnchanged = settings.collapseUnchanged
         }
         expandedFoldSegments = []
-        if let restore = pendingWorktreeRestore, restore.request == request, pendingLine == nil, !preserveScroll {
-            expandedFoldSegments = restore.expandedFoldSegments
+        if pendingLine == nil, !preserveScroll {
+            if let restore = pendingWorktreeRestore, restore.request == request {
+                expandedFoldSegments = restore.expandedFoldSegments
+            } else if !landOnLastHunk,
+                      pendingRawHunkFocus == nil,
+                      !doc.isGroupFiltered,
+                      let req = self.request,
+                      let key = Self.fileViewportKey(for: req, groupHunks: loadedGroupHunks ?? highlightedGroupHunks),
+                      let saved = fileViewportMemory[key] {
+                expandedFoldSegments = saved.expandedFoldSegments
+            }
         }
         clearSymbolOccurrenceState()
         document = doc
@@ -1245,7 +1409,10 @@ final class ViewerModel: CodeCanvasDelegate {
         }
         container.whenLaidOut { [weak self, weak container] in
             guard let self, let container, self.document === doc else { return }
+            self.pendingViewportRestoreKey = nil
             self.detachedFromFocus = false
+            let hasPendingRawHunk = doc.isGroupFiltered
+                && self.pendingRawHunkFocus.map({ $0.path == self.request?.path && Date().timeIntervalSince($0.at) < 1.5 }) == true
             if let line = self.pendingLine {
                 let col = self.pendingColumn
                 self.pendingLine = nil
@@ -1255,6 +1422,20 @@ final class ViewerModel: CodeCanvasDelegate {
             } else if let restore = self.pendingWorktreeRestore, restore.request == self.request {
                 self.pendingWorktreeRestore = nil
                 self.applyWorktreeRestore(restore, doc: doc, in: container)
+            } else if !self.landOnLastHunk,
+                      !hasPendingRawHunk,
+                      !doc.isGroupFiltered,
+                      let req = self.request,
+                      let key = Self.fileViewportKey(for: req, groupHunks: self.loadedGroupHunks ?? self.highlightedGroupHunks),
+                      let saved = self.fileViewportMemory[key] {
+                self.applyViewportState(
+                    scrollOrigin: saved.scrollOrigin,
+                    caret: saved.caret,
+                    focusedHunk: saved.focusedHunk,
+                    expandedFoldSegments: saved.expandedFoldSegments,
+                    doc: doc,
+                    in: container
+                )
             } else if !doc.hunks.isEmpty, case .text = doc.content, !doc.isPlainFile {
                 var index = self.landOnLastHunk ? doc.hunks.count - 1 : 0
                 if doc.isGroupFiltered,

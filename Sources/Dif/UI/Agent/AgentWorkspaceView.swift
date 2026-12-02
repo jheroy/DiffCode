@@ -2584,6 +2584,12 @@ struct AgentWorkspaceView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
+            } else if let thread, thread.origin.isReadOnlyContext {
+                AgentReadOnlyContextHeaderBanner(
+                    viewModel: viewModel,
+                    thread: thread
+                )
+                Rectangle().fill(Color.difHairline).frame(height: 1)
             } else if let thread {
                 let subagentEntries = thread.subagentEntries
                 if !subagentEntries.isEmpty || thread.swarmBoardState != nil {
@@ -3879,6 +3885,14 @@ struct AgentThreadSwitcherMenu: View {
                     Image(systemName: "bubble.left")
                         .font(.ui(size: 11, weight: .semibold))
                         .foregroundStyle(Color.difText3)
+                } else if currentThread?.origin == .review {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
+                } else if currentThread?.origin == .grouping {
+                    Image(systemName: "rectangle.3.group")
+                        .font(.ui(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.difAccent)
                 } else {
                     Image(systemName: currentThread?.isSettled == true ? "checkmark.circle.fill" : "sparkles")
                         .font(.ui(size: 11, weight: .semibold))
@@ -3920,6 +3934,10 @@ struct AgentThreadSwitcherMenu: View {
             "pin.fill"
         } else if item.isSettled {
             "checkmark.circle.fill"
+        } else if item.origin == .review {
+            "doc.text.magnifyingglass"
+        } else if item.origin == .grouping {
+            "rectangle.3.group"
         } else {
             "sparkles"
         }
@@ -4898,6 +4916,7 @@ private final class TimelineDampedScroller {
     private var pendingTopExpansionDeadline: CFTimeInterval = 0
     private var pinnedFooterMaskLayer: CAGradientLayer?
     private var pinnedFooterMaskActive = false
+    private var pinnedFooterMaskGroupEligible = false
     private var pinnedFooterCutoffFromBottom: CGFloat = 0
 
     /// True once the user manually scrolls away from the bottom; blocks all streaming auto-scroll until re-attached at the bottom.
@@ -4924,6 +4943,7 @@ private final class TimelineDampedScroller {
     private var synchronousFollowDeadline: CFTimeInterval = 0
     var isAttached: Bool { scrollView != nil }
     var attachedScrollView: NSScrollView? { scrollView }
+    var isDraggingKnob: Bool { isDraggingScrollerKnob }
     var isActivelyUserScrolling: Bool { isUserLiveScrolling || isDraggingScrollerKnob }
     var hasRecentUserScrollInput: Bool {
         isUserLiveScrolling || isDraggingScrollerKnob || (CACurrentMediaTime() - lastUserScrollInputAt) < 0.85
@@ -4938,7 +4958,8 @@ private final class TimelineDampedScroller {
             isAutoChaseBottomOnResizeEnabled = false
             stop()
             if pinnedFooterMaskActive {
-                updatePinnedFooterMask(isActive: false, cutoffFromBottom: pinnedFooterCutoffFromBottom)
+                pinnedFooterMaskActive = false
+                syncPinnedFooterMaskInScrollView()
             }
         } else {
             lastUserWheelDirectionY = 0
@@ -4948,10 +4969,29 @@ private final class TimelineDampedScroller {
         }
     }
 
-    /// Applies or clears the 6pt bottom fade mask directly on `scrollView.layer?.mask` so toggling pinned footer
-    /// state never mutates SwiftUI view structure or destroys/recreates the backing `NSScrollView` mid-gesture.
-    func updatePinnedFooterMask(isActive: Bool, cutoffFromBottom: CGFloat) {
+    private func reattachAtBottomFromUserScroll() {
+        lastUserWheelDirectionY = 0
+        lastUserScrollInputAt = 0
+        setUserDetachedFromBottom(false, notify: true)
+        if !isUserLiveScrolling, !isDraggingScrollerKnob,
+           let scrollView, let docView = scrollView.documentView {
+            let dist = currentDistanceFromBottom(in: scrollView, documentView: docView)
+            if dist > 0.25 && dist <= 16.0 {
+                _ = chaseBottom(omega: 12.5)
+            }
+        }
+    }
+
+    /// Applies or updates the 6pt bottom fade mask on `scrollView.layer?.mask`.
+    /// While `isMaskGroupEligible` is true (active running turn with trace), detaching on upward scroll switches the mask
+    /// to solid opaque in-place instead of tearing down `layer.mask = nil`, avoiding a first-frame GPU backing-store stall.
+    func updatePinnedFooterMask(
+        isActive: Bool,
+        isMaskGroupEligible: Bool = false,
+        cutoffFromBottom: CGFloat
+    ) {
         pinnedFooterMaskActive = isActive
+        pinnedFooterMaskGroupEligible = isMaskGroupEligible || isActive
         pinnedFooterCutoffFromBottom = cutoffFromBottom
         syncPinnedFooterMaskInScrollView()
     }
@@ -4968,13 +5008,43 @@ private final class TimelineDampedScroller {
         return flipped
     }
 
+    private static let fadeMaskColors: [CGColor] = [
+        CGColor(gray: 0, alpha: 1),
+        CGColor(gray: 0, alpha: 1),
+        CGColor(gray: 0, alpha: 0),
+        CGColor(gray: 0, alpha: 0)
+    ]
+
+    private static let solidOpaqueMaskColors: [CGColor] = [
+        CGColor(gray: 0, alpha: 1),
+        CGColor(gray: 0, alpha: 1),
+        CGColor(gray: 0, alpha: 1),
+        CGColor(gray: 0, alpha: 1)
+    ]
+
     private func syncPinnedFooterMaskInScrollView() {
         guard let scrollView else { return }
-        if !pinnedFooterMaskActive || isPaused || isUserDetachedFromBottom {
+        if isPaused || !pinnedFooterMaskGroupEligible {
             if scrollView.layer?.mask != nil {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 scrollView.layer?.mask = nil
+                CATransaction.commit()
+            }
+            return
+        }
+        let showBottomFade = pinnedFooterMaskActive && !isUserDetachedFromBottom
+        if !showBottomFade {
+            // If mask is already mounted for this active turn, flip colors to 100% opaque in-place (zero texture churn);
+            // if not yet mounted, leave `layer.mask` nil until pinned.
+            if let mask = pinnedFooterMaskLayer, scrollView.layer?.mask === mask {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if mask.frame != scrollView.bounds {
+                    mask.frame = scrollView.bounds
+                }
+                mask.colors = Self.solidOpaqueMaskColors
+                mask.locations = [0.0, 0.5, 0.9, 1.0]
                 CATransaction.commit()
             }
             return
@@ -5001,12 +5071,7 @@ private final class TimelineDampedScroller {
         let loc3 = NSNumber(value: 1.0)
         let mask = pinnedFooterMaskLayer ?? {
             let layer = CAGradientLayer()
-            layer.colors = [
-                CGColor(gray: 0, alpha: 1),
-                CGColor(gray: 0, alpha: 1),
-                CGColor(gray: 0, alpha: 0),
-                CGColor(gray: 0, alpha: 0)
-            ]
+            layer.colors = Self.fadeMaskColors
             pinnedFooterMaskLayer = layer
             return layer
         }()
@@ -5022,6 +5087,7 @@ private final class TimelineDampedScroller {
         let expectedEnd = CGPoint(x: 0.5, y: layerIsTopDown ? 1.0 : 0.0)
         if mask.startPoint != expectedStart { mask.startPoint = expectedStart }
         if mask.endPoint != expectedEnd { mask.endPoint = expectedEnd }
+        mask.colors = Self.fadeMaskColors
         mask.locations = [loc0, loc1, loc2, loc3]
         if hostLayer.mask !== mask {
             hostLayer.mask = mask
@@ -5290,6 +5356,7 @@ private final class TimelineDampedScroller {
         let preservedDeadline = initialPlacementSettleDeadline
         let preservedDetached = isUserDetachedFromBottom
         let preservedMaskActive = pinnedFooterMaskActive
+        let preservedMaskEligible = pinnedFooterMaskGroupEligible
         let preservedMaskCutoff = pinnedFooterCutoffFromBottom
         detach()
         initialPlacement = preservedPlacement
@@ -5297,6 +5364,7 @@ private final class TimelineDampedScroller {
         initialPlacementSettleDeadline = preservedDeadline
         isUserDetachedFromBottom = preservedDetached
         pinnedFooterMaskActive = preservedMaskActive
+        pinnedFooterMaskGroupEligible = preservedMaskEligible
         pinnedFooterCutoffFromBottom = preservedMaskCutoff
         scrollView = candidate
         applyScrollerInsets()
@@ -5364,25 +5432,26 @@ private final class TimelineDampedScroller {
         let distFromBottom = currentDistanceFromBottom(in: scrollView, documentView: docView)
 
         if isDraggingScrollerKnob {
-            let shouldDetach = distFromBottom > 6.0
+            let shouldDetach = distFromBottom > 10.0
             if isUserDetachedFromBottom != shouldDetach {
                 setUserDetachedFromBottom(shouldDetach, notify: true)
             }
-        } else if isUserLiveScrolling || hasRecentUserScrollInput {
-            if currentOffsetY < lastObservedOffsetYForGesture - 0.1 {
-                if !isUserDetachedFromBottom {
-                    setUserDetachedFromBottom(true, notify: true)
-                }
-            } else if lastUserWheelDirectionY < 0,
-                      currentOffsetY > lastObservedOffsetYForGesture + 0.05,
-                      distFromBottom <= 6.0 {
-                if isUserDetachedFromBottom {
-                    setUserDetachedFromBottom(false, notify: true)
-                }
-            }
+        } else if isUserDetachedFromBottom,
+                  lastUserWheelDirectionY < 0,
+                  distFromBottom <= 10.0 {
+            // Re-attach immediately whenever downward wheel/trackpad/momentum scrolling reaches the bottom zone.
+            reattachAtBottomFromUserScroll()
+        } else if !isUserDetachedFromBottom,
+                  (isUserLiveScrolling || hasRecentUserScrollInput),
+                  lastUserWheelDirectionY >= 0,
+                  distFromBottom > 2.0,
+                  currentOffsetY < lastObservedOffsetYForGesture - 0.1 {
+            // Guard `distFromBottom > 2.0 && lastUserWheelDirectionY >= 0` so bottom rubber-band rebound (`-15pt -> 0pt`)
+            // never gets misclassified as an upward scroll away from the bottom.
+            setUserDetachedFromBottom(true, notify: true)
         }
         lastObservedOffsetYForGesture = currentOffsetY
-        if pinnedFooterMaskActive, pinnedFooterMaskLayer?.frame.size != scrollView.bounds.size {
+        if pinnedFooterMaskGroupEligible, pinnedFooterMaskLayer?.frame.size != scrollView.bounds.size {
             syncPinnedFooterMaskInScrollView()
         }
         emitScrollMetricsIfPossible()
@@ -5450,7 +5519,7 @@ private final class TimelineDampedScroller {
             }
         }
 
-        if isUserDetachedFromBottom || isUserLiveScrolling || isDraggingScrollerKnob || hasRecentUserScrollInput {
+        if isUserDetachedFromBottom || isDraggingScrollerKnob {
             if initialPlacement != nil || isDocumentHiddenForInitialPlacement {
                 clearInitialPlacement()
             }
@@ -5587,25 +5656,26 @@ private final class TimelineDampedScroller {
         detach()
     }
 
-    /// Ensures overlay scrollbar stays hidden unless the user is actively scrolling manually.
+    /// Ensures overlay scrollbar stays hidden unless the user is actively scrolling manually,
+    /// keeping `hasVerticalScroller = true` permanently in `.overlay` mode so starting manual scroll
+    /// never triggers a synchronous `scrollView.tile()` + `HostingScrollView` layout hitch on frame 1.
     func syncScrollerVisibility() {
         guard let scrollView else { return }
         if scrollView.scrollerStyle != .overlay {
             scrollView.scrollerStyle = .overlay
         }
-        if isManualScrollerVisible {
-            applyScrollerInsets()
-            if !scrollView.hasVerticalScroller {
-                scrollView.hasVerticalScroller = true
-            }
-            scrollView.verticalScroller?.isHidden = false
+        if !scrollView.hasVerticalScroller {
+            scrollView.hasVerticalScroller = true
             layoutScrollerIfNeeded(in: scrollView)
-        } else {
-            if scrollView.verticalScroller?.isHidden == false {
-                scrollView.verticalScroller?.isHidden = true
-            }
-            if scrollView.hasVerticalScroller {
-                scrollView.hasVerticalScroller = false
+        }
+        applyScrollerInsets()
+        if let vScroller = scrollView.verticalScroller {
+            if isManualScrollerVisible {
+                if vScroller.isHidden { vScroller.isHidden = false }
+                if vScroller.alphaValue < 0.99 { vScroller.alphaValue = 1.0 }
+            } else {
+                if vScroller.alphaValue > 0.001 { vScroller.alphaValue = 0.0 }
+                if !vScroller.isHidden { vScroller.isHidden = true }
             }
         }
     }
@@ -5647,10 +5717,16 @@ private final class TimelineDampedScroller {
     private func handleLocalEvent(_ event: NSEvent) -> NSEvent {
         if event.type == .leftMouseUp, isDraggingScrollerKnob {
             isDraggingScrollerKnob = false
-            lastUserScrollInputAt = CACurrentMediaTime()
             if let scrollView, let docView = scrollView.documentView {
                 let dist = currentDistanceFromBottom(in: scrollView, documentView: docView)
-                setUserDetachedFromBottom(dist > 6.0, notify: true)
+                if dist <= 10.0 {
+                    reattachAtBottomFromUserScroll()
+                } else {
+                    lastUserScrollInputAt = CACurrentMediaTime()
+                    setUserDetachedFromBottom(true, notify: true)
+                }
+            } else {
+                lastUserScrollInputAt = CACurrentMediaTime()
             }
             scheduleHideManualScroller(after: 0.85)
             return event
@@ -5667,19 +5743,36 @@ private final class TimelineDampedScroller {
                 if shouldYieldWheelEventToHitView(hit, rawDeltaY: rawDeltaY, in: scrollView) {
                     return event
                 }
-                lastUserScrollInputAt = CACurrentMediaTime()
                 synchronousFollowDeadline = 0
                 clearInitialPlacement()
                 stop()
                 let isDirectUserInput = (event.momentumPhase == [])
-                if rawDeltaY > 0.01, (isDirectUserInput || !isUserDetachedFromBottom) {
-                    // Any upward wheel/trackpad tick immediately locks manual detachment before even 1 streaming frame can pull back.
-                    lastUserWheelDirectionY = 1
-                    setUserDetachedFromBottom(true, notify: true)
-                } else if isDirectUserInput, rawDeltaY < -0.15 {
-                    // Explicit downward scroll toward bottom (ignoring finger-lift micro-jitter); `handleClipBoundsChanged`
-                    // re-attaches only after `clipView` actually reaches `distFromBottom <= 6.0`.
-                    lastUserWheelDirectionY = -1
+                let isScrollingUp = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaY > 0.02) : (event.deltaY > 0.01)
+                let isScrollingDown = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaY < -0.05) : (event.deltaY < -0.01)
+                if isScrollingUp, (isDirectUserInput || !isUserDetachedFromBottom) {
+                    // Ignore upward delta only if currently overscrolled past the bottom rubber-band wall (`dist < -0.5`).
+                    let isPastBottomWall: Bool = {
+                        guard let docView = scrollView.documentView else { return false }
+                        return currentDistanceFromBottom(in: scrollView, documentView: docView) < -0.5
+                    }()
+                    if !isPastBottomWall {
+                        lastUserScrollInputAt = CACurrentMediaTime()
+                        lastUserWheelDirectionY = 1
+                        setUserDetachedFromBottom(true, notify: true)
+                    }
+                } else if isScrollingDown {
+                    if isDirectUserInput {
+                        lastUserWheelDirectionY = -1
+                    }
+                    if let docView = scrollView.documentView,
+                       currentDistanceFromBottom(in: scrollView, documentView: docView) <= 10.0 {
+                        // Already at (or arriving into) the bottom while scrolling down — immediately re-arm live follow!
+                        reattachAtBottomFromUserScroll()
+                    } else if isDirectUserInput {
+                        lastUserScrollInputAt = CACurrentMediaTime()
+                    }
+                } else if isTouchGestureStart {
+                    lastUserScrollInputAt = CACurrentMediaTime()
                 }
                 if abs(rawDeltaY) > 0.01 || event.phase == .began {
                     revealManualScrollerTemporarily(scheduleAutoHide: !isUserLiveScrolling)
@@ -5712,43 +5805,36 @@ private final class TimelineDampedScroller {
 
     private func endUserLiveScroll() {
         isUserLiveScrolling = false
-        lastUserScrollInputAt = CACurrentMediaTime()
+        if let scrollView, let docView = scrollView.documentView {
+            let dist = currentDistanceFromBottom(in: scrollView, documentView: docView)
+            if dist <= 10.0 && lastUserWheelDirectionY <= 0 {
+                reattachAtBottomFromUserScroll()
+            } else if !isUserDetachedFromBottom && dist > 0.25 && dist <= 32.0 {
+                lastUserScrollInputAt = 0
+                _ = chaseBottom(omega: 12.0)
+            } else {
+                lastUserScrollInputAt = CACurrentMediaTime()
+            }
+        } else {
+            lastUserScrollInputAt = CACurrentMediaTime()
+        }
         scheduleHideManualScroller(after: 0.85)
     }
 
     private func revealManualScrollerTemporarily(scheduleAutoHide: Bool) {
         guard let scrollView else { return }
         let now = CACurrentMediaTime()
-        // Fast path for continuous wheel/trackpad bursts: the scroller is already up and laid out, so only refresh the
-        // hide deadline (plus a throttled flash) instead of flashing and allocating a new timer on every scroll event.
-        if isManualScrollerVisible, scrollView.hasVerticalScroller,
-           let vScroller = scrollView.verticalScroller, !vScroller.isHidden, !vScroller.frame.isEmpty {
-            applyScrollerInsets()
-            if now - lastScrollerFlashAt > 0.35 {
-                lastScrollerFlashAt = now
-                scrollView.flashScrollers()
-            }
-            if scheduleAutoHide {
-                scheduleHideManualScroller(after: 0.85)
-            } else if manualScrollerHideTimer != nil {
-                manualScrollerHideTimer?.invalidate()
-                manualScrollerHideTimer = nil
-            }
-            return
+        if !isManualScrollerVisible {
+            isManualScrollerVisible = true
+            syncScrollerVisibility()
         }
-        isManualScrollerVisible = true
-        scrollView.scrollerStyle = .overlay
-        applyScrollerInsets()
-        if !scrollView.hasVerticalScroller {
-            scrollView.hasVerticalScroller = true
+        if now - lastScrollerFlashAt > 0.35 {
+            lastScrollerFlashAt = now
+            scrollView.flashScrollers()
         }
-        scrollView.verticalScroller?.isHidden = false
-        layoutScrollerIfNeeded(in: scrollView)
-        lastScrollerFlashAt = now
-        scrollView.flashScrollers()
         if scheduleAutoHide {
             scheduleHideManualScroller(after: 0.85)
-        } else {
+        } else if manualScrollerHideTimer != nil {
             manualScrollerHideTimer?.invalidate()
             manualScrollerHideTimer = nil
         }
@@ -5773,7 +5859,6 @@ private final class TimelineDampedScroller {
     func hideManualScroller() {
         manualScrollerHideTimer?.invalidate()
         manualScrollerHideTimer = nil
-        isUserLiveScrolling = false
         isManualScrollerVisible = false
         syncScrollerVisibility()
     }
@@ -5872,8 +5957,11 @@ private final class TimelineDampedScroller {
 
     /// Synchronously keeps `contentView` locked to the live bottom while cards expand with SwiftUI springs so content never leaks below the pinned status bar.
     func pinToBottomImmediately() {
-        guard !isUserDetachedFromBottom, !isUserLiveScrolling, !isDraggingScrollerKnob, !hasRecentUserScrollInput,
+        guard !isUserDetachedFromBottom, !isDraggingScrollerKnob,
               let scrollView, let docView = scrollView.documentView else { return }
+        if isUserLiveScrolling, currentDistanceFromBottom(in: scrollView, documentView: docView) < -0.5 {
+            return
+        }
         stop()
         let targetY = bottomOriginY(for: scrollView, documentView: docView)
         let clipView = scrollView.contentView
@@ -5909,9 +5997,14 @@ private final class TimelineDampedScroller {
 
     /// Starts or continuously updates a critically damped spring chasing the live document bottom.
     func chaseBottom(omega: CGFloat = 9.2, onSettled: (@MainActor () -> Void)? = nil) -> Bool {
-        guard !isPaused, !isUserDetachedFromBottom, !isUserLiveScrolling, !isDraggingScrollerKnob else { return false }
+        guard !isPaused, !isUserDetachedFromBottom, !isDraggingScrollerKnob else { return false }
+        if isUserLiveScrolling,
+           let scrollView, let docView = scrollView.documentView,
+           currentDistanceFromBottom(in: scrollView, documentView: docView) < -0.5 {
+            return false
+        }
         // Don't yank the scroller away mid-gesture (e.g. elastic overscroll at the bottom) — that makes it flicker.
-        if !hasRecentUserScrollInput {
+        if !hasRecentUserScrollInput && !isUserLiveScrolling {
             hideManualScroller()
         }
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -5960,12 +6053,15 @@ private final class TimelineDampedScroller {
     private func tick() {
         guard !isPaused,
               !isUserDetachedFromBottom,
-              !isUserLiveScrolling,
               !isDraggingScrollerKnob,
               let scrollView,
               !scrollView.isHiddenOrHasHiddenAncestor,
               scrollView.window != nil,
               let docView = scrollView.documentView else {
+            stop()
+            return
+        }
+        if isUserLiveScrolling, currentDistanceFromBottom(in: scrollView, documentView: docView) < -0.5 {
             stop()
             return
         }
@@ -6390,6 +6486,10 @@ struct AgentTimelineScrollView: View {
     ) -> Bool {
         if hasPinnedAnchor {
             return false
+        }
+        // Bottom rubber-band overscroll & rebound (`distanceFromBottom < 0` bouncing back to `0`) is still at the bottom.
+        if (previousDistanceFromBottom < -0.1 || distanceFromBottom < -0.1), distanceFromBottom <= 2.0 {
+            return !isUserDetached
         }
         if isUserDetached {
             // Once manually detached, hold position strictly unless the user actively scrolled downward back to the bottom.
@@ -7662,28 +7762,29 @@ private struct TimelineJumpToLatestButton: View {
     let onTap: () -> Void
 
     var body: some View {
-        Group {
-            if !chrome.isNearBottom {
-                Button(action: onTap) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down")
-                            .font(.ui(size: 10, weight: .bold))
-                        Text(L("Jump to latest", "回到底部"))
-                            .font(.ui(size: 11, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.difText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .glassCapsule()
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 10 + max(0, bottomOverlayInset))
-                .difHelp(L("Jump to latest message and resume auto-follow", "回到底部并恢复自动跟随最新消息"))
-                .transition(.opacity.combined(with: .move(edge: .bottom)).combined(with: .scale(scale: 0.94)))
-                .zIndex(15)
+        let isVisible = !chrome.isNearBottom
+        Button(action: onTap) {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.down")
+                    .font(.ui(size: 10, weight: .bold))
+                Text(L("Jump to latest", "回到底部"))
+                    .font(.ui(size: 11, weight: .semibold))
             }
+            .foregroundStyle(Color.difText)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .glassCapsule()
         }
-        .animation(.almaEaseOut(duration: 0.2), value: chrome.isNearBottom)
+        .buttonStyle(.plain)
+        .padding(.bottom, 10 + max(0, bottomOverlayInset))
+        .difHelp(isVisible ? L("Jump to latest message and resume auto-follow", "回到底部并恢复自动跟随最新消息") : nil)
+        .opacity(isVisible ? 1 : 0)
+        .scaleEffect(isVisible ? 1 : 0.94)
+        .offset(y: isVisible ? 0 : 8)
+        .allowsHitTesting(isVisible)
+        .accessibilityHidden(!isVisible)
+        .animation(.almaEaseOut(duration: 0.2), value: isVisible)
+        .zIndex(15)
     }
 }
 
@@ -7730,9 +7831,12 @@ private struct TimelinePinnedActiveFooterHost<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        if pinState.pinnedTurnID == targetTurnID {
-            content()
-        }
+        let isPinned = (pinState.pinnedTurnID == targetTurnID)
+        content()
+            .opacity(isPinned ? 1 : 0)
+            .allowsHitTesting(isPinned)
+            .accessibilityHidden(!isPinned)
+            .environment(\.almaAnimationsPaused, !isPinned)
     }
 }
 
@@ -8212,7 +8316,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                               old.threadID == new.threadID,
                               scrollChrome.isNearBottom,
                               !dampedScroller.isUserDetachedFromBottom,
-                              !dampedScroller.hasRecentUserScrollInput,
+                              !dampedScroller.isDraggingKnob,
                               framesCache.initialPlacementThreadID != thread.id else { return }
                         if footerPinState.pinnedTurnID != nil && dampedScroller.isAttached {
                             dampedScroller.pinToBottomImmediately()
@@ -8235,7 +8339,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             framesCache.postCompletionClampTask = Task { @MainActor in
                                 await Task.yield()
                                 guard !Task.isCancelled else { return }
-                                if scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom && !dampedScroller.hasRecentUserScrollInput {
+                                if scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom && !dampedScroller.isDraggingKnob {
                                     if !dampedScroller.chaseBottom(omega: 9.8, onSettled: {
                                         proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                                     }) {
@@ -8681,7 +8785,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     framesCache.initialPlacementThreadID = nil
                 }
                 setNearBottom(false)
-                refreshActiveTurnIndex(turns: self.thread?.turns ?? activeThread.turns, force: true)
+                refreshActiveTurnIndex(turns: self.thread?.turns ?? activeThread.turns, force: false)
             } else {
                 framesCache.pinnedTurnID = nil
                 setNearBottom(true)
@@ -8872,8 +8976,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
     private func syncActiveFooterPinning(for targetThread: AgentThreadRecord?) {
         let activeTurn = targetThread?.turns.last
         let nearAndAttached = scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom
-        let shouldPin = isSlotVisible
-            && (activeTurn?.status.isActive == true && activeTurn?.trace != nil)
+        let isActiveTraceTurn = isSlotVisible && (activeTurn?.status.isActive == true && activeTurn?.trace != nil)
+        let shouldPin = isActiveTraceTurn
             && AgentTimelineScrollView.shouldPinActiveTraceFooter(
                 lastTurn: activeTurn,
                 isNearBottom: nearAndAttached,
@@ -8890,7 +8994,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
         let maskCutoffFromBottom = verticalPadding + 16 + 18 + max(0, bottomOverlayInset) + pinnedTraceFooterHeight + 2
         let maskVisibleHeight = max(0, viewportSize.height - maskCutoffFromBottom)
         let shouldMask = (nextPinnedID != nil) && viewportSize.height > 1 && maskVisibleHeight > 0
-        dampedScroller.updatePinnedFooterMask(isActive: shouldMask, cutoffFromBottom: maskCutoffFromBottom)
+        let maskEligible = isActiveTraceTurn && hasContentReachedBottom && viewportSize.height > 1 && maskVisibleHeight > 0
+        dampedScroller.updatePinnedFooterMask(
+            isActive: shouldMask,
+            isMaskGroupEligible: maskEligible,
+            cutoffFromBottom: maskCutoffFromBottom
+        )
     }
 
     private func scheduleBackgroundPrewarm(for targetThread: AgentThreadRecord, windowCount: Int) {
@@ -9064,7 +9173,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     }
 
     private func scheduleSmoothAutoScroll(proxy: ScrollViewProxy, isStreaming: Bool) {
-        guard !dampedScroller.isUserDetachedFromBottom, !dampedScroller.hasRecentUserScrollInput else { return }
+        guard !dampedScroller.isUserDetachedFromBottom, !dampedScroller.isDraggingKnob else { return }
         if dampedScroller.chaseBottom(omega: isStreaming ? 8.8 : 10.5) {
             return
         }
@@ -9089,7 +9198,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             guard !Task.isCancelled,
                   scrollChrome.isNearBottom,
                   !dampedScroller.isUserDetachedFromBottom,
-                  !dampedScroller.hasRecentUserScrollInput else { return }
+                  !dampedScroller.isDraggingKnob else { return }
             framesCache.lastAutoScrollAt = Date()
             if !dampedScroller.chaseBottom(omega: isStreaming ? 8.8 : 10.5) {
                 withAnimation(.almaEaseOut(duration: animDuration)) {
@@ -10557,8 +10666,13 @@ struct AgentComposerPanel: View {
         thread?.modelSelection ?? viewModel.selectedModelSelection
     }
 
+    private var isReadOnlyContextThread: Bool {
+        thread?.origin.isReadOnlyContext == true
+    }
+
     private var effectiveRuntimeMode: RuntimeMode {
-        thread?.runtimeMode ?? viewModel.selectedRuntimeMode
+        if isReadOnlyContextThread { return .readOnly }
+        return thread?.runtimeMode ?? viewModel.selectedRuntimeMode
     }
 
     private var effectiveInteractionMode: InteractionMode {
@@ -10583,7 +10697,7 @@ struct AgentComposerPanel: View {
     var body: some View {
         let trimmed = viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRunning = thread?.isRunning ?? false
-        let canSend = !trimmed.isEmpty || !viewModel.pendingAttachments.isEmpty
+        let canSend = (!trimmed.isEmpty || !viewModel.pendingAttachments.isEmpty) && !(isRunning && isReadOnlyContextThread)
         let slashTrigger = AgentComposerTriggerParser.detectSlashTrigger(in: viewModel.draftText)
         let mentionTrigger = AgentComposerTriggerParser.detectMentionTrigger(in: viewModel.draftText)
         let activeProvider = effectiveModelSelection.provider
@@ -10696,8 +10810,12 @@ struct AgentComposerPanel: View {
                         text: $viewModel.draftText,
                         attachments: $viewModel.pendingAttachments,
                         placeholder: isRunning
-                            ? L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…")
-                            : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）"),
+                            ? (isReadOnlyContextThread
+                                ? L("Agent is running… wait or click Stop before continuing.", "Agent 正在执行… 完成后或点击“停止”可继续追问。")
+                                : L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…"))
+                            : (isReadOnlyContextThread
+                                ? L("Ask follow-up questions about these changes (read-only)…", "继续向 Agent 追问改动细节、风险或实现原理（只读上下文）…")
+                                : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）")),
                         focusToken: viewModel.composerFocusToken,
                         undoResetToken: viewModel.composerUndoResetToken,
                         pendingImageReferenceInsertion: pendingImageRefInsertion,
@@ -10821,7 +10939,9 @@ struct AgentComposerPanel: View {
                                 }
                                 personaPickerMenu
                                 runtimeModeMenu
-                                interactionModeToggle
+                                if !isReadOnlyContextThread {
+                                    interactionModeToggle
+                                }
                                 attachmentButtons
                             }
                         }
@@ -11288,36 +11408,52 @@ struct AgentComposerPanel: View {
 
     // MARK: Mode, Quick Insert & Attachments
 
+    @ViewBuilder
     private var runtimeModeMenu: some View {
         let mode = effectiveRuntimeMode
-        return Menu {
-            ForEach(RuntimeMode.allCases) { item in
-                AlignedMenuChoiceRow(
-                    title: runtimeModeLabel(item),
-                    isSelected: mode == item
-                ) {
-                    viewModel.selectedRuntimeMode = item
-                    viewModel.onUpdateRuntimeMode?(thread?.id, item)
-                } icon: {
-                    Image(systemName: runtimeModeSymbol(item))
-                }
-            }
-        } label: {
+        if isReadOnlyContextThread {
             HStack(spacing: 3) {
-                Image(systemName: runtimeModeSymbol(mode))
-                    .font(.ui(size: 9.5, weight: .semibold))
-                    .foregroundStyle(mode == .fullAccess ? Color.orange : Color.difText2)
-                Text(compactRuntimeModeLabel(mode))
+                Image(systemName: "lock.fill")
+                    .font(.ui(size: 9, weight: .semibold))
+                    .foregroundStyle(Color.difText3)
+                Text(compactRuntimeModeLabel(.readOnly))
                     .font(.ui(size: 10, weight: .medium))
                     .foregroundStyle(Color.difText2)
             }
             .padding(.horizontal, 6.5)
             .frame(height: UI.s(22))
             .liquidGlassControl(.neutral, in: Capsule())
+            .difHelp(L("Review and grouping conversations stay read-only", "审查和分组会话保持只读上下文，不可修改工作区文件"))
+        } else {
+            Menu {
+                ForEach(RuntimeMode.allCases) { item in
+                    AlignedMenuChoiceRow(
+                        title: runtimeModeLabel(item),
+                        isSelected: mode == item
+                    ) {
+                        viewModel.selectedRuntimeMode = item
+                        viewModel.onUpdateRuntimeMode?(thread?.id, item)
+                    } icon: {
+                        Image(systemName: runtimeModeSymbol(item))
+                    }
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: runtimeModeSymbol(mode))
+                        .font(.ui(size: 9.5, weight: .semibold))
+                        .foregroundStyle(mode == .fullAccess ? Color.orange : Color.difText2)
+                    Text(compactRuntimeModeLabel(mode))
+                        .font(.ui(size: 10, weight: .medium))
+                        .foregroundStyle(Color.difText2)
+                }
+                .padding(.horizontal, 6.5)
+                .frame(height: UI.s(22))
+                .liquidGlassControl(.neutral, in: Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .difHelp("\(runtimeModeLabel(mode)) — \(L("Execution permission policy", "工具与文件编辑权限策略"))")
         }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .difHelp("\(runtimeModeLabel(mode)) — \(L("Execution permission policy", "工具与文件编辑权限策略"))")
     }
 
     private var interactionModeToggle: some View {
@@ -11395,29 +11531,31 @@ struct AgentComposerPanel: View {
                 .difHelp(L("Stop active turn", "停止当前轮次"))
             }
 
-            GlassTextSegmentedPicker(
-                options: [
-                    (ActiveTurnSendPreference.steer, L("Steer", "插队")),
-                    (ActiveTurnSendPreference.queue, L("Queue", "排队")),
-                ],
-                selection: Binding(
-                    get: { viewModel.activeTurnSendPreference },
-                    set: { next in
-                        if viewModel.activeTurnSendPreference != next {
-                            viewModel.activeTurnSendPreference = next
-                            viewModel.onChangeActiveTurnSendPreference?(next)
+            if !isReadOnlyContextThread {
+                GlassTextSegmentedPicker(
+                    options: [
+                        (ActiveTurnSendPreference.steer, L("Steer", "插队")),
+                        (ActiveTurnSendPreference.queue, L("Queue", "排队")),
+                    ],
+                    selection: Binding(
+                        get: { viewModel.activeTurnSendPreference },
+                        set: { next in
+                            if viewModel.activeTurnSendPreference != next {
+                                viewModel.activeTurnSendPreference = next
+                                viewModel.onChangeActiveTurnSendPreference?(next)
+                            }
                         }
-                    }
-                ),
-                equalWidth: false,
-                fontSize: 9.5,
-                horizontalPadding: 6,
-                verticalPadding: 3,
-                helps: [
-                    .steer: L("Steer: inject directly into the active turn", "插队：将新消息直接注入当前运行中的轮次"),
-                    .queue: L("Queue: wait above composer until active turn finishes", "排队：先叠放在输入框上方，等当前轮次结束后发送"),
-                ]
-            )
+                    ),
+                    equalWidth: false,
+                    fontSize: 9.5,
+                    horizontalPadding: 6,
+                    verticalPadding: 3,
+                    helps: [
+                        .steer: L("Steer: inject directly into the active turn", "插队：将新消息直接注入当前运行中的轮次"),
+                        .queue: L("Queue: wait above composer until active turn finishes", "排队：先叠放在输入框上方，等当前轮次结束后发送"),
+                    ]
+                )
+            }
 
             Button {
                 dispatchComposerMessage(mode: activeDispatch)
@@ -14664,7 +14802,118 @@ struct AgentNewThreadProjectPickerView: View {
     }
 }
 
-// MARK: - Subagent Session Banner, Parent Strip & Inspector Footer
+// MARK: - Subagent Session Banner, Review/Grouping Banner, Parent Strip & Inspector Footer
+
+/// Top Liquid Glass strip inside a `.review` or `.grouping` thread showing read-only context,
+/// review metadata copy (`review_report`), and saved Markdown report shortcut.
+struct AgentReadOnlyContextHeaderBanner: View {
+    @Bindable var viewModel: AgentWorkspaceViewModel
+    let thread: AgentThreadRecord
+    @State private var copiedMetadata = false
+
+    private var reportURL: URL? {
+        guard let raw = thread.reviewMetadata?.reportFilePath?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return URL(fileURLWithPath: raw)
+    }
+
+    var body: some View {
+        let isReview = thread.origin == .review
+        let meta = thread.reviewMetadata
+
+        return HStack(spacing: 7) {
+            Image(systemName: isReview ? "doc.text.magnifyingglass" : "rectangle.3.group")
+                .font(.ui(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.difAccent)
+
+            if isReview {
+                if let promptName = meta?.reviewPromptName, !promptName.isEmpty {
+                    Text(promptName)
+                        .font(.ui(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color.difAccent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.difSelection))
+                        .lineLimit(1)
+                }
+                if let fileCount = meta?.reviewFileCount, fileCount > 0 {
+                    Text(L("\(fileCount) file(s)", "\(fileCount) 个文件"))
+                        .font(.ui(size: 10.5))
+                        .foregroundStyle(Color.difText3)
+                        .lineLimit(1)
+                }
+            } else {
+                Text(L("AI Grouping Stream", "AI 分组对话"))
+                    .font(.ui(size: 11, weight: .medium))
+                    .foregroundStyle(Color.difText2)
+                    .lineLimit(1)
+            }
+
+            Text(L("Read-only", "只读上下文"))
+                .font(.ui(size: 10, weight: .medium))
+                .foregroundStyle(Color.difText3)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.difChip))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if isReview {
+                Button {
+                    AgentSnapshotClipboard.copySessionMetadata(thread)
+                    copiedMetadata = true
+                    viewModel.showStandaloneToast(
+                        L("Review report metadata copied — paste into any session to continue chatting",
+                          "已复制审查报告元数据，可粘贴到其他会话继续对话")
+                    )
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+                        copiedMetadata = false
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedMetadata ? "checkmark" : "doc.on.doc")
+                            .font(.ui(size: 10, weight: .semibold))
+                        Text(copiedMetadata ? L("Copied", "已复制") : L("Copy Metadata", "复制元数据"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(copiedMetadata ? Color.difAdded : Color.difText2)
+                    .padding(.horizontal, 7.5)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.neutral, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Copy review report metadata to paste into another Agent session for follow-up chat",
+                           "复制审查报告元数据，粘贴到其他 Agent 会话中即可带上下文继续对话"))
+            }
+
+            if let reportURL {
+                Button {
+                    viewModel.onOpenReviewReportFile?(reportURL)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "doc.richtext")
+                            .font(.ui(size: 10.5, weight: .semibold))
+                        Text(L("Open Report", "打开报告"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color.difAccent)
+                    .padding(.horizontal, 7.5)
+                    .frame(height: UI.s(22))
+                    .liquidGlassControl(.accent, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .difHelp(L("Open generated Markdown review report", "打开生成的完整 Markdown 审查报告"))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.difPanel.opacity(0.65))
+    }
+}
 
 /// Top Liquid Glass strip inside a `.subagent` detail view linking back to the parent thread and siblings.
 struct AgentSubagentHeaderBanner: View {

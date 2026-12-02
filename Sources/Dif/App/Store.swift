@@ -16,8 +16,6 @@ enum Popup: Equatable {
     case fileSymbols
     /// Selected lines' commit history with restricted excerpt diff preview (`⌘B`).
     case selectionHistory
-    /// Live AI agent conversation stream and follow-up dialogue popup.
-    case agentConversation
     /// Searchable Project / Worktree picker for creating a new Agent thread (`⌘⇧N`).
     case newThreadProjectPicker
     /// Searchable Project / Worktree picker for switching active project focus (`⌘⇧P`).
@@ -67,8 +65,6 @@ final class AppStore {
     }
     var popup: Popup?
     var projectPickerFocusToken: Int = 0
-    /// Currently inspected `AgentConversation` in the `.agentConversation` popup.
-    var activeAgentConversationID: UUID? = nil
 
     /// Persistent right-side Alma-style Agent Workspace state (Direct edition only).
     let agentWorkspace = AgentWorkspaceViewModel()
@@ -91,18 +87,6 @@ final class AppStore {
     @ObservationIgnored private var currentFileDiskCheckTask: Task<Void, Never>?
     @ObservationIgnored private var currentFileDiskCheckKey: String?
 
-    var activeAgentConversation: AgentConversation? {
-        guard let activeAgentConversationID else { return nil }
-        if let current = currentProject?.agentConversations.first(where: { $0.id == activeAgentConversationID }) {
-            return current
-        }
-        for project in projects {
-            if let match = project.agentConversations.first(where: { $0.id == activeAgentConversationID }) {
-                return match
-            }
-        }
-        return nil
-    }
     var sidebarVisible = true
     var listVisible = false {
         didSet {
@@ -1182,9 +1166,6 @@ final class AppStore {
             item.cancelAIGroupGeneration()
             item.cancelAIReview()
             item.cancelAllAgentFollowUps()
-            if popup == .agentConversation && activeAgentConversation?.projectID == item.id {
-                dismissPopup(restoreFocus: false)
-            }
             deletePersistedAIGroups(for: item)
             deletePersistedLogState(for: item)
             worktreeStates.removeValue(forKey: item.id)
@@ -1529,15 +1510,20 @@ final class AppStore {
         }
         if project.hasLoaded,
            project.errorMessage == nil,
-           project.aiGroupSessions.contains(where: \.isCommittable),
            project.changes.isEmpty,
            !project.isCommitting,
-           !project.isCommittingGroup,
-           !(project.isGeneratingGroups && project.generatingGroupSource?.isCommittable == true) {
+           !project.isCommittingGroup {
             let editingInProject = viewer.request?.root == project.url
                 && viewer.isEditing(root: project.url, path: viewer.request?.path ?? "")
             if !editingInProject {
-                clearWorkingTreeAIGroups(for: project)
+                if project.aiGroupSessions.contains(where: \.isCommittable),
+                   !(project.isGeneratingGroups && project.generatingGroupSource?.isCommittable == true) {
+                    clearWorkingTreeAIGroups(for: project)
+                }
+                if project.activeReviewTarget != .workingTree,
+                   !(project.isGeneratingGroups && project.generatingGroupSource?.isCommittable == true) {
+                    cleanupWorkingTreeScopeThreads(in: project)
+                }
             }
         }
         let currentSig = project.status.conflictSignature

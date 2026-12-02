@@ -1932,6 +1932,123 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertNil(pool.matchingEntry(documentKey: "/tmp/big.md", markdown: bigMarkdown, repoRootPath: "/tmp", note: nil, colorScheme: .dark))
     }
 
+    @MainActor
+    func testMarkdownPreviewScrollMemoryRetainsAllEntriesBeyondSixtyFourAndProviderBoxHooks() {
+        let viewer = ViewerModel()
+        for i in 0..<80 {
+            let key = "/tmp/md-all-\(i).md"
+            viewer.recordMarkdownPreviewScroll(
+                ViewerModel.MarkdownPreviewScrollState(offsetY: CGFloat(100 + i), anchorRowIndex: i, anchorRowDeltaY: -2),
+                forKey: key
+            )
+        }
+        XCTAssertEqual(viewer.markdownPreviewScrollMemory.count, 80)
+        XCTAssertEqual(viewer.consumeMarkdownPreviewRestoreTarget(forKey: "/tmp/md-all-0.md")?.offsetY, 100)
+        XCTAssertEqual(viewer.consumeMarkdownPreviewRestoreTarget(forKey: "/tmp/md-all-79.md")?.offsetY, 179)
+
+        let box = MarkdownPreviewScrollProviderBox()
+        var restoredTarget: ViewerModel.MarkdownPreviewScrollState?
+        var hidCount = 0
+        box.restore = { restoredTarget = $0 }
+        box.prepareForHide = { hidCount += 1 }
+        let target = ViewerModel.MarkdownPreviewScrollState(offsetY: 640, anchorRowIndex: 12, anchorRowDeltaY: -4)
+        box.restore?(target)
+        box.prepareForHide?()
+        XCTAssertEqual(restoredTarget, target)
+        XCTAssertEqual(hidCount, 1)
+    }
+
+    @MainActor
+    func testViewerFileViewportMemoryRestoresFilesAcrossProjectsAndRespectsExplicitLine() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("dif-viewport-mem-\(UUID().uuidString)", isDirectory: true)
+        let repoA = tempDir.appendingPathComponent("RepoA", isDirectory: true)
+        let repoB = tempDir.appendingPathComponent("RepoB", isDirectory: true)
+        try fm.createDirectory(at: repoA, withIntermediateDirectories: true)
+        try fm.createDirectory(at: repoB, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let fileA1 = repoA.appendingPathComponent("A1.swift")
+        let fileA2 = repoA.appendingPathComponent("A2.swift")
+        let fileB1 = repoB.appendingPathComponent("B1.swift")
+        let makeLines: (String) -> String = { prefix in
+            (1...240).map { "let \(prefix)_line_\($0) = \($0)" }.joined(separator: "\n")
+        }
+        try makeLines("a1").write(to: fileA1, atomically: true, encoding: .utf8)
+        try makeLines("a2").write(to: fileA2, atomically: true, encoding: .utf8)
+        try makeLines("b1").write(to: fileB1, atomically: true, encoding: .utf8)
+
+        let viewer = ViewerModel()
+        viewer.settings = .shared
+        let container = CodeScrollContainer(frame: NSRect(x: 0, y: 0, width: 900, height: 320))
+        container.layoutSubtreeIfNeeded()
+        viewer.attach(container)
+
+        let reqA1 = DiffRequest(root: repoA, path: "A1.swift", source: .file)
+        let reqA2 = DiffRequest(root: repoA, path: "A2.swift", source: .file)
+        let reqB1 = DiffRequest(root: repoB, path: "B1.swift", source: .file)
+
+        // Open A1, scroll deep and place caret
+        viewer.open(reqA1)
+        await viewer.loadTask?.value
+        container.layoutSubtreeIfNeeded()
+        container.canvas.placeCaret(line: 140, column: 6)
+        let targetOriginA1 = CGPoint(x: 0, y: 1200)
+        container.restoreScrollOrigin(targetOriginA1)
+        let recordedScrollA1 = container.scrollOrigin
+
+        // Switch to A2 (same project), scroll elsewhere
+        viewer.open(reqA2)
+        await viewer.loadTask?.value
+        container.layoutSubtreeIfNeeded()
+        container.canvas.placeCaret(line: 80, column: 2)
+        container.restoreScrollOrigin(CGPoint(x: 0, y: 500))
+        let recordedScrollA2 = container.scrollOrigin
+
+        // Switch to B1 (different project)
+        viewer.open(reqB1)
+        await viewer.loadTask?.value
+        container.layoutSubtreeIfNeeded()
+        container.canvas.placeCaret(line: 190, column: 4)
+        container.restoreScrollOrigin(CGPoint(x: 0, y: 1600))
+        let recordedScrollB1 = container.scrollOrigin
+
+        // Return to A1 without explicit line -> restores A1's last position & caret
+        viewer.open(reqA1)
+        await viewer.loadTask?.value
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.scrollOrigin.y, recordedScrollA1.y, accuracy: 2.0)
+        XCTAssertEqual(viewer.currentCaretPosition(), TextPosition(row: 140, column: 6))
+
+        // Return to A2 -> restores A2's last position & caret
+        viewer.open(reqA2)
+        await viewer.loadTask?.value
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.scrollOrigin.y, recordedScrollA2.y, accuracy: 2.0)
+        XCTAssertEqual(viewer.currentCaretPosition(), TextPosition(row: 80, column: 2))
+
+        // Return to B1 -> restores B1's last position & caret
+        viewer.open(reqB1)
+        await viewer.loadTask?.value
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(container.scrollOrigin.y, recordedScrollB1.y, accuracy: 2.0)
+        XCTAssertEqual(viewer.currentCaretPosition(), TextPosition(row: 190, column: 4))
+
+        // Explicit line jump overrides remembered viewport position
+        viewer.open(reqA1, line: 12, column: 3)
+        await viewer.loadTask?.value
+        container.layoutSubtreeIfNeeded()
+        XCTAssertEqual(viewer.currentCaretPosition(), TextPosition(row: 11, column: 3))
+
+        // Diff vs plain file keys stay isolated for the same file path
+        let diffReq = DiffRequest(root: repoA, path: "A1.swift", source: .worktree(base: "HEAD"))
+        XCTAssertNotEqual(
+            ViewerModel.fileViewportKey(for: reqA1),
+            ViewerModel.fileViewportKey(for: diffReq)
+        )
+        XCTAssertNil(ViewerModel.fileViewportKey(for: diffReq, groupHunks: GroupHunkFilter(groupID: UUID(), title: "g", summary: "", includedRawHunks: [0])))
+    }
+
     func testExtractAttributeHandlesTurkishCapitalIWithDotWithoutCrash() {
         let turkishAttrs = #"title="İSTANBUL İZMİR" SRC="https://example.com/img.png" alt='İçerik'"#
         XCTAssertEqual(MarkdownInlineRichParser.extractAttribute("src", from: turkishAttrs), "https://example.com/img.png")

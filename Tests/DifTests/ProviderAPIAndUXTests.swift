@@ -1165,6 +1165,33 @@ final class ProviderAPIAndUXTests: XCTestCase {
             )
         )
 
+        // Trackpad rubber-band rebound at bottom (`distanceFromBottom` rebounding from -18pt back to 0pt,
+        // where `contentOffsetY` decreases) must NOT misclassify as an upward user scroll away from bottom.
+        XCTAssertTrue(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: true,
+                previousDistanceFromBottom: -18,
+                distanceFromBottom: -4,
+                previousContentOffsetY: 1618,
+                contentOffsetY: 1604,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: false
+            )
+        )
+        XCTAssertTrue(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: true,
+                previousDistanceFromBottom: -4,
+                distanceFromBottom: 0,
+                previousContentOffsetY: 1604,
+                contentOffsetY: 1600,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: false
+            )
+        )
+
         // Stranded viewport after active block collapses (offset way below shrunk stack).
         XCTAssertTrue(
             AgentTimelineScrollView.isViewportStrandedBelowContent(

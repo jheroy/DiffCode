@@ -606,25 +606,25 @@ final class AICodeReviewerTests: XCTestCase {
         XCTAssertTrue(content.contains("gemini-4-argon"))
         XCTAssertTrue(content.contains("diffcode://open?path="))
 
-        let conversation = try XCTUnwrap(project.activeReviewConversation)
-        XCTAssertEqual(conversation.status, .completed)
-        XCTAssertEqual(conversation.reportFileURL, reportURL)
-        XCTAssertFalse(conversation.turns.isEmpty)
-        XCTAssertFalse(conversation.turns.first?.fullPrompt?.isEmpty ?? true)
+        let thread = try XCTUnwrap(store.reviewThread(for: .workingTree, in: project))
+        XCTAssertEqual(thread.origin, .review)
+        XCTAssertEqual(thread.runtimeMode, .readOnly)
+        XCTAssertEqual(thread.latestTurnStatus, .completed)
+        XCTAssertEqual(thread.reviewMetadata?.reportFilePath, reportURL.standardizedFileURL.path)
+        XCTAssertFalse(thread.turns.isEmpty)
+        XCTAssertFalse(thread.turns.first?.fullPrompt?.isEmpty ?? true)
 
-        store.openAgentConversation(conversation)
-        XCTAssertEqual(store.popup, .agentConversation)
-        XCTAssertEqual(store.activeAgentConversationID, conversation.id)
+        let ref = SessionReference(thread: thread)
+        XCTAssertEqual(ref.kind, .reviewReport)
+        XCTAssertEqual(ref.reportFilePath, reportURL.standardizedFileURL.path)
 
-        let fallbackPrompt = conversation.buildTranscriptFallbackPrompt(
-            nextUserMessage: "请检查是否有性能回退",
-            isChinese: true
-        )
-        XCTAssertTrue(fallbackPrompt.contains("请检查是否有性能回退"))
+        store.openAgentThreadInPanel(thread.id)
+        XCTAssertTrue(store.agentPaneVisible)
+        XCTAssertEqual(store.agentWorkspace.selectedThreadID, thread.id)
     }
 
     @MainActor
-    func testAgentConversationFollowUpNativeResumeAndFallback() async throws {
+    func testReviewThreadCreationFailureAndWorkingTreeCommitCleanup() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("dif-conv-e2e-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -686,23 +686,9 @@ final class AICodeReviewerTests: XCTestCase {
                 send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": f"sess-{mode}"}})
             elif method in ("session/set_model", "session/set_config_option"):
                 send({"jsonrpc": "2.0", "id": mid, "result": {}})
-            elif method in ("session/resume", "session/load"):
-                if mode == "fallback":
-                    send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "Session expired"}})
-                else:
-                    send({"jsonrpc": "2.0", "id": mid, "result": {}})
             elif method == "session/prompt":
                 sid = params.get("sessionId", "")
-                prompt = "".join(item.get("text", "") for item in params.get("prompt", []) if isinstance(item, dict))
                 if mode == "fail-init":
-                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
-                    continue
-                if "FOLLOWUP_FALLBACK" in prompt and "NATIVE-FOLLOWUP-OK" in prompt and sid == "sess-fallback":
-                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "FALLBACK-FOLLOWUP-OK"}}}})
-                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
-                    continue
-                if "FOLLOWUP_NATIVE" in prompt:
-                    send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "NATIVE-FOLLOWUP-OK"}}}})
                     send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                     continue
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "# Review\\n[Sources/App.swift:1](diffcode://open?path=Sources/App.swift&line=1)"}}}})
@@ -746,27 +732,12 @@ final class AICodeReviewerTests: XCTestCase {
         )
         await project.aiReviewTask?.value
 
-        let conversation = try XCTUnwrap(project.activeReviewConversation)
-        XCTAssertEqual(conversation.remoteSessionID, "sess-native")
-        XCTAssertEqual(conversation.turns.count, 1)
+        let reviewThread = try XCTUnwrap(store.reviewThread(for: .workingTree, in: project))
+        XCTAssertEqual(reviewThread.providerSessionID, "sess-native")
+        XCTAssertEqual(reviewThread.turns.count, 1)
+        XCTAssertEqual(reviewThread.latestTurnStatus, .completed)
 
-        // 1. Native session resume follow-up
-        store.sendAgentConversationFollowUp(conversation, message: "FOLLOWUP_NATIVE", service: service)
-        await conversation.followUpTask?.value
-        XCTAssertEqual(conversation.turns.count, 2)
-        XCTAssertEqual(conversation.latestTurn?.status, .completed)
-        XCTAssertEqual(conversation.latestTurn?.assistantText, "NATIVE-FOLLOWUP-OK")
-
-        // 2. Native resume fails -> automatic transcript fallback in a fresh session
-        try Data("fallback".utf8).write(to: modeFile)
-        store.sendAgentConversationFollowUp(conversation, message: "FOLLOWUP_FALLBACK", service: service)
-        await conversation.followUpTask?.value
-        XCTAssertEqual(conversation.turns.count, 3)
-        XCTAssertEqual(conversation.latestTurn?.status, .completed)
-        XCTAssertEqual(conversation.latestTurn?.assistantText, "FALLBACK-FOLLOWUP-OK")
-        XCTAssertEqual(conversation.remoteSessionID, "sess-fallback")
-
-        // 3. Initial failure records error and keeps conversation openable
+        // Initial failure records error and keeps review thread openable in Agent panel
         try Data("fail-init".utf8).write(to: modeFile)
         store.runAIReview(
             in: project,
@@ -781,7 +752,7 @@ final class AICodeReviewerTests: XCTestCase {
         )
         await project.aiReviewTask?.value
         XCTAssertNotNil(project.aiReviewError)
-        XCTAssertEqual(project.activeReviewConversation?.hasFailed, true)
+        XCTAssertEqual(store.reviewThread(for: .workingTree, in: project)?.latestTurnStatus?.isFailed, true)
     }
 
     func testGroupScopeFiltersCommitsToGroupFilesAndAttachesSubjects() async throws {

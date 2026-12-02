@@ -90,15 +90,15 @@ struct CommitPanel: View {
                     ) {
                         store.reviewWorkingTreeChanges(in: project)
                     }
-                    if let reviewConv = project.reviewConversation(for: .workingTree) {
+                    if let reviewThread = store.reviewThread(for: .workingTree, in: project) {
                         AgentStreamPillButton(
-                            isRunning: reviewConv.isRunning,
-                            hasError: reviewConv.hasFailed,
+                            isRunning: reviewThread.isRunning,
+                            hasError: reviewThread.latestTurnStatus?.isFailed == true,
                             compactIconOnly: false,
-                            help: L("Open AI review conversation stream and continue chat",
-                                    "打开 AI 审查对话流并继续对话")
+                            help: L("Open AI review conversation in Agent panel",
+                                    "在 Agent 面板中打开 AI 审查会话")
                         ) {
-                            store.openAgentConversation(reviewConv)
+                            store.openAgentThreadInPanel(reviewThread.id)
                         }
                     }
                 }

@@ -136,17 +136,6 @@ extension AppStore {
         let hashes = orderedCommits.map(\.hash)
         let newest = orderedCommits[0]
         let oldest = orderedCommits[orderedCommits.count - 1]
-        let selection = settings.aiTaskModelSelection(for: .review)
-        let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
-        let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
-        let providerLabel = agentWorkspace.providerDisplayLabel(for: selection)
-        let repoRoot = project.url
-        let repoContext = AIReviewRepoContext(
-            branch: project.status.branch,
-            headOID: project.status.headOID
-        )
-        let isChinese = Localization.isChinese
-        let preset = promptPreset ?? settings.defaultReviewPromptPreset
         let placeholderSource = AIHunkGroupingSource.CommitsSource(
             commitHashes: hashes,
             oldestParentHash: orderedCommits.count == 1 ? newest.parents.first : oldest.parents.first,
@@ -156,101 +145,30 @@ extension AppStore {
             fileSteps: [:]
         )
         let placeholderScope = AIReviewScope.commits(placeholderSource, files: project.commitFiles)
-        let token = project.beginAIReview(target: .commits)
+        let repoRoot = project.url
 
-        let summaryLines = placeholderScope.promptContextLines(repoContext: repoContext, isChinese: isChinese)
-            .prefix(4)
-            .joined(separator: "\n")
-        let conversation = AgentConversation(
-            projectID: project.id,
-            repoRoot: repoRoot,
-            kind: .review,
-            reviewTarget: .commits,
-            title: placeholderScope.displayTitle,
-            provider: provider,
-            model: model,
-            modelSelection: selection,
-            providerDisplayName: providerLabel,
-            toolAccess: .readOnly,
-            initialUserPromptDisplay: "\(placeholderScope.displayTitle)\n\(summaryLines)"
-        )
-        conversation.reviewScopeTitle = placeholderScope.displayTitle
-        conversation.reviewPromptName = preset.displayName
-        project.registerAgentConversation(conversation)
-        let turnID = conversation.turns[0].id
-
-        showToast(L("Generating review report with \(aiReviewAgentDescription())…",
-                    "正在使用 \(aiReviewAgentDescription()) 生成代码审查报告…"))
-
-        project.aiReviewTask = Task { @MainActor [weak self, weak project, weak conversation] in
-            guard let self, let project, let conversation else { return }
-            defer {
-                project.finishAIReview(token: token)
+        launchAIReviewTask(
+            in: project,
+            target: .commits,
+            initialScope: placeholderScope,
+            owningSessionID: nil,
+            promptPreset: promptPreset,
+            service: service
+        ) {
+            let summary = try await Git.commitSelectionSummary(orderedCommits, in: repoRoot)
+            try Task.checkCancellation()
+            guard !summary.files.isEmpty else {
+                throw AIReviewError.noChangesToReview
             }
-            do {
-                let summary = try await Git.commitSelectionSummary(orderedCommits, in: repoRoot)
-                try Task.checkCancellation()
-                guard project.aiReviewToken == token else { return }
-                guard !summary.files.isEmpty else {
-                    throw AIReviewError.noChangesToReview
-                }
-                let commitsSource = AIHunkGroupingSource.CommitsSource(
-                    commitHashes: hashes,
-                    oldestParentHash: summary.isNonContiguous ? nil : oldest.parents.first,
-                    isNonContiguous: summary.isNonContiguous,
-                    primarySubject: orderedCommits.count == 1 ? newest.subject : nil,
-                    skippedMergeCount: summary.skippedMergeCount,
-                    fileSteps: summary.fileSteps
-                )
-                let resolvedScope = AIReviewScope.commits(commitsSource, files: summary.files)
-                conversation.title = resolvedScope.displayTitle
-                conversation.reviewScopeTitle = resolvedScope.displayTitle
-
-                let result = try await self.withAgentStream(for: conversation, turnID: turnID) { onEvent in
-                    try await AICodeReviewer.generate(
-                        repoRoot: repoRoot,
-                        scope: resolvedScope,
-                        repoContext: repoContext,
-                        provider: provider,
-                        model: model,
-                        modelSelection: selection,
-                        providerDisplayName: providerLabel,
-                        isChinese: isChinese,
-                        promptTemplate: preset.prompt,
-                        promptName: preset.displayName,
-                        persistSession: true,
-                        service: service,
-                        onSummaryReady: { [weak conversation] summaryText in
-                            Task { @MainActor [weak conversation] in
-                                conversation?.setUserPromptDisplay(summaryText, forTurnID: turnID)
-                            }
-                        },
-                        onPromptReady: { [weak conversation] fullPrompt in
-                            Task { @MainActor [weak conversation] in
-                                conversation?.setFullPrompt(fullPrompt, forTurnID: turnID)
-                            }
-                        },
-                        onEvent: onEvent
-                    )
-                }
-                try Task.checkCancellation()
-                guard project.aiReviewToken == token else { return }
-
-                self.completeAIReview(result: result, conversation: conversation, turnID: turnID)
-            } catch is CancellationError {
-                guard project.aiReviewToken == token else { return }
-                conversation.finishTurn(turnID, status: .cancelled)
-            } catch {
-                guard project.aiReviewToken == token else { return }
-                project.aiReviewError = error.localizedDescription
-                conversation.finishTurn(turnID, status: .failed(error.localizedDescription))
-                self.showToast(
-                    error.localizedDescription,
-                    action: ToastAction(title: L("View Stream", "查看对话")) {
-                        self.openAgentConversation(conversation)
-                    }
-                )
-            }
+            let commitsSource = AIHunkGroupingSource.CommitsSource(
+                commitHashes: hashes,
+                oldestParentHash: summary.isNonContiguous ? nil : oldest.parents.first,
+                isNonContiguous: summary.isNonContiguous,
+                primarySubject: orderedCommits.count == 1 ? newest.subject : nil,
+                skippedMergeCount: summary.skippedMergeCount,
+                fileSteps: summary.fileSteps
+            )
+            return .commits(commitsSource, files: summary.files)
         }
     }
 
@@ -287,6 +205,7 @@ extension AppStore {
                 files: files,
                 isInitial: project.status.isInitial
             ),
+            owningSessionID: session.id,
             promptPreset: promptPreset
         )
     }
@@ -322,6 +241,7 @@ extension AppStore {
                 files: files,
                 isInitial: project.status.isInitial
             ),
+            owningSessionID: session.id,
             promptPreset: promptPreset
         )
     }
@@ -329,24 +249,60 @@ extension AppStore {
     /// Cancels any active AI code review run in `project`.
     func cancelAIReview(in project: Project) {
         guard project.isReviewing else { return }
+        let threadID = project.activeReviewThreadID
+        let turnID = project.activeReviewTurnID
         project.cancelAIReview()
+        if let threadID, let turnID, let coordinator = agentServices {
+            Task { @MainActor [weak coordinator] in
+                await coordinator?.orchestration.finishExternalManagedTurn(
+                    threadID: threadID,
+                    turnID: turnID,
+                    status: .cancelled
+                )
+            }
+        }
         showToast(L("Code review cancelled", "已取消代码审查"))
     }
 
-    /// Launches `AICodeReviewer.generate` asynchronously, streams live agent activity into an `AgentConversation`,
-    /// opens the saved `.md` file with the default Markdown app, and shows actionable toast feedback.
+    /// Launches `AICodeReviewer.generate` asynchronously, streams live agent activity into an `AgentThreadRecord`
+    /// in the Agent panel, opens the saved `.md` file with the default Markdown app, and shows actionable toast feedback.
     func runAIReview(
         in project: Project,
         target: Project.AIReviewTarget,
         scope: AIReviewScope,
+        owningSessionID: UUID? = nil,
         promptPreset: AIReviewPromptPreset? = nil,
         service: LocalAgentService = .shared
     ) {
+        launchAIReviewTask(
+            in: project,
+            target: target,
+            initialScope: scope,
+            owningSessionID: owningSessionID,
+            promptPreset: promptPreset,
+            service: service,
+            resolveScope: nil
+        )
+    }
+
+    private func launchAIReviewTask(
+        in project: Project,
+        target: Project.AIReviewTarget,
+        initialScope: AIReviewScope,
+        owningSessionID: UUID?,
+        promptPreset: AIReviewPromptPreset?,
+        service: LocalAgentService,
+        resolveScope: (@MainActor () async throws -> AIReviewScope)?
+    ) {
+        startAgentServicesIfNeeded()
+        guard let coordinator = agentServices else { return }
+
         let selection = settings.aiTaskModelSelection(for: .review)
         let provider = selection.provider.legacyAgentProvider ?? settings.aiProvider(for: .review)
         let model = selection.modelID ?? settings.aiModel(for: provider, task: .review)
         let providerLabel = agentWorkspace.providerDisplayLabel(for: selection)
         let repoRoot = project.url
+        let repoRootPath = canonicalRepoRootPath(for: project)
         let repoContext = AIReviewRepoContext(
             branch: project.status.branch,
             headOID: project.status.headOID
@@ -355,40 +311,101 @@ extension AppStore {
         let preset = promptPreset ?? settings.defaultReviewPromptPreset
         let token = project.beginAIReview(target: target)
 
-        let summaryLines = scope.promptContextLines(repoContext: repoContext, isChinese: isChinese)
+        let summaryLines = initialScope.promptContextLines(repoContext: repoContext, isChinese: isChinese)
             .prefix(4)
             .joined(separator: "\n")
-        let conversation = AgentConversation(
-            projectID: project.id,
-            repoRoot: repoRoot,
-            kind: .review,
-            reviewTarget: target,
-            title: scope.displayTitle,
-            provider: provider,
-            model: model,
-            modelSelection: selection,
-            providerDisplayName: providerLabel,
-            toolAccess: .readOnly,
-            initialUserPromptDisplay: "\(scope.displayTitle)\n\(summaryLines)"
+        let initialMeta = Self.makeReviewThreadMetadata(
+            target: target,
+            owningSessionID: owningSessionID,
+            scope: initialScope,
+            promptName: preset.displayName
         )
-        conversation.reviewScopeTitle = scope.displayTitle
-        conversation.reviewPromptName = preset.displayName
-        project.registerAgentConversation(conversation)
-        let turnID = conversation.turns[0].id
 
         showToast(L("Generating review report with \(aiReviewAgentDescription())…",
                     "正在使用 \(aiReviewAgentDescription()) 生成代码审查报告…"))
 
-        project.aiReviewTask = Task { @MainActor [weak self, weak project, weak conversation] in
-            guard let self, let project, let conversation else { return }
+        project.aiReviewTask = Task { @MainActor [weak self, weak project, weak coordinator] in
+            guard let self, let project, let coordinator else { return }
             defer {
                 project.finishAIReview(token: token)
             }
+
+            var createdThreadID: UUID?
+            var createdTurnID: UUID?
             do {
-                let result = try await self.withAgentStream(for: conversation, turnID: turnID) { onEvent in
+                let managed = try await coordinator.orchestration.beginExternalManagedTurn(
+                    title: L("Review: \(initialScope.displayTitle)", "审查：\(initialScope.displayTitle)"),
+                    origin: .review,
+                    projectID: project.id,
+                    repoRootPath: repoRootPath,
+                    worktreePath: repoRoot.path,
+                    branch: repoContext.branch,
+                    modelSelection: selection,
+                    runtimeMode: .readOnly,
+                    userMessage: "\(initialScope.displayTitle)\n\(summaryLines)",
+                    reviewMetadata: initialMeta,
+                    onCancel: { [weak self, weak project] in
+                        Task { @MainActor in
+                            guard let self, let project, project.aiReviewToken == token else { return }
+                            project.cancelAIReview()
+                            self.showToast(L("Code review cancelled", "已取消代码审查"))
+                        }
+                    }
+                )
+                createdThreadID = managed.record.id
+                createdTurnID = managed.turnID
+                project.activeReviewThreadID = managed.record.id
+                project.activeReviewTurnID = managed.turnID
+                self.upsertThreadInViewModel(managed.record)
+
+                try Task.checkCancellation()
+                guard project.aiReviewToken == token else {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: managed.record.id,
+                        turnID: managed.turnID,
+                        status: .cancelled
+                    )
+                    return
+                }
+
+                let resolvedScope: AIReviewScope
+                if let resolveScope {
+                    resolvedScope = try await resolveScope()
+                    try Task.checkCancellation()
+                    guard project.aiReviewToken == token else {
+                        await coordinator.orchestration.finishExternalManagedTurn(
+                            threadID: managed.record.id,
+                            turnID: managed.turnID,
+                            status: .cancelled
+                        )
+                        return
+                    }
+                    let updatedMeta = Self.makeReviewThreadMetadata(
+                        target: target,
+                        owningSessionID: owningSessionID,
+                        scope: resolvedScope,
+                        promptName: preset.displayName
+                    )
+                    await coordinator.orchestration.updateExternalManagedTurnContext(
+                        threadID: managed.record.id,
+                        turnID: managed.turnID,
+                        title: L("Review: \(resolvedScope.displayTitle)", "审查：\(resolvedScope.displayTitle)"),
+                        reviewMetadata: updatedMeta
+                    )
+                } else {
+                    resolvedScope = initialScope
+                }
+
+                let threadID = managed.record.id
+                let turnID = managed.turnID
+                let result = try await self.withOrchestrationStream(
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID
+                ) { onEvent in
                     try await AICodeReviewer.generate(
                         repoRoot: repoRoot,
-                        scope: scope,
+                        scope: resolvedScope,
                         repoContext: repoContext,
                         provider: provider,
                         model: model,
@@ -399,14 +416,22 @@ extension AppStore {
                         promptName: preset.displayName,
                         persistSession: true,
                         service: service,
-                        onSummaryReady: { [weak conversation] summary in
-                            Task { @MainActor [weak conversation] in
-                                conversation?.setUserPromptDisplay(summary, forTurnID: turnID)
+                        onSummaryReady: { [weak coordinator] summaryText in
+                            Task {
+                                await coordinator?.orchestration.updateExternalManagedTurnContext(
+                                    threadID: threadID,
+                                    turnID: turnID,
+                                    userMessage: summaryText
+                                )
                             }
                         },
-                        onPromptReady: { [weak conversation] fullPrompt in
-                            Task { @MainActor [weak conversation] in
-                                conversation?.setFullPrompt(fullPrompt, forTurnID: turnID)
+                        onPromptReady: { [weak coordinator] fullPrompt in
+                            Task {
+                                await coordinator?.orchestration.updateExternalManagedTurnContext(
+                                    threadID: threadID,
+                                    turnID: turnID,
+                                    fullPrompt: fullPrompt
+                                )
                             }
                         },
                         onEvent: onEvent
@@ -415,50 +440,76 @@ extension AppStore {
                 try Task.checkCancellation()
                 guard project.aiReviewToken == token else { return }
 
-                self.completeAIReview(result: result, conversation: conversation, turnID: turnID)
+                await self.completeAIReview(
+                    result: result,
+                    target: target,
+                    owningSessionID: owningSessionID,
+                    coordinator: coordinator,
+                    threadID: threadID,
+                    turnID: turnID
+                )
             } catch is CancellationError {
                 guard project.aiReviewToken == token else { return }
-                conversation.finishTurn(turnID, status: .cancelled)
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .cancelled
+                    )
+                }
             } catch {
                 guard project.aiReviewToken == token else { return }
                 project.aiReviewError = error.localizedDescription
-                conversation.finishTurn(turnID, status: .failed(error.localizedDescription))
-                self.showToast(
-                    error.localizedDescription,
-                    action: ToastAction(title: L("View Stream", "查看对话")) {
-                        self.openAgentConversation(conversation)
-                    }
-                )
+                if let createdThreadID, let createdTurnID {
+                    await coordinator.orchestration.finishExternalManagedTurn(
+                        threadID: createdThreadID,
+                        turnID: createdTurnID,
+                        status: .failed(error.localizedDescription)
+                    )
+                    let targetThreadID = createdThreadID
+                    self.showToast(
+                        error.localizedDescription,
+                        action: ToastAction(title: L("View Stream", "查看对话")) { [weak self] in
+                            self?.openAgentThreadInPanel(targetThreadID)
+                        }
+                    )
+                } else {
+                    self.showToast(error.localizedDescription)
+                }
             }
         }
     }
 
     private func completeAIReview(
         result: AIReviewResult,
-        conversation: AgentConversation,
+        target: Project.AIReviewTarget,
+        owningSessionID: UUID?,
+        coordinator: AgentServicesCoordinator,
+        threadID: UUID,
         turnID: UUID
-    ) {
-        conversation.reportFileURL = result.fileURL
-        if let sid = result.sessionID, !sid.isEmpty {
-            conversation.remoteSessionID = sid
-        }
-        if let scopeTitle = result.scopeTitle, !scopeTitle.isEmpty {
-            conversation.reviewScopeTitle = scopeTitle
-        }
-        conversation.reviewRevisionSummary = result.revisionSummary
-        if let promptName = result.promptName, !promptName.isEmpty {
-            conversation.reviewPromptName = promptName
-        }
-        conversation.reviewFileCount = result.fileCount
-        conversation.reviewHunkCount = result.hunkCount
-        conversation.reviewChangedFiles = result.changedFiles
-
-        let fileName = result.fileURL.lastPathComponent
-        conversation.appendStatusNote(
-            L("Saved review report: \(fileName)", "已保存审查报告：\(fileName)"),
-            toTurnID: turnID
+    ) async {
+        let finalMeta = AgentReviewThreadMetadata(
+            targetKind: target.targetKind,
+            groupID: target.groupID,
+            sessionID: target.sessionID ?? owningSessionID,
+            reportFilePath: result.fileURL.standardizedFileURL.path,
+            reviewScopeTitle: result.scopeTitle,
+            reviewRevisionSummary: result.revisionSummary,
+            reviewPromptName: result.promptName,
+            reviewFileCount: result.fileCount,
+            reviewHunkCount: result.hunkCount,
+            reviewChangedFiles: result.changedFiles
         )
-        conversation.finishTurn(turnID, status: .completed, finalText: result.markdown)
+        let fileName = result.fileURL.lastPathComponent
+        await coordinator.orchestration.finishExternalManagedTurn(
+            threadID: threadID,
+            turnID: turnID,
+            status: .completed,
+            finalMarkdown: result.markdown,
+            sessionID: result.sessionID,
+            statusNote: L("Saved review report: \(fileName)", "已保存审查报告：\(fileName)"),
+            reviewMetadata: finalMeta
+        )
 
         let opened = openReviewFile(result.fileURL)
         let message = opened
@@ -466,13 +517,46 @@ extension AppStore {
             : L("Review report saved: \(fileName)", "审查报告已保存：\(fileName)")
         showToast(
             message,
-            action: ToastAction(title: opened ? L("Reveal in Finder", "在 Finder 中显示") : L("Open Report", "打开报告")) {
+            action: ToastAction(title: opened ? L("Reveal in Finder", "在 Finder 中显示") : L("Open Report", "打开报告")) { [weak self] in
                 if opened {
                     NSWorkspace.shared.activateFileViewerSelecting([result.fileURL])
                 } else {
-                    self.openAgentConversationReport(conversation)
+                    self?.openReviewReportFile(result.fileURL)
                 }
             }
+        )
+    }
+
+    private static func makeReviewThreadMetadata(
+        target: Project.AIReviewTarget,
+        owningSessionID: UUID?,
+        scope: AIReviewScope,
+        promptName: String
+    ) -> AgentReviewThreadMetadata {
+        let changedPaths: [String]
+        switch scope {
+        case .workingTree(let files, _, _, _):
+            changedPaths = files.map(\.path)
+        case .comparison(_, let files):
+            changedPaths = files.map(\.path)
+        case .commits(_, let files):
+            changedPaths = files.map(\.path)
+        case .group(let group, _, _, _, _):
+            changedPaths = group.files.map(\.path)
+        case .session(_, _, let files, _):
+            changedPaths = files.map(\.path)
+        }
+        return AgentReviewThreadMetadata(
+            targetKind: target.targetKind,
+            groupID: target.groupID,
+            sessionID: target.sessionID ?? owningSessionID,
+            reportFilePath: nil,
+            reviewScopeTitle: scope.displayTitle,
+            reviewRevisionSummary: nil,
+            reviewPromptName: promptName,
+            reviewFileCount: changedPaths.count,
+            reviewHunkCount: nil,
+            reviewChangedFiles: changedPaths
         )
     }
 }

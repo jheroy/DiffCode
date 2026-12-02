@@ -1036,6 +1036,12 @@ struct AgentStandaloneWindowView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
+            } else if let thread, thread.origin.isReadOnlyContext {
+                AgentReadOnlyContextHeaderBanner(
+                    viewModel: viewModel,
+                    thread: thread
+                )
+                Rectangle().fill(Color.difHairline).frame(height: 1)
             } else if let thread, !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
                 AgentParentSubagentsStrip(
                     viewModel: viewModel,

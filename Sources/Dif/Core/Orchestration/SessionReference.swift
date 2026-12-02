@@ -75,7 +75,6 @@ struct SessionReference: Identifiable, Codable, Equatable, Hashable, Sendable {
 
     init(thread: AgentThreadRecord) {
         self.id = thread.id
-        self.kind = nil
         self.title = thread.title
         self.projectID = thread.projectID
         self.repoRootPath = thread.repoRootPath
@@ -86,13 +85,26 @@ struct SessionReference: Identifiable, Codable, Equatable, Hashable, Sendable {
         self.createdAt = thread.createdAt
         self.updatedAt = thread.updatedAt
         self.turnCount = thread.turns.count
-        self.reportFilePath = nil
-        self.reviewScope = nil
-        self.reviewRevision = nil
-        self.reviewPromptName = nil
-        self.reviewFileCount = nil
-        self.reviewHunkCount = nil
-        self.reviewChangedFiles = nil
+        if thread.origin == .review {
+            let meta = thread.reviewMetadata
+            self.kind = .reviewReport
+            self.reportFilePath = meta?.reportFilePath
+            self.reviewScope = meta?.reviewScopeTitle ?? thread.title
+            self.reviewRevision = meta?.reviewRevisionSummary
+            self.reviewPromptName = meta?.reviewPromptName
+            self.reviewFileCount = meta?.reviewFileCount
+            self.reviewHunkCount = meta?.reviewHunkCount
+            self.reviewChangedFiles = meta?.reviewChangedFiles.map { Array($0.prefix(50)) }
+        } else {
+            self.kind = nil
+            self.reportFilePath = nil
+            self.reviewScope = nil
+            self.reviewRevision = nil
+            self.reviewPromptName = nil
+            self.reviewFileCount = nil
+            self.reviewHunkCount = nil
+            self.reviewChangedFiles = nil
+        }
     }
 
     @MainActor

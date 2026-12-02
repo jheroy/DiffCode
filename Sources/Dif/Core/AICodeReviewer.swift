@@ -787,7 +787,7 @@ enum AICodeReviewer {
     /// Maximum characters retained per individual diff line in the prompt.
     static let defaultMaxLineCharacters = 280
     /// Default per-activity idle timeout (seconds) for AI code review generation.
-    static let defaultTimeout: TimeInterval = 300
+    static let defaultTimeout: TimeInterval = 600
     /// Maximum number of generated Markdown reports retained per repository directory.
     static let defaultMaxRetainedFiles = 50
 

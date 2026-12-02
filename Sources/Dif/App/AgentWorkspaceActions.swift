@@ -687,7 +687,10 @@ extension AppStore {
     /// Captures all viewer, list-panel, and agent state for `project` right before switching away from it.
     func captureWorktreeState(for project: Project) {
         let viewerRestore: ViewerModel.PendingWorktreeRestore? = {
-            if externalRequest != nil || viewer.request?.root == project.url {
+            let matchesProjectRoot = viewer.request.map {
+                LSPURI.canonicalFileURL($0.root) == LSPURI.canonicalFileURL(project.url)
+            } ?? false
+            if externalRequest != nil || matchesProjectRoot {
                 return viewer.captureWorktreeState()
             }
             return nil
@@ -913,6 +916,26 @@ extension AppStore {
                 settings.save()
             }
         }
+    }
+
+    /// Opens the Agent Workspace panel/window and focuses `threadID` (used when opening `.review` or `.grouping` threads).
+    func openAgentThreadInPanel(_ threadID: UUID) {
+        guard !AppEnvironment.isAppStore else { return }
+        startAgentServicesIfNeeded()
+        if !agentWorkspace.threads.contains(where: { $0.id == threadID }),
+           let coordinator = agentServices {
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let self, let coordinator else { return }
+                if let record = await coordinator.orchestration.thread(id: threadID) {
+                    self.upsertThreadInViewModel(record)
+                    self.selectAgentThreadFromUI(threadID)
+                    self.openAgentWorkspace(autoCollapseListIfNeeded: false)
+                }
+            }
+            return
+        }
+        selectAgentThreadFromUI(threadID)
+        openAgentWorkspace(autoCollapseListIfNeeded: false)
     }
 
     /// Selects a thread from UI (`SidebarView` / switcher / citations) without stealing the current worktree focus.
@@ -1367,14 +1390,23 @@ extension AppStore {
         let recovery = await coordinator.orchestration.recoverInterruptedRuns(prepareAutoResume: true)
         let threads = await coordinator.orchestration.listThreads(includeArchived: true)
         let emptySideChats = threads.filter { $0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning }
+        let hydrated: [AgentThreadRecord]
         if !emptySideChats.isEmpty {
             for orphan in emptySideChats {
                 _ = try? await coordinator.orchestration.execute(.deleteThread(threadID: orphan.id))
             }
-            agentWorkspace.threads = threads.filter { !($0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning) }
+            hydrated = threads.filter { !($0.origin == .sideChat && $0.turns.isEmpty && !$0.isRunning) }
         } else {
-            agentWorkspace.threads = threads
+            hydrated = threads
         }
+        // Preserve any concurrent in-flight or newly created read-only context threads created while bootstrap was loading.
+        var merged = hydrated
+        for existing in agentWorkspace.threads where existing.isRunning || existing.origin.isReadOnlyContext {
+            if !merged.contains(where: { $0.id == existing.id }) {
+                merged.append(existing)
+            }
+        }
+        agentWorkspace.threads = merged
         let persistedDrafts = AgentDraftStorage.shared.load()
         agentWorkspace.restorePersistedDraftState(persistedDrafts)
         if agentWorkspace.selectedThreadID == nil && agentWorkspace.activeDraftID == nil {
@@ -1506,6 +1538,7 @@ extension AppStore {
             if case .threadCreated = event {
                 coordinator.lastAgentTurnActivityAt = Date()
                 if !record.origin.isChildThread,
+                   !record.origin.isReadOnlyContext,
                    !agentWorkspace.hasActiveDraftInput {
                     agentWorkspace.selectRealThread(record.id)
                 }
@@ -1738,7 +1771,7 @@ extension AppStore {
         syncActiveRunDeviceState(coordinator: coordinator)
     }
 
-    private func upsertThreadInViewModel(_ record: AgentThreadRecord) {
+    func upsertThreadInViewModel(_ record: AgentThreadRecord) {
         var normalized = record
         if let pending = agentServices?.pendingOptimisticTurnsByThreadID[record.id] {
             if normalized.turns.contains(where: { $0.id == pending.id }) {
@@ -2747,7 +2780,7 @@ extension AppStore {
         }
 
         agentWorkspace.onOpenReviewReportFile = { [weak self] url in
-            _ = self?.openReviewFile(url)
+            self?.openReviewReportFile(url)
         }
 
         agentWorkspace.onOpenSideChat = { [weak self] parentThreadID, quote in
@@ -5896,6 +5929,7 @@ extension AppStore {
     private func refreshOpenProjectAfterScopedCommit(repoURL: URL, committedPaths: Set<String>, newHeadOID: String) {
         if let matchedProject = matchingOpenProject(forPath: repoURL.path) {
             if !committedPaths.isEmpty {
+                cleanupWorkingTreeReviewThreads(in: matchedProject, committedPaths: committedPaths)
                 updateAIGroupsAfterExternalCommit(
                     committedPaths: committedPaths,
                     in: matchedProject,

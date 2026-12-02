@@ -924,6 +924,7 @@ actor ProviderRegistry {
         }
 
         let collector = OneShotDeltaCollector()
+        let timeoutFlag = OneShotTimeoutFlag()
         let effectiveTimeout = max(0.01, timeoutSeconds)
 
         do {
@@ -1030,7 +1031,7 @@ actor ProviderRegistry {
                     }
                     group.addTask {
                         try await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
-                        await holder.closeIfNeeded()
+                        timeoutFlag.markTimedOut()
                         throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
                     }
                     defer { group.cancelAll() }
@@ -1046,6 +1047,9 @@ actor ProviderRegistry {
             return generated
         } catch {
             await holder.closeIfNeeded()
+            if timeoutFlag.isTimedOut && !Task.isCancelled {
+                throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
+            }
             throw error
         }
     }
@@ -1235,6 +1239,23 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (chunks.joined(), failureDetail, sessionID, denials)
+    }
+}
+
+private final class OneShotTimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timedOut = false
+
+    func markTimedOut() {
+        lock.lock()
+        timedOut = true
+        lock.unlock()
+    }
+
+    var isTimedOut: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return timedOut
     }
 }
 

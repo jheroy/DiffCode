@@ -201,6 +201,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         var reportedFailure: String?
     }
 
+    private struct ExternalRun {
+        var turnID: UUID
+        var cancelHandler: (@Sendable () -> Void)?
+        var thinkingStartedAt: Date?
+        var firstTokenAt: Date?
+        var toolCallStartTimes: [String: Date] = [:]
+        var reportedStopReason: String?
+        var reportedFailure: String?
+    }
+
     private struct GateWaiter {
         var isFinalize: Bool
         var continuation: CheckedContinuation<Bool, Never>
@@ -246,6 +256,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
     private var activeSessions: [UUID: any T3ProviderSession] = [:]
     private var activeRuns: [UUID: ActiveRun] = [:]
+    private var activeExternalRuns: [UUID: ExternalRun] = [:]
     private var threadGates: [UUID: ThreadGateState] = [:]
     private var subagentChildThreadIDs: [SubagentChildKey: UUID] = [:]
     private var pendingRequests: [RequestKey: PendingRuntimeRequest] = [:]
@@ -688,6 +699,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         case .setRuntimeMode(let threadID, let runtimeMode):
             return try await updateThread(id: threadID) { record in
+                guard !record.origin.isReadOnlyContext else { return }
                 record.runtimeMode = runtimeMode
                 record.updatedAt = Date()
             }
@@ -815,6 +827,267 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             await propagateChildSubagentTitleIfNeeded(childThread: mutation.record)
         }
         return mutation.record
+    }
+
+    /// Creates or starts an externally driven turn (e.g., AI Code Review or AI Hunk Grouping) inside `ThreadStore`
+    /// so it streams live into the Agent panel, participates in quit checks, and supports native follow-up turns.
+    func beginExternalManagedTurn(
+        threadID: UUID? = nil,
+        title: String,
+        origin: AgentThreadOrigin,
+        projectID: UUID?,
+        repoRootPath: String?,
+        worktreePath: String?,
+        branch: String?,
+        modelSelection: ModelSelection,
+        runtimeMode: RuntimeMode,
+        userMessage: String,
+        fullPrompt: String? = nil,
+        reviewMetadata: AgentReviewThreadMetadata? = nil,
+        groupingMetadata: AgentGroupingThreadMetadata? = nil,
+        onCancel: (@Sendable () -> Void)? = nil
+    ) async throws -> (record: AgentThreadRecord, turnID: UUID) {
+        let resolvedThreadID = threadID ?? UUID()
+        return try await withThreadGate(resolvedThreadID) {
+            let now = Date()
+            let turnID = UUID()
+            let instanceID = ProviderRegistry.effectiveInstanceID(modelSelection.instanceID, for: modelSelection.provider)
+            let turn = AgentTurnRecord(
+                id: turnID,
+                userMessage: userMessage,
+                fullPrompt: fullPrompt,
+                interactionMode: .default,
+                runtimeMode: runtimeMode,
+                modelSelection: modelSelection,
+                status: .running,
+                startedAt: now
+            )
+
+            let savedRecord: AgentThreadRecord
+            let isNewThread: Bool
+            if var existing = await threadStore.thread(id: resolvedThreadID) {
+                isNewThread = false
+                if existing.isRunning {
+                    _ = existing.settleActiveState(markSettled: false, at: now)
+                }
+                existing.title = title
+                existing.hasCustomTitle = true
+                existing.titleNeedsRefinement = false
+                existing.projectID = projectID
+                existing.repoRootPath = repoRootPath
+                existing.worktreePath = worktreePath ?? repoRootPath
+                existing.branch = branch
+                existing.providerInstanceID = instanceID
+                existing.modelSelection = modelSelection
+                existing.runtimeMode = runtimeMode
+                if let reviewMetadata {
+                    existing.reviewMetadata = reviewMetadata
+                }
+                if let groupingMetadata {
+                    existing.groupingMetadata = groupingMetadata
+                }
+                existing.turns.append(turn)
+                existing.isRunning = true
+                existing.latestTurnStatus = .running
+                existing.settledOverride = .active
+                existing.unsettledAt = now
+                existing.updatedAt = now
+                try await threadStore.save(existing)
+                savedRecord = existing
+            } else {
+                isNewThread = true
+                let created = AgentThreadRecord(
+                    id: resolvedThreadID,
+                    title: title,
+                    origin: origin,
+                    projectID: projectID,
+                    repoRootPath: repoRootPath,
+                    worktreePath: worktreePath ?? repoRootPath,
+                    branch: branch,
+                    providerSessionID: nil,
+                    providerInstanceID: instanceID,
+                    modelSelection: modelSelection,
+                    runtimeMode: runtimeMode,
+                    interactionMode: .default,
+                    turns: [turn],
+                    isRunning: true,
+                    latestTurnStatus: .running,
+                    createdAt: now,
+                    updatedAt: now,
+                    settledOverride: .active,
+                    unsettledAt: now,
+                    hasCustomTitle: true,
+                    titleNeedsRefinement: false,
+                    reviewMetadata: reviewMetadata,
+                    groupingMetadata: groupingMetadata
+                )
+                try await threadStore.save(created)
+                savedRecord = created
+            }
+
+            activeExternalRuns[resolvedThreadID] = ExternalRun(turnID: turnID, cancelHandler: onCancel)
+            broadcast(isNewThread ? .threadCreated(savedRecord) : .threadUpdated(savedRecord))
+            broadcast(.turnStarted(threadID: resolvedThreadID, turn: turn))
+            return (savedRecord, turnID)
+        }
+    }
+
+    /// Updates title, prompt context, or review/grouping metadata on an active externally managed thread turn.
+    func updateExternalManagedTurnContext(
+        threadID: UUID,
+        turnID: UUID,
+        title: String? = nil,
+        userMessage: String? = nil,
+        fullPrompt: String? = nil,
+        reviewMetadata: AgentReviewThreadMetadata? = nil,
+        groupingMetadata: AgentGroupingThreadMetadata? = nil
+    ) async {
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> Bool in
+            if let title, !title.isEmpty {
+                record.title = title
+            }
+            if let reviewMetadata {
+                record.reviewMetadata = reviewMetadata
+            }
+            if let groupingMetadata {
+                record.groupingMetadata = groupingMetadata
+            }
+            if let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) {
+                if let userMessage {
+                    record.turns[turnIdx].userMessage = userMessage
+                }
+                if let fullPrompt {
+                    record.turns[turnIdx].fullPrompt = fullPrompt
+                }
+            }
+            record.updatedAt = Date()
+            return true
+        }), mutation.result else {
+            return
+        }
+        broadcast(.threadUpdated(mutation.record))
+    }
+
+    /// Maps a legacy `AgentStreamEvent` emitted by `AICodeReviewer` / `AIHunkGrouper` into `OrchestrationEngine`.
+    func applyExternalStreamEvent(_ event: AgentStreamEvent, threadID: UUID, turnID: UUID) async {
+        let delta: ProviderStreamDelta
+        switch event {
+        case .sessionStarted(let sid):
+            delta = .sessionStarted(sessionID: sid, metadata: [:])
+        case .thinkingDelta(let chunk):
+            delta = .thinkingDelta(chunk)
+        case .messageDelta(let chunk):
+            delta = .messageDelta(chunk)
+        case .toolActivity(let id, let title, let kind, let input, let status, let output):
+            let normalizedStatus = ToolCallStatus.fromLegacyStreamStatus(status ?? "running")
+            if normalizedStatus == .inputStreaming {
+                delta = .toolCallStarted(id: id, title: title, kind: kind, input: input, segmentKey: nil)
+            } else {
+                delta = .toolCallUpdated(id: id, title: title, status: normalizedStatus, input: input, output: output)
+            }
+        case .taskStepsUpdated(let steps):
+            delta = .taskStepsUpdated(steps)
+        case .statusNote(let note):
+            delta = .statusNote(note)
+        }
+        await applyDelta(delta, threadID: threadID, turnID: turnID)
+    }
+
+    /// Finalizes an externally driven turn (`.completed`, `.failed`, or `.cancelled`) and persists final metadata.
+    func finishExternalManagedTurn(
+        threadID: UUID,
+        turnID: UUID,
+        status: AgentTurnStatus,
+        finalMarkdown: String? = nil,
+        sessionID: String? = nil,
+        statusNote: String? = nil,
+        reviewMetadata: AgentReviewThreadMetadata? = nil,
+        groupingMetadata: AgentGroupingThreadMetadata? = nil
+    ) async {
+        activeExternalRuns.removeValue(forKey: threadID)
+        let now = Date()
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> AgentTurnRecord? in
+            guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
+                return nil
+            }
+            var turn = record.turns[turnIdx]
+            guard turn.status.isActive else {
+                // Already settled by user stop/cancel; still allow metadata update if any.
+                if let reviewMetadata { record.reviewMetadata = reviewMetadata }
+                if let groupingMetadata { record.groupingMetadata = groupingMetadata }
+                return nil
+            }
+
+            if status == .completed {
+                turn.finalizeOpenThinking(durationSeconds: nil)
+            } else {
+                turn.cancelActiveItems(at: now)
+            }
+
+            if let sid = TurnHandoverInfo.normalizedNonEmpty(sessionID) {
+                record.providerSessionID = sid
+                turn.providerSessionID = sid
+            }
+            if let statusNote, !statusNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                turn.items.append(AgentTurnItem(createdAt: now, kind: .statusNote(text: statusNote, isError: false)))
+            }
+            if let finalMarkdown {
+                turn.setFinalAssistantMarkdown(finalMarkdown, at: now)
+            }
+            if case .failed(let message) = status {
+                let alreadyHasError = turn.items.contains { item in
+                    if case .error(let existing) = item.kind { return existing == message }
+                    return false
+                }
+                if !alreadyHasError {
+                    turn.items.append(AgentTurnItem(createdAt: now, kind: .error(message)))
+                }
+            }
+            turn.status = status
+            turn.finishedAt = now
+
+            if let reviewMetadata {
+                record.reviewMetadata = reviewMetadata
+            }
+            if let groupingMetadata {
+                record.groupingMetadata = groupingMetadata
+            }
+            record.turns[turnIdx] = turn
+            record.isRunning = false
+            record.latestTurnStatus = status
+            record.hasUnread = (status == .completed || status.isFailed)
+            if status.isFailed {
+                record.settledOverride = .active
+                record.unsettledAt = now
+            }
+            record.updatedAt = now
+            return turn
+        }), let finishedTurn = mutation.result else {
+            return
+        }
+
+        broadcast(.turnFinished(threadID: threadID, turn: finishedTurn))
+        broadcast(.threadUpdated(mutation.record))
+    }
+
+    /// Deletes all persisted `.review` / `.grouping` threads matching `predicate`, including their provider-side sessions.
+    @discardableResult
+    func deleteReadOnlyContextThreads(matching predicate: @Sendable (AgentThreadRecord) -> Bool) async -> [UUID] {
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        let candidateIDs = entries.filter { $0.origin.isReadOnlyContext }.map(\.id)
+        var deleted: [UUID] = []
+        for id in candidateIDs {
+            guard let record = await threadStore.thread(id: id), predicate(record) else { continue }
+            do {
+                try await withThreadGate(id) {
+                    try await handleDeleteThreadUnlocked(threadID: id)
+                }
+                deleted.append(id)
+            } catch {
+                continue
+            }
+        }
+        return deleted
     }
 
     /// Marks a thread as read and emits a `.threadUpdated` event when its unread state changes.
@@ -1225,7 +1498,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         // Stop active runs and close sessions for the root thread and all descendant child threads.
         for id in allThreadIDs {
-            if activeRuns[id] != nil {
+            if activeRuns[id] != nil || activeExternalRuns[id] != nil {
                 _ = try? await handleStopThreadUnlocked(threadID: id)
             } else if let session = activeSessions.removeValue(forKey: id) {
                 await session.close()
@@ -1910,9 +2183,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             run.task.cancel()
             await run.task.value
+        } else if let external = activeExternalRuns.removeValue(forKey: threadID) {
+            external.cancelHandler?()
         }
 
-        return try await updateThread(id: threadID) { record in
+        let updated = try await updateThread(id: threadID) { record in
             let now = Date()
             _ = record.settleActiveState(markSettled: false, at: now)
             if clearQueue && !record.queuedMessages.isEmpty {
@@ -1920,6 +2195,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             record.updatedAt = now
         }
+        if let lastTurn = updated.turns.last, lastTurn.status == .cancelled {
+            broadcast(.turnFinished(threadID: threadID, turn: lastTurn))
+        }
+        return updated
     }
 
     private func handleStopThreadUnlocked(threadID: UUID) async throws -> AgentThreadRecord {
@@ -2947,10 +3226,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             break
         }
 
-        let initialThinkingStartedAt = activeRuns[threadID]?.thinkingStartedAt
-        let initialFirstTokenAt = activeRuns[threadID]?.firstTokenAt
-        let toolStartTimes = activeRuns[threadID]?.toolCallStartTimes ?? [:]
-        let existingStopReason = activeRuns[threadID]?.reportedStopReason
+        let initialThinkingStartedAt = activeRuns[threadID]?.thinkingStartedAt ?? activeExternalRuns[threadID]?.thinkingStartedAt
+        let initialFirstTokenAt = activeRuns[threadID]?.firstTokenAt ?? activeExternalRuns[threadID]?.firstTokenAt
+        let toolStartTimes = activeRuns[threadID]?.toolCallStartTimes ?? activeExternalRuns[threadID]?.toolCallStartTimes ?? [:]
+        let existingStopReason = activeRuns[threadID]?.reportedStopReason ?? activeExternalRuns[threadID]?.reportedStopReason
 
         guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .debounced, { record -> TurnDeltaApplicationEffect? in
             guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
@@ -3020,6 +3299,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 run.reportedFailure = failure
             }
             activeRuns[threadID] = run
+        } else if var extRun = activeExternalRuns[threadID], extRun.turnID == turnID {
+            extRun.thinkingStartedAt = effect.thinkingStartedAt
+            extRun.firstTokenAt = effect.firstTokenAt
+            if let startedID = effect.startedToolID, let startedAt = effect.startedToolAt,
+               extRun.toolCallStartTimes[startedID] == nil {
+                extRun.toolCallStartTimes[startedID] = startedAt
+            }
+            if let stopReason = effect.reportedStopReason {
+                extRun.reportedStopReason = stopReason
+            }
+            if let failure = effect.reportedFailure {
+                extRun.reportedFailure = failure
+            }
+            activeExternalRuns[threadID] = extRun
         }
 
         let updatedRecord = mutation.record

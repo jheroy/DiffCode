@@ -1610,6 +1610,14 @@ private struct SidebarActiveThreadRow: View {
             Image(systemName: "pin.fill")
                 .font(.ui(size: 9.5))
                 .foregroundStyle(Color.difAccent)
+        } else if current.origin == .review {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.ui(size: 10, weight: .semibold))
+                .foregroundStyle(Color.difAccent)
+        } else if current.origin == .grouping {
+            Image(systemName: "rectangle.3.group")
+                .font(.ui(size: 10, weight: .semibold))
+                .foregroundStyle(Color.difAccent)
         } else {
             Image(systemName: "bubble.left")
                 .font(.ui(size: 10))

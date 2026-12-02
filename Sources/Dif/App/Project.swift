@@ -248,6 +248,38 @@ final class Project: Identifiable {
         case commits
         case group(UUID)
         case session(UUID)
+
+        var targetKind: String {
+            switch self {
+            case .workingTree: return "workingTree"
+            case .comparison: return "comparison"
+            case .commits: return "commits"
+            case .group: return "group"
+            case .session: return "session"
+            }
+        }
+
+        var groupID: UUID? {
+            if case .group(let id) = self { return id }
+            return nil
+        }
+
+        var sessionID: UUID? {
+            if case .session(let id) = self { return id }
+            return nil
+        }
+
+        func matches(_ meta: AgentReviewThreadMetadata?) -> Bool {
+            guard let meta, meta.targetKind == targetKind else { return false }
+            switch self {
+            case .workingTree, .comparison, .commits:
+                return true
+            case .group(let id):
+                return meta.groupID == id
+            case .session(let id):
+                return meta.sessionID == id
+            }
+        }
     }
 
     /// Which target (working tree, comparison, AI group, or grouping session) is currently being reviewed by AI.
@@ -255,6 +287,10 @@ final class Project: Identifiable {
     var aiReviewError: String? = nil
     @ObservationIgnored var aiReviewToken: UInt64 = 0
     @ObservationIgnored var aiReviewTask: Task<Void, Never>?
+    var activeReviewThreadID: UUID? = nil
+    @ObservationIgnored var activeReviewTurnID: UUID? = nil
+    var activeGroupingThreadID: UUID? = nil
+    @ObservationIgnored var activeGroupingTurnID: UUID? = nil
 
     /// Recent and live AI agent conversations for Code Review and AI Grouping (most recent first).
     var agentConversations: [AgentConversation] = []
@@ -550,6 +586,7 @@ final class Project: Identifiable {
         generatingGroupSessionID = nil
         generatingGroupSource = nil
         aiGroupGenerationTask = nil
+        activeGroupingTurnID = nil
         return true
     }
 
@@ -558,6 +595,7 @@ final class Project: Identifiable {
         aiGroupGenerationToken &+= 1
         aiGroupGenerationTask?.cancel()
         aiGroupGenerationTask = nil
+        activeGroupingTurnID = nil
         isGeneratingGroups = false
         generatingGroupSessionID = nil
         generatingGroupSource = nil
@@ -681,6 +719,7 @@ final class Project: Identifiable {
         guard aiReviewToken == token else { return false }
         activeReviewTarget = nil
         aiReviewTask = nil
+        activeReviewTurnID = nil
         return true
     }
 
@@ -690,6 +729,7 @@ final class Project: Identifiable {
         aiReviewTask?.cancel()
         aiReviewTask = nil
         activeReviewTarget = nil
+        activeReviewTurnID = nil
         if let conv = activeReviewConversation, let last = conv.latestTurn, last.status.isRunning {
             conv.finishTurn(last.id, status: .cancelled)
         }

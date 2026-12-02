@@ -37,8 +37,6 @@ struct PopupLayer: View {
                     ResizablePopup(spec: .fileSymbols) { FileSymbolsPopupView() }
                 case .selectionHistory:
                     ResizablePopup(spec: .selectionHistory) { SelectionHistoryPopupView() }
-                case .agentConversation:
-                    ResizablePopup(spec: .agentConversation) { AgentConversationPopupView() }
                 case .newThreadProjectPicker:
                     ResizablePopup(spec: .quickOpen) {
                         AgentNewThreadProjectPickerView(
