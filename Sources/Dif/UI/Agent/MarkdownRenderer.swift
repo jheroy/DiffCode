@@ -3918,7 +3918,7 @@ struct AlmaMarkdownView: View, Equatable {
                 AlmaMarkdownDocumentHostBridge(coordinator: selectionCoordinator)
             }
         }
-        .modifier(OptionalOpenURLModifier(onOpenURL: onOpenURL))
+        .modifier(OptionalOpenURLModifier(onOpenURL: onOpenURL, repoRootPath: repoRootPath))
         .environment(\.almaMarkdownSelectionCoordinator, selectionEnabled ? selectionCoordinator : nil)
         .environment(\.almaMarkdownTypography, typography)
         .overlay(alignment: .topLeading) {
@@ -4125,15 +4125,39 @@ private struct AlmaMarkdownInlinePillOverlay: View {
 
 private struct OptionalOpenURLModifier: ViewModifier {
     let onOpenURL: ((URL) -> OpenURLAction.Result)?
+    let repoRootPath: String?
+    @Environment(\.openURL) private var parentOpenURL
 
     func body(content: Content) -> some View {
-        if let onOpenURL {
-            content.environment(\.openURL, OpenURLAction { url in
-                onOpenURL(url)
-            })
-        } else {
-            content
-        }
+        content.environment(\.openURL, OpenURLAction { url in
+            if let onOpenURL {
+                return onOpenURL(url)
+            }
+            let repoRootURL = repoRootPath.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            switch ExternalOpenParser.resolveMarkdownLink(url, documentURL: nil, repoRootURL: repoRootURL) {
+            case .localAnchor:
+                return .handled
+            case .openInApp(let target):
+                guard FileManager.default.fileExists(atPath: target.fileURL.path),
+                      let fileURL = ExternalOpenParser.makeFileURL(
+                          fileURL: target.fileURL,
+                          line: target.line,
+                          column: target.column.map { $0 + 1 }
+                      ) else {
+                    return .discarded
+                }
+                parentOpenURL(fileURL)
+                return .handled
+            case .openExternal(let externalURL):
+                guard ExternalOpenParser.isSafeSystemOpenURL(externalURL) else {
+                    return .discarded
+                }
+                parentOpenURL(externalURL)
+                return .handled
+            case .invalidLocal:
+                return .discarded
+            }
+        })
     }
 }
 
@@ -5176,15 +5200,11 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         var onOpenURL: ((URL) -> Void)?
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            if let url = link as? URL {
+            if let url = ExternalOpenParser.coerceURL(from: link) {
                 onOpenURL?(url)
                 return true
             }
-            if let str = link as? String, let url = URL(string: str) {
-                onOpenURL?(url)
-                return true
-            }
-            return false
+            return link is String || link is URL
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -5435,9 +5455,7 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                   let rawLink = hit.cell.attributed.attribute(.link, at: charIdx, effectiveRange: nil) else {
                 return nil
             }
-            if let url = rawLink as? URL { return url }
-            if let str = rawLink as? String { return URL(string: str) }
-            return nil
+            return ExternalOpenParser.coerceURL(from: rawLink)
         }
 
         private func drawRowBand(
@@ -8721,15 +8739,11 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            if let url = link as? URL {
+            if let url = ExternalOpenParser.coerceURL(from: link) {
                 parent.onOpenURL(url)
                 return true
             }
-            if let str = link as? String, let url = URL(string: str) {
-                parent.onOpenURL(url)
-                return true
-            }
-            return false
+            return link is String || link is URL
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -9877,15 +9891,11 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-            if let url = link as? URL {
+            if let url = ExternalOpenParser.coerceURL(from: link) {
                 parent.onOpenURL(url)
                 return true
             }
-            if let str = link as? String, let url = URL(string: str) {
-                parent.onOpenURL(url)
-                return true
-            }
-            return false
+            return link is String || link is URL
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
