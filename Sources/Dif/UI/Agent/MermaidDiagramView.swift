@@ -392,6 +392,7 @@ private final class MermaidRenderCache: @unchecked Sendable {
     private struct GraphKey: Hashable, Sendable {
         let diagram: MermaidDiagram
         let textStyle: MermaidTextStyle
+        let widthBucket: Int
     }
 
     private struct SequenceKey: Hashable, Sendable {
@@ -422,8 +423,13 @@ private final class MermaidRenderCache: @unchecked Sendable {
         return parsed
     }
 
-    func graphLayout(for diagram: MermaidDiagram, textStyle: MermaidTextStyle = .default, compute: () -> GraphLayoutResult) -> GraphLayoutResult {
-        let key = GraphKey(diagram: diagram, textStyle: textStyle)
+    func graphLayout(
+        for diagram: MermaidDiagram,
+        textStyle: MermaidTextStyle = .default,
+        widthBucket: Int = 0,
+        compute: () -> GraphLayoutResult
+    ) -> GraphLayoutResult {
+        let key = GraphKey(diagram: diagram, textStyle: textStyle, widthBucket: widthBucket)
         if let hit = graphCache.get(key) {
             return hit
         }
@@ -478,7 +484,8 @@ enum MermaidDiagramParser {
         _ = MermaidDiagramView.preferredContentSize(
             for: responsive,
             zoomScale: 1.0,
-            textStyle: textStyle
+            textStyle: textStyle,
+            availableWidth: availableWidth
         )
     }
 
@@ -2052,9 +2059,113 @@ struct GraphLayoutResult: Sendable {
 }
 
 enum MermaidGraphLayoutEngine {
-    static func layoutFlowchart(_ flowchart: MermaidFlowchart, fontSize: CGFloat, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult {
+    private struct TopologicalRankResult: Sendable {
+        let nodeIndex: [String: Int]
+        let incoming: [Int: [Int]]
+        let dagOutgoing: [Int: [Int]]
+        let nodeLayers: [Int]
+        let layers: [[Int]]
+        let maxLayer: Int
+    }
+
+    static func resolvedNodeTextMaxWidth(
+        availableWidth: CGFloat?,
+        direction: MermaidFlowDirection,
+        shape: MermaidNodeShape,
+        layerCount: Int,
+        nodesInLayer: Int,
+        hasSubgraphs: Bool,
+        hasLabeledEdges: Bool
+    ) -> CGFloat {
+        let baseDefault: CGFloat = 260
+        let baseMin: CGFloat = 168
+        let rawBoxMax: CGFloat
+
+        if let availableWidth, availableWidth.isFinite, availableWidth > 60 {
+            let cardPadding: CGFloat = 24
+            let canvasOuterPad: CGFloat = hasSubgraphs ? 48 : 44
+            let diagramBudget = max(180, availableWidth - cardPadding - canvasOuterPad)
+
+            if direction.isHorizontal {
+                let cols = max(1, layerCount)
+                let layerGap: CGFloat = hasLabeledEdges ? 70 : 46
+                let sgReserve: CGFloat = hasSubgraphs ? min(96, CGFloat(cols) * 24) : 0
+                let totalGaps = CGFloat(max(0, cols - 1)) * layerGap + sgReserve
+                let perColBox = (diagramBudget - totalGaps) / CGFloat(cols)
+                rawBoxMax = min(400, max(baseMin + 28, perColBox))
+            } else {
+                let cols = max(1, nodesInLayer)
+                let sibGap: CGFloat = hasLabeledEdges ? 36 : 28
+                let sgReserve: CGFloat = hasSubgraphs ? min(110, CGFloat(cols) * 32) : 0
+                let totalGaps = CGFloat(max(0, cols - 1)) * sibGap + sgReserve
+                let perColBox = (diagramBudget - totalGaps) / CGFloat(cols)
+                rawBoxMax = min(640, max(baseMin + 28, perColBox))
+            }
+        } else {
+            rawBoxMax = baseDefault + 28
+        }
+
+        switch shape {
+        case .rect, .rounded:
+            return max(baseMin, rawBoxMax - 26)
+        case .stadium:
+            return max(baseMin, rawBoxMax - 34)
+        case .database:
+            return max(baseMin, rawBoxMax - 28)
+        case .diamond:
+            return min(360, max(150, (rawBoxMax - 32) / 1.45))
+        case .circle:
+            return max(140, rawBoxMax - 24)
+        }
+    }
+
+    static func resolvedCompartmentTextMaxWidth(
+        availableWidth: CGFloat?,
+        direction: MermaidFlowDirection,
+        layerCount: Int,
+        nodesInLayer: Int
+    ) -> CGFloat {
+        guard let availableWidth, availableWidth.isFinite, availableWidth > 60 else {
+            return 360
+        }
+        let diagramBudget = max(220, availableWidth - 68)
+        if direction.isHorizontal {
+            let cols = max(1, layerCount)
+            let gaps = CGFloat(max(0, cols - 1)) * 56
+            let perCol = (diagramBudget - gaps) / CGFloat(cols) - 26
+            return min(400, max(240, perCol))
+        } else {
+            let cols = max(1, nodesInLayer)
+            let gaps = CGFloat(max(0, cols - 1)) * 32
+            let perCol = (diagramBudget - gaps) / CGFloat(cols) - 26
+            return min(520, max(240, perCol))
+        }
+    }
+
+    static func resolvedEdgePillMaxWidth(availableWidth: CGFloat?) -> CGFloat {
+        guard let availableWidth, availableWidth.isFinite, availableWidth > 60 else {
+            return 220
+        }
+        return min(280, max(164, availableWidth * 0.28))
+    }
+
+    static func layoutFlowchart(
+        _ flowchart: MermaidFlowchart,
+        fontSize: CGFloat,
+        fontFamily: String? = nil,
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil
+    ) -> GraphLayoutResult {
         let effectiveStyle = textStyle.merged(fontFamily: fontFamily)
-        let nodes: [GraphBoxNode] = flowchart.nodes.map { node in
+        let edges = flowchart.edges.map {
+            GraphBoxEdge(from: $0.from, to: $0.to, label: $0.label, style: $0.style, hasArrow: $0.hasArrow)
+        }
+        let rank = rankLayers(nodeIDs: flowchart.nodes.map(\.id), edges: edges)
+        let layerCount = rank.layers.count
+        let hasSubgraphs = !flowchart.subgraphs.isEmpty
+        let hasLabeledEdges = edges.contains { !($0.label ?? "").isEmpty }
+
+        let nodes: [GraphBoxNode] = flowchart.nodes.enumerated().map { idx, node in
             if node.isStartTerminal || node.isEndTerminal {
                 return GraphBoxNode(
                     id: node.id,
@@ -2066,7 +2177,24 @@ enum MermaidGraphLayoutEngine {
                     size: CGSize(width: 24, height: 24)
                 )
             }
-            let measured = measureSimpleNode(label: node.label, shape: node.shape, fontSize: fontSize, textStyle: effectiveStyle)
+            let layerIdx = rank.nodeLayers[idx]
+            let nodesInLayer = max(1, rank.layers[layerIdx].count)
+            let nodeMaxWidth = resolvedNodeTextMaxWidth(
+                availableWidth: availableWidth,
+                direction: flowchart.direction,
+                shape: node.shape,
+                layerCount: layerCount,
+                nodesInLayer: nodesInLayer,
+                hasSubgraphs: hasSubgraphs,
+                hasLabeledEdges: hasLabeledEdges
+            )
+            let measured = measureSimpleNode(
+                label: node.label,
+                shape: node.shape,
+                fontSize: fontSize,
+                maxWidth: nodeMaxWidth,
+                textStyle: effectiveStyle
+            )
             return GraphBoxNode(
                 id: node.id,
                 title: node.label,
@@ -2078,20 +2206,50 @@ enum MermaidGraphLayoutEngine {
                 size: measured.size
             )
         }
-        let edges = flowchart.edges.map {
-            GraphBoxEdge(from: $0.from, to: $0.to, label: $0.label, style: $0.style, hasArrow: $0.hasArrow)
-        }
         let subgraphs = flowchart.subgraphs.map {
             GraphBoxSubgraph(id: $0.id, title: $0.title, parentID: $0.parentID, nodeIDs: $0.nodeIDs)
         }
-        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: subgraphs, direction: flowchart.direction, fontSize: fontSize, textStyle: effectiveStyle)
+        return runLayeredLayout(
+            nodes: nodes,
+            edges: edges,
+            subgraphs: subgraphs,
+            direction: flowchart.direction,
+            fontSize: fontSize,
+            textStyle: effectiveStyle,
+            availableWidth: availableWidth,
+            precomputedRank: rank
+        )
     }
 
-    static func layoutClassDiagram(_ diagram: MermaidClassDiagram, fontSize: CGFloat, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult {
+    static func layoutClassDiagram(
+        _ diagram: MermaidClassDiagram,
+        fontSize: CGFloat,
+        fontFamily: String? = nil,
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil
+    ) -> GraphLayoutResult {
         let effectiveStyle = textStyle.merged(fontFamily: fontFamily)
-        let nodes: [GraphBoxNode] = diagram.classes.map { cls in
+        let edges = diagram.relations.map { rel in
+            let style: MermaidEdgeStyle = (rel.kind == .dependency || rel.kind == .realization) ? .dashed : .solid
+            let hasArrow = rel.kind != .link
+            return GraphBoxEdge(from: rel.from, to: rel.to, label: rel.label, style: style, hasArrow: hasArrow)
+        }
+        let rank = rankLayers(nodeIDs: diagram.classes.map(\.id), edges: edges)
+        let nodes: [GraphBoxNode] = diagram.classes.enumerated().map { idx, cls in
             let headerTitle = cls.stereotype.map { "\($0)\n\(cls.displayName)" } ?? cls.displayName
-            let measured = measureCompartmentNode(title: headerTitle, lines: cls.members, fontSize: fontSize, textStyle: effectiveStyle)
+            let maxW = resolvedCompartmentTextMaxWidth(
+                availableWidth: availableWidth,
+                direction: .td,
+                layerCount: rank.layers.count,
+                nodesInLayer: max(1, rank.layers[rank.nodeLayers[idx]].count)
+            )
+            let measured = measureCompartmentNode(
+                title: headerTitle,
+                lines: cls.members,
+                fontSize: fontSize,
+                maxContentWidth: maxW,
+                textStyle: effectiveStyle
+            )
             return GraphBoxNode(
                 id: cls.id,
                 title: headerTitle,
@@ -2105,24 +2263,58 @@ enum MermaidGraphLayoutEngine {
                 size: measured.size
             )
         }
-        let edges = diagram.relations.map { rel in
-            let style: MermaidEdgeStyle = (rel.kind == .dependency || rel.kind == .realization) ? .dashed : .solid
-            let hasArrow = rel.kind != .link
-            return GraphBoxEdge(from: rel.from, to: rel.to, label: rel.label, style: style, hasArrow: hasArrow)
-        }
-        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: [], direction: .td, fontSize: fontSize, textStyle: effectiveStyle)
+        return runLayeredLayout(
+            nodes: nodes,
+            edges: edges,
+            subgraphs: [],
+            direction: .td,
+            fontSize: fontSize,
+            textStyle: effectiveStyle,
+            availableWidth: availableWidth,
+            precomputedRank: rank
+        )
     }
 
-    static func layoutERDiagram(_ diagram: MermaidERDiagram, fontSize: CGFloat, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult {
+    static func layoutERDiagram(
+        _ diagram: MermaidERDiagram,
+        fontSize: CGFloat,
+        fontFamily: String? = nil,
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil
+    ) -> GraphLayoutResult {
         let effectiveStyle = textStyle.merged(fontFamily: fontFamily)
-        let nodes: [GraphBoxNode] = diagram.entities.map { entity in
+        let edges = diagram.relations.map { rel in
+            let isDashed = rel.cardinality.contains("..")
+            let edgeText = rel.label.isEmpty ? rel.cardinality : "\(rel.label) (\(rel.cardinality))"
+            return GraphBoxEdge(
+                from: rel.from,
+                to: rel.to,
+                label: edgeText,
+                style: isDashed ? .dashed : .solid,
+                hasArrow: true
+            )
+        }
+        let rank = rankLayers(nodeIDs: diagram.entities.map(\.name), edges: edges)
+        let nodes: [GraphBoxNode] = diagram.entities.enumerated().map { idx, entity in
             let attrLines = entity.attributes.map { attr in
                 if let key = attr.key {
                     return "\(key)  \(attr.type) \(attr.name)"
                 }
                 return "\(attr.type) \(attr.name)"
             }
-            let measured = measureCompartmentNode(title: entity.name, lines: attrLines, fontSize: fontSize, textStyle: effectiveStyle)
+            let maxW = resolvedCompartmentTextMaxWidth(
+                availableWidth: availableWidth,
+                direction: .lr,
+                layerCount: rank.layers.count,
+                nodesInLayer: max(1, rank.layers[rank.nodeLayers[idx]].count)
+            )
+            let measured = measureCompartmentNode(
+                title: entity.name,
+                lines: attrLines,
+                fontSize: fontSize,
+                maxContentWidth: maxW,
+                textStyle: effectiveStyle
+            )
             return GraphBoxNode(
                 id: entity.name,
                 title: entity.name,
@@ -2136,18 +2328,16 @@ enum MermaidGraphLayoutEngine {
                 size: measured.size
             )
         }
-        let edges = diagram.relations.map { rel in
-            let isDashed = rel.cardinality.contains("..")
-            let edgeText = rel.label.isEmpty ? rel.cardinality : "\(rel.label) (\(rel.cardinality))"
-            return GraphBoxEdge(
-                from: rel.from,
-                to: rel.to,
-                label: edgeText,
-                style: isDashed ? .dashed : .solid,
-                hasArrow: true
-            )
-        }
-        return runLayeredLayout(nodes: nodes, edges: edges, subgraphs: [], direction: .lr, fontSize: fontSize, textStyle: effectiveStyle)
+        return runLayeredLayout(
+            nodes: nodes,
+            edges: edges,
+            subgraphs: [],
+            direction: .lr,
+            fontSize: fontSize,
+            textStyle: effectiveStyle,
+            availableWidth: availableWidth,
+            precomputedRank: rank
+        )
     }
 
     // MARK: - Measurement
@@ -2156,10 +2346,11 @@ enum MermaidGraphLayoutEngine {
         label: String,
         shape: MermaidNodeShape,
         fontSize: CGFloat,
+        maxWidth: CGFloat,
         textStyle: MermaidTextStyle
     ) -> (size: CGSize, wrappedLines: [String]) {
         let font = MermaidTypography.ctFont(size: fontSize, weight: .medium, family: textStyle.fontFamily, textStyle: textStyle)
-        let lines = wrapText(label, font: font, maxWidth: 168)
+        let lines = wrapText(label, font: font, maxWidth: maxWidth)
         let lineHeight = MermaidTypography.lineHeight(for: font, extra: 2)
         var maxLineWidth: CGFloat = 0
         for line in lines {
@@ -2189,9 +2380,9 @@ enum MermaidGraphLayoutEngine {
         title: String,
         lines: [String],
         fontSize: CGFloat,
+        maxContentWidth: CGFloat,
         textStyle: MermaidTextStyle
     ) -> (size: CGSize, wrappedTitleLines: [String], wrappedSubtitleLines: [String], headerHeight: CGFloat) {
-        let maxContentWidth: CGFloat = 320
         let titleFont = MermaidTypography.ctFont(size: fontSize, weight: .semibold, family: textStyle.fontFamily, textStyle: textStyle)
         let bodyFont = MermaidTypography.ctFont(
             size: max(10, fontSize - 1.5),
@@ -2261,18 +2452,10 @@ enum MermaidGraphLayoutEngine {
 
     // MARK: - Cycle-Safe Topological Rank & Barycenter Ordering
 
-    private static func runLayeredLayout(
-        nodes inputNodes: [GraphBoxNode],
-        edges: [GraphBoxEdge],
-        subgraphs inputSubgraphs: [GraphBoxSubgraph],
-        direction: MermaidFlowDirection,
-        fontSize: CGFloat,
-        textStyle: MermaidTextStyle = .default
-    ) -> GraphLayoutResult {
-        var nodes = inputNodes
+    private static func rankLayers(nodeIDs: [String], edges: [GraphBoxEdge]) -> TopologicalRankResult {
         var nodeIndex: [String: Int] = [:]
-        for (i, n) in nodes.enumerated() {
-            nodeIndex[n.id] = i
+        for (i, id) in nodeIDs.enumerated() {
+            nodeIndex[id] = i
         }
 
         // Build adjacency & break cycles safely via DFS back-edge removal.
@@ -2283,15 +2466,15 @@ enum MermaidGraphLayoutEngine {
             outgoing[u, default: []].append(v)
         }
 
-        var state = Array(repeating: 0, count: nodes.count) // 0=unvisited, 1=visiting, 2=done
+        var state = Array(repeating: 0, count: nodeIDs.count) // 0=unvisited, 1=visiting, 2=done
         var dagOutgoing: [Int: [Int]] = [:]
 
         // Iterative DFS to break cycles safely without risking call-stack overflow on deep chains.
         var dfsStack: [(node: Int, nextEdgeIdx: Int)] = []
         var topoPostOrder: [Int] = []
-        topoPostOrder.reserveCapacity(nodes.count)
+        topoPostOrder.reserveCapacity(nodeIDs.count)
 
-        for startNode in nodes.indices where state[startNode] == 0 {
+        for startNode in nodeIDs.indices where state[startNode] == 0 {
             state[startNode] = 1
             dfsStack.append((startNode, 0))
             while let top = dfsStack.last {
@@ -2319,7 +2502,7 @@ enum MermaidGraphLayoutEngine {
         }
 
         // Iterative longest-path rank assignment on DAG (reversed post-order is valid topological order).
-        var rankMemo = Array(repeating: 0, count: nodes.count)
+        var rankMemo = Array(repeating: 0, count: nodeIDs.count)
         for u in topoPostOrder.reversed() {
             let nextRank = rankMemo[u] + 1
             for v in dagOutgoing[u] ?? [] {
@@ -2328,15 +2511,43 @@ enum MermaidGraphLayoutEngine {
                 }
             }
         }
-        for i in nodes.indices {
-            nodes[i].layer = rankMemo[i]
+
+        let maxLayer = rankMemo.max() ?? 0
+        var layers: [[Int]] = Array(repeating: [], count: maxLayer + 1)
+        for i in nodeIDs.indices {
+            layers[rankMemo[i]].append(i)
         }
 
-        let maxLayer = nodes.map(\.layer).max() ?? 0
-        var layers: [[Int]] = Array(repeating: [], count: maxLayer + 1)
+        return TopologicalRankResult(
+            nodeIndex: nodeIndex,
+            incoming: incoming,
+            dagOutgoing: dagOutgoing,
+            nodeLayers: rankMemo,
+            layers: layers,
+            maxLayer: maxLayer
+        )
+    }
+
+    private static func runLayeredLayout(
+        nodes inputNodes: [GraphBoxNode],
+        edges: [GraphBoxEdge],
+        subgraphs inputSubgraphs: [GraphBoxSubgraph],
+        direction: MermaidFlowDirection,
+        fontSize: CGFloat,
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil,
+        precomputedRank: TopologicalRankResult? = nil
+    ) -> GraphLayoutResult {
+        var nodes = inputNodes
+        let rank = precomputedRank ?? rankLayers(nodeIDs: nodes.map(\.id), edges: edges)
+        let nodeIndex = rank.nodeIndex
+        let incoming = rank.incoming
+        let dagOutgoing = rank.dagOutgoing
         for i in nodes.indices {
-            layers[nodes[i].layer].append(i)
+            nodes[i].layer = rank.nodeLayers[i]
         }
+        let maxLayer = rank.maxLayer
+        var layers = rank.layers
 
         // Barycenter ordering sweeps to minimize edge crossings.
         if maxLayer > 0 {
@@ -2434,7 +2645,8 @@ enum MermaidGraphLayoutEngine {
                 subgraphs: [],
                 posOfLayer: posOfLayer,
                 direction: direction,
-                textStyle: textStyle
+                textStyle: textStyle,
+                availableWidth: availableWidth
             )
         }
 
@@ -2843,7 +3055,8 @@ enum MermaidGraphLayoutEngine {
             subgraphs: subgraphs,
             posOfLayer: posOfLayer,
             direction: direction,
-            textStyle: textStyle
+            textStyle: textStyle,
+            availableWidth: availableWidth
         )
     }
 
@@ -2854,7 +3067,8 @@ enum MermaidGraphLayoutEngine {
         subgraphs inputSubgraphs: [GraphBoxSubgraph],
         posOfLayer: [Int: Int],
         direction: MermaidFlowDirection,
-        textStyle: MermaidTextStyle = .default
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil
     ) -> GraphLayoutResult {
         var nodes = inputNodes
         var subgraphs = inputSubgraphs
@@ -3055,9 +3269,10 @@ enum MermaidGraphLayoutEngine {
         var placedPillRects: [CGRect] = []
         let nodeObstacles = nodes.map { $0.frame.insetBy(dx: -4, dy: -4) }
 
+        let pillMaxWidth = resolvedEdgePillMaxWidth(availableWidth: availableWidth)
         for idx in routedEdges.indices {
             guard let rawLabel = routedEdges[idx].label, !rawLabel.isEmpty else { continue }
-            let lines = wrapText(rawLabel, font: pillFont, maxWidth: 164)
+            let lines = wrapText(rawLabel, font: pillFont, maxWidth: pillMaxWidth)
             let wrapped = lines.joined(separator: "\n")
             var maxLineW: CGFloat = 0
             for line in lines {
@@ -3290,6 +3505,7 @@ struct MermaidDiagramView: View {
     var zoomScale: CGFloat = 1.0
     var fontFamily: String? = nil
     var textStyle: MermaidTextStyle = .default
+    var availableWidth: CGFloat? = nil
 
     private var effectiveTextStyle: MermaidTextStyle {
         textStyle.merged(fontFamily: fontFamily)
@@ -3298,7 +3514,7 @@ struct MermaidDiagramView: View {
     @ViewBuilder
     var body: some View {
         let style = effectiveTextStyle
-        if let graphLayout = Self.graphLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style) {
+        if let graphLayout = Self.graphLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style, availableWidth: availableWidth) {
             MermaidGraphCanvasView(layout: graphLayout, zoomScale: zoomScale, fontFamily: style.fontFamily, textStyle: style)
         } else {
             switch diagram {
@@ -3312,24 +3528,36 @@ struct MermaidDiagramView: View {
         }
     }
 
-    private nonisolated static func graphLayout(for diagram: MermaidDiagram, fontFamily: String? = nil, textStyle: MermaidTextStyle = .default) -> GraphLayoutResult? {
+    private nonisolated static func normalizedAvailableWidth(_ availableWidth: CGFloat?) -> CGFloat? {
+        guard let availableWidth, availableWidth.isFinite, availableWidth > 1 else { return nil }
+        return CGFloat(max(16, Int((availableWidth / 16).rounded()) * 16))
+    }
+
+    private nonisolated static func graphLayout(
+        for diagram: MermaidDiagram,
+        fontFamily: String? = nil,
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil
+    ) -> GraphLayoutResult? {
         let style = textStyle.merged(fontFamily: fontFamily)
+        let normWidth = normalizedAvailableWidth(availableWidth)
+        let bucket = normWidth.map { Int($0) } ?? 0
         switch diagram {
         case .flowchart(let flowchart):
-            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
-                MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
+                MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
             }
         case .state(let stateDiagram):
-            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
-                MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
+                MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
             }
         case .classDiagram(let classDiagram):
-            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
-                MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
+                MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
             }
         case .erDiagram(let erDiagram):
-            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style) {
-                MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style)
+            return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
+                MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
             }
         case .sequence, .pie:
             return nil
@@ -3340,10 +3568,11 @@ struct MermaidDiagramView: View {
         for diagram: MermaidDiagram,
         zoomScale: CGFloat = 1.0,
         fontFamily: String? = nil,
-        textStyle: MermaidTextStyle = .default
+        textStyle: MermaidTextStyle = .default,
+        availableWidth: CGFloat? = nil
     ) -> CGSize {
         let style = textStyle.merged(fontFamily: fontFamily)
-        if let graphLayout = graphLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style) {
+        if let graphLayout = graphLayout(for: diagram, fontFamily: style.fontFamily, textStyle: style, availableWidth: availableWidth) {
             let safeZoom = MermaidSafetyLimits.clampedZoom(for: graphLayout.canvasSize, requestedZoom: zoomScale)
             return CGSize(
                 width: ceil(graphLayout.canvasSize.width * safeZoom),
@@ -3377,14 +3606,24 @@ struct MermaidDiagramView: View {
         guard let availableWidth, availableWidth > 60 else { return diagram }
         switch diagram {
         case .flowchart(var fc) where fc.direction.isHorizontal:
-            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0, textStyle: textStyle).width
+            let naturalWidth = preferredContentSize(
+                for: diagram,
+                zoomScale: 1.0,
+                textStyle: textStyle,
+                availableWidth: availableWidth
+            ).width
             if naturalWidth + 24 > availableWidth {
                 fc.direction = (fc.direction == .rl) ? .bt : .td
                 return .flowchart(fc)
             }
             return diagram
         case .state(var sd) where sd.flowchart.direction.isHorizontal:
-            let naturalWidth = preferredContentSize(for: diagram, zoomScale: 1.0, textStyle: textStyle).width
+            let naturalWidth = preferredContentSize(
+                for: diagram,
+                zoomScale: 1.0,
+                textStyle: textStyle,
+                availableWidth: availableWidth
+            ).width
             if naturalWidth + 24 > availableWidth {
                 sd.flowchart.direction = (sd.flowchart.direction == .rl) ? .bt : .td
                 return .state(sd)

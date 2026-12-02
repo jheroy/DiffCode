@@ -927,6 +927,102 @@ final class MarkdownRendererTests: XCTestCase {
         XCTAssertFalse(parallelPills[0].intersects(parallelPills[1]))
     }
 
+    @MainActor
+    func testMermaidResponsiveNodeWidthAndWideCardLayout() throws {
+        // 1. Pure layout width calculation scales node text maxWidth up on wide documents and bounds narrow panes.
+        let wideSingleTD = MermaidGraphLayoutEngine.resolvedNodeTextMaxWidth(
+            availableWidth: 920,
+            direction: .td,
+            shape: .rect,
+            layerCount: 3,
+            nodesInLayer: 1,
+            hasSubgraphs: false,
+            hasLabeledEdges: false
+        )
+        let narrowSingleTD = MermaidGraphLayoutEngine.resolvedNodeTextMaxWidth(
+            availableWidth: 360,
+            direction: .td,
+            shape: .rect,
+            layerCount: 3,
+            nodesInLayer: 1,
+            hasSubgraphs: false,
+            hasLabeledEdges: false
+        )
+        let wideThreeColTD = MermaidGraphLayoutEngine.resolvedNodeTextMaxWidth(
+            availableWidth: 920,
+            direction: .td,
+            shape: .rect,
+            layerCount: 3,
+            nodesInLayer: 3,
+            hasSubgraphs: false,
+            hasLabeledEdges: false
+        )
+        let wideDiamondTD = MermaidGraphLayoutEngine.resolvedNodeTextMaxWidth(
+            availableWidth: 920,
+            direction: .td,
+            shape: .diamond,
+            layerCount: 3,
+            nodesInLayer: 1,
+            hasSubgraphs: false,
+            hasLabeledEdges: false
+        )
+        XCTAssertGreaterThan(wideSingleTD, 480)
+        XCTAssertGreaterThan(wideSingleTD, narrowSingleTD)
+        XCTAssertGreaterThan(wideSingleTD, wideThreeColTD)
+        XCTAssertGreaterThanOrEqual(narrowSingleTD, 168)
+        XCTAssertLessThanOrEqual(wideDiamondTD, 360)
+
+        // 2. Long Chinese/technical labels avoid cramped multi-line wrapping on wide documents.
+        let source = """
+        flowchart TD
+            A["1. 源服校验：检查玩家是否处于跨服迁移状态、锁定账号并清理本地内存缓存"] --> B["2. 导出角色快照与订单聚合数据（含背包、装备、邮件与任务进度）"]
+            B --> C{"3. 目标服空号复核与幂等锁校验是否通过?"}
+            C -->|通过| D["4. 单事务写入目标服 DB 并更新 route=MOVED"]
+            C -->|失败| E["5. 回滚源服锁定状态并记录告警日志"]
+        """
+        guard case let .flowchart(chart)? = MermaidDiagramParser.parse(source) else {
+            return XCTFail("Expected parsed TD flowchart")
+        }
+
+        let wideLayout = MermaidGraphLayoutEngine.layoutFlowchart(chart, fontSize: 12, availableWidth: 920)
+        let narrowLayout = MermaidGraphLayoutEngine.layoutFlowchart(chart, fontSize: 12, availableWidth: 340)
+        assertCleanGraphLayout(wideLayout)
+        assertCleanGraphLayout(narrowLayout)
+
+        let wideNodeA = try XCTUnwrap(wideLayout.nodes.first { $0.id == "A" })
+        let narrowNodeA = try XCTUnwrap(narrowLayout.nodes.first { $0.id == "A" })
+        XCTAssertEqual(wideNodeA.wrappedTitleLines.count, 1)
+        XCTAssertGreaterThan(narrowNodeA.wrappedTitleLines.count, wideNodeA.wrappedTitleLines.count)
+        XCTAssertGreaterThan(wideNodeA.frame.width, narrowNodeA.frame.width)
+        XCTAssertLessThanOrEqual(wideLayout.canvasSize.width, 920)
+
+        // 3. Rendered Mermaid card fills wide document column instead of shrinking to a narrow centered box,
+        //    and stays strictly bounded inside narrow panes.
+        let md = """
+        ```mermaid
+        \(source)
+        ```
+        """
+        let wideHost = NSHostingView(
+            rootView: AlmaMarkdownView(markdown: md, repoRootPath: nil, isStreaming: false)
+                .environment(\.almaMarkdownMaxWidth, 920)
+                .frame(width: 920, alignment: .leading)
+        )
+        wideHost.frame = NSRect(x: 0, y: 0, width: 920, height: 1000)
+        wideHost.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(wideHost.fittingSize.width, 860)
+        XCTAssertLessThanOrEqual(wideHost.fittingSize.width, 920.5)
+
+        let narrowHost = NSHostingView(
+            rootView: AlmaMarkdownView(markdown: md, repoRootPath: nil, isStreaming: false)
+                .environment(\.almaMarkdownMaxWidth, 380)
+                .frame(width: 380, alignment: .leading)
+        )
+        narrowHost.frame = NSRect(x: 0, y: 0, width: 380, height: 1000)
+        narrowHost.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(narrowHost.fittingSize.width, 380.5)
+    }
+
     func testInlineRichParserSupportsUnderlineLightItalicAndMultiFont() {
         let md = """
         <u>下划线</u> **<u>粗体下划线</u>** <light>细体</light> <thin>极细</thin> \

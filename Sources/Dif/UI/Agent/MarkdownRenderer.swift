@@ -6045,19 +6045,25 @@ private struct MarkdownCodeBlockView: View {
             )
         }
         let parsedMermaid = effectiveMermaid
-        let desiredMermaidCardWidth: CGFloat? = if let effectiveMermaid, !showMermaidSource {
-            max(320, ceil(MermaidDiagramView.preferredContentSize(for: effectiveMermaid, zoomScale: 1.0, textStyle: mermaidStyle).width) + 24)
+        let snapshotDesiredWidth: CGFloat? = if isSnapshotRender, let effectiveMermaid, !showMermaidSource {
+            max(
+                320,
+                ceil(MermaidDiagramView.preferredContentSize(
+                    for: effectiveMermaid,
+                    zoomScale: 1.0,
+                    textStyle: mermaidStyle,
+                    availableWidth: effectiveAvailableWidth
+                ).width) + 24
+            )
         } else {
             nil
         }
-        let boundedMermaidCardWidth: CGFloat? = if let desiredMermaidCardWidth {
+        let snapshotMermaidCardWidth: CGFloat? = snapshotDesiredWidth.map { desired in
             if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
-                min(desiredMermaidCardWidth, effectiveAvailableWidth)
+                min(desired, effectiveAvailableWidth)
             } else {
-                desiredMermaidCardWidth
+                desired
             }
-        } else {
-            nil
         }
 
         let panelRole: AlmaGlassPanelRole = parsedMermaid != nil ? .mermaid : .codeBlock
@@ -6211,18 +6217,22 @@ private struct MarkdownCodeBlockView: View {
 
             if let parsedMermaid, !showMermaidSource {
                 if isSnapshotRender {
-                    let size = MermaidDiagramView.preferredContentSize(for: parsedMermaid, zoomScale: 1.0, textStyle: mermaidStyle)
-                    MermaidDiagramView(diagram: parsedMermaid, textStyle: mermaidStyle)
+                    let size = MermaidDiagramView.preferredContentSize(
+                        for: parsedMermaid,
+                        zoomScale: 1.0,
+                        textStyle: mermaidStyle,
+                        availableWidth: effectiveAvailableWidth
+                    )
+                    MermaidDiagramView(diagram: parsedMermaid, textStyle: mermaidStyle, availableWidth: effectiveAvailableWidth)
                         .frame(width: max(260, ceil(size.width)), height: max(80, ceil(size.height)))
                         .padding(10)
                         .background(roleAppearance.innerBodyTint)
                 } else {
                     let outerWidth = effectiveAvailableWidth ?? mermaidViewportWidth
                     let innerViewport = max(0, outerWidth - 20)
-                    let innerDesired = boundedMermaidCardWidth.map { max(0, $0 - 20) } ?? innerViewport
                     ScrollView(.horizontal, showsIndicators: true) {
-                        MermaidDiagramView(diagram: parsedMermaid, textStyle: mermaidStyle)
-                            .frame(minWidth: min(innerViewport, innerDesired), alignment: .center)
+                        MermaidDiagramView(diagram: parsedMermaid, textStyle: mermaidStyle, availableWidth: effectiveAvailableWidth)
+                            .frame(minWidth: innerViewport, alignment: .center)
                             .padding(10)
                     }
                     .frame(maxWidth: effectiveAvailableWidth ?? .infinity)
@@ -6273,8 +6283,8 @@ private struct MarkdownCodeBlockView: View {
         }
         .almaGlassPanel(panelRole, cornerRadius: 10)
 
-        Group {
-            if (envMaxWidth ?? 0) <= 1 {
+        VStack(alignment: .leading, spacing: 0) {
+            if !isSnapshotRender && (envMaxWidth ?? 0) <= 1 {
                 Color.clear
                     .frame(height: 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -6285,14 +6295,14 @@ private struct MarkdownCodeBlockView: View {
                     }
             }
 
-            if let boundedMermaidCardWidth {
+            if let snapshotMermaidCardWidth {
                 if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
                     card
-                        .frame(maxWidth: boundedMermaidCardWidth)
+                        .frame(maxWidth: snapshotMermaidCardWidth)
                         .frame(maxWidth: effectiveAvailableWidth, alignment: .center)
                 } else {
                     card
-                        .frame(maxWidth: boundedMermaidCardWidth)
+                        .frame(maxWidth: snapshotMermaidCardWidth)
                         .frame(maxWidth: .infinity, alignment: .center)
                 }
             } else if let effectiveAvailableWidth, effectiveAvailableWidth > 1 {
