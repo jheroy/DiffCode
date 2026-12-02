@@ -3435,11 +3435,24 @@ private actor GenericACPSessionActor {
                 return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_once", "allow_always"], allow: true)
             }
             if runtimeMode == .readOnly {
-                let allowed = ACPTransport.isReadOnlyPermissionAllowed(params: params?.foundationObject, repoRoot: cwd)
+                let decision = ACPTransport.evaluateReadOnlyPermission(params: params?.foundationObject, repoRoot: cwd)
+                if case .deny(let summary, let reason) = decision {
+                    let toolCall = params?["toolCall"]
+                    let reqID = toolCall?["toolCallId"]?.stringValue ?? "ro-denied-\(UUID().uuidString)"
+                    let title = toolCall?["title"]?.stringValue ?? summary
+                    activeDeltaHandler?(.toolCallUpdated(
+                        id: reqID,
+                        title: title,
+                        status: .permissionDenied,
+                        input: toolCall?["rawInput"]?.compactText(maxChars: 800),
+                        output: "Read-only policy rejected (\(summary)): \(reason)"
+                    ))
+                    activeDeltaHandler?(.statusNote("Read-only policy rejected (\(summary)): \(reason)"))
+                }
                 return ACPSharedHelpers.selectPermissionOutcome(
                     options: options,
-                    preferredKinds: allowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"],
-                    allow: allowed
+                    preferredKinds: decision.isAllowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"],
+                    allow: decision.isAllowed
                 )
             }
             if runtimeMode == .disabled {

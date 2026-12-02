@@ -1439,4 +1439,95 @@ final class LocalAgentTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("Read-only policy rejected tool call"))
         }
     }
+
+    func testReadOnlyAllowsSafeInspectionScriptsAndBlocksMutations() throws {
+        let repo = FileManager.default.temporaryDirectory.appendingPathComponent("dif-ro-ext-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: repo) }
+
+        let pythonCSV = """
+        python3 -c '
+        import csv
+        with open("csv/data/QuestChain.csv") as f:
+            r = csv.DictReader(f)
+            factions = {}
+            for row in r:
+                fe = row.get("INT_FACTION_EXP", "0")
+                if fe and fe != "0":
+                    fid = row.get("INT_FACTION_ID", "0")
+                    factions[fid] = factions.get(fid, 0) + 1
+        print("Factions:", factions)
+        '
+        """
+
+        let allowed = [
+            pythonCSV,
+            "python3 -c 'import json; data = json.load(open(\"package.json\", \"r\")); print(len(data))'",
+            "awk -F, '$2 != \"0\" {print $1, $2}' csv/data/PropEffect.csv | head -n 20",
+            "jq '.dependencies | keys' package.json",
+            "fd -e go gamecore/",
+            "git diff --name-only | xargs wc -l",
+            "go list ./gamecore/...",
+            "go doc fmt.Println",
+            "git config --get user.name",
+            "git status -s | sed 's/^...//'",
+            "tree -L 2 Sources",
+            "egrep -n 'foo|bar' Sources/App.swift",
+        ]
+        for cmd in allowed {
+            XCTAssertTrue(ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repo), "Expected allow: \(cmd)")
+        }
+
+        let denied = [
+            "python3 -c 'open(\"out.txt\", \"w\").write(\"x\")'",
+            "python3 -c 'import subprocess; subprocess.run([\"rm\", \"-rf\", \"/\"])'",
+            "python3 -c 'import os; os.remove(\"a.txt\")'",
+            "python3 -c 'open(\"/etc/passwd\").read()'",
+            "python3 -c 'open(\"../../secret\").read()'",
+            "python3 script.py",
+            "awk 'BEGIN { system(\"id\") }' Sources/App.swift",
+            "awk '{ print $1 > \"out.txt\" }' Sources/App.swift",
+            "fd -x rm {} Sources",
+            "git diff --name-only | xargs rm",
+            "go test ./...",
+            "go env -w GOPROXY=off",
+            "sed -i '' 's/a/b/' Sources/App.swift",
+            "sed -n '1e id' Sources/App.swift",
+            "tree -o out.txt Sources",
+        ]
+        for cmd in denied {
+            XCTAssertFalse(ACPTransport.isReadOnlyShellCommand(cmd, repoRoot: repo), "Expected deny: \(cmd)")
+        }
+    }
+
+    @MainActor
+    func testProviderRegistryLegacyToolStatusAndFinishTurnSettlement() {
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .outputAvailable), "completed")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .outputError), "failed")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .outputDenied), "rejected")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .permissionDenied), "rejected")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .cancelled), "cancelled")
+        XCTAssertEqual(ProviderRegistry.legacyToolActivityStatus(for: .inputAvailable), "running")
+
+        let conv = AgentConversation(
+            projectID: UUID(),
+            repoRoot: URL(fileURLWithPath: "/tmp/repo"),
+            kind: .review,
+            title: "Test Review",
+            provider: .agy,
+            model: "gemini-4-neon-high",
+            toolAccess: .readOnly,
+            initialUserPromptDisplay: "Review"
+        )
+        let turnID = conv.turns[0].id
+        conv.apply(.toolActivity(id: "t1", title: "read", kind: "read", input: nil, status: "running", output: nil), toTurnID: turnID)
+        conv.apply(.toolActivity(id: "t1", title: "read", kind: "read", input: nil, status: "completed", output: "ok"), toTurnID: turnID)
+        conv.apply(.toolActivity(id: "t2", title: "blocked", kind: "execute", input: nil, status: "rejected", output: "denied"), toTurnID: turnID)
+        conv.apply(.toolActivity(id: "t3", title: "hanging", kind: "execute", input: nil, status: "running", output: nil), toTurnID: turnID)
+
+        conv.finishTurn(turnID, status: .failed("Read-only policy rejected"))
+        XCTAssertEqual(conv.turns[0].toolCalls[0].status, "completed")
+        XCTAssertEqual(conv.turns[0].toolCalls[1].status, "rejected")
+        XCTAssertEqual(conv.turns[0].toolCalls[2].status, "failed")
+    }
 }

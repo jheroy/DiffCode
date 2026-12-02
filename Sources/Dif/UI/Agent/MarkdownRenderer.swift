@@ -3627,6 +3627,8 @@ struct AlmaMarkdownView: View, Equatable {
 
     @State private var selectionCoordinator = AlmaMarkdownSelectionCoordinator()
     @State private var streamingCursor = MarkdownStreamingParserCursor()
+    @State private var revealedStreamingBlockCount: Int = 0
+    @State private var hasInitializedStreamingWatermark = false
     @Environment(\.almaMarkdownExternalAnchorView) private var externalAnchorView
     @Environment(\.almaMarkdownExternalAnchorBox) private var externalAnchorBox
     @Environment(\.almaSelectionPillHost) private var selectionPillHost
@@ -3894,10 +3896,14 @@ struct AlmaMarkdownView: View, Equatable {
                 }
             } else {
                 // Single unified ForEach keeps identical block IDs as tail blocks finalize into committed blocks,
-                // preventing NSTextView teardown and flicker when streaming completes.
+                // preventing NSTextView teardown and flicker when streaming completes, while `revealedStreamingBlockCount`
+                // ensures newly committed blocks (e.g. short pre-thinking sentences closed in a single 33ms batch) still
+                // animate in with `AlmaStreamingTailRevealModifier`.
+                let watermark = hasInitializedStreamingWatermark ? revealedStreamingBlockCount : 0
                 VStack(alignment: .leading, spacing: typography.blockSpacing) {
                     ForEach(Array(allBlocks.enumerated()), id: \.offset) { blockIndex, block in
                         let isTailBlock = isStreaming && blockIndex >= committedPrefixCount
+                        let shouldAnimateReveal = isStreaming && (isTailBlock || blockIndex >= watermark)
                         MarkdownBlockView(
                             block: block,
                             repoRootPath: repoRootPath,
@@ -3907,7 +3913,34 @@ struct AlmaMarkdownView: View, Equatable {
                         )
                         .equatable()
                         .modifier(OptionalRowAnchorModifier(index: blockIndex, registry: rowAnchorRegistry))
-                        .modifier(AlmaStreamingTailRevealModifier(isStreaming: isTailBlock))
+                        .modifier(AlmaStreamingTailRevealModifier(isStreaming: shouldAnimateReveal))
+                    }
+                }
+                .onAppear {
+                    if !isStreaming {
+                        revealedStreamingBlockCount = allBlocks.count
+                        hasInitializedStreamingWatermark = true
+                    } else if !hasInitializedStreamingWatermark {
+                        let initialCommitted = committedPrefixCount
+                        Task { @MainActor in
+                            await Task.yield()
+                            revealedStreamingBlockCount = max(revealedStreamingBlockCount, initialCommitted)
+                            hasInitializedStreamingWatermark = true
+                        }
+                    }
+                }
+                .onChange(of: committedPrefixCount) { _, newCommitted in
+                    if isStreaming {
+                        Task { @MainActor in
+                            await Task.yield()
+                            if newCommitted > revealedStreamingBlockCount {
+                                revealedStreamingBlockCount = newCommitted
+                            }
+                            hasInitializedStreamingWatermark = true
+                        }
+                    } else {
+                        revealedStreamingBlockCount = max(revealedStreamingBlockCount, newCommitted)
+                        hasInitializedStreamingWatermark = true
                     }
                 }
             }

@@ -1100,6 +1100,45 @@ final class ProviderAPIAndUXTests: XCTestCase {
             )
         )
 
+        // Starting an upward scroll from 0pt by even 3pt (within the 8pt reattach zone) must immediately detach, never snap back!
+        XCTAssertFalse(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: true,
+                previousDistanceFromBottom: 0,
+                distanceFromBottom: 3,
+                previousContentOffsetY: 1600,
+                contentOffsetY: 1597,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: false
+            )
+        )
+        XCTAssertFalse(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: false,
+                previousDistanceFromBottom: 0,
+                distanceFromBottom: 3,
+                previousContentOffsetY: 1600,
+                contentOffsetY: 1597,
+                hasPinnedAnchor: false,
+                isUserScrolling: true,
+                isUserDetached: true
+            )
+        )
+        // Stationary detached viewport within 8pt while streaming grows must also stay detached (no downward user motion).
+        XCTAssertFalse(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: false,
+                previousDistanceFromBottom: 3,
+                distanceFromBottom: 6,
+                previousContentOffsetY: 1597,
+                contentOffsetY: 1597,
+                hasPinnedAnchor: false,
+                isUserScrolling: false,
+                isUserDetached: true
+            )
+        )
+
         // Staying above the very bottom (e.g. 40pt away) while detached must NOT get yanked back by streaming output.
         XCTAssertFalse(
             AgentTimelineScrollView.resolvedNearBottom(

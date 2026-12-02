@@ -1427,10 +1427,30 @@ private actor CodexSessionActor {
         case .disabled:
             return .denyOnce
         case .readOnly:
-            if kind == "execute", let rawCommand,
-               ACPTransport.isReadOnlyShellCommand(rawCommand, repoRoot: cwd) {
-                return .allowOnce
+            if kind == "execute", let rawCommand {
+                switch ACPTransport.evaluateReadOnlyShellCommand(rawCommand, repoRoot: cwd) {
+                case .success:
+                    return .allowOnce
+                case .failure(let rejection):
+                    activeDeltaHandler?(.toolCallUpdated(
+                        id: requestID,
+                        title: title,
+                        status: .permissionDenied,
+                        input: detail ?? rawCommand,
+                        output: "Read-only policy rejected (\(title)): \(rejection.reason)"
+                    ))
+                    activeDeltaHandler?(.statusNote("Read-only policy rejected (\(title)): \(rejection.reason)"))
+                    return .denyOnce
+                }
             }
+            activeDeltaHandler?(.toolCallUpdated(
+                id: requestID,
+                title: title,
+                status: .permissionDenied,
+                input: detail,
+                output: "Read-only policy rejected (\(title)): tool kind '\(kind)' is not permitted in read-only mode"
+            ))
+            activeDeltaHandler?(.statusNote("Read-only policy rejected (\(title)): tool kind '\(kind)' is not permitted in read-only mode"))
             return .denyOnce
         case .autoAcceptEdits where kind == "edit":
             return .allowOnce

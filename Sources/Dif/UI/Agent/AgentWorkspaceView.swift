@@ -4893,8 +4893,12 @@ private final class TimelineDampedScroller {
     private var lastUserScrollInputAt: CFTimeInterval = 0
     private var lastScrollerFlashAt: CFTimeInterval = 0
     private var lastObservedOffsetYForGesture: CGFloat = 0
+    private var lastUserWheelDirectionY: CGFloat = 0
     private var pendingTopExpansionBaselineHeight: CGFloat?
     private var pendingTopExpansionDeadline: CFTimeInterval = 0
+    private var pinnedFooterMaskLayer: CAGradientLayer?
+    private var pinnedFooterMaskActive = false
+    private var pinnedFooterCutoffFromBottom: CGFloat = 0
 
     /// True once the user manually scrolls away from the bottom; blocks all streaming auto-scroll until re-attached at the bottom.
     private(set) var isUserDetachedFromBottom = false
@@ -4902,6 +4906,7 @@ private final class TimelineDampedScroller {
     var onScrollMetricsChanged: (@MainActor (ScrollMetrics) -> Void)?
 
     var isContinuousBottomPinEnabled = false
+    var isAutoChaseBottomOnResizeEnabled = false
     /// Non-animated initial placement armed for the currently opening/switching thread.
     private(set) var initialPlacement: TimelineInitialScrollPlacement?
     private(set) var initialPlacementThreadID: UUID?
@@ -4929,11 +4934,99 @@ private final class TimelineDampedScroller {
         isUserDetachedFromBottom = detached
         if detached {
             synchronousFollowDeadline = 0
+            isContinuousBottomPinEnabled = false
+            isAutoChaseBottomOnResizeEnabled = false
             stop()
+            if pinnedFooterMaskActive {
+                updatePinnedFooterMask(isActive: false, cutoffFromBottom: pinnedFooterCutoffFromBottom)
+            }
+        } else {
+            lastUserWheelDirectionY = 0
         }
         if changed && notify {
             onUserDetachmentChanged?(detached)
         }
+    }
+
+    /// Applies or clears the 6pt bottom fade mask directly on `scrollView.layer?.mask` so toggling pinned footer
+    /// state never mutates SwiftUI view structure or destroys/recreates the backing `NSScrollView` mid-gesture.
+    func updatePinnedFooterMask(isActive: Bool, cutoffFromBottom: CGFloat) {
+        pinnedFooterMaskActive = isActive
+        pinnedFooterCutoffFromBottom = cutoffFromBottom
+        syncPinnedFooterMaskInScrollView()
+    }
+
+    static func isLayerTopDownInRoot(_ layer: CALayer) -> Bool {
+        var flipped = false
+        var current: CALayer? = layer
+        while let cur = current {
+            if cur.isGeometryFlipped {
+                flipped.toggle()
+            }
+            current = cur.superlayer
+        }
+        return flipped
+    }
+
+    private func syncPinnedFooterMaskInScrollView() {
+        guard let scrollView else { return }
+        if !pinnedFooterMaskActive || isPaused || isUserDetachedFromBottom {
+            if scrollView.layer?.mask != nil {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                scrollView.layer?.mask = nil
+                CATransaction.commit()
+            }
+            return
+        }
+        scrollView.wantsLayer = true
+        guard let hostLayer = scrollView.layer else { return }
+        let bounds = hostLayer.bounds
+        let viewportHeight = bounds.height
+        let visibleHeight = max(0, viewportHeight - pinnedFooterCutoffFromBottom)
+        guard viewportHeight > 1, visibleHeight > 0 else {
+            if hostLayer.mask != nil {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                hostLayer.mask = nil
+                CATransaction.commit()
+            }
+            return
+        }
+        let fadeSpan = min(6.0, visibleHeight)
+        let fadeStart = max(0.0, visibleHeight - fadeSpan)
+        let loc0 = NSNumber(value: 0.0)
+        let loc1 = NSNumber(value: Double(min(1.0, max(0.0, fadeStart / viewportHeight))))
+        let loc2 = NSNumber(value: Double(min(1.0, max(loc1.doubleValue + 0.0005, visibleHeight / viewportHeight))))
+        let loc3 = NSNumber(value: 1.0)
+        let mask = pinnedFooterMaskLayer ?? {
+            let layer = CAGradientLayer()
+            layer.colors = [
+                CGColor(gray: 0, alpha: 1),
+                CGColor(gray: 0, alpha: 1),
+                CGColor(gray: 0, alpha: 0),
+                CGColor(gray: 0, alpha: 0)
+            ]
+            pinnedFooterMaskLayer = layer
+            return layer
+        }()
+        let layerIsTopDown = hostLayer.superlayer != nil
+            ? Self.isLayerTopDownInRoot(hostLayer)
+            : scrollView.isFlipped
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if mask.frame != bounds {
+            mask.frame = bounds
+        }
+        let expectedStart = CGPoint(x: 0.5, y: layerIsTopDown ? 0.0 : 1.0)
+        let expectedEnd = CGPoint(x: 0.5, y: layerIsTopDown ? 1.0 : 0.0)
+        if mask.startPoint != expectedStart { mask.startPoint = expectedStart }
+        if mask.endPoint != expectedEnd { mask.endPoint = expectedEnd }
+        mask.locations = [loc0, loc1, loc2, loc3]
+        if hostLayer.mask !== mask {
+            hostLayer.mask = mask
+        }
+        CATransaction.commit()
     }
 
     /// Captures current document height before prepending older turns at the top so `handleDocumentFrameChanged`
@@ -5006,8 +5099,10 @@ private final class TimelineDampedScroller {
             initialPlacementRevealWorkItem?.cancel()
             initialPlacementRevealWorkItem = nil
             removeScrollWheelMonitor()
+            syncPinnedFooterMaskInScrollView()
         } else if scrollView != nil {
             installScrollWheelMonitorIfNeeded()
+            syncPinnedFooterMaskInScrollView()
         }
     }
 
@@ -5186,6 +5281,7 @@ private final class TimelineDampedScroller {
                 applyInitialPlacement(in: candidate, allowHide: false)
             }
             syncScrollerVisibility()
+            syncPinnedFooterMaskInScrollView()
             clampToBoundsIfOvershot()
             return
         }
@@ -5193,14 +5289,19 @@ private final class TimelineDampedScroller {
         let preservedThreadID = initialPlacementThreadID
         let preservedDeadline = initialPlacementSettleDeadline
         let preservedDetached = isUserDetachedFromBottom
+        let preservedMaskActive = pinnedFooterMaskActive
+        let preservedMaskCutoff = pinnedFooterCutoffFromBottom
         detach()
         initialPlacement = preservedPlacement
         initialPlacementThreadID = preservedThreadID
         initialPlacementSettleDeadline = preservedDeadline
         isUserDetachedFromBottom = preservedDetached
+        pinnedFooterMaskActive = preservedMaskActive
+        pinnedFooterCutoffFromBottom = preservedMaskCutoff
         scrollView = candidate
         applyScrollerInsets()
         syncScrollerVisibility()
+        syncPinnedFooterMaskInScrollView()
         attachClipObserverIfNeeded(on: candidate)
         attachDocumentObserverIfNeeded(on: candidate)
         if initialPlacement != nil {
@@ -5262,18 +5363,28 @@ private final class TimelineDampedScroller {
         let currentOffsetY = Self.topOffsetY(of: scrollView) ?? 0
         let distFromBottom = currentDistanceFromBottom(in: scrollView, documentView: docView)
 
-        if isUserLiveScrolling || isDraggingScrollerKnob || hasRecentUserScrollInput {
-            if distFromBottom <= 8.0 {
-                if isUserDetachedFromBottom {
-                    setUserDetachedFromBottom(false, notify: true)
-                }
-            } else if currentOffsetY < lastObservedOffsetYForGesture - 0.5 || isDraggingScrollerKnob {
+        if isDraggingScrollerKnob {
+            let shouldDetach = distFromBottom > 6.0
+            if isUserDetachedFromBottom != shouldDetach {
+                setUserDetachedFromBottom(shouldDetach, notify: true)
+            }
+        } else if isUserLiveScrolling || hasRecentUserScrollInput {
+            if currentOffsetY < lastObservedOffsetYForGesture - 0.1 {
                 if !isUserDetachedFromBottom {
                     setUserDetachedFromBottom(true, notify: true)
+                }
+            } else if lastUserWheelDirectionY < 0,
+                      currentOffsetY > lastObservedOffsetYForGesture + 0.05,
+                      distFromBottom <= 6.0 {
+                if isUserDetachedFromBottom {
+                    setUserDetachedFromBottom(false, notify: true)
                 }
             }
         }
         lastObservedOffsetYForGesture = currentOffsetY
+        if pinnedFooterMaskActive, pinnedFooterMaskLayer?.frame.size != scrollView.bounds.size {
+            syncPinnedFooterMaskInScrollView()
+        }
         emitScrollMetricsIfPossible()
     }
 
@@ -5380,6 +5491,14 @@ private final class TimelineDampedScroller {
             emitScrollMetricsIfPossible()
             return
         }
+        if isAutoChaseBottomOnResizeEnabled,
+           let scrollView,
+           let docView = scrollView.documentView,
+           currentDistanceFromBottom(in: scrollView, documentView: docView) > 0.5 {
+            _ = chaseBottom(omega: 9.2)
+            emitScrollMetricsIfPossible()
+            return
+        }
         clampToBoundsIfOvershot()
         emitScrollMetricsIfPossible()
     }
@@ -5453,6 +5572,13 @@ private final class TimelineDampedScroller {
             NSEvent.removeMonitor(monitor)
             scrollWheelMonitor = nil
         }
+        if scrollView?.layer?.mask != nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            scrollView?.layer?.mask = nil
+            CATransaction.commit()
+        }
+        pinnedFooterMaskLayer = nil
         scrollView = nil
     }
 
@@ -5484,13 +5610,47 @@ private final class TimelineDampedScroller {
         }
     }
 
+    /// Returns `true` only when `hit` belongs to an overlay outside `outerScrollView`, or when an inner vertical
+    /// scroll view inside `outerScrollView` actually has scrollable content and has not yet hit its boundary in
+    /// `rawDeltaY`'s direction (so AppKit will not bubble the wheel event up to `outerScrollView`).
+    private func shouldYieldWheelEventToHitView(
+        _ hit: NSView?,
+        rawDeltaY: CGFloat,
+        in outerScrollView: NSScrollView
+    ) -> Bool {
+        if let hit, !hit.isDescendant(of: outerScrollView) {
+            return true
+        }
+        var cursor = hit?.enclosingScrollView
+        while let inner = cursor, inner !== outerScrollView, inner.isDescendant(of: outerScrollView) {
+            let isHorizontalOnly = inner.hasHorizontalScroller && !inner.hasVerticalScroller
+            let innerDocHeight = inner.documentView?.bounds.height ?? 0
+            let innerClipHeight = inner.contentView.bounds.height
+            if !isHorizontalOnly, innerDocHeight > innerClipHeight + 2.0 {
+                if rawDeltaY > 0.01 {
+                    if (Self.topOffsetY(of: inner) ?? 0) > 0.5 {
+                        return true
+                    }
+                } else if rawDeltaY < -0.01, let innerDoc = inner.documentView {
+                    if currentDistanceFromBottom(in: inner, documentView: innerDoc) > 0.5 {
+                        return true
+                    }
+                } else if (Self.topOffsetY(of: inner) ?? 0) > 0.5 {
+                    return true
+                }
+            }
+            cursor = inner.superview?.enclosingScrollView
+        }
+        return false
+    }
+
     private func handleLocalEvent(_ event: NSEvent) -> NSEvent {
         if event.type == .leftMouseUp, isDraggingScrollerKnob {
             isDraggingScrollerKnob = false
             lastUserScrollInputAt = CACurrentMediaTime()
             if let scrollView, let docView = scrollView.documentView {
                 let dist = currentDistanceFromBottom(in: scrollView, documentView: docView)
-                setUserDetachedFromBottom(dist > 8.0, notify: true)
+                setUserDetachedFromBottom(dist > 6.0, notify: true)
             }
             scheduleHideManualScroller(after: 0.85)
             return event
@@ -5500,31 +5660,30 @@ private final class TimelineDampedScroller {
         }
         if event.type == .scrollWheel {
             let pt = scrollView.convert(event.locationInWindow, from: nil)
-            if scrollView.bounds.contains(pt),
-               (abs(event.scrollingDeltaY) > 0.01 || abs(event.deltaY) > 0.01) {
-                // Ignore wheel events targeting nested inner scroll views (e.g. expanded 220pt tool/thinking wells).
-                if let hit = window.contentView?.hitTest(event.locationInWindow),
-                   let hitScroll = hit.enclosingScrollView,
-                   hitScroll !== scrollView,
-                   hitScroll.hasVerticalScroller || (hitScroll.documentView?.bounds.height ?? 0) > hitScroll.contentView.bounds.height + 1 {
+            let rawDeltaY = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY
+            let isTouchGestureStart = (event.phase == .mayBegin || event.phase == .began)
+            if scrollView.bounds.contains(pt), (isTouchGestureStart || abs(rawDeltaY) > 0.01) {
+                let hit = window.contentView?.hitTest(event.locationInWindow)
+                if shouldYieldWheelEventToHitView(hit, rawDeltaY: rawDeltaY, in: scrollView) {
                     return event
                 }
                 lastUserScrollInputAt = CACurrentMediaTime()
                 synchronousFollowDeadline = 0
                 clearInitialPlacement()
                 stop()
-                // Upward scroll (scrollingDeltaY > 0 in AppKit view coordinates regardless of Natural Scrolling):
-                // immediately lock manual detachment before even a single streaming tick can pull back!
-                let isScrollingUp = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaY > 0.05) : (event.deltaY > 0.01)
-                let isScrollingDown = event.hasPreciseScrollingDeltas ? (event.scrollingDeltaY < -0.05) : (event.deltaY < -0.01)
-                if isScrollingUp {
+                let isDirectUserInput = (event.momentumPhase == [])
+                if rawDeltaY > 0.01, (isDirectUserInput || !isUserDetachedFromBottom) {
+                    // Any upward wheel/trackpad tick immediately locks manual detachment before even 1 streaming frame can pull back.
+                    lastUserWheelDirectionY = 1
                     setUserDetachedFromBottom(true, notify: true)
-                } else if isScrollingDown, let docView = scrollView.documentView {
-                    if currentDistanceFromBottom(in: scrollView, documentView: docView) <= 8.0 {
-                        setUserDetachedFromBottom(false, notify: true)
-                    }
+                } else if isDirectUserInput, rawDeltaY < -0.15 {
+                    // Explicit downward scroll toward bottom (ignoring finger-lift micro-jitter); `handleClipBoundsChanged`
+                    // re-attaches only after `clipView` actually reaches `distFromBottom <= 6.0`.
+                    lastUserWheelDirectionY = -1
                 }
-                revealManualScrollerTemporarily(scheduleAutoHide: !isUserLiveScrolling)
+                if abs(rawDeltaY) > 0.01 || event.phase == .began {
+                    revealManualScrollerTemporarily(scheduleAutoHide: !isUserLiveScrolling)
+                }
             }
         } else if event.type == .leftMouseDown {
             if let vScroller = scrollView.verticalScroller, !vScroller.isHidden {
@@ -5865,7 +6024,6 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
     let threadID: UUID
     var initialPlacement: TimelineInitialScrollPlacement = .bottom
     var isScrollMemoryEligible: Bool
-    var pinToBottomOnResize: Bool = false
     var scrollerBottomInset: CGFloat = 0
     var isVisible: Bool = true
     var onCaptureOnDismantle: ((UUID, NSScrollView) -> Void)? = nil
@@ -5873,7 +6031,6 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
     final class Coordinator {
         weak var lastScrollView: NSScrollView?
         var lastScrollerID: ObjectIdentifier?
-        var lastPinToBottomOnResize: Bool?
         var lastScrollerBottomInset: CGFloat?
         var lastIsVisible: Bool?
         var threadID: UUID?
@@ -5931,13 +6088,13 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
         let view = ProbeNSView(frame: .zero)
         view.scroller = scroller
         scroller.setPaused(!isVisible)
-        scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
         scroller.scrollerBottomInset = scrollerBottomInset
-        if scroller.initialPlacementThreadID != threadID {
+        if scroller.initialPlacementThreadID != threadID,
+           !scroller.isUserDetachedFromBottom,
+           !scroller.hasRecentUserScrollInput {
             scroller.armInitialPlacement(initialPlacement, for: threadID)
         }
         context.coordinator.lastScrollerID = ObjectIdentifier(scroller)
-        context.coordinator.lastPinToBottomOnResize = pinToBottomOnResize
         context.coordinator.lastScrollerBottomInset = scrollerBottomInset
         context.coordinator.lastIsVisible = isVisible
         context.coordinator.threadID = threadID
@@ -5954,7 +6111,6 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
         coordinator.onCaptureOnDismantle = onCaptureOnDismantle
         let scrollerID = ObjectIdentifier(scroller)
         let scrollerChanged = coordinator.lastScrollerID != scrollerID
-        let pinChanged = coordinator.lastPinToBottomOnResize != pinToBottomOnResize
         let insetChanged = coordinator.lastScrollerBottomInset.map { abs($0 - scrollerBottomInset) > 0.25 } ?? true
         let visibilityChanged = coordinator.lastIsVisible != isVisible
 
@@ -5965,10 +6121,6 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
         }
         if threadChanged, scroller.initialPlacementThreadID != threadID {
             scroller.armInitialPlacement(initialPlacement, for: threadID)
-        }
-        if scrollerChanged || pinChanged {
-            scroller.isContinuousBottomPinEnabled = pinToBottomOnResize
-            coordinator.lastPinToBottomOnResize = pinToBottomOnResize
         }
         if scrollerChanged || insetChanged {
             scroller.scrollerBottomInset = scrollerBottomInset
@@ -5995,6 +6147,7 @@ private struct TimelineNSScrollViewBridge: NSViewRepresentable {
             coordinator.onCaptureOnDismantle?(threadID, enclosing)
         }
         nsView.scroller?.isContinuousBottomPinEnabled = false
+        nsView.scroller?.isAutoChaseBottomOnResizeEnabled = false
         nsView.scroller?.detach(ifOwnedBy: enclosing)
         nsView.scroller = nil
         coordinator.lastScrollView = nil
@@ -6239,11 +6392,12 @@ struct AgentTimelineScrollView: View {
             return false
         }
         if isUserDetached {
-            return distanceFromBottom <= reattachThreshold
+            // Once manually detached, hold position strictly unless the user actively scrolled downward back to the bottom.
+            return distanceFromBottom <= reattachThreshold && contentOffsetY > previousContentOffsetY + 0.1
         }
-        // Yield auto-follow immediately on any upward manual scroll (even within `threshold` of the bottom);
+        // Yield auto-follow immediately on any upward manual scroll (even within 1pt of the bottom);
         // ignore non-user LazyVStack height re-estimation above viewport when `isUserScrolling == false`.
-        if isUserScrolling && contentOffsetY < previousContentOffsetY - 0.5 && distanceFromBottom > reattachThreshold {
+        if isUserScrolling && contentOffsetY < previousContentOffsetY - 0.5 {
             return false
         }
         if !wasNearBottom {
@@ -7570,25 +7724,30 @@ private struct InitialTimelineScrollAnchorModifier: ViewModifier {
     }
 }
 
-private struct ConditionalTimelineScrollMask: ViewModifier {
-    let isActive: Bool
-    let visibleHeight: CGFloat
+private struct TimelinePinnedActiveFooterHost<Content: View>: View {
+    let pinState: AlmaActiveFooterPinState
+    let targetTurnID: UUID
+    @ViewBuilder let content: () -> Content
 
-    func body(content: Content) -> some View {
-        if isActive {
-            content.mask {
-                VStack(spacing: 0) {
-                    Color.black
-                        .frame(height: max(0, visibleHeight - 6))
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: min(6, visibleHeight))
-                    Color.clear
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            }
-        } else {
-            content
+    var body: some View {
+        if pinState.pinnedTurnID == targetTurnID {
+            content()
         }
+    }
+}
+
+private struct TimelineSelectionPillChromeHost: View {
+    let host: AlmaSelectionPillHost
+    let pinState: AlmaActiveFooterPinState
+    let bottomOverlayInset: CGFloat
+    let pinnedTraceFooterHeight: CGFloat
+
+    var body: some View {
+        let extra = pinState.pinnedTurnID != nil ? (10 + pinnedTraceFooterHeight) : 0
+        AlmaSelectionPillHostOverlay(
+            host: host,
+            bottomExclusionInset: max(0, bottomOverlayInset) + extra
+        )
     }
 }
 
@@ -7648,6 +7807,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
     }
 
     @State private var scrollChrome = TimelineScrollChromeState()
+    @State private var footerPinState = AlmaActiveFooterPinState()
     @State private var scrollToBottomToken = 0
     @State private var clampToBottomToken = 0
     @State private var viewportSize: CGSize = .zero
@@ -7698,6 +7858,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             hasher.combine(last.assistantMarkdown.utf8.count)
             hasher.combine(last.thinkingText.utf8.count)
             hasher.combine(last.status.isActive)
+            hasher.combine(last.trace != nil)
             if let lastItem = last.items.last {
                 hasher.combine(lastItem.id)
                 switch lastItem.kind {
@@ -7810,23 +7971,11 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 )
                 let hiddenOlderCount = windowRange.lowerBound
                 let activeLastTurn = thread.turns.last
-                // Short-circuit when the thread is idle or hidden so scrolling/background streaming never ticks active chrome.
-                let isPinningActiveTraceFooter = isSlotVisible
-                    && (activeLastTurn?.status.isActive == true && activeLastTurn?.trace != nil)
-                    && AgentTimelineScrollView.shouldPinActiveTraceFooter(
-                        lastTurn: activeLastTurn,
-                        isNearBottom: scrollChrome.isNearBottom,
-                        hasContentReachedBottom: hasContentReachedBottom
-                    )
-                let activeFooterReserve: CGFloat = isPinningActiveTraceFooter ? (10 + pinnedTraceFooterHeight) : 0
                 let lazyEndIndex = resolvedEagerStartIndex(thread: thread, windowRange: windowRange)
                 let lazyPrefixRange = windowRange.lowerBound..<lazyEndIndex
                 let eagerTailRange = lazyEndIndex..<windowRange.upperBound
                 let lazyEntries = makeTurnEntries(in: lazyPrefixRange, thread: thread)
                 let eagerEntries = makeTurnEntries(in: eagerTailRange, thread: thread)
-                let maskCutoffFromBottom = verticalPadding + 16 + 18 + max(0, bottomOverlayInset) + pinnedTraceFooterHeight + 2
-                let maskVisibleHeight = max(0, viewportSize.height - maskCutoffFromBottom)
-                let shouldApplyScrollMask = isPinningActiveTraceFooter && viewportSize.height > 1 && maskVisibleHeight > 0
 
                 ScrollViewReader { proxy in
                     ZStack(alignment: .bottom) {
@@ -7837,9 +7986,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
                                 hiddenOlderCount: hiddenOlderCount,
                                 lazyEntries: lazyEntries,
                                 eagerEntries: eagerEntries,
-                                activeLastTurnID: activeLastTurn?.id,
-                                isPinningActiveTraceFooter: isPinningActiveTraceFooter,
-                                activeFooterReserve: activeFooterReserve,
                                 insets: insets,
                                 targetColumnWidth: targetColumnWidth,
                                 modeMaxWidth: modeMaxWidth,
@@ -7852,12 +7998,9 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         // so declare the composer avoidance here instead of only poking AppKit (which gets reset to 0).
                         .contentMargins(.bottom, max(0, bottomOverlayInset), for: .scrollIndicators)
                         .clipped()
-                        .modifier(ConditionalTimelineScrollMask(
-                            isActive: shouldApplyScrollMask,
-                            visibleHeight: maskVisibleHeight
-                        ))
                         .coordinateSpace(name: "agentTimelineScroll")
                         .environment(\.almaSelectionPillHost, selectionPillHost)
+                        .environment(\.almaActiveFooterPinState, footerPinState)
                         .background(
                             GeometryReader { viewportGeo in
                                 Color.clear.preference(
@@ -7870,6 +8013,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             if abs(newSize.width - viewportSize.width) > 0.5 || abs(newSize.height - viewportSize.height) > 0.5 {
                                 let shrank = viewportSize.height > 1 && newSize.height < viewportSize.height - 1
                                 viewportSize = newSize
+                                syncActiveFooterPinning(for: thread)
                                 refreshActiveTurnIndex(turns: thread.turns)
                                 if isSlotVisible && shrank && scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom && !dampedScroller.hasRecentUserScrollInput {
                                     if framesCache.initialPlacementThreadID == thread.id {
@@ -7885,13 +8029,15 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             }
                         }
 
-                        if isPinningActiveTraceFooter, let activeTurn = activeLastTurn {
-                            pinnedActiveTraceFooterView(
-                                for: activeTurn,
-                                insets: insets,
-                                targetColumnWidth: targetColumnWidth,
-                                modeMaxWidth: modeMaxWidth
-                            )
+                        if let activeTurn = activeLastTurn, activeTurn.status.isActive, activeTurn.trace != nil {
+                            TimelinePinnedActiveFooterHost(pinState: footerPinState, targetTurnID: activeTurn.id) {
+                                pinnedActiveTraceFooterView(
+                                    for: activeTurn,
+                                    insets: insets,
+                                    targetColumnWidth: targetColumnWidth,
+                                    modeMaxWidth: modeMaxWidth
+                                )
+                            }
                         }
 
                         TimelineJumpToLatestButton(
@@ -7969,15 +8115,18 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             .zIndex(20)
                         }
 
-                        AlmaSelectionPillHostOverlay(
+                        TimelineSelectionPillChromeHost(
                             host: selectionPillHost,
-                            bottomExclusionInset: max(0, bottomOverlayInset) + activeFooterReserve
+                            pinState: footerPinState,
+                            bottomOverlayInset: bottomOverlayInset,
+                            pinnedTraceFooterHeight: pinnedTraceFooterHeight
                         )
                         .zIndex(25)
                     }
                     .onAppear {
                         bindScrollerCallbacks(for: thread)
                         applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
+                        syncActiveFooterPinning(for: thread)
                     }
                     .onDisappear {
                         selectionPillHost.activeCoordinator?.clearSelection()
@@ -8019,6 +8168,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         } else {
                             bindScrollerCallbacks(for: thread)
                         }
+                        syncActiveFooterPinning(for: thread)
                     }
                     .onChange(of: thread.id) { oldThreadID, _ in
                         selectionPillHost.activeCoordinator?.clearSelection()
@@ -8037,6 +8187,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         }
                         bindScrollerCallbacks(for: thread)
                         applyScrollPositionOnAppearOrSwitch(for: thread, proxy: proxy)
+                        syncActiveFooterPinning(for: thread)
                     }
                     .onChange(of: ThreadScopedChangeValue(threadID: thread.id, value: thread.turns.count)) { old, new in
                         guard old.threadID == new.threadID else { return }
@@ -8056,18 +8207,14 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         }
                     }
                     .onChange(of: ThreadScopedChangeValue(threadID: thread.id, value: timelineFingerprint)) { old, new in
+                        syncActiveFooterPinning(for: thread)
                         guard isSlotVisible,
                               old.threadID == new.threadID,
                               scrollChrome.isNearBottom,
                               !dampedScroller.isUserDetachedFromBottom,
                               !dampedScroller.hasRecentUserScrollInput,
                               framesCache.initialPlacementThreadID != thread.id else { return }
-                        let pinningActive = AgentTimelineScrollView.shouldPinActiveTraceFooter(
-                            lastTurn: thread.turns.last,
-                            isNearBottom: scrollChrome.isNearBottom,
-                            hasContentReachedBottom: hasContentReachedBottom
-                        )
-                        if pinningActive && dampedScroller.isAttached {
+                        if footerPinState.pinnedTurnID != nil && dampedScroller.isAttached {
                             dampedScroller.pinToBottomImmediately()
                         } else {
                             let streaming = thread.isRunning || (thread.turns.last?.status.isActive ?? false)
@@ -8075,6 +8222,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         }
                     }
                     .onChange(of: ThreadScopedChangeValue(threadID: thread.id, value: thread.isRunning)) { old, new in
+                        syncActiveFooterPinning(for: thread)
                         let wasRunning = old.value
                         let nowRunning = new.value
                         if !wasRunning && nowRunning {
@@ -8225,6 +8373,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         }
                     }
                     .onChange(of: bottomOverlayInset) { oldInset, newInset in
+                        syncActiveFooterPinning(for: thread)
                         guard isSlotVisible,
                               abs(newInset - oldInset) > 0.5,
                               scrollChrome.isNearBottom,
@@ -8557,6 +8706,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
             )
             if filled != hasContentReachedBottom {
                 hasContentReachedBottom = filled
+                syncActiveFooterPinning(for: currentThread)
             }
         }
 
@@ -8624,9 +8774,8 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
         if near != scrollChrome.isNearBottom {
             setNearBottom(near)
-            if near {
+            if near && !dampedScroller.isUserDetachedFromBottom {
                 framesCache.pinnedTurnID = nil
-                dampedScroller.setUserDetachedFromBottom(false)
             }
             refreshActiveTurnIndex(turns: currentThread.turns, force: true)
         } else if !near {
@@ -8717,6 +8866,31 @@ private struct AgentTimelineScrollBody: View, Equatable {
             scrollChrome.isNearBottom = near
         }
         scrollStatusBox?.isNearBottom = near
+        syncActiveFooterPinning(for: self.thread)
+    }
+
+    private func syncActiveFooterPinning(for targetThread: AgentThreadRecord?) {
+        let activeTurn = targetThread?.turns.last
+        let nearAndAttached = scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom
+        let shouldPin = isSlotVisible
+            && (activeTurn?.status.isActive == true && activeTurn?.trace != nil)
+            && AgentTimelineScrollView.shouldPinActiveTraceFooter(
+                lastTurn: activeTurn,
+                isNearBottom: nearAndAttached,
+                hasContentReachedBottom: hasContentReachedBottom
+            )
+        let nextPinnedID: UUID? = shouldPin ? activeTurn?.id : nil
+        if footerPinState.pinnedTurnID != nextPinnedID {
+            footerPinState.pinnedTurnID = nextPinnedID
+        }
+        let isStreamingTurn = isSlotVisible
+            && ((targetThread?.isRunning == true) || (activeTurn?.status.isActive == true))
+        dampedScroller.isContinuousBottomPinEnabled = (nextPinnedID != nil) && !dampedScroller.isUserDetachedFromBottom
+        dampedScroller.isAutoChaseBottomOnResizeEnabled = (nextPinnedID == nil) && isStreamingTurn && nearAndAttached
+        let maskCutoffFromBottom = verticalPadding + 16 + 18 + max(0, bottomOverlayInset) + pinnedTraceFooterHeight + 2
+        let maskVisibleHeight = max(0, viewportSize.height - maskCutoffFromBottom)
+        let shouldMask = (nextPinnedID != nil) && viewportSize.height > 1 && maskVisibleHeight > 0
+        dampedScroller.updatePinnedFooterMask(isActive: shouldMask, cutoffFromBottom: maskCutoffFromBottom)
     }
 
     private func scheduleBackgroundPrewarm(for targetThread: AgentThreadRecord, windowCount: Int) {
@@ -8763,6 +8937,10 @@ private struct AgentTimelineScrollBody: View, Equatable {
         if hasContentReachedBottom {
             hasContentReachedBottom = false
         }
+        footerPinState.pinnedTurnID = nil
+        dampedScroller.isContinuousBottomPinEnabled = false
+        dampedScroller.isAutoChaseBottomOnResizeEnabled = false
+        dampedScroller.updatePinnedFooterMask(isActive: false, cutoffFromBottom: 0)
         framesCache.lastContentOffsetY = 0
         framesCache.lastDistanceFromBottom = 0
         let targetActiveIndex = turns.isEmpty ? nil : turns.count - 1
@@ -8937,9 +9115,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
         hiddenOlderCount: Int,
         lazyEntries: [TimelineTurnEntry],
         eagerEntries: [TimelineTurnEntry],
-        activeLastTurnID: UUID?,
-        isPinningActiveTraceFooter: Bool,
-        activeFooterReserve: CGFloat,
         insets: (leading: CGFloat, trailing: CGFloat),
         targetColumnWidth: CGFloat?,
         modeMaxWidth: CGFloat?,
@@ -8974,12 +9149,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     for: entry.turn,
                     turnNumber: entry.offset + 1,
                     in: thread,
-                    suppressInlineTraceFooter: isPinningActiveTraceFooter && entry.turn.id == activeLastTurnID
+                    suppressInlineTraceFooter: false
                 )
             }
 
             Color.clear
-                .frame(height: 16 + max(0, bottomOverlayInset) + activeFooterReserve)
+                .frame(height: 16 + max(0, bottomOverlayInset))
                 .animation(.almaDisclosureSpring, value: bottomOverlayInset)
                 .id("workspace-timeline-bottom")
         }
@@ -9001,7 +9176,6 @@ private struct AgentTimelineScrollBody: View, Equatable {
                 threadID: thread.id,
                 initialPlacement: initialPlacement,
                 isScrollMemoryEligible: AgentTimelineScrollView.isScrollMemoryEligible(for: thread),
-                pinToBottomOnResize: isPinningActiveTraceFooter && !dampedScroller.isUserDetachedFromBottom && !dampedScroller.hasRecentUserScrollInput,
                 scrollerBottomInset: max(0, bottomOverlayInset),
                 isVisible: isSlotVisible,
                 onCaptureOnDismantle: { capturedThreadID, scrollView in
@@ -9031,15 +9205,18 @@ private struct AgentTimelineScrollBody: View, Equatable {
         let bottomPad = verticalPadding + 16 + 18 + max(0, bottomOverlayInset)
 
         return AlmaMessageTraceFooter(
+            turnID: activeTurn.id,
             status: activeTurn.status,
             trace: activeTurn.trace,
             startedAt: activeTurn.startedAt,
             finishedAt: activeTurn.finishedAt,
-            activeDotPhase: AlmaDotIndicatorPhase.resolve(for: activeTurn)
+            activeDotPhase: AlmaDotIndicatorPhase.resolve(for: activeTurn),
+            isPinnedOverlay: true
         )
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
             if newHeight > 1, abs(pinnedTraceFooterHeight - newHeight) > 0.5 {
                 pinnedTraceFooterHeight = newHeight
+                syncActiveFooterPinning(for: self.thread)
             }
         }
         .padding(.leading, insets.leading)

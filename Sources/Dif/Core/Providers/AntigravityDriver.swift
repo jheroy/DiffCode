@@ -5518,6 +5518,19 @@ private actor AntigravitySessionActor {
             return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
         case .readOnly:
             let decision = ACPTransport.evaluateReadOnlyPermission(params: paramsObj, repoRoot: cwd)
+            if case .deny(let summary, let reason) = decision {
+                let reqID = toolCall?["toolCallId"]?.stringValue ?? "ro-denied-\(UUID().uuidString)"
+                let title = toolCall?["title"]?.stringValue ?? summary
+                let detail = toolCall?["rawInput"]?.compactText(maxChars: 800)
+                activeDeltaHandler?(.toolCallUpdated(
+                    id: reqID,
+                    title: title,
+                    status: .permissionDenied,
+                    input: detail,
+                    output: "Read-only policy rejected (\(summary)): \(reason)"
+                ))
+                activeDeltaHandler?(.statusNote("Read-only policy rejected (\(summary)): \(reason)"))
+            }
             return ACPSharedHelpers.selectPermissionOutcome(
                 options: options,
                 preferredKinds: decision.isAllowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"],

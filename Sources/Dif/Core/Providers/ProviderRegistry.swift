@@ -878,6 +878,22 @@ actor ProviderRegistry {
         )
     }
 
+    /// Maps structured `ToolCallStatus` lifecycle states to the normalized status strings expected by `AgentConversation`.
+    static func legacyToolActivityStatus(for status: ToolCallStatus) -> String {
+        switch status {
+        case .outputAvailable:
+            return "completed"
+        case .outputError:
+            return "failed"
+        case .outputDenied, .permissionDenied:
+            return "rejected"
+        case .cancelled:
+            return "cancelled"
+        case .inputStreaming, .inputAvailable, .permissionRequested, .approvalRequested, .approvalResponded:
+            return "running"
+        }
+    }
+
     /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s and returning trimmed text + optional session ID.
     func generateTextWithStream(
         prompt: String,
@@ -887,6 +903,7 @@ actor ProviderRegistry {
         resumeSessionID: String? = nil,
         jsonSchema: String? = nil,
         timeoutSeconds: TimeInterval = 120,
+        maxPermissionDeniedRecoveries: Int = 2,
         onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil
     ) async throws -> AgentGenerateResult {
         guard !AppEnvironment.isAppStore else {
@@ -913,67 +930,103 @@ actor ProviderRegistry {
             let generated: AgentGenerateResult = try await withTaskCancellationHandler {
                 try await withThrowingTaskGroup(of: AgentGenerateResult.self) { group in
                     group.addTask {
-                        try await session.sendPrompt(
-                            prompt,
-                            attachments: [],
-                            interactionMode: .default,
-                            runtimeMode: runtimeMode,
-                            modelSelection: modelSelection
-                        ) { delta in
-                            collector.append(delta)
-                            if let onEvent {
-                                switch delta {
-                                case .sessionStarted(let sid, _):
-                                    onEvent(.sessionStarted(sid))
-                                case .thinkingDelta(let chunk):
-                                    onEvent(.thinkingDelta(chunk))
-                                case .messageDelta(let chunk):
-                                    onEvent(.messageDelta(chunk))
-                                case .toolCallStarted(let id, let title, let kind, let input, _):
-                                    onEvent(.toolActivity(
-                                        id: id,
-                                        title: title,
-                                        kind: kind,
-                                        input: input,
-                                        status: "running",
-                                        output: nil
-                                    ))
-                                case .toolCallUpdated(let id, let title, let status, let input, let output):
-                                    onEvent(.toolActivity(
-                                        id: id,
-                                        title: title ?? id,
-                                        kind: nil,
-                                        input: input,
-                                        status: status.rawValue,
-                                        output: output
-                                    ))
-                                case .taskStepsUpdated(let steps):
-                                    onEvent(.taskStepsUpdated(steps))
-                                case .statusNote(let note):
-                                    onEvent(.statusNote(note))
-                                case .thinkingFinished,
-                                     .turnCursor,
-                                     .permissionRequested,
-                                     .userInputRequested,
-                                     .usageUpdated,
-                                     .slashCommandsUpdated,
-                                     .subagentUpdated,
-                                     .subagentChildEvent,
-                                     .swarmBoardUpdated,
-                                     .turnCompleted,
-                                     .turnFailed:
-                                    break
+                        var currentPrompt = prompt
+                        var recoveryCount = 0
+                        var lastDenial: (summary: String, reason: String)?
+
+                        while true {
+                            try Task.checkCancellation()
+                            collector.beginAttempt()
+                            try await session.sendPrompt(
+                                currentPrompt,
+                                attachments: [],
+                                interactionMode: .default,
+                                runtimeMode: runtimeMode,
+                                modelSelection: modelSelection
+                            ) { delta in
+                                collector.append(delta)
+                                if let onEvent {
+                                    switch delta {
+                                    case .sessionStarted(let sid, _):
+                                        onEvent(.sessionStarted(sid))
+                                    case .thinkingDelta(let chunk):
+                                        onEvent(.thinkingDelta(chunk))
+                                    case .messageDelta(let chunk):
+                                        onEvent(.messageDelta(chunk))
+                                    case .toolCallStarted(let id, let title, let kind, let input, _):
+                                        onEvent(.toolActivity(
+                                            id: id,
+                                            title: title,
+                                            kind: kind,
+                                            input: input,
+                                            status: "running",
+                                            output: nil
+                                        ))
+                                    case .toolCallUpdated(let id, let title, let status, let input, let output):
+                                        onEvent(.toolActivity(
+                                            id: id,
+                                            title: title ?? id,
+                                            kind: nil,
+                                            input: input,
+                                            status: Self.legacyToolActivityStatus(for: status),
+                                            output: output
+                                        ))
+                                    case .taskStepsUpdated(let steps):
+                                        onEvent(.taskStepsUpdated(steps))
+                                    case .statusNote(let note):
+                                        onEvent(.statusNote(note))
+                                    case .thinkingFinished,
+                                         .turnCursor,
+                                         .permissionRequested,
+                                         .userInputRequested,
+                                         .usageUpdated,
+                                         .slashCommandsUpdated,
+                                         .subagentUpdated,
+                                         .subagentChildEvent,
+                                         .swarmBoardUpdated,
+                                         .turnCompleted,
+                                         .turnFailed:
+                                        break
+                                    }
                                 }
                             }
+                            let summary = collector.summary()
+                            if let latest = summary.denials.last {
+                                lastDenial = latest
+                            }
+                            let trimmed = summary.text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+                            // Mirror ACPTransport's soft-denial recovery: when read-only policy rejects a tool call
+                            // and the provider terminates the turn without emitting final text, instruct the same
+                            // session to skip the blocked command and finish generating the response.
+                            if runtimeMode == .readOnly,
+                               trimmed.isEmpty,
+                               !summary.denials.isEmpty,
+                               recoveryCount < max(0, maxPermissionDeniedRecoveries),
+                               let latest = summary.denials.last {
+                                recoveryCount += 1
+                                onEvent?(.statusNote(
+                                    "Tool call blocked (\(latest.reason)); instructing agent to continue without it (\(recoveryCount)/\(maxPermissionDeniedRecoveries))…"
+                                ))
+                                currentPrompt = ACPTransport.makePermissionDeniedRecoveryPrompt(blocked: summary.denials)
+                                continue
+                            }
+
+                            if trimmed.isEmpty {
+                                if let failure = summary.failure {
+                                    throw ProviderDriverError.protocolError(modelSelection.provider, detail: failure)
+                                }
+                                if let denied = lastDenial {
+                                    throw ProviderDriverError.protocolError(
+                                        modelSelection.provider,
+                                        detail: "Read-only policy rejected tool call (\(denied.summary)): \(denied.reason)"
+                                    )
+                                }
+                            }
+                            let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let sid = summary.sessionID ?? (rawSID.isEmpty ? nil : rawSID)
+                            return AgentGenerateResult(text: trimmed, sessionID: sid)
                         }
-                        let summary = collector.summary()
-                        let trimmed = summary.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if trimmed.isEmpty, let failure = summary.failure {
-                            throw ProviderDriverError.protocolError(modelSelection.provider, detail: failure)
-                        }
-                        let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let sid = summary.sessionID ?? (rawSID.isEmpty ? nil : rawSID)
-                        return AgentGenerateResult(text: trimmed, sessionID: sid)
                     }
                     group.addTask {
                         try await Task.sleep(nanoseconds: UInt64(effectiveTimeout * 1_000_000_000))
@@ -1141,6 +1194,15 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
     private var chunks: [String] = []
     private var failureDetail: String?
     private var sessionID: String?
+    private var denials: [(summary: String, reason: String)] = []
+
+    func beginAttempt() {
+        lock.lock()
+        defer { lock.unlock() }
+        chunks.removeAll(keepingCapacity: true)
+        failureDetail = nil
+        denials.removeAll(keepingCapacity: true)
+    }
 
     func append(_ delta: ProviderStreamDelta) {
         lock.lock()
@@ -1155,15 +1217,24 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
             chunks.append(text)
         case .turnFailed(let detail):
             failureDetail = detail
+        case .toolCallUpdated(let id, let title, let status, _, let output)
+            where status == .permissionDenied || status == .outputDenied:
+            let summary = title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? title!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : id
+            let reason = output?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? output!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : "command blocked by read-only policy"
+            denials.append((summary: summary, reason: reason))
         default:
             break
         }
     }
 
-    func summary() -> (text: String, failure: String?, sessionID: String?) {
+    func summary() -> (text: String, failure: String?, sessionID: String?, denials: [(summary: String, reason: String)]) {
         lock.lock()
         defer { lock.unlock() }
-        return (chunks.joined(), failureDetail, sessionID)
+        return (chunks.joined(), failureDetail, sessionID, denials)
     }
 }
 

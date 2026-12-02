@@ -673,29 +673,46 @@ private struct AgentToolCallRow: View {
         }
     }
 
+    private var isCompleted: Bool {
+        let lower = call.status.lowercased()
+        return lower == "completed" || lower == "output-available" || lower == "done" || lower == "success"
+    }
+
     private var isFailed: Bool {
         let lower = call.status.lowercased()
-        return lower == "failed" || lower == "error" || lower == "rejected"
+        return lower == "failed"
+            || lower == "error"
+            || lower == "rejected"
+            || lower == "output-error"
+            || lower == "output-denied"
+            || lower == "permission-denied"
+    }
+
+    private var isCancelled: Bool {
+        let lower = call.status.lowercased()
+        return lower == "cancelled" || lower == "canceled"
     }
 
     private var panelRole: AlmaGlassPanelRole {
-        let lower = call.status.lowercased()
-        if lower == "completed" { return .toolCall }
+        if isCompleted || isCancelled { return .toolCall }
         if isFailed { return .toolError }
         return .toolRunning
     }
 
     @ViewBuilder
     private var statusBadge: some View {
-        let lower = call.status.lowercased()
-        if lower == "completed" {
+        if isCompleted {
             Image(systemName: "checkmark.circle.fill")
                 .font(.ui(size: 10.5))
                 .foregroundStyle(Color.difAdded)
-        } else if lower == "failed" || lower == "error" || lower == "rejected" {
+        } else if isFailed {
             Image(systemName: "xmark.circle.fill")
                 .font(.ui(size: 10.5))
                 .foregroundStyle(Color.difRemoved)
+        } else if isCancelled {
+            Image(systemName: "slash.circle")
+                .font(.ui(size: 10.5))
+                .foregroundStyle(Color.difText3)
         } else {
             ProgressView()
                 .controlSize(.small)
