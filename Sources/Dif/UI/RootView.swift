@@ -60,7 +60,6 @@ struct RootView: View {
                             }
                         }
                         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-                        .clipped()
 
                         if let project = store.terminalPanelProject, store.terminals.isVisible {
                             // Keep enough height above the terminals for the viewer header and a usable code strip.
@@ -97,7 +96,6 @@ struct RootView: View {
                 // Never taller than the window, nor wider than it. Whatever cannot shrink that far is cut at the
                 // bottom or the right, rather than pushing other columns off the window.
                 .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .topLeading)
-                .clipped()
             }
             .padding(IslandStyle.outerPadding)
 
