@@ -2265,6 +2265,14 @@ enum ACPTransport {
             ok = validateReadOnlyXargs(args: args, repoRoot: repoRoot, boundVars: &boundVars)
         case "go":
             ok = validateReadOnlyGo(args: args, repoRoot: repoRoot, boundVars: boundVars)
+        case "xcode-select":
+            ok = validateReadOnlyXcodeSelect(args: args)
+        case "sw_vers":
+            ok = validateReadOnlySwVers(args: args)
+        case "xcrun":
+            ok = validateReadOnlyXcrun(args: args)
+        case "swift":
+            ok = validateReadOnlySwift(args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "test", "[":
             ok = validateReadOnlyTest(exe: exe, args: args, repoRoot: repoRoot, boundVars: boundVars)
         case "echo", "printf", "pwd", "true", "false", "basename", "dirname", "which", "uname":
@@ -2816,7 +2824,37 @@ enum ACPTransport {
             fileArgs.append(tok)
             i += 1
         }
-        return fileArgs.allSatisfy { isPathOrSafeVarWithinRepo($0, repoRoot: repoRoot, boundVars: boundVars) }
+        return fileArgs.allSatisfy { arg in
+            isPathOrSafeVarWithinRepo(arg, repoRoot: repoRoot, boundVars: boundVars)
+                || (exe == "ls" && isSafeSystemSDKInspectPath(arg, repoRoot: repoRoot))
+        }
+    }
+
+    private static func isSafeSystemSDKInspectPath(_ rawPath: String, repoRoot: URL) -> Bool {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), !trimmed.contains("\0"), !trimmed.contains("$") else {
+            return false
+        }
+        let resolved = canonicalizedPath(trimmed, relativeTo: repoRoot)
+        if resolved == "/Library/Developer/CommandLineTools/SDKs"
+            || resolved.hasPrefix("/Library/Developer/CommandLineTools/SDKs/") {
+            return true
+        }
+        let parts = resolved.split(separator: "/", omittingEmptySubsequences: true)
+        guard parts.count >= 8,
+              parts[0] == "Applications",
+              parts[1].hasPrefix("Xcode"),
+              parts[1].hasSuffix(".app"),
+              parts[2] == "Contents",
+              parts[3] == "Developer",
+              parts[4] == "Platforms",
+              parts[5].hasSuffix(".platform"),
+              parts[5].count > ".platform".count,
+              parts[6] == "Developer",
+              parts[7] == "SDKs" else {
+            return false
+        }
+        return true
     }
 
     private static func validateReadOnlySearch(
@@ -3204,6 +3242,172 @@ enum ACPTransport {
         default:
             return false
         }
+    }
+
+    private static func validateReadOnlyXcodeSelect(args: [String]) -> Bool {
+        guard !args.isEmpty else { return false }
+        let allowedFlags: Set<String> = ["-p", "--print-path", "-v", "--version"]
+        return args.allSatisfy { allowedFlags.contains($0) }
+    }
+
+    private static func validateReadOnlySwVers(args: [String]) -> Bool {
+        let allowedFlags: Set<String> = [
+            "-productName",
+            "-productVersion",
+            "-productVersionExtra",
+            "-buildVersion",
+        ]
+        return args.allSatisfy { allowedFlags.contains($0) }
+    }
+
+    private static func isSafeXcodeIdentifier(_ value: String) -> Bool {
+        guard !value.isEmpty,
+              !value.hasPrefix("-"),
+              !value.contains("/"),
+              !value.contains("..") else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z")
+                || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "."
+                || scalar == "_"
+                || scalar == "-"
+                || scalar == "+"
+        }
+    }
+
+    private static func validateReadOnlyXcrun(args: [String]) -> Bool {
+        guard !args.isEmpty else { return false }
+        let queryFlags: Set<String> = [
+            "--show-sdk-path",
+            "--show-sdk-version",
+            "--show-sdk-platform-path",
+            "--show-sdk-build-version",
+            "--version",
+        ]
+        var sawQueryFlag = false
+        var sawFindFlag = false
+        var sawVerboseFlag = false
+        var positional: [String] = []
+        var i = 0
+
+        while i < args.count {
+            let tok = args[i]
+            if tok == "--" {
+                positional.append(contentsOf: args[(i + 1)...])
+                break
+            }
+            if queryFlags.contains(tok) {
+                sawQueryFlag = true
+                i += 1
+                continue
+            }
+            if tok == "--find" {
+                sawFindFlag = true
+                i += 1
+                continue
+            }
+            if tok == "-v" {
+                sawVerboseFlag = true
+                i += 1
+                continue
+            }
+            if tok == "--sdk" {
+                guard i + 1 < args.count, isSafeXcodeIdentifier(args[i + 1]) else {
+                    return false
+                }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--sdk=") {
+                let sdk = String(tok.dropFirst("--sdk=".count))
+                guard isSafeXcodeIdentifier(sdk) else { return false }
+                i += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                return false
+            }
+            positional.append(tok)
+            i += 1
+        }
+
+        if sawFindFlag {
+            return !sawQueryFlag && positional.count == 1 && isSafeXcodeIdentifier(positional[0])
+        }
+        return positional.isEmpty && (sawQueryFlag || sawVerboseFlag)
+    }
+
+    private static func validateReadOnlySwift(
+        args: [String],
+        repoRoot: URL,
+        boundVars: [String: [String]] = [:]
+    ) -> Bool {
+        guard let first = args.first else { return false }
+        if args == ["--version"] || args == ["-version"] {
+            return true
+        }
+        guard first == "package" else { return false }
+        let subArgs = Array(args.dropFirst())
+        let allowedFormats: Set<String> = ["json", "text", "mermaid"]
+        var subcommand: String?
+        var sawTypeFlag = false
+        var i = 0
+
+        while i < subArgs.count {
+            let tok = subArgs[i]
+            if tok == "--package-path" {
+                guard i + 1 < subArgs.count,
+                      isPathOrSafeVarWithinRepo(subArgs[i + 1], repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--package-path=") {
+                let pkgPath = String(tok.dropFirst("--package-path=".count))
+                guard isPathOrSafeVarWithinRepo(pkgPath, repoRoot: repoRoot, boundVars: boundVars) else {
+                    return false
+                }
+                i += 1
+                continue
+            }
+            if tok == "--type" {
+                guard i + 1 < subArgs.count, allowedFormats.contains(subArgs[i + 1].lowercased()) else {
+                    return false
+                }
+                sawTypeFlag = true
+                i += 2
+                continue
+            }
+            if tok.hasPrefix("--type=") {
+                let fmt = String(tok.dropFirst("--type=".count)).lowercased()
+                guard allowedFormats.contains(fmt) else { return false }
+                sawTypeFlag = true
+                i += 1
+                continue
+            }
+            if tok == "--version" || tok == "-h" || tok == "-help" || tok == "--help" {
+                i += 1
+                continue
+            }
+            if tok.hasPrefix("-") {
+                return false
+            }
+            guard subcommand == nil, (tok == "describe" || tok == "dump-package") else {
+                return false
+            }
+            subcommand = tok
+            i += 1
+        }
+
+        guard let subcommand else { return false }
+        if sawTypeFlag && subcommand != "describe" {
+            return false
+        }
+        return true
     }
 
     /// Validates an inline `python3 -c '...'` / `python -c '...'` inspection script to ensure it only performs

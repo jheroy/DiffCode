@@ -2948,6 +2948,7 @@ private actor GenericACPSessionActor {
     private var turnCancelled = false
     private var suppressedTaskStepToolCallIDs: Set<String> = []
     private var activeChildSubagents: [String: SubagentUpdatePayload] = [:]
+    private var readOnlyAttemptTracker = ACPReadOnlyAttemptTracker()
 
     init(
         provider: T3ProviderKind,
@@ -3172,6 +3173,7 @@ private actor GenericACPSessionActor {
         )
 
         turnCancelled = false
+        readOnlyAttemptTracker.reset()
         promptGeneration &+= 1
         let initialGeneration = promptGeneration
         let initialTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
@@ -3190,6 +3192,7 @@ private actor GenericACPSessionActor {
         do {
             resp = try await withTaskCancellationHandler {
                 defer { drainPendingPermissions() }
+                var recoveryCount = 0
                 while let current = activePromptSlot {
                     let result = await current.task.value
                     if turnCancelled || Task.isCancelled {
@@ -3198,11 +3201,51 @@ private actor GenericACPSessionActor {
                     }
                     if promptGeneration != current.generation {
                         // Superseded by an in-flight steer prompt; keep turn open for the replacement prompt.
+                        recoveryCount = 0
                         continue
                     }
                     activePromptSlot = nil
                     switch result {
                     case .success(let value):
+                        let stopReason = value["stopReason"]?.stringValue
+                        if let activeRPC = self.rpc,
+                           readOnlyAttemptTracker.shouldRecover(
+                               runtimeMode: self.runtimeMode,
+                               stopReason: stopReason,
+                               recoveryCount: recoveryCount
+                           ),
+                           let latestDenial = readOnlyAttemptTracker.denials.last {
+                            let blocked = readOnlyAttemptTracker.denials
+                            recoveryCount += 1
+                            readOnlyAttemptTracker.reset()
+                            onDelta(.statusNote(ACPReadOnlyAttemptTracker.recoveryStatusNote(
+                                reason: latestDenial.reason,
+                                attempt: recoveryCount
+                            )))
+                            let recoveryPrompt = ACPTransport.makePermissionDeniedRecoveryPrompt(blocked: blocked)
+                            let recoveryBlocks = Self.buildPromptBlocks(
+                                prompt: recoveryPrompt,
+                                attachments: [],
+                                supportsImages: supportsImagePromptBlock
+                            )
+                            if turnCancelled || Task.isCancelled {
+                                throw CancellationError()
+                            }
+                            promptGeneration &+= 1
+                            let recoveryGeneration = promptGeneration
+                            let recoveryTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+                                guard let self else { return .failure(CancellationError()) }
+                                return await self.executeSessionPromptTask(
+                                    rpc: activeRPC,
+                                    sessionID: sessionID,
+                                    promptBlocks: recoveryBlocks,
+                                    generation: recoveryGeneration,
+                                    signal: nil
+                                )
+                            }
+                            activePromptSlot = (recoveryGeneration, recoveryTask)
+                            continue
+                        }
                         return value
                     case .failure(let error):
                         throw error
@@ -3249,6 +3292,7 @@ private actor GenericACPSessionActor {
                     signal.fail(CancellationError())
                     return
                 }
+                self.readOnlyAttemptTracker.reset()
                 previousSlot.task.cancel()
                 let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
                     guard let self else {
@@ -3394,7 +3438,11 @@ private actor GenericACPSessionActor {
             case .thinkingDelta:
                 thinkingTimer.noteThinkingDelta()
                 onDelta(delta)
-            case .messageDelta, .toolCallStarted, .taskStepsUpdated:
+            case .messageDelta(let chunk):
+                readOnlyAttemptTracker.noteMessageDelta(chunk)
+                thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                onDelta(delta)
+            case .toolCallStarted, .taskStepsUpdated:
                 thinkingTimer.finishIfNeeded(onDelta: onDelta)
                 onDelta(delta)
             case .subagentUpdated(let payload):
@@ -3437,6 +3485,7 @@ private actor GenericACPSessionActor {
             if runtimeMode == .readOnly {
                 let decision = ACPTransport.evaluateReadOnlyPermission(params: params?.foundationObject, repoRoot: cwd)
                 if case .deny(let summary, let reason) = decision {
+                    readOnlyAttemptTracker.recordDenial(summary: summary, reason: reason)
                     let toolCall = params?["toolCall"]
                     let reqID = toolCall?["toolCallId"]?.stringValue ?? "ro-denied-\(UUID().uuidString)"
                     let title = toolCall?["title"]?.stringValue ?? summary

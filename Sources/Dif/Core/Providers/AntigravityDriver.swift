@@ -1475,6 +1475,53 @@ enum ProviderUsageParser {
     }
 }
 
+/// Tracks read-only permission denials and subsequent assistant text within a single ACP prompt attempt
+/// so `AntigravitySessionActor` and `GenericACPSessionActor` can recover when a read-only block aborts the turn.
+struct ACPReadOnlyAttemptTracker: Sendable {
+    static let maxPermissionDeniedRecoveries = 3
+
+    private(set) var denials: [(summary: String, reason: String)] = []
+    private(set) var hasTextAfterLatestDenial = false
+
+    mutating func reset() {
+        denials.removeAll(keepingCapacity: true)
+        hasTextAfterLatestDenial = false
+    }
+
+    mutating func recordDenial(summary: String, reason: String) {
+        denials.append((summary: summary, reason: reason))
+        hasTextAfterLatestDenial = false
+    }
+
+    mutating func noteMessageDelta(_ chunk: String) {
+        if !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hasTextAfterLatestDenial = true
+        }
+    }
+
+    func shouldRecover(
+        runtimeMode: RuntimeMode,
+        stopReason: String?,
+        recoveryCount: Int,
+        maxRecoveries: Int = Self.maxPermissionDeniedRecoveries
+    ) -> Bool {
+        guard runtimeMode == .readOnly,
+              recoveryCount < max(0, maxRecoveries),
+              !denials.isEmpty else {
+            return false
+        }
+        return stopReason?.lowercased() == "cancelled" || !hasTextAfterLatestDenial
+    }
+
+    static func recoveryStatusNote(
+        reason: String,
+        attempt: Int,
+        maxAttempts: Int = Self.maxPermissionDeniedRecoveries
+    ) -> String {
+        "Tool call blocked (\(reason)); instructing agent to continue without it (\(attempt)/\(maxAttempts))…"
+    }
+}
+
 /// Shared ACP permission outcome & interaction helpers reused by `AntigravitySessionActor` and `GenericACPSessionActor`.
 enum ACPSharedHelpers {
     static func selectPermissionOutcome(
@@ -4608,6 +4655,7 @@ private actor AntigravitySessionActor {
     private let backgroundScanner = AntigravitySubagentBackgroundScanner()
     private var suppressedTaskStepToolCallIDs: Set<String> = []
     private var toolCallTracker = AntigravityToolCallTracker()
+    private var readOnlyAttemptTracker = ACPReadOnlyAttemptTracker()
 
     init(
         executable: String,
@@ -4993,6 +5041,7 @@ private actor AntigravitySessionActor {
 
         let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
         turnCancelled = false
+        readOnlyAttemptTracker.reset()
         promptGeneration &+= 1
         let initialGeneration = promptGeneration
         let initialTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
@@ -5011,6 +5060,7 @@ private actor AntigravitySessionActor {
         do {
             response = try await withTaskCancellationHandler {
                 defer { drainPendingReplies() }
+                var recoveryCount = 0
                 while let current = activePromptSlot {
                     let result = await current.task.value
                     if turnCancelled || Task.isCancelled {
@@ -5019,11 +5069,48 @@ private actor AntigravitySessionActor {
                     }
                     if promptGeneration != current.generation {
                         // Superseded by an in-flight steer prompt; keep this turn alive for the replacement prompt.
+                        recoveryCount = 0
                         continue
                     }
                     activePromptSlot = nil
                     switch result {
                     case .success(let value):
+                        let stopReason = value["stopReason"]?.stringValue
+                        if !isDisconnected,
+                           let activeRPC = self.rpc,
+                           readOnlyAttemptTracker.shouldRecover(
+                               runtimeMode: self.runtimeMode,
+                               stopReason: stopReason,
+                               recoveryCount: recoveryCount
+                           ),
+                           let latestDenial = readOnlyAttemptTracker.denials.last {
+                            let blocked = readOnlyAttemptTracker.denials
+                            recoveryCount += 1
+                            readOnlyAttemptTracker.reset()
+                            onDelta(.statusNote(ACPReadOnlyAttemptTracker.recoveryStatusNote(
+                                reason: latestDenial.reason,
+                                attempt: recoveryCount
+                            )))
+                            let recoveryPrompt = ACPTransport.makePermissionDeniedRecoveryPrompt(blocked: blocked)
+                            let recoveryBlocks = try Self.buildPromptBlocks(prompt: recoveryPrompt, attachments: [])
+                            if turnCancelled || Task.isCancelled {
+                                throw CancellationError()
+                            }
+                            promptGeneration &+= 1
+                            let recoveryGeneration = promptGeneration
+                            let recoveryTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+                                guard let self else { return .failure(CancellationError()) }
+                                return await self.executeSessionPromptTask(
+                                    rpc: activeRPC,
+                                    sessionID: sessionID,
+                                    promptBlocks: recoveryBlocks,
+                                    generation: recoveryGeneration,
+                                    signal: nil
+                                )
+                            }
+                            activePromptSlot = (recoveryGeneration, recoveryTask)
+                            continue
+                        }
                         return value
                     case .failure(let error):
                         throw error
@@ -5087,6 +5174,7 @@ private actor AntigravitySessionActor {
                     signal.fail(CancellationError())
                     return
                 }
+                self.readOnlyAttemptTracker.reset()
                 previousSlot.task.cancel()
                 let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
                     guard let self else {
@@ -5282,7 +5370,11 @@ private actor AntigravitySessionActor {
                 case .thinkingDelta:
                     thinkingTimer.noteThinkingDelta()
                     onDelta(delta)
-                case .messageDelta, .taskStepsUpdated:
+                case .messageDelta(let chunk):
+                    readOnlyAttemptTracker.noteMessageDelta(chunk)
+                    thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                    onDelta(delta)
+                case .taskStepsUpdated:
                     thinkingTimer.finishIfNeeded(onDelta: onDelta)
                     onDelta(delta)
                 case .toolCallStarted:
@@ -5519,6 +5611,7 @@ private actor AntigravitySessionActor {
         case .readOnly:
             let decision = ACPTransport.evaluateReadOnlyPermission(params: paramsObj, repoRoot: cwd)
             if case .deny(let summary, let reason) = decision {
+                readOnlyAttemptTracker.recordDenial(summary: summary, reason: reason)
                 let reqID = toolCall?["toolCallId"]?.stringValue ?? "ro-denied-\(UUID().uuidString)"
                 let title = toolCall?["title"]?.stringValue ?? summary
                 let detail = toolCall?["rawInput"]?.compactText(maxChars: 800)
