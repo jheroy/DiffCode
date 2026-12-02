@@ -2614,7 +2614,7 @@ private struct SelectionQuickAskOverlay: View {
         }
         .glassCapsule()
         .background(AlmaExternalSelectionPillHostBridge().allowsHitTesting(false))
-        .shadow(color: .black.opacity(0.24), radius: 8, y: 3)
+        .glassExteriorShadow(in: Capsule(), color: .black.opacity(0.24), radius: 8, y: 3)
     }
 
     private func quickAskCard(for target: ViewerSelectionOverlay) -> some View {

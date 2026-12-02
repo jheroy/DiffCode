@@ -12101,7 +12101,12 @@ private struct AgentSideChatFloatingOrb: View {
                 .fill(Color.clear)
                 .glassEffect(.regular.tint(statusTint).interactive(), in: Circle())
                 .overlay(Circle().strokeBorder(rim, lineWidth: 1.1))
-                .shadow(color: statusAccent.opacity(status == .working ? 0.30 : 0.16), radius: 10, y: 4)
+                .glassExteriorShadow(
+                    in: Circle(),
+                    color: statusAccent.opacity(status == .working ? 0.30 : 0.16),
+                    radius: 10,
+                    y: 4
+                )
         } else {
             Circle()
                 .fill(.ultraThinMaterial)

@@ -2798,6 +2798,7 @@ private struct AlmaUserBubbleFlightPreview: View {
     let attachments: [ChatAttachment]
     let maxBubbleWidth: CGFloat
     let sheenProgress: CGFloat
+    var shadowOpacity: Double = 0
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -2840,6 +2841,13 @@ private struct AlmaUserBubbleFlightPreview: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .almaGlassPanel(.userBubble, customShape: bubbleShape)
+                .glassExteriorShadow(
+                    in: bubbleShape,
+                    color: Color.black.opacity(shadowOpacity),
+                    radius: 14,
+                    y: 6,
+                    isVisible: shadowOpacity > 0
+                )
                 .overlay {
                     if sheenProgress < 1.35 {
                         GeometryReader { geo in
@@ -4510,7 +4518,12 @@ struct AlmaRuntimeRequestCard: View {
                         .clipShape(shape)
                         .glassEffect(.regular.tint(tint), in: shape)
                         .overlay(shape.strokeBorder(border, lineWidth: 1))
-                        .shadow(color: Color.black.opacity(dark ? 0.36 : 0.14), radius: 18, y: 8)
+                        .glassExteriorShadow(
+                            in: shape,
+                            color: Color.black.opacity(dark ? 0.36 : 0.14),
+                            radius: 18,
+                            y: 8
+                        )
                 } else {
                     content
                         .background(shape.fill(.ultraThinMaterial).overlay(shape.fill(tint)))
@@ -6116,7 +6129,7 @@ struct AlmaStreamingCardReveal<Content: View>: View {
 }
 
 /// Reproduces Alma's `userMessageFloatIn` overshoot (+16pt -> -3pt -> 0) and `userMessageSheen` sweep on newly sent messages.
-private struct AlmaUserMessageEntryModifier<S: Shape>: ViewModifier {
+private struct AlmaUserMessageEntryModifier<S: Shape & Sendable>: ViewModifier {
     let shouldAnimate: Bool
     let bubbleShape: S
 
@@ -6165,7 +6178,13 @@ private struct AlmaUserMessageEntryModifier<S: Shape>: ViewModifier {
                     .allowsHitTesting(false)
                 }
             }
-            .shadow(color: Color.black.opacity(shadowAlpha), radius: 14, y: 8)
+            .glassExteriorShadow(
+                in: bubbleShape,
+                color: Color.black.opacity(shadowAlpha),
+                radius: 14,
+                y: 8,
+                isVisible: shadowAlpha > 0
+            )
             .scaleEffect(scale, anchor: .bottomTrailing)
             .offset(y: yOffset)
             .opacity(phase == 0 ? 0.02 : 1)
@@ -7581,14 +7600,14 @@ private struct AgentMessageFlightBubbleCanvas: View {
             text: flight.text,
             attachments: flight.attachments,
             maxBubbleWidth: flight.maxBubbleWidth,
-            sheenProgress: flight.sheenProgress
+            sheenProgress: flight.sheenProgress,
+            shadowOpacity: shadowOpacity
         )
         .onGeometryChange(for: CGSize.self) { $0.size } action: { newSize in
             if newSize.width > 1 && newSize.height > 1 {
                 bubbleSize = newSize
             }
         }
-        .shadow(color: Color.black.opacity(shadowOpacity), radius: 14, y: 6)
         .scaleEffect(scale, anchor: .center)
         .opacity(alpha)
         .position(x: currentX, y: currentY)

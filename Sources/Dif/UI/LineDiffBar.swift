@@ -496,7 +496,12 @@ struct LineDiffBarView: View {
                 card
                     .clipShape(shape)
                     .glassEffect(.regular.tint(cardGlassTint), in: shape)
-                    .shadow(color: .black.opacity(theme.isDark ? 0.34 : 0.10), radius: 8, y: 2)
+                    .glassExteriorShadow(
+                        in: shape,
+                        color: .black.opacity(theme.isDark ? 0.34 : 0.10),
+                        radius: 8,
+                        y: 2
+                    )
             } else {
                 card
                     .background(cardGlassTint)

@@ -2022,7 +2022,6 @@ struct IslandCard: ViewModifier {
             content
                 .clipShape(shape)
                 .glassEffect(.regular.tint(glassTint), in: shape)
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.36 : 0.08), radius: 5, y: 2)
         } else {
             content
                 .background(glassTint)
@@ -2264,7 +2263,12 @@ private struct PopupPanel: ViewModifier {
             content
                 .clipShape(shape)
                 .glassEffect(.regular.tint(glassTint), in: shape)
-                .shadow(color: .black.opacity(colorScheme == .dark ? 0.50 : 0.18), radius: 28, y: 12)
+                .glassExteriorShadow(
+                    in: shape,
+                    color: .black.opacity(colorScheme == .dark ? 0.50 : 0.18),
+                    radius: 28,
+                    y: 12
+                )
         } else {
             content
                 .background(VisualEffect(material: .popover, blending: .withinWindow))
@@ -2478,7 +2482,62 @@ struct GlassTextSegmentedPicker<Value: Hashable>: View {
     }
 }
 
+/// Draws a shape-matched drop shadow strictly outside `shape` so translucent `.glassEffect` surfaces
+/// never acquire a rectangular `CALayer` shadow from unmasked `SDFLayer`/`CABackdropLayer` bounds
+/// and never darken inside the glass interior.
+private struct GlassExteriorShadowModifier<S: Shape & Sendable>: ViewModifier {
+    let shape: S
+    let color: Color
+    let radius: CGFloat
+    var x: CGFloat = 0
+    var y: CGFloat = 0
+    var isVisible: Bool = true
+
+    func body(content: Content) -> some View {
+        let pad = radius * 3 + max(abs(x), abs(y))
+        content.background {
+            if isVisible && radius > 0 {
+                shape
+                    .fill(Color.black)
+                    .shadow(color: color, radius: radius, x: x, y: y)
+                    .padding(pad)
+                    .mask {
+                        Canvas { ctx, size in
+                            let outer = CGRect(origin: .zero, size: size)
+                            let inner = outer.insetBy(dx: pad, dy: pad)
+                            guard inner.width > 0, inner.height > 0 else { return }
+                            var path = Path(outer)
+                            path.addPath(shape.path(in: inner))
+                            ctx.fill(path, with: .color(.white), style: FillStyle(eoFill: true))
+                        }
+                    }
+                    .padding(-pad)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
 extension View {
+    /// Renders a rounded/contoured drop shadow strictly outside `shape`, safe for `.glassEffect` layers.
+    func glassExteriorShadow<S: Shape & Sendable>(
+        in shape: S,
+        color: Color,
+        radius: CGFloat,
+        x: CGFloat = 0,
+        y: CGFloat = 0,
+        isVisible: Bool = true
+    ) -> some View {
+        modifier(GlassExteriorShadowModifier(
+            shape: shape,
+            color: color,
+            radius: radius,
+            x: x,
+            y: y,
+            isVisible: isVisible
+        ))
+    }
+
     /// The floating-panel look shared by every popup.
     func popupPanel(cornerRadius: CGFloat = 14) -> some View {
         modifier(PopupPanel(cornerRadius: cornerRadius))
