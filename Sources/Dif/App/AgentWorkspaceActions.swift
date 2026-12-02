@@ -2022,11 +2022,21 @@ extension AppStore {
     private func wireAgentWorkspaceCallbacks(coordinator: AgentServicesCoordinator) {
         agentWorkspace.onOpenLink = { [weak self] url in
             guard let self else { return .systemAction }
-            guard let targets = self.parseAgentChatURL(url) else {
-                return .systemAction
+            if url.scheme == nil, url.path.isEmpty {
+                return .handled
             }
-            self.openTargetsFromAgentChat(targets, repoRootHint: self.agentWorkspace.activeRepoOrWorktreeRoot)
-            return .handled
+            if let targets = self.parseAgentChatURL(url) {
+                self.openTargetsFromAgentChat(targets, repoRootHint: self.agentWorkspace.activeRepoOrWorktreeRoot)
+                return .handled
+            }
+            if !ExternalOpenParser.isSafeSystemOpenURL(url) {
+                let display = url.path.isEmpty ? url.absoluteString : url.lastPathComponent
+                if !display.isEmpty {
+                    self.showToast(L("Path not found: \(display)", "路径不存在：\(display)"))
+                }
+                return .handled
+            }
+            return .systemAction
         }
 
         agentWorkspace.onClosePanel = { [weak self] in

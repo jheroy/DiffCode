@@ -102,10 +102,20 @@ private struct AgentConversationBody: View {
     }
 
     private func handleURL(_ url: URL) -> OpenURLAction.Result {
+        if url.scheme == nil, url.path.isEmpty {
+            return .handled
+        }
         let rootURL = store.projects.first(where: { $0.id == conversation.projectID })?.url ?? store.currentProject?.url
         if let target = ExternalOpenParser.parseChatLink(url, rootURL: rootURL) {
             store.openExternalTargets([target])
             store.dismissPopup(restoreFocus: false)
+            return .handled
+        }
+        if !ExternalOpenParser.isSafeSystemOpenURL(url) {
+            let display = url.path.isEmpty ? url.absoluteString : url.lastPathComponent
+            if !display.isEmpty {
+                store.showToast(L("Path not found: \(display)", "路径不存在：\(display)"))
+            }
             return .handled
         }
         return .systemAction

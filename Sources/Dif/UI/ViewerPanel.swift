@@ -221,21 +221,32 @@ struct ViewerPanel: View {
     }
 
     private func handleMarkdownPreviewURL(_ url: URL, request: DiffRequest?) -> OpenURLAction.Result {
-        if url.scheme == nil, url.path.isEmpty {
+        let primaryRoot = request?.root ?? project.url
+        switch ExternalOpenParser.resolveMarkdownLink(
+            url,
+            documentURL: request?.fileURL,
+            repoRootURL: primaryRoot
+        ) {
+        case .localAnchor:
+            return .handled
+        case .openInApp(var target):
+            if request?.isDirectFile == true,
+               target.mode == .auto,
+               target.line == nil,
+               LanguageSpec.detect(path: target.fileURL.path).family == .markdown,
+               FileManager.default.fileExists(atPath: target.fileURL.path) {
+                target.mode = .file
+            }
+            store.openTargetsFromAgentChat([target], repoRootHint: primaryRoot.path)
+            return .handled
+        case .openExternal(let externalURL):
+            return ExternalOpenParser.isSafeSystemOpenURL(externalURL) ? .systemAction : .handled
+        case .invalidLocal(let path):
+            if !path.isEmpty {
+                store.showToast(L("Path not found: \(path)", "路径不存在：\(path)"))
+            }
             return .handled
         }
-        if let fileDir = request?.fileURL.deletingLastPathComponent(),
-           url.scheme == nil,
-           let localTarget = ExternalOpenParser.parseChatLink(url, rootURL: fileDir),
-           FileManager.default.fileExists(atPath: localTarget.fileURL.path) {
-            store.openTargetsFromAgentChat([localTarget], repoRootHint: project.url.path)
-            return .handled
-        }
-        if let target = ExternalOpenParser.parseChatLink(url, rootURL: request?.root ?? project.url) {
-            store.openTargetsFromAgentChat([target], repoRootHint: project.url.path)
-            return .handled
-        }
-        return .systemAction
     }
 }
 

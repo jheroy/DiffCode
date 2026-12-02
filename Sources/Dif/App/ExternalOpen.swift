@@ -20,6 +20,18 @@ struct ExternalOpenTarget: Equatable, Sendable {
     var mode: OpenTargetMode = .auto
 }
 
+/// Resolved action for a link clicked inside Markdown content.
+enum MarkdownLinkResolution: Equatable, Sendable {
+    /// Same-document heading/section anchor (e.g. `#overview` or `#主设计`).
+    case localAnchor(String)
+    /// Local or repository file target to open inside DiffCode.
+    case openInApp(ExternalOpenTarget)
+    /// Safe external URL (`https://`, `http://`, `mailto:`, etc.) for the system handler.
+    case openExternal(URL)
+    /// Unresolvable local/relative/malformed URL that must NOT be forwarded to `NSWorkspace.shared.open`.
+    case invalidLocal(path: String)
+}
+
 /// Parses external open requests from `diffcode://` URLs, `file://` URLs, and CLI arguments.
 enum ExternalOpenParser {
     /// Builds a canonical `diffcode://open?path=...` magic link for a repository file path and optional 1-based position.
@@ -125,21 +137,197 @@ enum ExternalOpenParser {
             }
             return updated
         }
-        guard url.scheme == nil else { return nil }
-        let decodedPath = url.path
-        let reconstructed = !decodedPath.isEmpty
-            ? decodedPath + (url.fragment.map { "#\($0)" } ?? "")
-            : url.absoluteString
-        guard !reconstructed.isEmpty else { return nil }
+        let decodedPath: String
+        let frag: String?
+        if let shorthand = colonLineShorthandString(from: url) {
+            let parts = shorthand.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            decodedPath = String(parts[0])
+            frag = parts.count > 1 ? String(parts[1]) : nil
+        } else {
+            guard url.scheme == nil else { return nil }
+            decodedPath = url.path
+            frag = decodedFragment(of: url)
+        }
+        guard !decodedPath.isEmpty else { return nil }
         let baseDir = rootURL ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
-        var target = parsePathAndPosition(reconstructed, currentDirectory: baseDir, forcePositionSplit: true)
-        if let rootURL, !reconstructed.hasPrefix("/") {
+        var target = resolveSchemeLessTarget(
+            decodedPath: decodedPath,
+            decodedFragment: frag,
+            baseDir: baseDir,
+            fileExists: { FileManager.default.fileExists(atPath: $0) }
+        )
+        if let rootURL, !decodedPath.hasPrefix("/") {
             guard isWithinRoot(target.fileURL, rootURL: rootURL) else { return nil }
-        } else if let rootURL, containsParentTraversalSegment(reconstructed) {
+        } else if let rootURL, containsParentTraversalSegment(decodedPath) {
             guard isWithinRoot(target.fileURL, rootURL: rootURL) else { return nil }
         }
         target.rootURL = rootURL
         return target
+    }
+
+    /// Resolves any URL clicked inside rendered Markdown, prioritizing `documentURL`'s directory then falling back to `repoRootURL`.
+    static func resolveMarkdownLink(
+        _ url: URL,
+        documentURL: URL?,
+        repoRootURL: URL?,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> MarkdownLinkResolution {
+        if url.scheme == nil && url.path.isEmpty {
+            return .localAnchor(decodedFragment(of: url) ?? "")
+        }
+
+        if url.scheme?.lowercased() == "diffcode" {
+            if let target = parseURL(url) {
+                return .openInApp(target)
+            }
+            return .invalidLocal(path: url.absoluteString)
+        }
+
+        if url.isFileURL {
+            if var target = parseURL(url) {
+                if target.rootURL == nil {
+                    target.rootURL = repoRootURL ?? documentURL?.deletingLastPathComponent()
+                }
+                return .openInApp(target)
+            }
+            return .invalidLocal(path: url.path)
+        }
+
+        let decodedPath: String
+        let frag: String?
+        if let shorthand = colonLineShorthandString(from: url) {
+            let parts = shorthand.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+            decodedPath = String(parts[0])
+            frag = parts.count > 1 ? String(parts[1]) : nil
+        } else if url.scheme != nil {
+            return isSafeSystemOpenURL(url) ? .openExternal(url) : .invalidLocal(path: url.absoluteString)
+        } else {
+            decodedPath = url.path
+            frag = decodedFragment(of: url)
+        }
+
+        guard !decodedPath.isEmpty else {
+            return .localAnchor(frag ?? "")
+        }
+
+        if decodedPath.hasPrefix("/") {
+            var target = resolveSchemeLessTarget(
+                decodedPath: decodedPath,
+                decodedFragment: frag,
+                baseDir: URL(fileURLWithPath: "/", isDirectory: true),
+                fileExists: fileExists
+            )
+            if let repoRootURL, isWithinRoot(target.fileURL, rootURL: repoRootURL) {
+                target.rootURL = repoRootURL
+                return .openInApp(target)
+            }
+            if fileExists(target.fileURL.path) {
+                target.rootURL = target.fileURL.deletingLastPathComponent()
+                return .openInApp(target)
+            }
+            return .invalidLocal(path: target.fileURL.lastPathComponent)
+        }
+
+        let documentDir = documentURL?.deletingLastPathComponent()
+        if let documentDir {
+            var docTarget = resolveSchemeLessTarget(
+                decodedPath: decodedPath,
+                decodedFragment: frag,
+                baseDir: documentDir,
+                fileExists: fileExists
+            )
+            if fileExists(docTarget.fileURL.path) {
+                if let repoRootURL, isWithinRoot(docTarget.fileURL, rootURL: repoRootURL) {
+                    docTarget.rootURL = repoRootURL
+                } else {
+                    docTarget.rootURL = docTarget.fileURL.deletingLastPathComponent()
+                }
+                return .openInApp(docTarget)
+            }
+        }
+
+        if let repoRootURL,
+           repoRootURL.standardizedFileURL != documentDir?.standardizedFileURL {
+            var repoTarget = resolveSchemeLessTarget(
+                decodedPath: decodedPath,
+                decodedFragment: frag,
+                baseDir: repoRootURL,
+                fileExists: fileExists
+            )
+            if isWithinRoot(repoTarget.fileURL, rootURL: repoRootURL),
+               fileExists(repoTarget.fileURL.path) {
+                repoTarget.rootURL = repoRootURL
+                return .openInApp(repoTarget)
+            }
+        }
+
+        if let documentDir, let repoRootURL {
+            var docTarget = resolveSchemeLessTarget(
+                decodedPath: decodedPath,
+                decodedFragment: frag,
+                baseDir: documentDir,
+                fileExists: fileExists
+            )
+            if isWithinRoot(docTarget.fileURL, rootURL: repoRootURL) {
+                docTarget.rootURL = repoRootURL
+                return .openInApp(docTarget)
+            }
+        } else if let repoRootURL {
+            var repoTarget = resolveSchemeLessTarget(
+                decodedPath: decodedPath,
+                decodedFragment: frag,
+                baseDir: repoRootURL,
+                fileExists: fileExists
+            )
+            if isWithinRoot(repoTarget.fileURL, rootURL: repoRootURL) {
+                repoTarget.rootURL = repoRootURL
+                return .openInApp(repoTarget)
+            }
+        }
+
+        return .invalidLocal(path: decodedPath)
+    }
+
+    /// Returns true only when `url` is safe to hand off to `NSWorkspace.shared.open` without triggering macOS `-50`.
+    static func isSafeSystemOpenURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+            return false
+        }
+        if scheme == "diffcode" || scheme == "javascript" || scheme == "data" {
+            return false
+        }
+        if scheme == "file" {
+            return FileManager.default.fileExists(atPath: url.standardizedFileURL.path)
+        }
+        if colonLineShorthandString(from: url) != nil {
+            return false
+        }
+        if explicitExternalSchemes.contains(scheme) {
+            return true
+        }
+        return url.absoluteString.contains("://") && !(url.host ?? "").isEmpty
+    }
+
+    /// Coerces an AppKit `NSTextView` link value (`URL` or `String`, including unescaped paths) into a `URL`.
+    static func coerceURL(from link: Any) -> URL? {
+        if let url = link as? URL {
+            return url
+        }
+        guard let raw = (link as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        if let url = URL(string: raw) {
+            return url
+        }
+        if let encoded = raw.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+           let url = URL(string: encoded) {
+            return url
+        }
+        if raw.hasPrefix("/") && !raw.contains("://") {
+            return URL(fileURLWithPath: raw)
+        }
+        return nil
     }
 
     /// Parses a `file://` or `diffcode://open?path=...&line=...&column=...` URL.
@@ -441,6 +629,72 @@ enum ExternalOpenParser {
             resolved.appendPathComponent(component)
         }
         return resolved.standardizedFileURL
+    }
+
+    private static let explicitExternalSchemes: Set<String> = [
+        "http", "https", "mailto", "tel", "sms", "facetime", "facetime-audio",
+        "ftp", "ftps", "ssh", "git"
+    ]
+
+    private static let ignoredPseudoSchemes: Set<String> = [
+        "http", "https", "mailto", "tel", "sms", "facetime", "facetime-audio",
+        "ftp", "ftps", "ssh", "git", "data", "javascript", "about", "file", "diffcode"
+    ]
+
+    /// Detects scheme-less `path:line[:col]` links misparsed by Foundation `URL` as having a scheme (e.g. `foo.md:42`).
+    private static func colonLineShorthandString(from url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(),
+              !scheme.isEmpty,
+              !ignoredPseudoSchemes.contains(scheme),
+              !url.absoluteString.contains("://") else {
+            return nil
+        }
+        let raw = url.absoluteString
+        let withoutFragment = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? raw
+        let parts = withoutFragment.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count >= 2 else { return nil }
+        if parts.count >= 3,
+           parsePositiveInt(String(parts[parts.count - 2])) != nil,
+           parsePositiveInt(String(parts[parts.count - 1])) != nil,
+           !parts[..<(parts.count - 2)].joined(separator: ":").isEmpty {
+            return raw
+        }
+        if parsePositiveInt(String(parts[parts.count - 1])) != nil,
+           !parts[..<(parts.count - 1)].joined(separator: ":").isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    private static func decodedFragment(of url: URL) -> String? {
+        if let decoded = URLComponents(url: url, resolvingAgainstBaseURL: false)?.fragment {
+            return decoded
+        }
+        return url.fragment?.removingPercentEncoding ?? url.fragment
+    }
+
+    private static func resolveSchemeLessTarget(
+        decodedPath: String,
+        decodedFragment: String?,
+        baseDir: URL,
+        fileExists: (String) -> Bool
+    ) -> ExternalOpenTarget {
+        if let frag = decodedFragment, !frag.isEmpty {
+            let literalRaw = "\(decodedPath)#\(frag)"
+            let literalURL = resolvePath(literalRaw, currentDirectory: baseDir)
+            if fileExists(literalURL.path) {
+                return ExternalOpenTarget(fileURL: literalURL, line: nil, column: nil)
+            }
+        }
+        var target = parsePathAndPosition(decodedPath, currentDirectory: baseDir, forcePositionSplit: true)
+        if target.line == nil, let frag = decodedFragment, !frag.isEmpty {
+            let (fragLine, fragColumn) = parseLineAndColumnSpec(frag)
+            if let fragLine {
+                target.line = fragLine
+                target.column = fragColumn
+            }
+        }
+        return target
     }
 
     private static func resolvePath(_ path: String, currentDirectory: URL) -> URL {
