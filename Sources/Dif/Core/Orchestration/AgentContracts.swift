@@ -1646,9 +1646,20 @@ enum AgentThreadOrigin: String, Codable, Hashable, Sendable {
         self == .sideChat || self == .subagent
     }
 
-    /// True when the thread represents a read-only AI code review or AI grouping context.
-    var isReadOnlyContext: Bool {
+    /// True when the thread locks its runtime permission mode to `.readOnly` (AI grouping only).
+    var locksReadOnlyRuntimeMode: Bool {
+        self == .grouping
+    }
+
+    /// True when the thread represents an AI code review or AI grouping context artifact
+    /// (eligible for commit/group cleanup and context header banners).
+    var isContextArtifactOrigin: Bool {
         self == .review || self == .grouping
+    }
+
+    /// Legacy alias for `isContextArtifactOrigin`; prefer `locksReadOnlyRuntimeMode` or `isContextArtifactOrigin`.
+    var isReadOnlyContext: Bool {
+        isContextArtifactOrigin
     }
 }
 

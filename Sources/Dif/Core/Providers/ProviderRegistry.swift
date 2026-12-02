@@ -894,7 +894,8 @@ actor ProviderRegistry {
         }
     }
 
-    /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s and returning trimmed text + optional session ID.
+    /// Runs a one-shot `T3ProviderSession` for `modelSelection`, forwarding mapped `AgentStreamEvent`s,
+    /// full `ProviderStreamDelta`s, and optional interactive runtime requests, and returning trimmed text + optional session ID.
     func generateTextWithStream(
         prompt: String,
         modelSelection: ModelSelection,
@@ -904,7 +905,9 @@ actor ProviderRegistry {
         jsonSchema: String? = nil,
         timeoutSeconds: TimeInterval = 120,
         maxPermissionDeniedRecoveries: Int = 2,
-        onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil
+        onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil,
+        onDelta: (@Sendable (ProviderStreamDelta) -> Void)? = nil,
+        onRuntimeRequest: (@Sendable (_ delta: ProviderStreamDelta, _ session: any T3ProviderSession) async -> Void)? = nil
     ) async throws -> AgentGenerateResult {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
@@ -919,7 +922,9 @@ actor ProviderRegistry {
             jsonSchema: jsonSchema
         )
         let holder = OneShotSessionHolder(session: session)
+        let requestTracker = OneShotRuntimeRequestTracker()
         defer {
+            requestTracker.cancelAll()
             Task { await holder.closeIfNeeded() }
         }
 
@@ -946,6 +951,17 @@ actor ProviderRegistry {
                                 modelSelection: modelSelection
                             ) { delta in
                                 collector.append(delta)
+                                onDelta?(delta)
+                                if let onRuntimeRequest {
+                                    switch delta {
+                                    case .permissionRequested, .userInputRequested:
+                                        requestTracker.spawn {
+                                            await onRuntimeRequest(delta, session)
+                                        }
+                                    default:
+                                        break
+                                    }
+                                }
                                 if let onEvent {
                                     switch delta {
                                     case .sessionStarted(let sid, _):
@@ -1041,11 +1057,14 @@ actor ProviderRegistry {
                     return first
                 }
             } onCancel: {
+                requestTracker.cancelAll()
                 Task { await holder.closeIfNeeded() }
             }
+            requestTracker.cancelAll()
             await holder.closeIfNeeded()
             return generated
         } catch {
+            requestTracker.cancelAll()
             await holder.closeIfNeeded()
             if timeoutFlag.isTimedOut && !Task.isCancelled {
                 throw ProviderDriverError.timedOut(modelSelection.provider, operation: "one-shot generation")
@@ -1270,5 +1289,43 @@ private actor OneShotSessionHolder {
         guard let active = session else { return }
         session = nil
         await active.close()
+    }
+}
+
+private final class OneShotRuntimeRequestTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var isCancelled = false
+
+    func spawn(_ operation: @escaping @Sendable () async -> Void) {
+        let id = UUID()
+        lock.lock()
+        if isCancelled {
+            lock.unlock()
+            return
+        }
+        let task = Task { [weak self] in
+            await operation()
+            self?.remove(id: id)
+        }
+        tasks[id] = task
+        lock.unlock()
+    }
+
+    private func remove(id: UUID) {
+        lock.lock()
+        tasks.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func cancelAll() {
+        lock.lock()
+        isCancelled = true
+        let active = Array(tasks.values)
+        tasks.removeAll()
+        lock.unlock()
+        for task in active {
+            task.cancel()
+        }
     }
 }

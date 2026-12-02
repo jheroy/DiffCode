@@ -2587,13 +2587,14 @@ struct AgentWorkspaceView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-            } else if let thread, thread.origin.isReadOnlyContext {
-                AgentReadOnlyContextHeaderBanner(
-                    viewModel: viewModel,
-                    thread: thread
-                )
-                Rectangle().fill(Color.difHairline).frame(height: 1)
             } else if let thread {
+                if thread.origin == .review || thread.origin == .grouping {
+                    AgentReadOnlyContextHeaderBanner(
+                        viewModel: viewModel,
+                        thread: thread
+                    )
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                }
                 let subagentEntries = thread.subagentEntries
                 if !subagentEntries.isEmpty || thread.swarmBoardState != nil {
                     AgentParentSubagentsStrip(
@@ -10677,12 +10678,22 @@ struct AgentComposerPanel: View {
         thread?.modelSelection ?? viewModel.selectedModelSelection
     }
 
-    private var isReadOnlyContextThread: Bool {
-        thread?.origin.isReadOnlyContext == true
+    private var isLockedReadOnlyThread: Bool {
+        thread?.origin == .grouping
+    }
+
+    private var isReviewContextThread: Bool {
+        thread?.origin == .review
+    }
+
+    private func blocksActiveTurnSend(isRunning: Bool) -> Bool {
+        guard isRunning else { return false }
+        // Initial external-managed review turn has no active orchestration session/queue drain yet.
+        return isLockedReadOnlyThread || (isReviewContextThread && (thread?.turns.count ?? 0) <= 1)
     }
 
     private var effectiveRuntimeMode: RuntimeMode {
-        if isReadOnlyContextThread { return .readOnly }
+        if isLockedReadOnlyThread { return .readOnly }
         return thread?.runtimeMode ?? viewModel.selectedRuntimeMode
     }
 
@@ -10708,7 +10719,8 @@ struct AgentComposerPanel: View {
     var body: some View {
         let trimmed = viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         let isRunning = thread?.isRunning ?? false
-        let canSend = (!trimmed.isEmpty || !viewModel.pendingAttachments.isEmpty) && !(isRunning && isReadOnlyContextThread)
+        let blocksActiveSend = blocksActiveTurnSend(isRunning: isRunning)
+        let canSend = (!trimmed.isEmpty || !viewModel.pendingAttachments.isEmpty) && !blocksActiveSend
         let slashTrigger = AgentComposerTriggerParser.detectSlashTrigger(in: viewModel.draftText)
         let mentionTrigger = AgentComposerTriggerParser.detectMentionTrigger(in: viewModel.draftText)
         let activeProvider = effectiveModelSelection.provider
@@ -10821,10 +10833,10 @@ struct AgentComposerPanel: View {
                         text: $viewModel.draftText,
                         attachments: $viewModel.pendingAttachments,
                         placeholder: isRunning
-                            ? (isReadOnlyContextThread
+                            ? (blocksActiveSend
                                 ? L("Agent is running… wait or click Stop before continuing.", "Agent 正在执行… 完成后或点击“停止”可继续追问。")
                                 : L("Type to steer or queue next message…", "输入以引导当前任务或排队下一条消息…"))
-                            : (isReadOnlyContextThread
+                            : ((isLockedReadOnlyThread || (isReviewContextThread && effectiveRuntimeMode == .readOnly))
                                 ? L("Ask follow-up questions about these changes (read-only)…", "继续向 Agent 追问改动细节、风险或实现原理（只读上下文）…")
                                 : L("Message agent… (/ for commands, @ for files, Enter to send)", "向 Agent 发送指令…（输入 / 选择命令与技能，@ 引用文件，Enter 发送）")),
                         focusToken: viewModel.composerFocusToken,
@@ -10950,7 +10962,7 @@ struct AgentComposerPanel: View {
                                 }
                                 personaPickerMenu
                                 runtimeModeMenu
-                                if !isReadOnlyContextThread {
+                                if !isLockedReadOnlyThread {
                                     interactionModeToggle
                                 }
                                 attachmentButtons
@@ -11422,7 +11434,7 @@ struct AgentComposerPanel: View {
     @ViewBuilder
     private var runtimeModeMenu: some View {
         let mode = effectiveRuntimeMode
-        if isReadOnlyContextThread {
+        if isLockedReadOnlyThread {
             HStack(spacing: 3) {
                 Image(systemName: "lock.fill")
                     .font(.ui(size: 9, weight: .semibold))
@@ -11434,7 +11446,7 @@ struct AgentComposerPanel: View {
             .padding(.horizontal, 6.5)
             .frame(height: UI.s(22))
             .liquidGlassControl(.neutral, in: Capsule())
-            .difHelp(L("Review and grouping conversations stay read-only", "审查和分组会话保持只读上下文，不可修改工作区文件"))
+            .difHelp(L("Grouping conversations stay read-only", "分组会话保持只读上下文，不可修改工作区文件"))
         } else {
             Menu {
                 ForEach(RuntimeMode.allCases) { item in
@@ -11542,7 +11554,7 @@ struct AgentComposerPanel: View {
                 .difHelp(L("Stop active turn", "停止当前轮次"))
             }
 
-            if !isReadOnlyContextThread {
+            if !isLockedReadOnlyThread && !blocksActiveTurnSend(isRunning: isRunning) {
                 GlassTextSegmentedPicker(
                     options: [
                         (ActiveTurnSendPreference.steer, L("Steer", "插队")),
@@ -14831,6 +14843,51 @@ struct AgentReadOnlyContextHeaderBanner: View {
         return URL(fileURLWithPath: raw)
     }
 
+    private var effectiveRuntimeMode: RuntimeMode {
+        thread.origin == .grouping ? .readOnly : thread.runtimeMode
+    }
+
+    private var runtimeModeBadgeLabel: String {
+        switch effectiveRuntimeMode {
+        case .readOnly:
+            return L("Read-only", "只读上下文")
+        case .approvalRequired:
+            return L("Approvals", "需审批")
+        case .autoAcceptEdits:
+            return L("Auto-Edit", "自动编辑")
+        case .fullAccess:
+            return L("Full Access", "完全权限")
+        case .disabled:
+            return L("No Tools", "禁用工具")
+        }
+    }
+
+    private var runtimeModeBadgeForeground: Color {
+        switch effectiveRuntimeMode {
+        case .readOnly, .disabled:
+            return Color.difText3
+        case .approvalRequired:
+            return Color.difAccent
+        case .autoAcceptEdits:
+            return Color.difAdded
+        case .fullAccess:
+            return Color.orange
+        }
+    }
+
+    private var runtimeModeBadgeBackground: Color {
+        switch effectiveRuntimeMode {
+        case .readOnly, .disabled:
+            return Color.difChip
+        case .approvalRequired:
+            return Color.difSelection
+        case .autoAcceptEdits:
+            return Color.difAdded.opacity(0.14)
+        case .fullAccess:
+            return Color.orange.opacity(0.14)
+        }
+    }
+
     var body: some View {
         let isReview = thread.origin == .review
         let meta = thread.reviewMetadata
@@ -14863,12 +14920,12 @@ struct AgentReadOnlyContextHeaderBanner: View {
                     .lineLimit(1)
             }
 
-            Text(L("Read-only", "只读上下文"))
+            Text(runtimeModeBadgeLabel)
                 .font(.ui(size: 10, weight: .medium))
-                .foregroundStyle(Color.difText3)
+                .foregroundStyle(runtimeModeBadgeForeground)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background(Capsule().fill(Color.difChip))
+                .background(Capsule().fill(runtimeModeBadgeBackground))
                 .lineLimit(1)
 
             Spacer(minLength: 4)

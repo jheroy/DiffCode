@@ -699,7 +699,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
         case .setRuntimeMode(let threadID, let runtimeMode):
             return try await updateThread(id: threadID) { record in
-                guard !record.origin.isReadOnlyContext else { return }
+                guard !record.origin.locksReadOnlyRuntimeMode else { return }
                 record.runtimeMode = runtimeMode
                 record.updatedAt = Date()
             }
@@ -747,7 +747,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         if let alreadyResolved = resolvedRequests.removeValue(forKey: key) {
             return alreadyResolved
         }
-        if Task.isCancelled || activeRuns[threadID] == nil || activeRuns[threadID]?.wasInterruptedByUser == true {
+        let hasActiveRun = activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil
+        if Task.isCancelled || !hasActiveRun || activeRuns[threadID]?.wasInterruptedByUser == true {
             return RuntimeRequestResolution(decision: .cancel)
         }
 
@@ -758,7 +759,8 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     continuation.resume(returning: alreadyResolved)
                     return
                 }
-                if Task.isCancelled || activeRuns[threadID] == nil || activeRuns[threadID]?.wasInterruptedByUser == true {
+                let stillActive = activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil
+                if Task.isCancelled || !stillActive || activeRuns[threadID]?.wasInterruptedByUser == true {
                     continuation.resume(returning: RuntimeRequestResolution(decision: .cancel))
                     return
                 }
@@ -767,7 +769,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     pending.waiters.append(waiter)
                     pendingRequests[key] = pending
                 } else {
-                    let turnID = activeRuns[threadID]?.turnID ?? UUID()
+                    let turnID = activeRuns[threadID]?.turnID ?? activeExternalRuns[threadID]?.turnID ?? UUID()
                     pendingRequests[key] = PendingRuntimeRequest(
                         turnID: turnID,
                         kind: .permission,
@@ -968,28 +970,36 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         broadcast(.threadUpdated(mutation.record))
     }
 
-    /// Maps a legacy `AgentStreamEvent` emitted by `AICodeReviewer` / `AIHunkGrouper` into `OrchestrationEngine`.
-    func applyExternalStreamEvent(_ event: AgentStreamEvent, threadID: UUID, turnID: UUID) async {
-        let delta: ProviderStreamDelta
+    /// Maps a legacy `AgentStreamEvent` emitted by `AICodeReviewer` / `AIHunkGrouper` into a `ProviderStreamDelta`.
+    nonisolated static func providerStreamDelta(for event: AgentStreamEvent) -> ProviderStreamDelta {
         switch event {
         case .sessionStarted(let sid):
-            delta = .sessionStarted(sessionID: sid, metadata: [:])
+            return .sessionStarted(sessionID: sid, metadata: [:])
         case .thinkingDelta(let chunk):
-            delta = .thinkingDelta(chunk)
+            return .thinkingDelta(chunk)
         case .messageDelta(let chunk):
-            delta = .messageDelta(chunk)
+            return .messageDelta(chunk)
         case .toolActivity(let id, let title, let kind, let input, let status, let output):
             let normalizedStatus = ToolCallStatus.fromLegacyStreamStatus(status ?? "running")
             if normalizedStatus == .inputStreaming {
-                delta = .toolCallStarted(id: id, title: title, kind: kind, input: input, segmentKey: nil)
-            } else {
-                delta = .toolCallUpdated(id: id, title: title, status: normalizedStatus, input: input, output: output)
+                return .toolCallStarted(id: id, title: title, kind: kind, input: input, segmentKey: nil)
             }
+            return .toolCallUpdated(id: id, title: title, status: normalizedStatus, input: input, output: output)
         case .taskStepsUpdated(let steps):
-            delta = .taskStepsUpdated(steps)
+            return .taskStepsUpdated(steps)
         case .statusNote(let note):
-            delta = .statusNote(note)
+            return .statusNote(note)
         }
+    }
+
+    /// Maps a legacy `AgentStreamEvent` emitted by `AICodeReviewer` / `AIHunkGrouper` into `OrchestrationEngine`.
+    func applyExternalStreamEvent(_ event: AgentStreamEvent, threadID: UUID, turnID: UUID) async {
+        await applyDelta(Self.providerStreamDelta(for: event), threadID: threadID, turnID: turnID)
+    }
+
+    /// Applies a full `ProviderStreamDelta` emitted by an externally managed turn into `OrchestrationEngine`,
+    /// preserving subagent, swarm board, usage, and runtime approval events.
+    func applyExternalStreamDelta(_ delta: ProviderStreamDelta, threadID: UUID, turnID: UUID) async {
         await applyDelta(delta, threadID: threadID, turnID: turnID)
     }
 
@@ -1004,9 +1014,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         reviewMetadata: AgentReviewThreadMetadata? = nil,
         groupingMetadata: AgentGroupingThreadMetadata? = nil
     ) async {
-        activeExternalRuns.removeValue(forKey: threadID)
+        let externalRun = activeExternalRuns.removeValue(forKey: threadID)
+        cancelPendingRequests(for: threadID, decision: .cancel)
+        pruneResolvedRequests(for: threadID)
         let now = Date()
-        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> AgentTurnRecord? in
+        let computedTTFT = externalRun?.firstTokenAt.map { max(0, Int($0.timeIntervalSince(externalRun?.thinkingStartedAt ?? $0) * 1000)) }
+        let capturedReportedStopReason = externalRun?.reportedStopReason
+        guard let mutation = try? await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> (AgentTurnRecord, [(subagentID: String, childThreadID: UUID?)])? in
             guard let turnIdx = record.turns.firstIndex(where: { $0.id == turnID }) else {
                 return nil
             }
@@ -1018,11 +1032,14 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 return nil
             }
 
-            if status == .completed {
-                turn.finalizeOpenThinking(durationSeconds: nil)
-            } else {
-                turn.cancelActiveItems(at: now)
+            let activeSubagentRefs: [(subagentID: String, childThreadID: UUID?)] = turn.items.compactMap { item in
+                if case let .subagent(id, _, _, _, _, subStatus, _, _, _, childThreadID, _, _, _) = item.kind,
+                   subStatus.isActive {
+                    return (subagentID: id, childThreadID: childThreadID)
+                }
+                return nil
             }
+            turn.cancelActiveItems(at: now)
 
             if let sid = TurnHandoverInfo.normalizedNonEmpty(sessionID) {
                 record.providerSessionID = sid
@@ -1043,6 +1060,23 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                     turn.items.append(AgentTurnItem(createdAt: now, kind: .error(message)))
                 }
             }
+            let toolCallsCount = turn.countUniqueToolCalls()
+            let elapsedMs = max(0, Int(now.timeIntervalSince(turn.startedAt) * 1000))
+            if var trace = turn.trace {
+                if trace.toolCallsCount == 0 { trace.toolCallsCount = toolCallsCount }
+                if trace.durationMs == nil { trace.durationMs = elapsedMs }
+                if trace.stopReason == nil { trace.stopReason = capturedReportedStopReason }
+                if trace.firstTokenLatencyMs == nil { trace.firstTokenLatencyMs = computedTTFT }
+                turn.trace = trace
+            } else if toolCallsCount > 0 || capturedReportedStopReason != nil || computedTTFT != nil {
+                turn.trace = MessageTraceUsage(
+                    toolCallsCount: toolCallsCount,
+                    stepsCount: max(1, toolCallsCount),
+                    durationMs: elapsedMs,
+                    stopReason: capturedReportedStopReason,
+                    firstTokenLatencyMs: computedTTFT
+                )
+            }
             turn.status = status
             turn.finishedAt = now
 
@@ -1051,6 +1085,9 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             }
             if let groupingMetadata {
                 record.groupingMetadata = groupingMetadata
+            }
+            if let boardState = record.swarmBoardState, boardState.needsFinalization {
+                record.swarmBoardState = boardState.finalizedForEndedSession()
             }
             record.turns[turnIdx] = turn
             record.isRunning = false
@@ -1061,9 +1098,17 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 record.unsettledAt = now
             }
             record.updatedAt = now
-            return turn
-        }), let finishedTurn = mutation.result else {
+            return (turn, activeSubagentRefs)
+        }), let (finishedTurn, activeSubagentRefs) = mutation.result else {
             return
+        }
+
+        if !activeSubagentRefs.isEmpty {
+            await cancelStillActiveSubagents(
+                activeSubagentRefs,
+                parentThreadID: threadID,
+                at: finishedTurn.finishedAt ?? now
+            )
         }
 
         broadcast(.turnFinished(threadID: threadID, turn: finishedTurn))
@@ -1074,7 +1119,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     @discardableResult
     func deleteReadOnlyContextThreads(matching predicate: @Sendable (AgentThreadRecord) -> Bool) async -> [UUID] {
         let entries = await threadStore.indexEntries(includeArchived: true)
-        let candidateIDs = entries.filter { $0.origin.isReadOnlyContext }.map(\.id)
+        let candidateIDs = entries.filter { $0.origin.isContextArtifactOrigin }.map(\.id)
         var deleted: [UUID] = []
         for id in candidateIDs {
             guard let record = await threadStore.thread(id: id), predicate(record) else { continue }
@@ -2264,7 +2309,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let key = RequestKey(threadID: threadID, requestID: requestID)
         let pending = pendingRequests.removeValue(forKey: key)
         let hasPending = pending != nil
-        let isLiveSession = hasPending || activeRuns[threadID] != nil
+        let isLiveSession = hasPending || activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil
 
         guard let mutation = try await threadStore.mutateReturning(id: threadID, persistPolicy: .immediate, { record -> PostRestartResolutionContinuation? in
             var foundInTurns = false
@@ -2350,7 +2395,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let record = mutation.record
         let postRestartContinuation = mutation.result
 
-        if let pending {
+        if let pending, !pending.waiters.isEmpty {
             for waiter in pending.waiters {
                 waiter.continuation.resume(returning: resolution)
             }

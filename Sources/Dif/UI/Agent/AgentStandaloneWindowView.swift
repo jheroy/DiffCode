@@ -1036,19 +1036,22 @@ struct AgentStandaloneWindowView: View {
                     subagentThread: thread
                 )
                 Rectangle().fill(Color.difHairline).frame(height: 1)
-            } else if let thread, thread.origin.isReadOnlyContext {
-                AgentReadOnlyContextHeaderBanner(
-                    viewModel: viewModel,
-                    thread: thread
-                )
-                Rectangle().fill(Color.difHairline).frame(height: 1)
-            } else if let thread, !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
-                AgentParentSubagentsStrip(
-                    viewModel: viewModel,
-                    entries: thread.subagentEntries,
-                    parentThread: thread
-                )
-                Rectangle().fill(Color.difHairline).frame(height: 1)
+            } else if let thread {
+                if thread.origin == .review || thread.origin == .grouping {
+                    AgentReadOnlyContextHeaderBanner(
+                        viewModel: viewModel,
+                        thread: thread
+                    )
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                }
+                if !thread.subagentEntries.isEmpty || thread.swarmBoardState != nil {
+                    AgentParentSubagentsStrip(
+                        viewModel: viewModel,
+                        entries: thread.subagentEntries,
+                        parentThread: thread
+                    )
+                    Rectangle().fill(Color.difHairline).frame(height: 1)
+                }
             }
 
             ZStack(alignment: .bottom) {

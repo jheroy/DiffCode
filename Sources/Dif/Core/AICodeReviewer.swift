@@ -1966,6 +1966,7 @@ enum AICodeReviewer {
         promptTemplate: String? = nil,
         promptName: String? = nil,
         toolAccess: AgentToolAccess = .readOnly,
+        runtimeMode: RuntimeMode? = nil,
         persistSession: Bool = true,
         reportsDirectory: URL? = nil,
         timeout: TimeInterval = defaultTimeout,
@@ -1973,7 +1974,9 @@ enum AICodeReviewer {
         providerRegistry: ProviderRegistry = .shared,
         onSummaryReady: (@Sendable (String) -> Void)? = nil,
         onPromptReady: (@Sendable (String) -> Void)? = nil,
-        onEvent: AgentStreamHandler? = nil
+        onEvent: AgentStreamHandler? = nil,
+        onDelta: (@Sendable (ProviderStreamDelta) -> Void)? = nil,
+        onRuntimeRequest: (@Sendable (_ delta: ProviderStreamDelta, _ session: any T3ProviderSession) async -> Void)? = nil
     ) async throws -> AIReviewResult {
         guard !AppEnvironment.isAppStore else {
             throw AIReviewError.unavailableInAppStore
@@ -1998,29 +2001,43 @@ enum AICodeReviewer {
             promptTemplate: promptTemplate
         )
         onPromptReady?(prompt)
+        let effectiveRuntimeMode = runtimeMode ?? RuntimeMode(toolAccess: toolAccess)
+        let effectiveToolAccess = runtimeMode?.agentToolAccess ?? toolAccess
         let generated: AgentGenerateResult
         if let modelSelection, service === LocalAgentService.shared {
             generated = try await providerRegistry.generateTextWithStream(
                 prompt: prompt,
                 modelSelection: modelSelection,
                 cwd: repoRoot,
-                runtimeMode: RuntimeMode(toolAccess: toolAccess),
+                runtimeMode: effectiveRuntimeMode,
                 resumeSessionID: nil,
                 timeoutSeconds: timeout,
-                onEvent: onEvent
+                onEvent: onEvent,
+                onDelta: onDelta,
+                onRuntimeRequest: onRuntimeRequest
             )
         } else {
+            let legacyOnEvent: AgentStreamHandler?
+            if let onEvent {
+                legacyOnEvent = onEvent
+            } else if let onDelta {
+                legacyOnEvent = { event in
+                    onDelta(OrchestrationEngine.providerStreamDelta(for: event))
+                }
+            } else {
+                legacyOnEvent = nil
+            }
             generated = try await service.generateWithSession(
                 provider: provider,
                 model: model,
                 cwd: repoRoot,
                 prompt: prompt,
                 jsonSchema: nil,
-                toolAccess: toolAccess,
+                toolAccess: effectiveToolAccess,
                 resumeSessionID: nil,
                 persistSession: persistSession,
                 timeout: timeout,
-                onEvent: onEvent
+                onEvent: legacyOnEvent
             )
         }
         let raw = generated.text

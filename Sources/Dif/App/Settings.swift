@@ -382,6 +382,8 @@ final class Settings {
     var aiReviewModels: [String: String]
     /// Unified Agent-style model selection JSON for AI Code Review.
     var aiReviewModelSelectionJSON: String
+    /// Default runtime permission policy (`RuntimeMode`) used when launching AI Code Review.
+    var aiReviewRuntimeMode: RuntimeMode
     /// Legacy fallback map for custom icons whose external disk write failed (normal icons live in `projectCustomIconFiles`).
     var projectCustomIcons: [String: String]
     /// Lightweight index mapping canonical repository path -> external PNG filename under `project-icons/`.
@@ -1016,6 +1018,7 @@ final class Settings {
         aiReviewProvider = AgentProvider(rawValue: defaults.string(forKey: "aiReviewProvider") ?? "") ?? legacyProvider
         aiReviewModels = defaults.dictionary(forKey: "aiReviewModels") as? [String: String] ?? legacyModels
         aiReviewModelSelectionJSON = defaults.string(forKey: "aiReviewModelSelectionJSON") ?? ""
+        aiReviewRuntimeMode = RuntimeMode(rawValue: defaults.string(forKey: "aiReviewRuntimeMode") ?? "") ?? .readOnly
         projectCustomIcons = defaults.dictionary(forKey: "projectCustomIcons") as? [String: String] ?? [:]
         projectCustomIconFiles = defaults.dictionary(forKey: "projectCustomIconFiles") as? [String: String] ?? [:]
         aiGroupingIncludePatterns = defaults.string(forKey: "aiGroupingIncludePatterns") ?? ""
@@ -1361,6 +1364,7 @@ final class Settings {
         snapshot["aiReviewProvider"] = .string(aiReviewProvider.rawValue)
         snapshot["aiReviewModels"] = .stringDict(aiReviewModels)
         snapshot["aiReviewModelSelectionJSON"] = .string(aiReviewModelSelectionJSON)
+        snapshot["aiReviewRuntimeMode"] = .string(aiReviewRuntimeMode.rawValue)
         snapshot["projectCustomIconFiles"] = projectCustomIconFiles.isEmpty ? .removed : .stringDict(projectCustomIconFiles)
         snapshot["projectCustomIcons"] = projectCustomIcons.isEmpty ? .removed : .stringDict(projectCustomIcons)
         snapshot["aiGroupingIncludePatterns"] = .string(aiGroupingIncludePatterns)
@@ -1493,6 +1497,7 @@ final class Settings {
         persistIfChanged(.string(aiReviewProvider.rawValue), forKey: "aiReviewProvider")
         persistIfChanged(.stringDict(aiReviewModels), forKey: "aiReviewModels")
         persistIfChanged(.string(aiReviewModelSelectionJSON), forKey: "aiReviewModelSelectionJSON")
+        persistIfChanged(.string(aiReviewRuntimeMode.rawValue), forKey: "aiReviewRuntimeMode")
         persistIfChanged(projectCustomIconFiles.isEmpty ? .removed : .stringDict(projectCustomIconFiles), forKey: "projectCustomIconFiles")
         persistIfChanged(projectCustomIcons.isEmpty ? .removed : .stringDict(projectCustomIcons), forKey: "projectCustomIcons")
         persistIfChanged(.string(aiGroupingIncludePatterns), forKey: "aiGroupingIncludePatterns")
