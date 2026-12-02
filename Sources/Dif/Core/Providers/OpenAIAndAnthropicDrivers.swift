@@ -2,7 +2,7 @@ import Foundation
 
 /// Pure-Swift OpenAI-compatible HTTP API driver supporting both Chat Completions (`/v1/chat/completions`)
 /// and OpenAI Responses (`/v1/responses` including reasoning models) plus `/v1/models` discovery.
-struct OpenAICompatibleAPIDriver: T3ProviderDriver {
+struct OpenAICompatibleAPIDriver: StructuredOutputSupportingDriver {
     static let defaultBaseURL = URL(string: "https://api.openai.com/v1")!
 
     let kind: T3ProviderKind = .openAIAPI
@@ -23,12 +23,31 @@ struct OpenAICompatibleAPIDriver: T3ProviderDriver {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> any T3ProviderSession {
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection,
+            jsonSchema: nil
+        )
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        jsonSchema: String?
+    ) async throws -> any T3ProviderSession {
         try HTTPModelAPIDriverEngine.startSession(
             config: config,
             provider: .openAIAPI,
             defaultBaseURL: Self.defaultBaseURL,
             resumeSessionID: resumeSessionID,
-            modelSelection: modelSelection
+            modelSelection: modelSelection,
+            jsonSchema: jsonSchema
         )
     }
 
@@ -50,17 +69,33 @@ struct OpenAICompatibleAPIDriver: T3ProviderDriver {
     static func buildChatCompletionsBody(
         modelID: String,
         messages: [HTTPModelAPIMessage],
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        imageCache: ProviderEncodedImageCache? = nil,
+        jsonSchema: String? = nil
     ) -> JSONValue {
-        HTTPModelAPIDriverEngine.buildOpenAIChatBody(modelID: modelID, messages: messages, reasoningEffort: reasoningEffort)
+        HTTPModelAPIDriverEngine.buildOpenAIChatBody(
+            modelID: modelID,
+            messages: messages,
+            reasoningEffort: reasoningEffort,
+            imageCache: imageCache,
+            jsonSchema: jsonSchema
+        )
     }
 
     static func buildResponsesBody(
         modelID: String,
         messages: [HTTPModelAPIMessage],
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        imageCache: ProviderEncodedImageCache? = nil,
+        jsonSchema: String? = nil
     ) -> JSONValue {
-        HTTPModelAPIDriverEngine.buildOpenAIResponsesBody(modelID: modelID, messages: messages, reasoningEffort: reasoningEffort)
+        HTTPModelAPIDriverEngine.buildOpenAIResponsesBody(
+            modelID: modelID,
+            messages: messages,
+            reasoningEffort: reasoningEffort,
+            imageCache: imageCache,
+            jsonSchema: jsonSchema
+        )
     }
 
     static func parseAskQuestionToolCall(_ rawArguments: String, fallbackID: String = "ask-question") -> (title: String?, questions: [UserInputQuestion])? {
@@ -78,7 +113,7 @@ struct OpenAICompatibleAPIDriver: T3ProviderDriver {
 
 /// Pure-Swift Anthropic Messages API driver supporting `/v1/messages` (with extended `thinking` + text SSE streaming)
 /// and `/v1/models` discovery.
-struct AnthropicAPIDriver: T3ProviderDriver {
+struct AnthropicAPIDriver: StructuredOutputSupportingDriver {
     static let defaultBaseURL = URL(string: "https://api.anthropic.com/v1")!
 
     let kind: T3ProviderKind = .anthropicAPI
@@ -99,12 +134,31 @@ struct AnthropicAPIDriver: T3ProviderDriver {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> any T3ProviderSession {
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection,
+            jsonSchema: nil
+        )
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        jsonSchema: String?
+    ) async throws -> any T3ProviderSession {
         try HTTPModelAPIDriverEngine.startSession(
             config: config,
             provider: .anthropicAPI,
             defaultBaseURL: Self.defaultBaseURL,
             resumeSessionID: resumeSessionID,
-            modelSelection: modelSelection
+            modelSelection: modelSelection,
+            jsonSchema: jsonSchema
         )
     }
 
@@ -117,9 +171,17 @@ struct AnthropicAPIDriver: T3ProviderDriver {
     static func buildMessagesBody(
         modelID: String,
         messages: [HTTPModelAPIMessage],
-        reasoningEffort: String?
+        reasoningEffort: String?,
+        imageCache: ProviderEncodedImageCache? = nil,
+        jsonSchema: String? = nil
     ) -> JSONValue {
-        HTTPModelAPIDriverEngine.buildAnthropicMessagesBody(modelID: modelID, messages: messages, reasoningEffort: reasoningEffort)
+        HTTPModelAPIDriverEngine.buildAnthropicMessagesBody(
+            modelID: modelID,
+            messages: messages,
+            reasoningEffort: reasoningEffort,
+            imageCache: imageCache,
+            jsonSchema: jsonSchema
+        )
     }
 
     static func parseAnthropicModelsResponse(_ data: Data) throws -> [ProviderModelDescriptor] {
@@ -446,7 +508,8 @@ private enum HTTPModelAPIDriverEngine {
         provider: T3ProviderKind,
         defaultBaseURL: URL,
         resumeSessionID: String?,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        jsonSchema: String? = nil
     ) throws -> HTTPModelAPISession {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
@@ -462,7 +525,8 @@ private enum HTTPModelAPIDriverEngine {
             baseURL: baseURL,
             apiKey: apiKey,
             sessionID: ProviderInstanceConfig.nonEmpty(resumeSessionID) ?? UUID().uuidString,
-            initialModelSelection: modelSelection
+            initialModelSelection: modelSelection,
+            jsonSchema: jsonSchema
         )
     }
 
@@ -498,11 +562,23 @@ private enum HTTPModelAPIDriverEngine {
 
     // MARK: Request Builders
 
+    private static func parsedJSONSchemaObject(_ raw: String?) -> JSONValue? {
+        guard let trimmed = ProviderInstanceConfig.nonEmpty(raw),
+              let data = trimmed.data(using: .utf8),
+              let decoded = try? JSONValue.decode(from: data),
+              case .object = decoded else {
+            return nil
+        }
+        return decoded
+    }
+
     static func buildOpenAIChatBody(
         modelID: String,
         messages: [HTTPModelAPIMessage],
         reasoningEffort: String?,
-        includeAskQuestionTool: Bool = false
+        includeAskQuestionTool: Bool = false,
+        imageCache: ProviderEncodedImageCache? = nil,
+        jsonSchema: String? = nil
     ) -> JSONValue {
         var encodedMessages: [JSONValue] = []
         for msg in messages {
@@ -516,7 +592,7 @@ private enum HTTPModelAPIDriverEngine {
             case .assistant:
                 var assistantObj: [String: JSONValue] = [
                     "role": .string("assistant"),
-                    "content": msg.text.isEmpty && !msg.toolCalls.isEmpty ? .null : buildOpenAIChatContent(text: msg.text, attachments: msg.attachments),
+                    "content": msg.text.isEmpty && !msg.toolCalls.isEmpty ? .null : buildOpenAIChatContent(text: msg.text, attachments: msg.attachments, imageCache: imageCache),
                 ]
                 if !msg.toolCalls.isEmpty {
                     assistantObj["tool_calls"] = .array(msg.toolCalls.map { tc in
@@ -532,7 +608,7 @@ private enum HTTPModelAPIDriverEngine {
                 }
                 encodedMessages.append(.object(assistantObj))
             case .user:
-                let content = buildOpenAIChatContent(text: msg.text, attachments: msg.attachments)
+                let content = buildOpenAIChatContent(text: msg.text, attachments: msg.attachments, imageCache: imageCache)
                 encodedMessages.append(.object([
                     "role": .string("user"),
                     "content": content,
@@ -548,7 +624,16 @@ private enum HTTPModelAPIDriverEngine {
         if let effort = normalizedReasoningEffort(reasoningEffort) {
             obj["reasoning_effort"] = .string(effort)
         }
-        if includeAskQuestionTool {
+        if let schemaObj = parsedJSONSchemaObject(jsonSchema) {
+            obj["response_format"] = .object([
+                "type": .string("json_schema"),
+                "json_schema": .object([
+                    "name": .string("structured_output"),
+                    "strict": .bool(true),
+                    "schema": schemaObj,
+                ]),
+            ])
+        } else if includeAskQuestionTool {
             obj["tools"] = .array([
                 .object([
                     "type": .string("function"),
@@ -567,7 +652,9 @@ private enum HTTPModelAPIDriverEngine {
         modelID: String,
         messages: [HTTPModelAPIMessage],
         reasoningEffort: String?,
-        includeAskQuestionTool: Bool = false
+        includeAskQuestionTool: Bool = false,
+        imageCache: ProviderEncodedImageCache? = nil,
+        jsonSchema: String? = nil
     ) -> JSONValue {
         var inputItems: [JSONValue] = []
         for msg in messages {
@@ -580,7 +667,7 @@ private enum HTTPModelAPIDriverEngine {
                 ]))
             case .assistant:
                 if !msg.text.isEmpty || msg.toolCalls.isEmpty {
-                    let contentParts = buildOpenAIResponsesContentParts(role: .assistant, text: msg.text, attachments: msg.attachments)
+                    let contentParts = buildOpenAIResponsesContentParts(role: .assistant, text: msg.text, attachments: msg.attachments, imageCache: imageCache)
                     inputItems.append(.object([
                         "role": .string("assistant"),
                         "content": .array(contentParts),
@@ -595,7 +682,7 @@ private enum HTTPModelAPIDriverEngine {
                     ]))
                 }
             case .user:
-                let contentParts = buildOpenAIResponsesContentParts(role: .user, text: msg.text, attachments: msg.attachments)
+                let contentParts = buildOpenAIResponsesContentParts(role: .user, text: msg.text, attachments: msg.attachments, imageCache: imageCache)
                 inputItems.append(.object([
                     "role": .string("user"),
                     "content": .array(contentParts),
@@ -613,7 +700,16 @@ private enum HTTPModelAPIDriverEngine {
                 "summary": .string("auto"),
             ])
         }
-        if includeAskQuestionTool {
+        if let schemaObj = parsedJSONSchemaObject(jsonSchema) {
+            obj["text"] = .object([
+                "format": .object([
+                    "type": .string("json_schema"),
+                    "name": .string("structured_output"),
+                    "strict": .bool(true),
+                    "schema": schemaObj,
+                ]),
+            ])
+        } else if includeAskQuestionTool {
             obj["tools"] = .array([
                 .object([
                     "type": .string("function"),
@@ -630,7 +726,9 @@ private enum HTTPModelAPIDriverEngine {
         modelID: String,
         messages: [HTTPModelAPIMessage],
         reasoningEffort: String?,
-        includeAskQuestionTool: Bool = false
+        includeAskQuestionTool: Bool = false,
+        imageCache: ProviderEncodedImageCache? = nil,
+        jsonSchema: String? = nil
     ) -> JSONValue {
         var encodedMessages: [JSONValue] = []
         var idx = 0
@@ -665,7 +763,7 @@ private enum HTTPModelAPIDriverEngine {
                     }
                 }
                 if !msg.text.isEmpty || msg.toolCalls.isEmpty {
-                    blocks.append(contentsOf: buildAnthropicContentBlocks(text: msg.text, attachments: msg.attachments))
+                    blocks.append(contentsOf: buildAnthropicContentBlocks(text: msg.text, attachments: msg.attachments, imageCache: imageCache))
                 }
                 for tc in msg.toolCalls {
                     let inputVal: JSONValue
@@ -688,7 +786,7 @@ private enum HTTPModelAPIDriverEngine {
                     "content": .array(blocks),
                 ]))
             case .user:
-                let parts = buildAnthropicContentBlocks(text: msg.text, attachments: msg.attachments)
+                let parts = buildAnthropicContentBlocks(text: msg.text, attachments: msg.attachments, imageCache: imageCache)
                 encodedMessages.append(.object([
                     "role": .string("user"),
                     "content": .array(parts),
@@ -714,7 +812,11 @@ private enum HTTPModelAPIDriverEngine {
                 "budget_tokens": .int(budget),
             ])
         }
-        if includeAskQuestionTool {
+        if let trimmedSchema = ProviderInstanceConfig.nonEmpty(jsonSchema) {
+            obj["system"] = .string(
+                "Return ONLY valid JSON conforming strictly to this JSON Schema (no markdown fences or commentary):\n\(trimmedSchema)"
+            )
+        } else if includeAskQuestionTool {
             obj["tools"] = .array([
                 .object([
                     "name": .string(askQuestionToolName),
@@ -739,7 +841,7 @@ private enum HTTPModelAPIDriverEngine {
             return "[\(att.name)]\n\(inline)"
         }
         if let path = ProviderInstanceConfig.nonEmpty(att.path) {
-            if let fileText = try? String(contentsOfFile: path, encoding: .utf8), fileText.count <= 64_000 {
+            if let fileText = ProviderAttachmentEncoder.readBoundedTextFile(at: path, maxBytes: 64_000) {
                 return "[\(att.name)]\n\(fileText)"
             }
             return "[Attached file: \(path)]"
@@ -754,18 +856,18 @@ private enum HTTPModelAPIDriverEngine {
         return text.isEmpty ? joined : "\(text)\n\n\(joined)"
     }
 
-    private static func imageBase64AndMime(for attachment: ChatAttachment) -> (mime: String, base64: String)? {
-        guard attachment.kind == .image else { return nil }
-        let mime = ProviderInstanceConfig.nonEmpty(attachment.mimeType) ?? "image/png"
-        if let path = ProviderInstanceConfig.nonEmpty(attachment.path),
-           let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           !data.isEmpty {
-            return (mime, data.base64EncodedString())
-        }
-        return nil
+    private static func encodedImage(
+        for attachment: ChatAttachment,
+        imageCache: ProviderEncodedImageCache?
+    ) -> ProviderEncodedImage? {
+        try? ProviderAttachmentEncoder.encodeImage(for: attachment, cache: imageCache)
     }
 
-    private static func buildOpenAIChatContent(text: String, attachments: [ChatAttachment]) -> JSONValue {
+    private static func buildOpenAIChatContent(
+        text: String,
+        attachments: [ChatAttachment],
+        imageCache: ProviderEncodedImageCache?
+    ) -> JSONValue {
         if ImageReferenceCodec.containsImageReferences(in: text) {
             let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: text, attachments: attachments)
             var parts: [JSONValue] = []
@@ -776,10 +878,10 @@ private enum HTTPModelAPIDriverEngine {
                         parts.append(.object(["type": .string("text"), "text": .string(chunk)]))
                     }
                 case .attachment(let att):
-                    if let img = imageBase64AndMime(for: att) {
+                    if let img = encodedImage(for: att, imageCache: imageCache) {
                         parts.append(.object([
                             "type": .string("image_url"),
-                            "image_url": .object(["url": .string("data:\(img.mime);base64,\(img.base64)")]),
+                            "image_url": .object(["url": .string(img.dataURI)]),
                         ]))
                     } else if att.kind != .image, let nonImg = formatNonImageAttachment(att) {
                         parts.append(.object(["type": .string("text"), "text": .string(nonImg)]))
@@ -790,7 +892,7 @@ private enum HTTPModelAPIDriverEngine {
         }
 
         let effectiveText = enrichedUserText(text: text, attachments: attachments)
-        let images = attachments.compactMap { imageBase64AndMime(for: $0) }
+        let images = attachments.compactMap { encodedImage(for: $0, imageCache: imageCache) }
         guard !images.isEmpty else {
             return .string(effectiveText)
         }
@@ -801,7 +903,7 @@ private enum HTTPModelAPIDriverEngine {
         for img in images {
             parts.append(.object([
                 "type": .string("image_url"),
-                "image_url": .object(["url": .string("data:\(img.mime);base64,\(img.base64)")]),
+                "image_url": .object(["url": .string(img.dataURI)]),
             ]))
         }
         return .array(parts)
@@ -810,7 +912,8 @@ private enum HTTPModelAPIDriverEngine {
     private static func buildOpenAIResponsesContentParts(
         role: HTTPModelAPIMessage.Role,
         text: String,
-        attachments: [ChatAttachment]
+        attachments: [ChatAttachment],
+        imageCache: ProviderEncodedImageCache?
     ) -> [JSONValue] {
         let textType = role == .assistant ? "output_text" : "input_text"
         if role == .user, ImageReferenceCodec.containsImageReferences(in: text) {
@@ -823,10 +926,10 @@ private enum HTTPModelAPIDriverEngine {
                         parts.append(.object(["type": .string(textType), "text": .string(chunk)]))
                     }
                 case .attachment(let att):
-                    if let img = imageBase64AndMime(for: att) {
+                    if let img = encodedImage(for: att, imageCache: imageCache) {
                         parts.append(.object([
                             "type": .string("input_image"),
-                            "image_url": .string("data:\(img.mime);base64,\(img.base64)"),
+                            "image_url": .string(img.dataURI),
                         ]))
                     } else if att.kind != .image, let nonImg = formatNonImageAttachment(att) {
                         parts.append(.object(["type": .string(textType), "text": .string(nonImg)]))
@@ -843,10 +946,10 @@ private enum HTTPModelAPIDriverEngine {
         }
         if role == .user {
             for att in attachments {
-                if let img = imageBase64AndMime(for: att) {
+                if let img = encodedImage(for: att, imageCache: imageCache) {
                     parts.append(.object([
                         "type": .string("input_image"),
-                        "image_url": .string("data:\(img.mime);base64,\(img.base64)"),
+                        "image_url": .string(img.dataURI),
                     ]))
                 }
             }
@@ -854,7 +957,11 @@ private enum HTTPModelAPIDriverEngine {
         return parts
     }
 
-    private static func buildAnthropicContentBlocks(text: String, attachments: [ChatAttachment]) -> [JSONValue] {
+    private static func buildAnthropicContentBlocks(
+        text: String,
+        attachments: [ChatAttachment],
+        imageCache: ProviderEncodedImageCache?
+    ) -> [JSONValue] {
         if ImageReferenceCodec.containsImageReferences(in: text) {
             let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: text, attachments: attachments)
             var parts: [JSONValue] = []
@@ -865,12 +972,12 @@ private enum HTTPModelAPIDriverEngine {
                         parts.append(.object(["type": .string("text"), "text": .string(chunk)]))
                     }
                 case .attachment(let att):
-                    if let img = imageBase64AndMime(for: att) {
+                    if let img = encodedImage(for: att, imageCache: imageCache) {
                         parts.append(.object([
                             "type": .string("image"),
                             "source": .object([
                                 "type": .string("base64"),
-                                "media_type": .string(img.mime),
+                                "media_type": .string(img.mimeType),
                                 "data": .string(img.base64),
                             ]),
                         ]))
@@ -885,12 +992,12 @@ private enum HTTPModelAPIDriverEngine {
         let effectiveText = enrichedUserText(text: text, attachments: attachments)
         var parts: [JSONValue] = []
         for att in attachments {
-            if let img = imageBase64AndMime(for: att) {
+            if let img = encodedImage(for: att, imageCache: imageCache) {
                 parts.append(.object([
                     "type": .string("image"),
                     "source": .object([
                         "type": .string("base64"),
-                        "media_type": .string(img.mime),
+                        "media_type": .string(img.mimeType),
                         "data": .string(img.base64),
                     ]),
                 ]))
@@ -1062,7 +1169,8 @@ final class HTTPModelAPISession: T3ProviderSession, @unchecked Sendable {
         baseURL: URL,
         apiKey: String?,
         sessionID: String,
-        initialModelSelection: ModelSelection?
+        initialModelSelection: ModelSelection?,
+        jsonSchema: String? = nil
     ) {
         self.sessionID = sessionID
         self.provider = provider
@@ -1072,8 +1180,13 @@ final class HTTPModelAPISession: T3ProviderSession, @unchecked Sendable {
             baseURL: baseURL,
             apiKey: apiKey,
             sessionID: sessionID,
-            initialModelSelection: initialModelSelection
+            initialModelSelection: initialModelSelection,
+            jsonSchema: jsonSchema
         )
+    }
+
+    func imageCacheStats() async -> (hits: Int, misses: Int) {
+        await actor.imageCacheStats()
     }
 
     func sendPrompt(
@@ -1122,12 +1235,25 @@ private struct HTTPStreamRoundOutcome: Sendable {
     var didComplete: Bool
 }
 
-private struct HTTPStreamToolCallAccumulator {
+struct HTTPStreamToolCallAccumulator: Sendable {
     var openAIChatByIndex: [Int: (id: String, name: String, args: String)] = [:]
     var openAIResponsesByItemID: [String: (callID: String, name: String, args: String)] = [:]
+    var openAIResponsesOrder: [String] = []
     var anthropicBlockByIndex: [Int: (type: String, id: String, name: String, buffer: String, signature: String)] = [:]
     var finalizedAnthropicThinking: [HTTPModelAPIThinkingBlock] = []
     var finalizedAnthropicToolCalls: [HTTPModelAPIToolCall] = []
+
+    /// Deduplicates full-name repetitions emitted by OpenAI-compatible proxies (e.g. DeepSeek/OpenRouter/vLLM)
+    /// while preserving standard incremental chunk streaming.
+    static func mergeStreamedFunctionName(existing: String, incoming: String) -> String {
+        guard !incoming.isEmpty else { return existing }
+        if existing.isEmpty { return incoming }
+        if incoming == existing { return existing }
+        if incoming.count > existing.count && incoming.hasPrefix(existing) {
+            return incoming
+        }
+        return existing + incoming
+    }
 
     mutating func ingestOpenAIFrame(
         payload: String,
@@ -1146,10 +1272,13 @@ private struct HTTPStreamToolCallAccumulator {
             switch type {
             case "response.output_item.added":
                 if let item = json["item"], item["type"]?.stringValue == "function_call" {
-                    let itemID = item["id"]?.stringValue ?? item["call_id"]?.stringValue ?? "fc-\(openAIResponsesByItemID.count)"
+                    let itemID = item["id"]?.stringValue ?? item["call_id"]?.stringValue ?? "fc-\(openAIResponsesOrder.count)"
                     let callID = item["call_id"]?.stringValue ?? itemID
                     let name = item["name"]?.stringValue ?? ""
                     let args = item["arguments"]?.stringValue ?? ""
+                    if openAIResponsesByItemID[itemID] == nil {
+                        openAIResponsesOrder.append(itemID)
+                    }
                     openAIResponsesByItemID[itemID] = (callID, name, args)
                 }
             case "response.function_call_arguments.delta":
@@ -1173,6 +1302,9 @@ private struct HTTPStreamToolCallAccumulator {
                     let name = item["name"]?.stringValue ?? ""
                     let args = item["arguments"]?.stringValue ?? ""
                     if !itemID.isEmpty {
+                        if openAIResponsesByItemID[itemID] == nil {
+                            openAIResponsesOrder.append(itemID)
+                        }
                         openAIResponsesByItemID[itemID] = (callID, name, args)
                     }
                 }
@@ -1191,7 +1323,7 @@ private struct HTTPStreamToolCallAccumulator {
                     entry.id = tcID
                 }
                 if let fnName = tcDelta["function"]?["name"]?.stringValue, !fnName.isEmpty {
-                    entry.name += fnName
+                    entry.name = Self.mergeStreamedFunctionName(existing: entry.name, incoming: fnName)
                 }
                 if let fnArgs = tcDelta["function"]?["arguments"]?.stringValue {
                     entry.args += fnArgs
@@ -1276,9 +1408,14 @@ private struct HTTPStreamToolCallAccumulator {
             }
             return calls
         case .openAIResponses:
-            return openAIResponsesByItemID.values
-                .filter { !$0.name.isEmpty }
-                .map { HTTPModelAPIToolCall(id: $0.callID, name: $0.name, argumentsJSON: $0.args.isEmpty ? "{}" : $0.args) }
+            return openAIResponsesOrder.compactMap { itemID in
+                guard let entry = openAIResponsesByItemID[itemID], !entry.name.isEmpty else { return nil }
+                return HTTPModelAPIToolCall(
+                    id: entry.callID,
+                    name: entry.name,
+                    argumentsJSON: entry.args.isEmpty ? "{}" : entry.args
+                )
+            }
         case .openAIChat, .auto:
             return openAIChatByIndex.keys.sorted().compactMap { idx in
                 guard let entry = openAIChatByIndex[idx], !entry.name.isEmpty else { return nil }
@@ -1294,14 +1431,17 @@ private actor HTTPModelAPISessionActor {
     private let baseURL: URL
     private let apiKey: String?
     private let sessionID: String
+    private let jsonSchema: String?
     private var modelSelection: ModelSelection?
     private var history: [HTTPModelAPIMessage] = []
+    private let imageCache = ProviderEncodedImageCache()
     private var activeRequestID: UUID?
     private var activeTask: Task<HTTPStreamRoundOutcome, Error>?
-    private var pendingUserInputs: [String: CheckedContinuation<[String: [String]], Never>] = [:]
+    private var pendingReplies = ProviderPendingReplyStore()
     private var supportsAskQuestionTool = true
+    private var supportsStructuredResponseFormat = true
     private var isClosed = false
-    private var activeRoundSession: URLSession?
+    private var activeStreamCancel: (@Sendable () -> Void)?
 
     init(
         provider: T3ProviderKind,
@@ -1309,14 +1449,20 @@ private actor HTTPModelAPISessionActor {
         baseURL: URL,
         apiKey: String?,
         sessionID: String,
-        initialModelSelection: ModelSelection?
+        initialModelSelection: ModelSelection?,
+        jsonSchema: String? = nil
     ) {
         self.provider = provider
         self.config = config
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.sessionID = sessionID
+        self.jsonSchema = jsonSchema
         self.modelSelection = initialModelSelection
+    }
+
+    func imageCacheStats() -> (hits: Int, misses: Int) {
+        imageCache.stats
     }
 
     func updateModelSelection(_ selection: ModelSelection) {
@@ -1324,8 +1470,18 @@ private actor HTTPModelAPISessionActor {
     }
 
     func respondToUserInput(requestID: String, answers: [String: [String]]) {
-        if let cont = pendingUserInputs.removeValue(forKey: requestID) {
-            cont.resume(returning: answers)
+        pendingReplies.resolveUserInput(id: requestID, answers: answers)
+    }
+
+    private func cancelPendingUserInput(requestID: String) {
+        pendingReplies.cancel(id: requestID)
+    }
+
+    private func registerActiveStreamCancel(requestID: UUID, cancel: @escaping @Sendable () -> Void) {
+        if isClosed || activeRequestID != requestID {
+            cancel()
+        } else {
+            activeStreamCancel = cancel
         }
     }
 
@@ -1333,24 +1489,17 @@ private actor HTTPModelAPISessionActor {
         activeTask?.cancel()
         activeTask = nil
         activeRequestID = nil
-        if let roundSession = activeRoundSession {
-            activeRoundSession = nil
-            roundSession.getAllTasks { tasks in
-                for task in tasks {
-                    task.cancel()
-                }
-            }
+        if let cancel = activeStreamCancel {
+            activeStreamCancel = nil
+            cancel()
         }
-        let pending = pendingUserInputs
-        pendingUserInputs.removeAll()
-        for (_, cont) in pending {
-            cont.resume(returning: [:])
-        }
+        pendingReplies.drainAll()
     }
 
     func close() {
         isClosed = true
         interrupt()
+        imageCache.clear()
     }
 
     func sendPrompt(
@@ -1380,12 +1529,16 @@ private actor HTTPModelAPISessionActor {
 
         var finalReplyParts: [String] = []
         var anyFailed = false
+        var emittedTerminalTurnEvent = false
         var terminalStopReason: String?
         let maxToolRounds = 6
+        let hasJSONSchema = ProviderInstanceConfig.nonEmpty(jsonSchema) != nil
 
         for _ in 0..<maxToolRounds {
             try Task.checkCancellation()
             guard !isClosed else { throw CancellationError() }
+            let effectiveSchema = (hasJSONSchema && supportsStructuredResponseFormat) ? jsonSchema : nil
+            let shouldIncludeAskQuestion = !hasJSONSchema && supportsAskQuestionTool
             var outcome: HTTPStreamRoundOutcome
             do {
                 outcome = try await runSingleStreamRound(
@@ -1393,11 +1546,27 @@ private actor HTTPModelAPISessionActor {
                     wireProtocol: wireProtocol,
                     messages: turnMessages,
                     reasoningEffort: activeSelection?.reasoningEffort,
-                    includeAskQuestionTool: supportsAskQuestionTool,
+                    includeAskQuestionTool: shouldIncludeAskQuestion,
+                    jsonSchema: effectiveSchema,
                     onDelta: onDelta
                 )
             } catch let ProviderDriverError.protocolError(_, detail)
-                where supportsAskQuestionTool
+                where effectiveSchema != nil
+                    && (detail.lowercased().contains("response_format") || detail.lowercased().contains("json_schema") || detail.lowercased().contains("unsupported")) {
+                try Task.checkCancellation()
+                guard !isClosed else { throw CancellationError() }
+                supportsStructuredResponseFormat = false
+                outcome = try await runSingleStreamRound(
+                    modelID: resolvedModelID,
+                    wireProtocol: wireProtocol,
+                    messages: turnMessages,
+                    reasoningEffort: activeSelection?.reasoningEffort,
+                    includeAskQuestionTool: false,
+                    jsonSchema: nil,
+                    onDelta: onDelta
+                )
+            } catch let ProviderDriverError.protocolError(_, detail)
+                where shouldIncludeAskQuestion
                     && (detail.lowercased().contains("tool") || detail.lowercased().contains("function") || detail.lowercased().contains("unsupported")) {
                 try Task.checkCancellation()
                 guard !isClosed else { throw CancellationError() }
@@ -1409,6 +1578,7 @@ private actor HTTPModelAPISessionActor {
                     messages: turnMessages,
                     reasoningEffort: activeSelection?.reasoningEffort,
                     includeAskQuestionTool: false,
+                    jsonSchema: nil,
                     onDelta: onDelta
                 )
             }
@@ -1418,11 +1588,13 @@ private actor HTTPModelAPISessionActor {
             }
             if outcome.didFail {
                 anyFailed = true
+                emittedTerminalTurnEvent = true
                 break
             }
 
             let askCalls = outcome.toolCalls.filter { $0.name == HTTPModelAPIDriverEngine.askQuestionToolName }
             if askCalls.isEmpty {
+                emittedTerminalTurnEvent = true
                 if outcome.didComplete {
                     onDelta(.turnCompleted(stopReason: terminalStopReason ?? "end_turn"))
                 } else {
@@ -1455,11 +1627,11 @@ private actor HTTPModelAPISessionActor {
                     ))
                     let answers: [String: [String]] = await withTaskCancellationHandler {
                         await withCheckedContinuation { cont in
-                            pendingUserInputs[call.id] = cont
+                            pendingReplies.registerUserInput(id: call.id, continuation: cont)
                         }
                     } onCancel: {
                         Task { [weak self] in
-                            await self?.respondToUserInput(requestID: call.id, answers: [:])
+                            await self?.cancelPendingUserInput(requestID: call.id)
                         }
                     }
                     try Task.checkCancellation()
@@ -1510,6 +1682,10 @@ private actor HTTPModelAPISessionActor {
             terminalStopReason = nil
         }
 
+        if !emittedTerminalTurnEvent && !anyFailed {
+            onDelta(.turnCompleted(stopReason: "max_tool_rounds"))
+        }
+
         let joinedReply = finalReplyParts.joined()
         if !anyFailed, !joinedReply.isEmpty {
             history.append(userMessage)
@@ -1523,6 +1699,7 @@ private actor HTTPModelAPISessionActor {
         messages: [HTTPModelAPIMessage],
         reasoningEffort: String?,
         includeAskQuestionTool: Bool,
+        jsonSchema: String?,
         onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void
     ) async throws -> HTTPStreamRoundOutcome {
         let bodyJSON: JSONValue = switch wireProtocol {
@@ -1531,21 +1708,27 @@ private actor HTTPModelAPISessionActor {
                 modelID: modelID,
                 messages: messages,
                 reasoningEffort: reasoningEffort,
-                includeAskQuestionTool: includeAskQuestionTool
+                includeAskQuestionTool: includeAskQuestionTool,
+                imageCache: imageCache,
+                jsonSchema: jsonSchema
             )
         case .openAIResponses:
             HTTPModelAPIDriverEngine.buildOpenAIResponsesBody(
                 modelID: modelID,
                 messages: messages,
                 reasoningEffort: reasoningEffort,
-                includeAskQuestionTool: includeAskQuestionTool
+                includeAskQuestionTool: includeAskQuestionTool,
+                imageCache: imageCache,
+                jsonSchema: jsonSchema
             )
         case .openAIChat, .auto:
             HTTPModelAPIDriverEngine.buildOpenAIChatBody(
                 modelID: modelID,
                 messages: messages,
                 reasoningEffort: reasoningEffort,
-                includeAskQuestionTool: includeAskQuestionTool
+                includeAskQuestionTool: includeAskQuestionTool,
+                imageCache: imageCache,
+                jsonSchema: jsonSchema
             )
         }
 
@@ -1568,24 +1751,25 @@ private actor HTTPModelAPISessionActor {
         try Task.checkCancellation()
         guard !isClosed else { throw CancellationError() }
 
-        // Create a dedicated ephemeral URLSession per round and invalidate it only inside `streamTask`'s defer
-        // so `close()`/`interrupt()` cancellation never races with `session.bytes(for:)` task creation.
-        let session = HTTPModelAPIDriverEngine.makeURLSession(timeout: 240)
         let providerKind = self.provider
         let reqID = UUID()
         self.activeRequestID = reqID
-        self.activeRoundSession = session
-        let streamTask = Task<HTTPStreamRoundOutcome, Error> {
-            defer { session.invalidateAndCancel() }
+        self.activeStreamCancel = nil
+        let streamTask = Task<HTTPStreamRoundOutcome, Error> { [weak self] in
             try Task.checkCancellation()
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw ProviderDriverError.protocolError(providerKind, detail: "Invalid HTTP response")
-            }
+            let opened = try await HTTPChunkStreamSession.open(
+                request: request,
+                timeoutIntervalForRequest: 240,
+                timeoutIntervalForResource: 300
+            )
+            defer { opened.cancel() }
+            await self?.registerActiveStreamCancel(requestID: reqID, cancel: opened.cancel)
+
+            let http = opened.httpResponse
             guard (200..<300).contains(http.statusCode) else {
                 var errorBytes = Data()
-                for try await b in bytes {
-                    errorBytes.append(b)
+                for try await chunk in opened.chunks {
+                    errorBytes.append(chunk)
                     if errorBytes.count > 16_384 { break }
                 }
                 let detail = HTTPModelAPIDriverEngine.extractErrorMessage(from: errorBytes) ?? "HTTP \(http.statusCode)"
@@ -1597,23 +1781,10 @@ private actor HTTPModelAPISessionActor {
 
             var sse = SSEFrameParser()
             var accumulator = HTTPStreamToolCallAccumulator()
-            var chunk = Data()
             var assistantChunks: [String] = []
             var didComplete = false
             var didFail = false
-            var isThinking = false
-            var thinkingStart: Date?
-
-            @Sendable func emitDelta(_ d: ProviderStreamDelta) {
-                onDelta(d)
-            }
-
-            func finishThinkingIfNeeded() {
-                guard isThinking else { return }
-                isThinking = false
-                emitDelta(.thinkingFinished(durationSeconds: max(0, thinkingStart.map { Date().timeIntervalSince($0) } ?? 0)))
-                thinkingStart = nil
-            }
+            var thinkingTimer = ProviderThinkingTimer()
 
             func processFrame(_ frame: SSEFrameParser.Frame) {
                 let deltas: [ProviderStreamDelta] = switch wireProtocol {
@@ -1625,40 +1796,27 @@ private actor HTTPModelAPISessionActor {
                 for delta in deltas {
                     switch delta {
                     case .thinkingDelta:
-                        if !isThinking {
-                            isThinking = true
-                            thinkingStart = Date()
-                        }
-                        emitDelta(delta)
+                        thinkingTimer.noteThinkingDelta()
+                        onDelta(delta)
                     case .messageDelta(let text):
-                        finishThinkingIfNeeded()
+                        thinkingTimer.finishIfNeeded(onDelta: onDelta)
                         assistantChunks.append(text)
-                        emitDelta(delta)
+                        onDelta(delta)
                     case .turnCompleted:
-                        finishThinkingIfNeeded()
+                        thinkingTimer.finishIfNeeded(onDelta: onDelta)
                         didComplete = true
                     case .turnFailed:
-                        finishThinkingIfNeeded()
+                        thinkingTimer.finishIfNeeded(onDelta: onDelta)
                         didFail = true
-                        emitDelta(delta)
+                        onDelta(delta)
                     default:
-                        emitDelta(delta)
+                        onDelta(delta)
                     }
                 }
             }
 
-            for try await byte in bytes {
+            for try await chunk in opened.chunks {
                 try Task.checkCancellation()
-                chunk.append(byte)
-                if chunk.count >= 512 || byte == 0x0A {
-                    let batch = chunk
-                    chunk.removeAll(keepingCapacity: true)
-                    for frame in sse.append(batch) {
-                        processFrame(frame)
-                    }
-                }
-            }
-            if !chunk.isEmpty {
                 for frame in sse.append(chunk) {
                     processFrame(frame)
                 }
@@ -1667,7 +1825,7 @@ private actor HTTPModelAPISessionActor {
                 processFrame(frame)
             }
 
-            finishThinkingIfNeeded()
+            thinkingTimer.finishIfNeeded(onDelta: onDelta)
             return HTTPStreamRoundOutcome(
                 replyText: assistantChunks.joined(),
                 toolCalls: accumulator.collectedToolCalls(for: wireProtocol),
@@ -1682,7 +1840,7 @@ private actor HTTPModelAPISessionActor {
             if self.activeRequestID == reqID {
                 self.activeTask = nil
                 self.activeRequestID = nil
-                self.activeRoundSession = nil
+                self.activeStreamCancel = nil
             }
         }
 
@@ -1690,10 +1848,8 @@ private actor HTTPModelAPISessionActor {
             try await streamTask.value
         } onCancel: {
             streamTask.cancel()
-            session.getAllTasks { tasks in
-                for task in tasks {
-                    task.cancel()
-                }
+            Task { [weak self] in
+                await self?.interrupt()
             }
         }
     }

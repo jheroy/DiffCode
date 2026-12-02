@@ -194,6 +194,7 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
                 }
                 if !remoteCommands.isEmpty { break }
             }
+            await conn.close()
         }
 
         let dirCommands = ProviderRegistry.ProviderCommandDiscovery.scanMarkdownCommands(in: commandDirs)
@@ -224,8 +225,13 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             initialRuntimeMode: runtimeMode,
             initialModelSelection: modelSelection
         )
-        try await session.initializeSession(resumeSessionID: resumeSessionID)
-        return session
+        do {
+            try await session.initializeSession(resumeSessionID: resumeSessionID)
+            return session
+        } catch {
+            await session.close()
+            throw error
+        }
     }
 
     func forkSession(
@@ -293,8 +299,13 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         if let endpoint = config.endpointURL {
             let password = Self.resolvedServerPassword(config: config, generateIfMissing: false) ?? ""
             let conn = OpenCodeServerConnection(baseURL: endpoint, password: password, ownedProcess: nil)
-            try await conn.verifyServer()
-            return conn
+            do {
+                try await conn.verifyServer()
+                return conn
+            } catch {
+                await conn.close()
+                throw error
+            }
         }
 
         guard let exe = resolveExecutablePath(config: config) else {
@@ -313,10 +324,21 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
             workingDirectory: cwd
         )
 
-        let baseURL = try await Self.waitForListeningURL(process: proc, fallbackPort: port)
+        let baseURL: URL
+        do {
+            baseURL = try await Self.waitForListeningURL(process: proc, fallbackPort: port)
+        } catch {
+            proc.terminate()
+            throw error
+        }
         let conn = OpenCodeServerConnection(baseURL: baseURL, password: password, ownedProcess: proc)
-        try await conn.verifyServer()
-        return conn
+        do {
+            try await conn.verifyServer()
+            return conn
+        } catch {
+            await conn.close()
+            throw error
+        }
     }
 
     static func resolvedServerPassword(config: ProviderInstanceConfig, generateIfMissing: Bool = false) -> String? {
@@ -419,9 +441,13 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         return UInt16(bigEndian: addr.sin_port)
     }
 
+    private static let listeningURLRegex = try! NSRegularExpression(pattern: #"https?://\S+"#)
+
     static func parseListeningURL(from line: String) -> URL? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let range = trimmed.range(of: #"https?://[^\s]+"#, options: .regularExpression) else {
+        guard !trimmed.isEmpty,
+              let match = listeningURLRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+              let range = Range(match.range, in: trimmed) else {
             return nil
         }
         return URL(string: String(trimmed[range]))
@@ -884,40 +910,92 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
     }
 }
 
-/// Pure LF-delimited SSE frame accumulator (`event:` + `data:` blocks separated by blank lines).
+/// Pure LF-delimited SSE frame accumulator (`event:` + `data:` blocks separated by blank lines)
+/// with bounded line/event buffering and linear-time chunk scanning.
 struct SSEFrameParser: Sendable {
+    static let defaultMaxLineBytes = 4 * 1024 * 1024
+    static let defaultMaxEventDataBytes = 16 * 1024 * 1024
+
     struct Frame: Equatable, Sendable {
         var event: String?
         var data: String
     }
 
+    private let maxLineBytes: Int
+    private let maxEventDataBytes: Int
     private var lineBuffer = Data()
+    private var discardingOversizedLine = false
     private var currentEvent: String?
     private var currentDataLines: [String] = []
+    private var currentDataBytes = 0
+
+    init(
+        maxLineBytes: Int = SSEFrameParser.defaultMaxLineBytes,
+        maxEventDataBytes: Int = SSEFrameParser.defaultMaxEventDataBytes
+    ) {
+        self.maxLineBytes = max(1024, maxLineBytes)
+        self.maxEventDataBytes = max(4096, maxEventDataBytes)
+    }
 
     mutating func append(_ chunk: Data) -> [Frame] {
+        guard !chunk.isEmpty else { return [] }
         var frames: [Frame] = []
-        lineBuffer.append(chunk)
-        while let nlIndex = lineBuffer.firstIndex(of: 0x0A) {
-            var rawLine = lineBuffer[lineBuffer.startIndex..<nlIndex]
-            lineBuffer.removeSubrange(lineBuffer.startIndex...nlIndex)
-            if rawLine.last == 0x0D { rawLine = rawLine.dropLast() }
-            let line = String(decoding: rawLine, as: UTF8.self)
-            if let emitted = processLine(line) {
-                frames.append(emitted)
+
+        if discardingOversizedLine {
+            if let nlInChunk = chunk.firstIndex(of: 0x0A) {
+                discardingOversizedLine = false
+                let after = chunk.index(after: nlInChunk)
+                if after < chunk.endIndex {
+                    lineBuffer.append(chunk[after...])
+                }
+            } else {
+                return []
             }
+        } else {
+            lineBuffer.append(chunk)
+        }
+
+        var scanStart = lineBuffer.startIndex
+        while let nlIndex = lineBuffer[scanStart...].firstIndex(of: 0x0A) {
+            var rawLine = lineBuffer[scanStart..<nlIndex]
+            scanStart = lineBuffer.index(after: nlIndex)
+            if rawLine.last == 0x0D { rawLine = rawLine.dropLast() }
+            if rawLine.count <= maxLineBytes {
+                let line = String(decoding: rawLine, as: UTF8.self)
+                if let emitted = processLine(line) {
+                    frames.append(emitted)
+                }
+            }
+        }
+
+        if scanStart > lineBuffer.startIndex {
+            if scanStart == lineBuffer.endIndex {
+                lineBuffer.removeAll(keepingCapacity: true)
+            } else {
+                lineBuffer.removeSubrange(lineBuffer.startIndex..<scanStart)
+            }
+        }
+
+        if lineBuffer.count > maxLineBytes {
+            lineBuffer.removeAll(keepingCapacity: false)
+            discardingOversizedLine = true
         }
         return frames
     }
 
     mutating func finish() -> [Frame] {
         var frames: [Frame] = []
-        if !lineBuffer.isEmpty {
-            let line = String(decoding: lineBuffer, as: UTF8.self)
+        if !discardingOversizedLine && !lineBuffer.isEmpty && lineBuffer.count <= maxLineBytes {
+            var tail = lineBuffer[...]
+            if tail.last == 0x0D { tail = tail.dropLast() }
+            let line = String(decoding: tail, as: UTF8.self)
             lineBuffer.removeAll()
             if let emitted = processLine(line) {
                 frames.append(emitted)
             }
+        } else {
+            lineBuffer.removeAll()
+            discardingOversizedLine = false
         }
         if let emitted = processLine("") {
             frames.append(emitted)
@@ -929,11 +1007,13 @@ struct SSEFrameParser: Sendable {
         if line.isEmpty {
             guard !currentDataLines.isEmpty else {
                 currentEvent = nil
+                currentDataBytes = 0
                 return nil
             }
             let frame = Frame(event: currentEvent, data: currentDataLines.joined(separator: "\n"))
             currentEvent = nil
             currentDataLines.removeAll(keepingCapacity: true)
+            currentDataBytes = 0
             return frame
         }
         if line.hasPrefix(":") { return nil }
@@ -942,9 +1022,177 @@ struct SSEFrameParser: Sendable {
         } else if line.hasPrefix("data:") {
             var val = String(line.dropFirst(5))
             if val.hasPrefix(" ") { val.removeFirst() }
-            currentDataLines.append(val)
+            let cost = val.utf8.count + (currentDataLines.isEmpty ? 0 : 1)
+            if currentDataBytes + cost <= maxEventDataBytes {
+                currentDataLines.append(val)
+                currentDataBytes += cost
+            }
         }
         return nil
+    }
+}
+
+/// Chunk-level `URLSessionDataDelegate` stream delivering kernel-sized `Data` buffers directly to SSE parsers
+/// without per-byte `AsyncBytes` suspension overhead or `URLSession` invalidation races.
+final class HTTPChunkStreamSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    struct OpenedStream: Sendable {
+        let httpResponse: HTTPURLResponse
+        let chunks: AsyncThrowingStream<Data, Error>
+        let cancel: @Sendable () -> Void
+    }
+
+    private let lock = NSLock()
+    private var session: URLSession?
+    private var dataTask: URLSessionDataTask?
+    private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
+    private var streamContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var cancelled = false
+    private var finished = false
+    private var invalidated = false
+
+    static func open(
+        request: URLRequest,
+        timeoutIntervalForRequest: TimeInterval,
+        timeoutIntervalForResource: TimeInterval
+    ) async throws -> OpenedStream {
+        try Task.checkCancellation()
+        let delegate = HTTPChunkStreamSession()
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = timeoutIntervalForRequest
+        config.timeoutIntervalForResource = max(timeoutIntervalForRequest, timeoutIntervalForResource)
+        let urlSession = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+
+        var streamContRef: AsyncThrowingStream<Data, Error>.Continuation?
+        let stream = AsyncThrowingStream<Data, Error> { cont in
+            streamContRef = cont
+        }
+        guard let streamCont = streamContRef else {
+            urlSession.invalidateAndCancel()
+            throw CancellationError()
+        }
+
+        let response: HTTPURLResponse = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delegate.start(session: urlSession, request: request, responseCont: cont, streamCont: streamCont)
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
+
+        streamCont.onTermination = { _ in
+            delegate.cancel()
+        }
+
+        return OpenedStream(
+            httpResponse: response,
+            chunks: stream,
+            cancel: { delegate.cancel() }
+        )
+    }
+
+    private func start(
+        session: URLSession,
+        request: URLRequest,
+        responseCont: CheckedContinuation<HTTPURLResponse, Error>,
+        streamCont: AsyncThrowingStream<Data, Error>.Continuation
+    ) {
+        lock.lock()
+        if cancelled || Task.isCancelled {
+            cancelled = true
+            finished = true
+            invalidated = true
+            lock.unlock()
+            session.invalidateAndCancel()
+            streamCont.finish(throwing: CancellationError())
+            responseCont.resume(throwing: CancellationError())
+            return
+        }
+        self.session = session
+        self.responseContinuation = responseCont
+        self.streamContinuation = streamCont
+        let task = session.dataTask(with: request)
+        self.dataTask = task
+        lock.unlock()
+        task.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let streamCont = streamContinuation
+        streamContinuation = nil
+        let task = dataTask
+        dataTask = nil
+        let sess = invalidated ? nil : session
+        invalidated = true
+        session = nil
+        finished = true
+        lock.unlock()
+
+        task?.cancel()
+        sess?.invalidateAndCancel()
+        respCont?.resume(throwing: CancellationError())
+        streamCont?.finish(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        if cancelled || finished {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        let respCont = responseContinuation
+        responseContinuation = nil
+        lock.unlock()
+
+        if let http = response as? HTTPURLResponse {
+            respCont?.resume(returning: http)
+            completionHandler(.allow)
+        } else {
+            respCont?.resume(throwing: URLError(.badServerResponse))
+            completionHandler(.cancel)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        let streamCont = (cancelled || finished) ? nil : streamContinuation
+        lock.unlock()
+        streamCont?.yield(data)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        finished = true
+        let wasCancelled = cancelled
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let streamCont = streamContinuation
+        streamContinuation = nil
+        dataTask = nil
+        let sess = invalidated ? nil : self.session
+        invalidated = true
+        self.session = nil
+        lock.unlock()
+
+        sess?.invalidateAndCancel()
+        if let error {
+            let mapped: Error = wasCancelled ? CancellationError() : error
+            respCont?.resume(throwing: mapped)
+            streamCont?.finish(throwing: mapped)
+        } else {
+            respCont?.resume(throwing: URLError(.badServerResponse))
+            streamCont?.finish()
+        }
     }
 }
 
@@ -955,6 +1203,7 @@ fileprivate actor OpenCodeServerConnection {
     private let urlSession: URLSession
     private var isClosed = false
     private var inFlightRequests = 0
+    private var activeStreamCancels: [UUID: @Sendable () -> Void] = [:]
 
     init(baseURL: URL, password: String, ownedProcess: InteractiveLineProcess?) {
         self.baseURL = baseURL
@@ -968,7 +1217,16 @@ fileprivate actor OpenCodeServerConnection {
     func verifyServer() async throws {
         var lastError: Error?
         for _ in 0..<25 {
+            try Task.checkCancellation()
+            if let proc = ownedProcess, !proc.isRunning {
+                let tail = proc.stderrTail
+                throw ProviderDriverError.transportClosed(
+                    .opencode,
+                    tail.isEmpty ? "opencode serve exited before becoming ready" : tail
+                )
+            }
             for probePath in ["/api/info", "/api/provider"] {
+                try Task.checkCancellation()
                 do {
                     let data = try await get(path: probePath)
                     let text = String(decoding: data, as: UTF8.self)
@@ -976,21 +1234,33 @@ fileprivate actor OpenCodeServerConnection {
                         throw ProviderDriverError.protocolError(.opencode, detail: "Server returned HTML instead of OpenCode v2 JSON")
                     }
                     return
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
                     lastError = error
                 }
             }
-            try? await Task.sleep(nanoseconds: 150_000_000)
+            try await Task.sleep(nanoseconds: 150_000_000)
         }
         throw lastError ?? ProviderDriverError.timedOut(.opencode, operation: "server readiness")
     }
 
     func makeRequest(method: String, path: String, queryItems: [URLQueryItem] = [], body: Data? = nil, accept: String = "application/json") -> URLRequest {
-        var components = URLComponents(url: baseURL.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))), resolvingAgainstBaseURL: false)!
-        if !queryItems.isEmpty {
-            components.queryItems = queryItems
+        let trimmedPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let targetBase = baseURL.appendingPathComponent(trimmedPath)
+        var url = targetBase
+        if var components = URLComponents(url: targetBase, resolvingAgainstBaseURL: false) {
+            if !queryItems.isEmpty {
+                components.queryItems = queryItems
+            }
+            if let composed = components.url {
+                url = composed
+            }
         }
-        var req = URLRequest(url: components.url!)
+        var req = URLRequest(url: url)
         req.httpMethod = method
         if !password.isEmpty {
             req.setValue(OpenCodeDriver.makeBasicAuthHeader(password: password), forHTTPHeaderField: "Authorization")
@@ -1035,21 +1305,39 @@ fileprivate actor OpenCodeServerConnection {
         return data
     }
 
-    func streamSSE(path: String) async throws -> URLSession.AsyncBytes {
-        let session = try acquireURLSession()
-        defer { releaseURLSession() }
+    func streamSSE(path: String) async throws -> (id: UUID, stream: HTTPChunkStreamSession.OpenedStream) {
+        guard !isClosed else { throw CancellationError() }
         var req = makeRequest(method: "GET", path: path, accept: "text/event-stream")
         req.timeoutInterval = 3600
-        let (bytes, resp) = try await session.bytes(for: req)
-        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            var errData = Data()
-            for try await b in bytes {
-                errData.append(b)
-                if errData.count >= 1024 { break }
-            }
-            try validateHTTP(http, data: errData)
+        let opened = try await HTTPChunkStreamSession.open(
+            request: req,
+            timeoutIntervalForRequest: 3600,
+            timeoutIntervalForResource: 3600
+        )
+        if isClosed {
+            opened.cancel()
+            throw CancellationError()
         }
-        return bytes
+        if !(200...299).contains(opened.httpResponse.statusCode) {
+            var errData = Data()
+            do {
+                for try await chunk in opened.chunks {
+                    errData.append(chunk)
+                    if errData.count >= 1024 { break }
+                }
+            } catch {}
+            opened.cancel()
+            try validateHTTP(opened.httpResponse, data: errData)
+        }
+        let streamID = UUID()
+        activeStreamCancels[streamID] = opened.cancel
+        return (streamID, opened)
+    }
+
+    func releaseSSEStream(id: UUID) {
+        if let cancel = activeStreamCancels.removeValue(forKey: id) {
+            cancel()
+        }
     }
 
     private func validateHTTP(_ response: URLResponse, data: Data) throws {
@@ -1062,6 +1350,11 @@ fileprivate actor OpenCodeServerConnection {
 
     func close() {
         isClosed = true
+        let cancels = activeStreamCancels.values
+        activeStreamCancels.removeAll()
+        for cancel in cancels {
+            cancel()
+        }
         urlSession.getAllTasks { tasks in
             for task in tasks {
                 task.cancel()
@@ -1076,14 +1369,15 @@ fileprivate actor OpenCodeServerConnection {
 
 final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
     let provider: T3ProviderKind = .opencode
-    private(set) var sessionID: String = ""
+    var sessionID: String { sessionIDBox.get() }
 
     private struct StreamTurnTracker {
         var streamedTextKeys: Set<String> = []
         var streamedReasoningKeys: Set<String> = []
-        var thinkingStart: Date?
+        var thinkingTimer = ProviderThinkingTimer()
     }
 
+    private let sessionIDBox = LockedSessionIDBox()
     private let connection: OpenCodeServerConnection
     private let cwd: URL
     private var runtimeMode: RuntimeMode
@@ -1092,7 +1386,7 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
     private var appliedInteractionMode: InteractionMode = .default
     private var formMultiSelectFieldsByID: [String: Set<String>] = [:]
     private var questionKeysByRequestID: [String: [String]] = [:]
-    private var childSubagentIDBySessionID: [String: String] = [:]
+    private var childSubagentBySessionID: [String: SubagentUpdatePayload] = [:]
     private let lock = NSLock()
 
     fileprivate init(
@@ -1123,6 +1417,12 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         let target = self.modelSelection
         let modelChanged = target != previousApplied && OpenCodeDriver.makeModelRef(from: target) != nil
         return (target, modelChanged, self.appliedInteractionMode)
+    }
+
+    private func currentRuntimeMode() -> RuntimeMode {
+        lock.lock()
+        defer { lock.unlock() }
+        return runtimeMode
     }
 
     private func markAppliedModel(_ selection: ModelSelection?) {
@@ -1173,27 +1473,46 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         return questionKeysByRequestID.removeValue(forKey: requestID)
     }
 
-    private func registerChildSubagent(childSessionID: String, subagentID: String) {
+    private func upsertChildSubagent(_ payload: SubagentUpdatePayload) {
+        guard let childSID = payload.childSessionID, !childSID.isEmpty else { return }
         lock.lock()
-        childSubagentIDBySessionID[childSessionID] = subagentID
+        childSubagentBySessionID[childSID] = payload
         lock.unlock()
     }
 
-    private func subagentID(forChildSessionID childSessionID: String) -> String? {
+    private func childSubagent(forChildSessionID childSessionID: String) -> SubagentUpdatePayload? {
         lock.lock()
         defer { lock.unlock() }
-        return childSubagentIDBySessionID[childSessionID]
+        return childSubagentBySessionID[childSessionID]
+    }
+
+    private func convergeRunningChildSubagents(
+        status: AgentSubagentStatus,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void
+    ) {
+        lock.lock()
+        var pending: [SubagentUpdatePayload] = []
+        for key in childSubagentBySessionID.keys.sorted() {
+            guard var payload = childSubagentBySessionID[key], !payload.status.isTerminal else { continue }
+            payload.status = status
+            childSubagentBySessionID[key] = payload
+            pending.append(payload)
+        }
+        lock.unlock()
+        for payload in pending {
+            onDelta(.subagentUpdated(payload))
+        }
     }
 
     func initializeSession(resumeSessionID: String?) async throws {
         if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
-            sessionID = resume
+            sessionIDBox.set(resume)
             return
         }
         let body = OpenCodeDriver.makeSessionCreateBody(
             cwd: cwd,
             modelSelection: currentModelSelection(),
-            runtimeMode: runtimeMode
+            runtimeMode: currentRuntimeMode()
         )
         let data = try await connection.post(path: "/api/session", json: body)
         let json = try JSONValue.decode(from: data)
@@ -1201,7 +1520,7 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         guard !sid.isEmpty else {
             throw ProviderDriverError.protocolError(.opencode, detail: "POST /api/session returned no id")
         }
-        sessionID = sid
+        sessionIDBox.set(sid)
         markAppliedModel(currentModelSelection())
     }
 
@@ -1234,7 +1553,7 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         guard let sid = forkedID else {
             throw lastError ?? ProviderDriverError.protocolError(.opencode, detail: "POST /api/session/\(sourceSessionID)/fork returned no id")
         }
-        sessionID = sid
+        sessionIDBox.set(sid)
         markAppliedModel(currentModelSelection())
     }
 
@@ -1282,7 +1601,13 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         let sid = sessionID
         onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
 
-        let sseBytes = try await connection.streamSSE(path: "/api/event")
+        let (streamID, sseStream) = try await connection.streamSSE(path: "/api/event")
+        defer {
+            sseStream.cancel()
+            Task { [connection] in
+                await connection.releaseSSEStream(id: streamID)
+            }
+        }
 
         if state.modelChanged, let modelRef = OpenCodeDriver.makeModelRef(from: state.selection) {
             _ = try? await connection.post(
@@ -1317,36 +1642,29 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
 
         var parser = SSEFrameParser()
         var tracker = StreamTurnTracker()
-        var byteChunk = Data()
-        byteChunk.reserveCapacity(1024)
 
-        for try await byte in sseBytes {
-            try Task.checkCancellation()
-            byteChunk.append(byte)
-            if byte == 0x0A || byteChunk.count >= 512 {
-                let frames = parser.append(byteChunk)
-                byteChunk.removeAll(keepingCapacity: true)
-                for frame in frames {
+        do {
+            for try await chunk in sseStream.chunks {
+                try Task.checkCancellation()
+                for frame in parser.append(chunk) {
                     if let done = try processSSEFrame(frame, sessionID: sid, tracker: &tracker, onDelta: onDelta), done {
                         return
                     }
                 }
             }
-        }
-        if !byteChunk.isEmpty {
-            for frame in parser.append(byteChunk) {
+            for frame in parser.finish() {
                 if let done = try processSSEFrame(frame, sessionID: sid, tracker: &tracker, onDelta: onDelta), done {
                     return
                 }
             }
+            try Task.checkCancellation()
+            convergeRunningChildSubagents(status: .failed, onDelta: onDelta)
+            throw ProviderDriverError.transportClosed(.opencode, "OpenCode SSE stream closed before turn completed")
+        } catch {
+            let isCancel = Task.isCancelled || (error is CancellationError)
+            convergeRunningChildSubagents(status: isCancel ? .cancelled : .failed, onDelta: onDelta)
+            throw error
         }
-        for frame in parser.finish() {
-            if let done = try processSSEFrame(frame, sessionID: sid, tracker: &tracker, onDelta: onDelta), done {
-                return
-            }
-        }
-        try Task.checkCancellation()
-        throw ProviderDriverError.transportClosed(.opencode, "OpenCode SSE stream closed before turn completed")
     }
 
     private func processSSEFrame(
@@ -1364,32 +1682,39 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
            let createdID = info["id"]?.stringValue, !createdID.isEmpty,
            let parentID = info["parentID"]?.stringValue, parentID == sessionID {
             let subID = "oc-child:\(createdID)"
-            registerChildSubagent(childSessionID: createdID, subagentID: subID)
             let childTitle = info["title"]?.stringValue
-            onDelta(.subagentUpdated(SubagentUpdatePayload(
+            let payload = SubagentUpdatePayload(
                 subagentID: subID,
                 childSessionID: createdID,
                 title: childTitle,
                 agentType: "opencode-session",
                 status: .running
-            )))
+            )
+            upsertChildSubagent(payload)
+            onDelta(.subagentUpdated(payload))
             return false
         }
         if let eventSID = parsed.sessionID, eventSID != sessionID {
-            if let mappedSubID = subagentID(forChildSessionID: eventSID) {
+            if var trackedChild = childSubagent(forChildSessionID: eventSID) {
                 for delta in parsed.deltas {
-                    if let childEvent = delta.subagentChildEvent {
-                        onDelta(.subagentChildEvent(subagentID: mappedSubID, childSessionID: eventSID, event: childEvent))
+                    switch delta {
+                    case .turnCompleted(let reason):
+                        trackedChild.status = (reason?.lowercased() == "cancelled") ? .cancelled : .completed
+                        upsertChildSubagent(trackedChild)
+                        onDelta(.subagentUpdated(trackedChild))
+                    case .turnFailed(let detail):
+                        trackedChild.status = .failed
+                        trackedChild.errorMessage = detail
+                        upsertChildSubagent(trackedChild)
+                        onDelta(.subagentUpdated(trackedChild))
+                    default:
+                        if let childEvent = delta.subagentChildEvent {
+                            onDelta(.subagentChildEvent(subagentID: trackedChild.subagentID, childSessionID: eventSID, event: childEvent))
+                        }
                     }
                 }
             }
             return false
-        }
-
-        func finishThinkingIfNeeded() {
-            guard let start = tracker.thinkingStart else { return }
-            tracker.thinkingStart = nil
-            onDelta(.thinkingFinished(durationSeconds: max(0, Date().timeIntervalSince(start))))
         }
 
         // Deduplicate block-ended text/reasoning when streaming deltas already delivered the content.
@@ -1411,7 +1736,7 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
                   let msgID = data["assistantMessageID"]?.stringValue {
             let ordinal = data["ordinal"]?.intValue ?? 0
             if tracker.streamedReasoningKeys.contains("\(msgID):\(ordinal)") {
-                finishThinkingIfNeeded()
+                tracker.thinkingTimer.finishIfNeeded(onDelta: onDelta)
                 return false
             }
         }
@@ -1437,29 +1762,29 @@ final class OpenCodeSession: T3ProviderSession, @unchecked Sendable {
         for delta in parsed.deltas {
             if case let .subagentUpdated(payload) = delta,
                let childSID = payload.childSessionID, !childSID.isEmpty {
-                registerChildSubagent(childSessionID: childSID, subagentID: payload.subagentID)
+                upsertChildSubagent(payload)
             }
             if case let .userInputRequested(reqID, _, questions) = delta, type == "question.asked" {
                 recordQuestionKeys(requestID: reqID, keys: questions.map(\.id))
             }
             switch delta {
             case .thinkingDelta:
-                if tracker.thinkingStart == nil {
-                    tracker.thinkingStart = Date()
-                }
+                tracker.thinkingTimer.noteThinkingDelta()
                 onDelta(delta)
                 if type == "session.reasoning.ended" {
-                    finishThinkingIfNeeded()
+                    tracker.thinkingTimer.finishIfNeeded(onDelta: onDelta)
                 }
             case .messageDelta, .toolCallStarted:
-                finishThinkingIfNeeded()
+                tracker.thinkingTimer.finishIfNeeded(onDelta: onDelta)
                 onDelta(delta)
-            case .turnCompleted:
-                finishThinkingIfNeeded()
+            case .turnCompleted(let reason):
+                tracker.thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                convergeRunningChildSubagents(status: reason?.lowercased() == "cancelled" ? .cancelled : .completed, onDelta: onDelta)
                 onDelta(delta)
                 return true
             case .turnFailed(let detail):
-                finishThinkingIfNeeded()
+                tracker.thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                convergeRunningChildSubagents(status: .failed, onDelta: onDelta)
                 onDelta(delta)
                 throw ProviderDriverError.protocolError(.opencode, detail: detail)
             default:
@@ -1621,18 +1946,40 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
         let reqID = "pi-models-1"
         try proc.sendJSON(Self.makeCommandFrame(id: reqID, type: "get_available_models"))
 
-        for await lineData in proc.lines {
-            guard let json = try? JSONValue.decode(from: lineData) else { continue }
-            if json["type"]?.stringValue == "response", json["id"]?.stringValue == reqID {
-                if json["success"]?.boolValue == true {
-                    return Self.parseAvailableModels(from: json["data"])
-                } else {
-                    let err = json["error"]?.stringValue ?? "get_available_models failed"
-                    throw ProviderDriverError.protocolError(.pi, detail: err)
+        return try await withTaskCancellationHandler {
+            try await withThrowingTaskGroup(of: [ProviderModelDescriptor].self) { group in
+                group.addTask {
+                    for await lineData in proc.lines {
+                        try Task.checkCancellation()
+                        guard let json = try? JSONValue.decode(from: lineData) else { continue }
+                        if json["type"]?.stringValue == "response", json["id"]?.stringValue == reqID {
+                            if json["success"]?.boolValue == true {
+                                return Self.parseAvailableModels(from: json["data"])
+                            } else {
+                                let err = json["error"]?.stringValue ?? "get_available_models failed"
+                                throw ProviderDriverError.protocolError(.pi, detail: err)
+                            }
+                        }
+                    }
+                    throw ProviderDriverError.transportClosed(.pi, "pi closed before returning models")
                 }
+                group.addTask {
+                    try await Task.sleep(nanoseconds: 15_000_000_000)
+                    proc.terminate()
+                    throw ProviderDriverError.timedOut(.pi, operation: "get_available_models")
+                }
+                defer {
+                    group.cancelAll()
+                    proc.terminate()
+                }
+                guard let result = try await group.next() else {
+                    throw ProviderDriverError.transportClosed(.pi, "pi closed before returning models")
+                }
+                return result
             }
+        } onCancel: {
+            proc.terminate()
         }
-        throw ProviderDriverError.transportClosed(.pi, "pi closed before returning models")
     }
 
     func startSession(
@@ -1664,8 +2011,13 @@ final class PiRPCDriver: T3ProviderDriver, @unchecked Sendable {
             cwd: cwd,
             initialModelSelection: modelSelection
         )
-        try await session.connect()
-        return session
+        do {
+            try await session.connect()
+            return session
+        } catch {
+            await session.close()
+            throw error
+        }
     }
 
     // MARK: Pure Pi RPC Frame Helpers (Unit-Testable)
@@ -1825,13 +2177,13 @@ private actor PiRPCSessionActor {
     private let cwd: URL
     private var modelSelection: ModelSelection?
     private var process: InteractiveLineProcess?
+    private var isClosed = false
     private var nextID: Int = 1
     private var pendingRequests: [String: CheckedContinuation<JSONValue, Error>] = [:]
     private var cancelledRequests: Set<String> = []
     private var readerTask: Task<Void, Never>?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
-    private var turnCompletionCont: CheckedContinuation<Void, Error>?
-    private var turnCancelled = false
+    private var turnGate = ProviderTurnCompletionGate<Void>()
 
     init(
         executable: String,
@@ -1855,11 +2207,17 @@ private actor PiRPCSessionActor {
             workingDirectory: cwd
         )
         self.process = proc
+        self.isClosed = false
         self.readerTask = Task { [weak self] in
             await self?.readLoop(stream: proc.lines)
         }
-        if let modelSelection {
-            try await applyModelSelection(modelSelection)
+        do {
+            if let modelSelection {
+                try await applyModelSelection(modelSelection)
+            }
+        } catch {
+            close()
+            throw error
         }
     }
 
@@ -1881,17 +2239,15 @@ private actor PiRPCSessionActor {
                 fullPrompt += "\n[\(att.name)]\n\(inline)"
             }
         }
+        // Arm the turn completion gate BEFORE sending `"prompt"` so an early `agent_end` event
+        // arriving before `withCheckedThrowingContinuation` is buffered rather than lost.
+        turnGate.beginTurn()
+        defer { turnGate.reset() }
         _ = try await request(type: "prompt", payload: ["message": .string(fullPrompt)])
         try Task.checkCancellation()
-        self.turnCancelled = false
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                if self.turnCancelled || Task.isCancelled {
-                    self.turnCancelled = false
-                    cont.resume(throwing: CancellationError())
-                } else {
-                    self.turnCompletionCont = cont
-                }
+                self.turnGate.register(cont)
             }
         } onCancel: {
             Task { [weak self] in
@@ -1901,11 +2257,7 @@ private actor PiRPCSessionActor {
     }
 
     private func cancelActiveTurn() async {
-        turnCancelled = true
-        if let cont = turnCompletionCont {
-            turnCompletionCont = nil
-            cont.resume(throwing: CancellationError())
-        }
+        turnGate.cancel()
         try? await interrupt()
     }
 
@@ -1931,22 +2283,22 @@ private actor PiRPCSessionActor {
     }
 
     func close() {
+        isClosed = true
         readerTask?.cancel()
         readerTask = nil
         process?.terminate()
         process = nil
-        if let cont = turnCompletionCont {
-            turnCompletionCont = nil
-            cont.resume(throwing: CancellationError())
-        }
-        for (_, cont) in pendingRequests {
-            cont.resume(throwing: CancellationError())
-        }
+        turnGate.reset()
+        cancelledRequests.removeAll()
+        let pending = pendingRequests
         pendingRequests.removeAll()
+        for (_, cont) in pending {
+            cont.resume(throwing: CancellationError())
+        }
     }
 
     private func request(type: String, payload: [String: JSONValue]) async throws -> JSONValue {
-        guard let process else {
+        guard !isClosed, let process else {
             throw ProviderDriverError.sessionNotStarted(.pi)
         }
         try Task.checkCancellation()
@@ -1955,6 +2307,11 @@ private actor PiRPCSessionActor {
         let frame = PiRPCDriver.makeCommandFrame(id: id, type: type, payload: payload)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
+                if isClosed {
+                    cancelledRequests.remove(id)
+                    cont.resume(throwing: ProviderDriverError.transportClosed(.pi, "pi session closed"))
+                    return
+                }
                 if cancelledRequests.remove(id) != nil || Task.isCancelled {
                     cont.resume(throwing: CancellationError())
                     return
@@ -1977,15 +2334,17 @@ private actor PiRPCSessionActor {
     private func cancelPendingRequest(id: String) {
         if let cont = pendingRequests.removeValue(forKey: id) {
             cont.resume(throwing: CancellationError())
-        } else {
+        } else if !isClosed {
             cancelledRequests.insert(id)
         }
     }
 
     private func readLoop(stream: AsyncStream<Data>) async {
         for await lineData in stream {
+            if Task.isCancelled || isClosed { break }
             guard let json = try? JSONValue.decode(from: lineData) else { continue }
             if json["type"]?.stringValue == "response", let id = json["id"]?.stringValue {
+                cancelledRequests.remove(id)
                 if let cont = pendingRequests.removeValue(forKey: id) {
                     if json["success"]?.boolValue == true {
                         cont.resume(returning: json["data"] ?? .null)
@@ -1998,19 +2357,20 @@ private actor PiRPCSessionActor {
             }
             for delta in PiRPCDriver.parseEventDeltas(json) {
                 activeDeltaHandler?(delta)
-                if case .turnCompleted = delta, let cont = turnCompletionCont {
-                    turnCompletionCont = nil
-                    cont.resume()
+                if case .turnCompleted = delta {
+                    turnGate.complete(.success(()))
+                } else if case .turnFailed(let detail) = delta {
+                    turnGate.complete(.failure(ProviderDriverError.protocolError(.pi, detail: detail)))
                 }
             }
         }
+        isClosed = true
         let err = ProviderDriverError.transportClosed(.pi, "pi process exited")
-        for (_, cont) in pendingRequests { cont.resume(throwing: err) }
+        let pending = pendingRequests
         pendingRequests.removeAll()
-        if let cont = turnCompletionCont {
-            turnCompletionCont = nil
-            cont.resume(throwing: err)
-        }
+        cancelledRequests.removeAll()
+        for (_, cont) in pending { cont.resume(throwing: err) }
+        turnGate.complete(.failure(err))
     }
 }
 
@@ -2385,8 +2745,13 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
             modelSelection: modelSelection,
             authMethodID: ProviderInstanceConfig.nonEmpty(config.acpAuthMethodID)
         )
-        try await session.connect(resumeSessionID: resumeSessionID)
-        return session
+        do {
+            try await session.connect(resumeSessionID: resumeSessionID)
+            return session
+        } catch {
+            await session.close()
+            throw error
+        }
     }
 
     func forkSession(
@@ -2421,20 +2786,26 @@ final class GenericACPDriver: T3ProviderDriver, @unchecked Sendable {
             modelSelection: modelSelection,
             authMethodID: ProviderInstanceConfig.nonEmpty(config.acpAuthMethodID)
         )
-        let forked = try await session.connectFork(sourceSessionID: sourceSessionID)
-        if !forked {
+        do {
+            let forked = try await session.connectFork(sourceSessionID: sourceSessionID)
+            if !forked {
+                await session.close()
+                return nil
+            }
+            return session
+        } catch {
             await session.close()
-            return nil
+            throw error
         }
-        return session
     }
 }
 
 /// Reusable interactive ACP JSON-RPC session shared by `.grok`, `.kiro`, `.fx`, `.acpCustom`, and ACP fallbacks.
 final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
     let provider: T3ProviderKind
-    private(set) var sessionID: String = ""
+    var sessionID: String { sessionIDBox.get() }
 
+    private let sessionIDBox = LockedSessionIDBox()
     private let stateActor: GenericACPSessionActor
 
     init(
@@ -2461,12 +2832,13 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
     }
 
     func connect(resumeSessionID: String?) async throws {
-        self.sessionID = try await stateActor.connect(resumeSessionID: resumeSessionID)
+        let sid = try await stateActor.connect(resumeSessionID: resumeSessionID)
+        sessionIDBox.set(sid)
     }
 
     func connectFork(sourceSessionID: String) async throws -> Bool {
         if let sid = try await stateActor.connectFork(sourceSessionID: sourceSessionID) {
-            self.sessionID = sid
+            sessionIDBox.set(sid)
             return true
         }
         return false
@@ -2535,17 +2907,20 @@ private actor GenericACPSessionActor {
     private let cwd: URL
     private var runtimeMode: RuntimeMode
     private var modelSelection: ModelSelection?
+    private var appliedInteractionMode: InteractionMode = .default
+    private var defaultModeID: String = "default"
     private let authMethodID: String?
     private var sessionID: String?
     private var rpc: JSONRPCConnection?
     private var supportsImagePromptBlock = true
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
-    private var pendingPermissions: [String: CheckedContinuation<RuntimeRequestDecision, Never>] = [:]
-    private var pendingUserInputs: [String: CheckedContinuation<[String: [String]], Never>] = [:]
+    private var pendingReplies = ProviderPendingReplyStore()
+    private var thinkingTimer = ProviderThinkingTimer()
     private var promptGeneration: UInt64 = 0
     private var activePromptSlot: (generation: UInt64, task: Task<Result<JSONValue, Error>, Never>)?
     private var turnCancelled = false
     private var suppressedTaskStepToolCallIDs: Set<String> = []
+    private var activeChildSubagents: [String: SubagentUpdatePayload] = [:]
 
     init(
         provider: T3ProviderKind,
@@ -2588,58 +2963,68 @@ private actor GenericACPSessionActor {
         )
         self.rpc = conn
 
-        let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
-        if let imageCap = initResult["agentCapabilities"]?["promptCapabilities"]?["image"]?.boolValue {
-            supportsImagePromptBlock = imageCap
-        }
-        if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
-            _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
-        }
-
-        func openSession() async throws -> String {
-            if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
-                if let resumed = try? await conn.request(
-                    method: "session/resume",
-                    params: .object(["sessionId": .string(resume), "cwd": .string(cwd.path), "mcpServers": .array([])])
-                ) {
-                    return resumed["sessionId"]?.stringValue ?? resume
-                }
-                let loaded = try await conn.request(
-                    method: "session/load",
-                    params: .object(["sessionId": .string(resume), "cwd": .string(cwd.path), "mcpServers": .array([])])
-                )
-                return loaded["sessionId"]?.stringValue ?? resume
-            }
-            let created = try await conn.request(
-                method: "session/new",
-                params: .object(["cwd": .string(cwd.path), "mcpServers": .array([])])
-            )
-            guard let newID = created["sessionId"]?.stringValue, !newID.isEmpty else {
-                throw ProviderDriverError.protocolError(provider, detail: "session/new returned no sessionId")
-            }
-            return newID
-        }
-
-        let sid: String
         do {
-            sid = try await openSession()
-        } catch {
-            if let fallbackAuth = GenericACPDriver.resolvedAuthMethodID(configured: authMethodID, initializeResult: initResult) {
-                _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(fallbackAuth)]))
-                sid = try await openSession()
-            } else {
-                throw error
+            let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+            if let imageCap = initResult["agentCapabilities"]?["promptCapabilities"]?["image"]?.boolValue {
+                supportsImagePromptBlock = imageCap
             }
-        }
-        self.sessionID = sid
+            if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
+                _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
+            }
 
-        if let modelID = modelSelection?.modelID, !modelID.isEmpty {
-            _ = try? await conn.request(
-                method: "session/set_model",
-                params: .object(["sessionId": .string(sid), "modelId": .string(modelID)])
-            )
+            func openSession() async throws -> (sid: String, response: JSONValue) {
+                if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
+                    if let resumed = try? await conn.request(
+                        method: "session/resume",
+                        params: .object(["sessionId": .string(resume), "cwd": .string(cwd.path), "mcpServers": .array([])])
+                    ) {
+                        return (resumed["sessionId"]?.stringValue ?? resume, resumed)
+                    }
+                    let loaded = try await conn.request(
+                        method: "session/load",
+                        params: .object(["sessionId": .string(resume), "cwd": .string(cwd.path), "mcpServers": .array([])])
+                    )
+                    return (loaded["sessionId"]?.stringValue ?? resume, loaded)
+                }
+                let created = try await conn.request(
+                    method: "session/new",
+                    params: .object(["cwd": .string(cwd.path), "mcpServers": .array([])])
+                )
+                guard let newID = created["sessionId"]?.stringValue, !newID.isEmpty else {
+                    throw ProviderDriverError.protocolError(provider, detail: "session/new returned no sessionId")
+                }
+                return (newID, created)
+            }
+
+            let opened: (sid: String, response: JSONValue)
+            do {
+                opened = try await openSession()
+            } catch {
+                if let fallbackAuth = GenericACPDriver.resolvedAuthMethodID(configured: authMethodID, initializeResult: initResult) {
+                    _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(fallbackAuth)]))
+                    opened = try await openSession()
+                } else {
+                    throw error
+                }
+            }
+            self.sessionID = opened.sid
+            if let mode = ProviderInstanceConfig.nonEmpty(opened.response["modes"]?["currentModeId"]?.stringValue),
+               mode.lowercased() != "plan" {
+                self.defaultModeID = mode
+            }
+            self.appliedInteractionMode = .default
+
+            if let modelID = modelSelection?.modelID, !modelID.isEmpty {
+                _ = try? await conn.request(
+                    method: "session/set_model",
+                    params: .object(["sessionId": .string(opened.sid), "modelId": .string(modelID)])
+                )
+            }
+            return opened.sid
+        } catch {
+            await close()
+            throw error
         }
-        return sid
     }
 
     func connectFork(sourceSessionID: String) async throws -> String? {
@@ -2663,41 +3048,53 @@ private actor GenericACPSessionActor {
         )
         self.rpc = conn
 
-        let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
-        if let imageCap = initResult["agentCapabilities"]?["promptCapabilities"]?["image"]?.boolValue {
-            supportsImagePromptBlock = imageCap
-        }
-        if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
-            _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
-        } else if let fallbackAuth = GenericACPDriver.resolvedAuthMethodID(configured: authMethodID, initializeResult: initResult) {
-            _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(fallbackAuth)]))
-        }
+        do {
+            let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+            if let imageCap = initResult["agentCapabilities"]?["promptCapabilities"]?["image"]?.boolValue {
+                supportsImagePromptBlock = imageCap
+            }
+            if let explicitAuth = ProviderInstanceConfig.nonEmpty(authMethodID) {
+                _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(explicitAuth)]))
+            } else if let fallbackAuth = GenericACPDriver.resolvedAuthMethodID(configured: authMethodID, initializeResult: initResult) {
+                _ = try? await conn.request(method: "authenticate", params: .object(["methodId": .string(fallbackAuth)]))
+            }
 
-        let forkCap = initResult["agentCapabilities"]?["sessionCapabilities"]?["fork"]
-        guard let forkCap, !forkCap.isNull else {
-            return nil
-        }
+            let forkCap = initResult["agentCapabilities"]?["sessionCapabilities"]?["fork"]
+            guard let forkCap, !forkCap.isNull else {
+                await close()
+                return nil
+            }
 
-        guard let forked = try? await conn.request(
-            method: "session/fork",
-            params: .object([
-                "sessionId": .string(sourceSessionID),
-                "cwd": .string(cwd.path),
-                "mcpServers": .array([]),
-            ])
-        ),
-        let sid = forked["sessionId"]?.stringValue,
-        !sid.isEmpty else {
-            return nil
+            guard let forked = try? await conn.request(
+                method: "session/fork",
+                params: .object([
+                    "sessionId": .string(sourceSessionID),
+                    "cwd": .string(cwd.path),
+                    "mcpServers": .array([]),
+                ])
+            ),
+            let sid = forked["sessionId"]?.stringValue,
+            !sid.isEmpty else {
+                await close()
+                return nil
+            }
+            self.sessionID = sid
+            if let mode = ProviderInstanceConfig.nonEmpty(forked["modes"]?["currentModeId"]?.stringValue),
+               mode.lowercased() != "plan" {
+                self.defaultModeID = mode
+            }
+            self.appliedInteractionMode = .default
+            if let modelID = modelSelection?.modelID, !modelID.isEmpty {
+                _ = try? await conn.request(
+                    method: "session/set_model",
+                    params: .object(["sessionId": .string(sid), "modelId": .string(modelID)])
+                )
+            }
+            return sid
+        } catch {
+            await close()
+            throw error
         }
-        self.sessionID = sid
-        if let modelID = modelSelection?.modelID, !modelID.isEmpty {
-            _ = try? await conn.request(
-                method: "session/set_model",
-                params: .object(["sessionId": .string(sid), "modelId": .string(modelID)])
-            )
-        }
-        return sid
     }
 
     func sendPrompt(
@@ -2713,6 +3110,7 @@ private actor GenericACPSessionActor {
         }
         self.runtimeMode = runtimeMode
         self.activeDeltaHandler = onDelta
+        self.thinkingTimer.reset()
         onDelta(.sessionStarted(sessionID: sessionID, metadata: [:]))
 
         if let modelSelection, modelSelection != self.modelSelection {
@@ -2723,6 +3121,14 @@ private actor GenericACPSessionActor {
                     params: .object(["sessionId": .string(sessionID), "modelId": .string(modelID)])
                 )
             }
+        }
+        if interactionMode != appliedInteractionMode {
+            let modeID = interactionMode == .plan ? "plan" : defaultModeID
+            _ = try? await rpc.request(
+                method: "session/set_mode",
+                params: .object(["sessionId": .string(sessionID), "modeId": .string(modeID)])
+            )
+            appliedInteractionMode = interactionMode
         }
         if provider == .kiro {
             let autopilot = runtimeMode == .fullAccess ? "on" : "off"
@@ -2753,67 +3159,93 @@ private actor GenericACPSessionActor {
         }
         activePromptSlot = (initialGeneration, initialTask)
 
-        let resp: JSONValue = try await withTaskCancellationHandler {
-            defer { drainPendingPermissions() }
-            while let current = activePromptSlot {
-                let result = await current.task.value
-                if turnCancelled || Task.isCancelled {
+        let resp: JSONValue
+        do {
+            resp = try await withTaskCancellationHandler {
+                defer { drainPendingPermissions() }
+                while let current = activePromptSlot {
+                    let result = await current.task.value
+                    if turnCancelled || Task.isCancelled {
+                        activePromptSlot = nil
+                        throw CancellationError()
+                    }
+                    if promptGeneration != current.generation {
+                        // Superseded by an in-flight steer prompt; keep turn open for the replacement prompt.
+                        continue
+                    }
                     activePromptSlot = nil
-                    throw CancellationError()
+                    switch result {
+                    case .success(let value):
+                        return value
+                    case .failure(let error):
+                        throw error
+                    }
                 }
-                if promptGeneration != current.generation {
-                    // Superseded by an in-flight steer prompt; keep turn open for the replacement prompt.
-                    continue
-                }
-                activePromptSlot = nil
-                switch result {
-                case .success(let value):
-                    return value
-                case .failure(let error):
-                    throw error
+                throw CancellationError()
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelActiveTurn()
                 }
             }
-            throw CancellationError()
-        } onCancel: {
-            Task { [weak self] in
-                await self?.cancelActiveTurn()
-            }
+        } catch {
+            let wasCancelled = turnCancelled || Task.isCancelled || (error is CancellationError)
+            thinkingTimer.finishIfNeeded(onDelta: onDelta)
+            convergeRunningChildSubagents(status: wasCancelled ? .cancelled : .failed, onDelta: onDelta)
+            throw error
         }
+        thinkingTimer.finishIfNeeded(onDelta: onDelta)
+        let stopReason = resp["stopReason"]?.stringValue
+        let wasCancelled = turnCancelled || stopReason?.lowercased() == "cancelled"
+        convergeRunningChildSubagents(status: wasCancelled ? .cancelled : .completed, onDelta: onDelta)
         if let usage = AntigravityDriver.parseUsage(from: resp["usage"]) {
             onDelta(.usageUpdated(usage))
         }
-        onDelta(.turnCompleted(stopReason: resp["stopReason"]?.stringValue))
+        onDelta(.turnCompleted(stopReason: stopReason))
     }
 
     func steer(_ prompt: String) async throws {
         guard let rpc, let sessionID else {
             throw ProviderDriverError.sessionNotStarted(provider)
         }
-        guard activePromptSlot != nil, !turnCancelled else {
+        guard let previousSlot = activePromptSlot, !turnCancelled else {
             throw ProviderDriverError.protocolError(provider, detail: "Turn already completed before steer could be delivered.")
         }
         promptGeneration &+= 1
         let steerGen = promptGeneration
         let promptBlocks: [JSONValue] = [.object(["type": .string("text"), "text": .string(prompt)])]
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let signal = ACPDispatchOnceSignal(cont)
-            let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
-                guard let self else {
+        let signal = ACPDispatchOnceSignal()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                signal.attach(cont)
+                if Task.isCancelled {
                     signal.fail(CancellationError())
-                    return .failure(CancellationError())
+                    return
                 }
-                await self.interrupt()
-                return await self.executeSessionPromptTask(
-                    rpc: rpc,
-                    sessionID: sessionID,
-                    promptBlocks: promptBlocks,
-                    generation: steerGen,
-                    signal: signal
-                )
+                previousSlot.task.cancel()
+                let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+                    guard let self else {
+                        signal.fail(CancellationError())
+                        return .failure(CancellationError())
+                    }
+                    await self.interrupt()
+                    return await self.executeSessionPromptTask(
+                        rpc: rpc,
+                        sessionID: sessionID,
+                        promptBlocks: promptBlocks,
+                        generation: steerGen,
+                        signal: signal
+                    )
+                }
+                self.activePromptSlot = (steerGen, steerTask)
             }
-            self.activePromptSlot = (steerGen, steerTask)
+        } onCancel: {
+            signal.fail(CancellationError())
         }
+    }
+
+    private func isPromptGenerationActive(_ generation: UInt64) -> Bool {
+        !turnCancelled && promptGeneration == generation
     }
 
     private func cancelActiveTurn() async {
@@ -2832,40 +3264,16 @@ private actor GenericACPSessionActor {
         generation: UInt64,
         signal: ACPDispatchOnceSignal?
     ) async -> Result<JSONValue, Error> {
-        defer {
-            signal?.fail(CancellationError())
-        }
-        let maxAttempts = 8
-        for attempt in 0..<maxAttempts {
-            if turnCancelled || Task.isCancelled || promptGeneration != generation {
-                return .failure(CancellationError())
+        await ACPSharedHelpers.executePromptWithBusyRetry(
+            rpc: rpc,
+            sessionID: sessionID,
+            promptBlocks: promptBlocks,
+            signal: signal,
+            isStillActive: { [weak self] in
+                guard let self else { return false }
+                return await self.isPromptGenerationActive(generation)
             }
-            do {
-                let response = try await rpc.request(
-                    method: "session/prompt",
-                    params: .object([
-                        "sessionId": .string(sessionID),
-                        "prompt": .array(promptBlocks),
-                    ]),
-                    onDispatched: {
-                        signal?.succeed()
-                    }
-                )
-                return .success(response)
-            } catch {
-                if attempt + 1 < maxAttempts,
-                   !turnCancelled,
-                   !Task.isCancelled,
-                   promptGeneration == generation,
-                   AntigravityDriver.isBusyPromptRPCError(error) {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    continue
-                }
-                signal?.fail(error)
-                return .failure(error)
-            }
-        }
-        return .failure(CancellationError())
+        )
     }
 
     func interrupt() async {
@@ -2874,15 +3282,15 @@ private actor GenericACPSessionActor {
     }
 
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) {
-        if let cont = pendingPermissions.removeValue(forKey: requestID) {
-            cont.resume(returning: decision)
-        }
+        pendingReplies.resolvePermission(id: requestID, decision: decision)
     }
 
     func respondToUserInput(requestID: String, answers: [String: [String]]) {
-        if let cont = pendingUserInputs.removeValue(forKey: requestID) {
-            cont.resume(returning: answers)
-        }
+        pendingReplies.resolveUserInput(id: requestID, answers: answers)
+    }
+
+    private func cancelPendingReply(id: String) {
+        pendingReplies.cancel(id: id)
     }
 
     func updateModelSelection(_ selection: ModelSelection) {
@@ -2899,12 +3307,19 @@ private actor GenericACPSessionActor {
     }
 
     private func drainPendingPermissions() {
-        let perms = pendingPermissions
-        pendingPermissions.removeAll()
-        for (_, cont) in perms { cont.resume(returning: .cancel) }
-        let inputs = pendingUserInputs
-        pendingUserInputs.removeAll()
-        for (_, cont) in inputs { cont.resume(returning: [:]) }
+        pendingReplies.drainAll()
+    }
+
+    private func convergeRunningChildSubagents(
+        status: AgentSubagentStatus,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void
+    ) {
+        for key in activeChildSubagents.keys.sorted() {
+            guard var payload = activeChildSubagents[key], !payload.status.isTerminal else { continue }
+            payload.status = status
+            activeChildSubagents[key] = payload
+            onDelta(.subagentUpdated(payload))
+        }
     }
 
     private func handleNotification(method: String, params: JSONValue?) {
@@ -2914,36 +3329,53 @@ private actor GenericACPSessionActor {
            !notifSID.isEmpty,
            notifSID != rootSID {
             let subID = "acp-child:\(notifSID)"
-            onDelta(.subagentUpdated(SubagentUpdatePayload(
-                subagentID: subID,
-                childSessionID: notifSID,
-                agentType: provider.rawValue,
-                status: .running
-            )))
+            if activeChildSubagents[notifSID] == nil {
+                let payload = SubagentUpdatePayload(
+                    subagentID: subID,
+                    childSessionID: notifSID,
+                    agentType: provider.rawValue,
+                    status: .running
+                )
+                activeChildSubagents[notifSID] = payload
+                onDelta(.subagentUpdated(payload))
+            }
             for delta in AntigravityDriver.parseSessionUpdate(params) {
                 switch delta {
-                case .thinkingDelta(let text):
-                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .thinkingDelta(text)))
-                case .thinkingFinished(let dur):
-                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .thinkingFinished(durationSeconds: dur)))
-                case .messageDelta(let text):
-                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .messageDelta(text)))
-                case .toolCallStarted(let id, let title, let kind, let input, let segmentKey):
-                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .toolCallStarted(id: id, title: title, kind: kind, input: input, segmentKey: segmentKey)))
-                case .toolCallUpdated(let id, let title, let status, let input, let output):
-                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .toolCallUpdated(id: id, title: title, status: status, input: input, output: output)))
-                case .usageUpdated(let usage):
-                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .usageUpdated(usage)))
-                case .statusNote(let note):
-                    onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: .statusNote(note)))
+                case .turnCompleted(let reason):
+                    if var payload = activeChildSubagents[notifSID] {
+                        payload.status = (reason?.lowercased() == "cancelled") ? .cancelled : .completed
+                        activeChildSubagents[notifSID] = payload
+                        onDelta(.subagentUpdated(payload))
+                    }
+                case .turnFailed(let detail):
+                    if var payload = activeChildSubagents[notifSID] {
+                        payload.status = .failed
+                        payload.errorMessage = detail
+                        activeChildSubagents[notifSID] = payload
+                        onDelta(.subagentUpdated(payload))
+                    }
                 default:
-                    break
+                    if let childEvent = delta.subagentChildEvent {
+                        onDelta(.subagentChildEvent(subagentID: subID, childSessionID: notifSID, event: childEvent))
+                    }
                 }
             }
             return
         }
         for delta in AntigravityDriver.parseSessionUpdate(params, knownTaskStepToolCallIDs: &suppressedTaskStepToolCallIDs) {
-            onDelta(delta)
+            switch delta {
+            case .thinkingDelta:
+                thinkingTimer.noteThinkingDelta()
+                onDelta(delta)
+            case .messageDelta, .toolCallStarted, .taskStepsUpdated:
+                thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                onDelta(delta)
+            case .subagentUpdated(let payload):
+                activeChildSubagents[payload.subagentID] = payload
+                onDelta(delta)
+            default:
+                onDelta(delta)
+            }
         }
     }
 
@@ -2956,31 +3388,35 @@ private actor GenericACPSessionActor {
             if let interaction = AntigravityDriver.extractInteractionUserInput(from: params) {
                 let requestID = interaction.requestID
                 activeDeltaHandler?(.userInputRequested(id: requestID, title: interaction.title, questions: interaction.questions))
-                let answers: [String: [String]] = await withCheckedContinuation { cont in
-                    pendingUserInputs[requestID] = cont
-                }
-                if let chosen = answers[requestID]?.first, !chosen.isEmpty {
-                    let options = params?["options"]?.arrayValue ?? []
-                    let match = options.first {
-                        ($0["optionId"]?.stringValue ?? $0["id"]?.stringValue) == chosen
-                            || $0["name"]?.stringValue == chosen
+                let answers: [String: [String]] = await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        pendingReplies.registerUserInput(id: requestID, continuation: cont)
                     }
-                    if let optionID = match?["optionId"]?.stringValue ?? match?["id"]?.stringValue {
-                        return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(optionID)])])
+                } onCancel: {
+                    Task { [weak self] in
+                        await self?.cancelPendingReply(id: requestID)
                     }
                 }
-                return .object(["outcome": .object(["outcome": .string("cancelled")])])
+                return ACPSharedHelpers.resolveInteractionSelectionOutcome(
+                    requestID: requestID,
+                    answers: answers,
+                    params: params
+                )
             }
             let options = params?["options"]?.arrayValue ?? []
             if runtimeMode == .fullAccess {
-                return selectOption(options: options, allow: true)
+                return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_once", "allow_always"], allow: true)
             }
             if runtimeMode == .readOnly {
                 let allowed = ACPTransport.isReadOnlyPermissionAllowed(params: params?.foundationObject, repoRoot: cwd)
-                return selectOption(options: options, allow: allowed)
+                return ACPSharedHelpers.selectPermissionOutcome(
+                    options: options,
+                    preferredKinds: allowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"],
+                    allow: allowed
+                )
             }
             if runtimeMode == .disabled {
-                return selectOption(options: options, allow: false)
+                return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
             }
             let toolCall = params?["toolCall"]
             let reqID = toolCall?["toolCallId"]?.stringValue ?? "acp-perm-\(UUID().uuidString)"
@@ -2993,11 +3429,21 @@ private actor GenericACPSessionActor {
                 rawCommand: toolCall?["rawInput"]?["command"]?.stringValue,
                 targetPaths: []
             ))
-            let decision: RuntimeRequestDecision = await withCheckedContinuation { cont in
-                pendingPermissions[reqID] = cont
+            let decision: RuntimeRequestDecision = await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    pendingReplies.registerPermission(id: reqID, continuation: cont)
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPendingReply(id: reqID)
+                }
             }
             let allow = decision == .allowOnce || decision == .allowAlways || decision == .submitAnswers
-            return selectOption(options: options, allow: allow)
+            return ACPSharedHelpers.selectPermissionOutcome(
+                options: options,
+                preferredKinds: allow ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"],
+                allow: allow
+            )
 
         case "elicitation/create":
             guard let form = AntigravityDriver.parseAskQuestionElicitationForm(from: params) else {
@@ -3005,8 +3451,14 @@ private actor GenericACPSessionActor {
             }
             let requestID = "elicit-\(UUID().uuidString)"
             activeDeltaHandler?(.userInputRequested(id: requestID, title: form.title, questions: form.questions))
-            let answers: [String: [String]] = await withCheckedContinuation { cont in
-                pendingUserInputs[requestID] = cont
+            let answers: [String: [String]] = await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    pendingReplies.registerUserInput(id: requestID, continuation: cont)
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPendingReply(id: requestID)
+                }
             }
             if answers.isEmpty {
                 return .object(["action": .string("cancel")])
@@ -3018,61 +3470,17 @@ private actor GenericACPSessionActor {
         }
     }
 
-    private func selectOption(options: [JSONValue], allow: Bool) -> JSONValue {
-        let preferred = allow ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"]
-        for kind in preferred {
-            for option in options where option["kind"]?.stringValue == kind {
-                if let oid = option["optionId"]?.stringValue ?? option["id"]?.stringValue {
-                    return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(oid)])])
-                }
-            }
-        }
-        return .object(["outcome": .object(["outcome": .string("cancelled")])])
-    }
-
     static func buildPromptBlocks(
         prompt: String,
         attachments: [ChatAttachment],
         supportsImages: Bool = true
     ) -> [JSONValue] {
-        let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: prompt, attachments: attachments)
-        var blocks: [JSONValue] = []
-        blocks.reserveCapacity(items.count)
-        for item in items {
-            switch item {
-            case .text(let chunk):
-                blocks.append(.object(["type": .string("text"), "text": .string(chunk)]))
-            case .attachment(let att):
-                switch att.kind {
-                case .image:
-                    if supportsImages,
-                       let path = att.path,
-                       !path.isEmpty,
-                       let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                       !data.isEmpty {
-                        let mime = att.mimeType ?? AgentAttachmentImageStore.mimeType(
-                            forExtension: (path as NSString).pathExtension
-                        )
-                        blocks.append(.object([
-                            "type": .string("image"),
-                            "mimeType": .string(mime),
-                            "data": .string(data.base64EncodedString()),
-                        ]))
-                    } else if let path = att.path, !path.isEmpty {
-                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
-                    }
-                case .file, .repoPath:
-                    if let path = att.path, !path.isEmpty {
-                        let range = (att.startLine != nil && att.endLine != nil) ? ":\(att.startLine!)-\(att.endLine!)" : ""
-                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)\(range)")]))
-                    }
-                case .pastedText:
-                    if let inline = att.inlineText, !inline.isEmpty {
-                        blocks.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
-                    }
-                }
-            }
-        }
-        return blocks
+        (try? ProviderAttachmentEncoder.buildACPPromptBlocks(
+            prompt: prompt,
+            attachments: attachments,
+            supportsImages: supportsImages,
+            strictImageErrors: false,
+            provider: .acpCustom
+        )) ?? [.object(["type": .string("text"), "text": .string(prompt)])]
     }
 }

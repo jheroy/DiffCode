@@ -1,7 +1,60 @@
+import Darwin
 import Foundation
 
 /// Parses and reconciles native Antigravity ACP subagent / swarm launches and on-disk brain transcripts.
 enum AntigravitySubagentSupport: Sendable {
+    private static let boardMentionRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])@([A-Za-z0-9_-]+)"#)
+    private static let referencedSeqRegex = try! NSRegularExpression(pattern: #"(?<![A-Za-z0-9_&/])#(\d+)(?![A-Za-z0-9_])"#)
+    private static let uuidRegex = try! NSRegularExpression(pattern: #"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"#)
+
+    struct FileFingerprint: Equatable, Hashable, Sendable {
+        var inode: UInt64
+        var size: UInt64
+        var mtimeSec: Int
+        var mtimeNsec: Int
+    }
+
+    struct IncrementalScanCache: Sendable {
+        fileprivate struct CachedTranscript: Sendable {
+            var fingerprint: FileFingerprint
+            var launchPrompt: String?
+            var finalize: Bool
+            var parsed: ParsedChildTranscript
+        }
+
+        fileprivate struct CachedInboxFile: Sendable {
+            var fingerprint: FileFingerprint
+            var message: InboxMessage?
+        }
+
+        fileprivate struct CachedDetachedMeta: Sendable {
+            var fingerprint: FileFingerprint
+            var meta: DetachedSubagentMeta?
+        }
+
+        fileprivate struct SwarmBoardCompositeKey: Equatable, Sendable {
+            var swarm: FileFingerprint?
+            var members: FileFingerprint?
+            var plan: FileFingerprint?
+            var board: FileFingerprint?
+            var finalize: Bool
+        }
+
+        fileprivate var transcriptsByChildID: [String: CachedTranscript] = [:]
+        fileprivate var inboxFilesByPath: [String: CachedInboxFile] = [:]
+        fileprivate var detachedMetaByChildID: [String: CachedDetachedMeta] = [:]
+        fileprivate var swarmMembersFingerprint: FileFingerprint?
+        fileprivate var swarmMembersCache: [String: SwarmMemberInfo] = [:]
+        fileprivate var swarmBoardKey: SwarmBoardCompositeKey?
+        fileprivate var swarmBoardCache: SwarmBoardState?
+
+        var transcriptCacheHits: Int = 0
+        var transcriptCacheMisses: Int = 0
+        var boardCacheHits: Int = 0
+        var boardCacheMisses: Int = 0
+
+        init() {}
+    }
     private static let subagentLaunchTitles: Set<String> = [
         "running start_subagent",
         "run start_subagent?",
@@ -186,8 +239,8 @@ enum AntigravitySubagentSupport: Sendable {
         rawOutput: JSONValue?,
         outputInfo: (conversationID: String?, modelID: String?, nonAckResultText: String?)
     ) -> [LaunchDescriptor] {
-        let baseName = (stringValue(in: rawInput, keys: ["name"]) ?? "")
-            .replacingOccurrences(of: "^@", with: "", options: .regularExpression)
+        let rawName = stringValue(in: rawInput, keys: ["name"]) ?? ""
+        let baseName = rawName.hasPrefix("@") ? String(rawName.dropFirst()) : rawName
         let roleVal = stringValue(in: rawInput, keys: ["role"])
         let roleSuffix = (roleVal != nil && roleVal != "worker") ? " (\(roleVal!))" : ""
         let brief = stringValue(in: rawInput, keys: ["brief"])
@@ -318,6 +371,26 @@ enum AntigravitySubagentSupport: Sendable {
         finalize: Bool,
         preExistingChildTranscriptSizes: [String: Int64] = [:]
     ) -> [ScannedSubagentSnapshot] {
+        var ephemeralCache = IncrementalScanCache()
+        return scanSubagentSnapshots(
+            profileDirectory: profileDirectory,
+            rootSessionID: rootSessionID,
+            knownLaunchesBySubagentID: knownLaunchesBySubagentID,
+            finalize: finalize,
+            preExistingChildTranscriptSizes: preExistingChildTranscriptSizes,
+            cache: &ephemeralCache
+        )
+    }
+
+    /// Incremental `(mtime, size)`-cached variant of `scanSubagentSnapshots` avoiding repeated full reads/JSON parses of unchanged files.
+    static func scanSubagentSnapshots(
+        profileDirectory: URL,
+        rootSessionID: String,
+        knownLaunchesBySubagentID: [String: LaunchDescriptor],
+        finalize: Bool,
+        preExistingChildTranscriptSizes: [String: Int64] = [:],
+        cache: inout IncrementalScanCache
+    ) -> [ScannedSubagentSnapshot] {
         guard isSafeSessionID(rootSessionID) else { return [] }
         let brainRoot = profileDirectory
             .appendingPathComponent("antigravity-acp", isDirectory: true)
@@ -351,7 +424,7 @@ enum AntigravitySubagentSupport: Sendable {
         }
         guard !orderedChildIDs.isEmpty else { return [] }
 
-        let parentInboxMessages = readInboxMessages(brainRoot: brainRoot, conversationID: rootSessionID)
+        let parentInboxMessages = readInboxMessages(brainRoot: brainRoot, conversationID: rootSessionID, cache: &cache)
         var repliesBySender: [String: (text: String, timestamp: Date?)] = [:]
         for msg in parentInboxMessages {
             guard let sender = msg.sender, isSafeSessionID(sender),
@@ -367,12 +440,12 @@ enum AntigravitySubagentSupport: Sendable {
             repliesBySender[sender] = (content, msg.timestamp)
         }
 
-        let swarmRoster = readSwarmMembers(rootDir: rootDir)
+        let swarmRoster = readSwarmMembers(rootDir: rootDir, cache: &cache)
 
         var snapshots: [ScannedSubagentSnapshot] = []
         for childID in orderedChildIDs {
-            let detachedMeta = readDetachedSubagentRecord(subagentsDir: subagentsDir, childID: childID)
-            let childInbox = readInboxMessages(brainRoot: brainRoot, conversationID: childID)
+            let detachedMeta = readDetachedSubagentRecord(subagentsDir: subagentsDir, childID: childID, cache: &cache)
+            let childInbox = readInboxMessages(brainRoot: brainRoot, conversationID: childID, cache: &cache)
             let launchMsg = childInbox.first {
                 $0.sender == rootSessionID
                     && ($0.toolName == "invoke_subagent" || $0.toolName == "start_subagent" || $0.toolName == "swarm")
@@ -415,7 +488,8 @@ enum AntigravitySubagentSupport: Sendable {
                 brainRoot: brainRoot,
                 childID: childID,
                 launchPrompt: prompt,
-                finalize: finalize
+                finalize: finalize,
+                cache: &cache
             )
 
             let replyEntry = repliesBySender[childID]
@@ -518,6 +592,22 @@ enum AntigravitySubagentSupport: Sendable {
         rootSessionID: String,
         finalize: Bool = false
     ) -> SwarmBoardState? {
+        var ephemeralCache = IncrementalScanCache()
+        return scanSwarmBoardState(
+            profileDirectory: profileDirectory,
+            rootSessionID: rootSessionID,
+            finalize: finalize,
+            cache: &ephemeralCache
+        )
+    }
+
+    /// Incremental `(mtime, size)`-cached variant of `scanSwarmBoardState`.
+    static func scanSwarmBoardState(
+        profileDirectory: URL,
+        rootSessionID: String,
+        finalize: Bool = false,
+        cache: inout IncrementalScanCache
+    ) -> SwarmBoardState? {
         guard isSafeSessionID(rootSessionID) else { return nil }
         let brainRoot = profileDirectory
             .appendingPathComponent("antigravity-acp", isDirectory: true)
@@ -528,16 +618,30 @@ enum AntigravitySubagentSupport: Sendable {
             return nil
         }
 
-        let swarmData = safeSubpath(swarmDir, components: ["swarm.json"], expectingDirectory: false)
-            .flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
-        let membersData = safeSubpath(swarmDir, components: ["members.json"], expectingDirectory: false)
-            .flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
-        let planData = safeSubpath(swarmDir, components: ["plan.json"], expectingDirectory: false)
-            .flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
-        let boardText = safeSubpath(swarmDir, components: ["board.jsonl"], expectingDirectory: false)
-            .flatMap { readTailUTF8(at: $0, maxBytes: maxSwarmBoardReadBytes) }
+        let swarmURL = safeSubpath(swarmDir, components: ["swarm.json"], expectingDirectory: false)
+        let membersURL = safeSubpath(swarmDir, components: ["members.json"], expectingDirectory: false)
+        let planURL = safeSubpath(swarmDir, components: ["plan.json"], expectingDirectory: false)
+        let boardURL = safeSubpath(swarmDir, components: ["board.jsonl"], expectingDirectory: false)
 
-        return parseSwarmBoard(
+        let compositeKey = IncrementalScanCache.SwarmBoardCompositeKey(
+            swarm: swarmURL.flatMap(fileFingerprint(at:)),
+            members: membersURL.flatMap(fileFingerprint(at:)),
+            plan: planURL.flatMap(fileFingerprint(at:)),
+            board: boardURL.flatMap(fileFingerprint(at:)),
+            finalize: finalize
+        )
+        if cache.swarmBoardKey == compositeKey {
+            cache.boardCacheHits += 1
+            return cache.swarmBoardCache
+        }
+        cache.boardCacheMisses += 1
+
+        let swarmData = swarmURL.flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
+        let membersData = membersURL.flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
+        let planData = planURL.flatMap { readBoundedData(at: $0, maxBytes: maxSwarmMetadataReadBytes) }
+        let boardText = boardURL.flatMap { readTailUTF8(at: $0, maxBytes: maxSwarmBoardReadBytes) }
+
+        let state = parseSwarmBoard(
             swarmJSON: swarmData,
             membersJSON: membersData,
             planJSON: planData,
@@ -545,6 +649,9 @@ enum AntigravitySubagentSupport: Sendable {
             fallbackSwarmID: rootSessionID,
             finalize: finalize
         )
+        cache.swarmBoardKey = compositeKey
+        cache.swarmBoardCache = state
+        return state
     }
 
     /// Parses raw Swarm metadata and `board.jsonl` content into a normalized `SwarmBoardState`.
@@ -793,13 +900,10 @@ enum AntigravitySubagentSupport: Sendable {
     }
 
     private static func extractBoardMentions(from text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])@([A-Za-z0-9_-]+)"#) else {
-            return []
-        }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var seen: Set<String> = []
         var mentions: [String] = []
-        for match in regex.matches(in: text, range: range) {
+        for match in boardMentionRegex.matches(in: text, range: range) {
             guard match.numberOfRanges >= 2,
                   let captureRange = Range(match.range(at: 1), in: text) else {
                 continue
@@ -869,13 +973,10 @@ enum AntigravitySubagentSupport: Sendable {
         currentSeq: Int,
         existingSeqs: Set<Int>
     ) -> [Int] {
-        guard let regex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_&/])#(\d+)(?![A-Za-z0-9_])"#) else {
-            return []
-        }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         var seen: Set<Int> = []
         var refs: [Int] = []
-        for match in regex.matches(in: text, range: range) {
+        for match in referencedSeqRegex.matches(in: text, range: range) {
             guard match.numberOfRanges >= 2,
                   let captureRange = Range(match.range(at: 1), in: text),
                   let num = Int(text[captureRange]),
@@ -1279,7 +1380,7 @@ enum AntigravitySubagentSupport: Sendable {
 
     // MARK: - Helpers & Disk Readers
 
-    private struct InboxMessage {
+    fileprivate struct InboxMessage: Sendable {
         var sender: String?
         var timestamp: Date?
         var content: String?
@@ -1288,19 +1389,34 @@ enum AntigravitySubagentSupport: Sendable {
         var argumentsJSON: String?
     }
 
-    private struct DetachedSubagentMeta {
+    fileprivate struct DetachedSubagentMeta: Sendable {
         var state: String?
         var typeName: String?
         var role: String?
     }
 
-    private struct SwarmMemberInfo {
+    fileprivate struct SwarmMemberInfo: Sendable {
         var role: String
         var killed: Bool
         var parked: Bool
     }
 
-    private static func readInboxMessages(brainRoot: URL, conversationID: String) -> [InboxMessage] {
+    private static func fileFingerprint(at url: URL) -> FileFingerprint? {
+        var st = stat()
+        guard Darwin.fstatat(AT_FDCWD, url.path, &st, 0) == 0 else { return nil }
+        return FileFingerprint(
+            inode: UInt64(st.st_ino),
+            size: UInt64(max(0, st.st_size)),
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNsec: Int(st.st_mtimespec.tv_nsec)
+        )
+    }
+
+    private static func readInboxMessages(
+        brainRoot: URL,
+        conversationID: String,
+        cache: inout IncrementalScanCache
+    ) -> [InboxMessage] {
         guard let inboxDir = safeSubpath(
             brainRoot,
             components: [conversationID, ".system_generated", "messages"],
@@ -1311,51 +1427,102 @@ enum AntigravitySubagentSupport: Sendable {
         }
         var results: [InboxMessage] = []
         for fileName in files.sorted().prefix(maxInboxFiles) where fileName.hasSuffix(".json") && fileName != "read.json" {
-            guard let fileURL = safeSubpath(inboxDir, components: [fileName], expectingDirectory: false),
-                  let data = readBoundedData(at: fileURL, maxBytes: maxTranscriptReadBytes),
+            guard let fileURL = safeSubpath(inboxDir, components: [fileName], expectingDirectory: false) else {
+                continue
+            }
+            let pathKey = fileURL.path
+            let fp = fileFingerprint(at: fileURL)
+            if let fp, let cached = cache.inboxFilesByPath[pathKey], cached.fingerprint == fp {
+                if let msg = cached.message {
+                    results.append(msg)
+                }
+                continue
+            }
+            guard let data = readBoundedData(at: fileURL, maxBytes: maxTranscriptReadBytes),
                   let json = try? JSONValue.decode(from: data) else {
+                if let fp {
+                    cache.inboxFilesByPath[pathKey] = .init(fingerprint: fp, message: nil)
+                }
                 continue
             }
             let toolCall = json["sourceMetadata"]?["tool"]?["toolCall"]
-            results.append(InboxMessage(
+            let msg = InboxMessage(
                 sender: json["sender"]?.stringValue,
                 timestamp: json["timestamp"]?.stringValue.flatMap(parseISO8601Date),
                 content: json["content"]?.stringValue,
                 toolCallID: toolCall?["id"]?.stringValue,
                 toolName: toolCall?["name"]?.stringValue,
                 argumentsJSON: toolCall?["argumentsJson"]?.stringValue
-            ))
+            )
+            if let fp {
+                cache.inboxFilesByPath[pathKey] = .init(fingerprint: fp, message: msg)
+            }
+            results.append(msg)
         }
         return results
     }
 
-    private static func readDetachedSubagentRecord(subagentsDir: URL?, childID: String) -> DetachedSubagentMeta? {
+    private static func readDetachedSubagentRecord(
+        subagentsDir: URL?,
+        childID: String,
+        cache: inout IncrementalScanCache
+    ) -> DetachedSubagentMeta? {
         guard let subagentsDir,
-              let fileURL = safeSubpath(subagentsDir, components: ["\(childID).json"], expectingDirectory: false),
-              let data = readBoundedData(at: fileURL, maxBytes: 256 * 1024),
+              let fileURL = safeSubpath(subagentsDir, components: ["\(childID).json"], expectingDirectory: false) else {
+            cache.detachedMetaByChildID.removeValue(forKey: childID)
+            return nil
+        }
+        let fp = fileFingerprint(at: fileURL)
+        if let fp, let cached = cache.detachedMetaByChildID[childID], cached.fingerprint == fp {
+            return cached.meta
+        }
+        guard let data = readBoundedData(at: fileURL, maxBytes: 256 * 1024),
               let json = try? JSONValue.decode(from: data) else {
+            if let fp {
+                cache.detachedMetaByChildID[childID] = .init(fingerprint: fp, meta: nil)
+            }
             return nil
         }
         if let conv = json["conversationId"]?.stringValue, !conv.isEmpty, conv != childID {
+            if let fp {
+                cache.detachedMetaByChildID[childID] = .init(fingerprint: fp, meta: nil)
+            }
             return nil
         }
         let descriptor = json["subagentDescriptor"]
-        return DetachedSubagentMeta(
+        let meta = DetachedSubagentMeta(
             state: json["state"]?.stringValue,
             typeName: descriptor?["typeName"]?.stringValue,
             role: descriptor?["role"]?.stringValue
         )
+        if let fp {
+            cache.detachedMetaByChildID[childID] = .init(fingerprint: fp, meta: meta)
+        }
+        return meta
     }
 
-    private static func readSwarmMembers(rootDir: URL) -> [String: SwarmMemberInfo] {
+    private static func readSwarmMembers(
+        rootDir: URL,
+        cache: inout IncrementalScanCache
+    ) -> [String: SwarmMemberInfo] {
         guard let membersURL = safeSubpath(
             rootDir,
             components: [".system_generated", "swarm", "members.json"],
             expectingDirectory: false
-        ),
-              let data = readBoundedData(at: membersURL, maxBytes: 256 * 1024),
+        ) else {
+            cache.swarmMembersFingerprint = nil
+            cache.swarmMembersCache = [:]
+            return [:]
+        }
+        let fp = fileFingerprint(at: membersURL)
+        if let fp, cache.swarmMembersFingerprint == fp {
+            return cache.swarmMembersCache
+        }
+        guard let data = readBoundedData(at: membersURL, maxBytes: 256 * 1024),
               let json = try? JSONValue.decode(from: data),
               let members = json["members"]?.objectValue else {
+            cache.swarmMembersFingerprint = fp
+            cache.swarmMembersCache = [:]
             return [:]
         }
         var result: [String: SwarmMemberInfo] = [:]
@@ -1375,6 +1542,8 @@ enum AntigravitySubagentSupport: Sendable {
                 parked: wakeMode == "mentions" || wakeMode == "anything"
             )
         }
+        cache.swarmMembersFingerprint = fp
+        cache.swarmMembersCache = result
         return result
     }
 
@@ -1382,14 +1551,15 @@ enum AntigravitySubagentSupport: Sendable {
         brainRoot: URL,
         childID: String,
         launchPrompt: String?,
-        finalize: Bool
+        finalize: Bool,
+        cache: inout IncrementalScanCache
     ) -> ParsedChildTranscript {
         guard let transcriptURL = safeSubpath(
             brainRoot,
             components: [childID, ".system_generated", "logs", "transcript.jsonl"],
             expectingDirectory: false
-        ),
-              let raw = readTailUTF8(at: transcriptURL, maxBytes: maxTranscriptReadBytes) else {
+        ) else {
+            cache.transcriptsByChildID.removeValue(forKey: childID)
             return ParsedChildTranscript(
                 items: [],
                 assistantMarkdown: "",
@@ -1404,7 +1574,42 @@ enum AntigravitySubagentSupport: Sendable {
                 finishedAt: nil
             )
         }
-        return parseTranscriptJSONL(raw, childID: childID, launchPrompt: launchPrompt, finalize: finalize)
+        let fp = fileFingerprint(at: transcriptURL)
+        if let fp,
+           let cached = cache.transcriptsByChildID[childID],
+           cached.fingerprint == fp,
+           cached.launchPrompt == launchPrompt,
+           cached.finalize == finalize {
+            cache.transcriptCacheHits += 1
+            return cached.parsed
+        }
+        cache.transcriptCacheMisses += 1
+
+        guard let raw = readTailUTF8(at: transcriptURL, maxBytes: maxTranscriptReadBytes) else {
+            return ParsedChildTranscript(
+                items: [],
+                assistantMarkdown: "",
+                thinkingText: "",
+                modelID: nil,
+                usage: nil,
+                isRunning: false,
+                hasFatalError: false,
+                errorMessage: nil,
+                lastStepStatus: nil,
+                startedAt: nil,
+                finishedAt: nil
+            )
+        }
+        let parsed = parseTranscriptJSONL(raw, childID: childID, launchPrompt: launchPrompt, finalize: finalize)
+        if let fp {
+            cache.transcriptsByChildID[childID] = .init(
+                fingerprint: fp,
+                launchPrompt: launchPrompt,
+                finalize: finalize,
+                parsed: parsed
+            )
+        }
+        return parsed
     }
 
     private static func matchTrackedLaunch(
@@ -1567,11 +1772,8 @@ enum AntigravitySubagentSupport: Sendable {
     }
 
     private static func extractFirstUUID(in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: #"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"#) else {
-            return nil
-        }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
+        guard let match = uuidRegex.firstMatch(in: text, range: range),
               let swiftRange = Range(match.range, in: text) else {
             return nil
         }
@@ -1610,8 +1812,10 @@ enum AntigravitySubagentSupport: Sendable {
         return try? Data(contentsOf: url)
     }
 
-    private static func readTailUTF8(at url: URL, maxBytes: Int) -> String? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+    /// Reads up to the trailing `maxBytes` of a UTF-8 log/JSONL file without returning `nil`
+    /// when `tailStart` slices mid-codepoint or when a writer is halfway through a multi-byte UTF-8 sequence.
+    static func readTailUTF8(at url: URL, maxBytes: Int) -> String? {
+        guard maxBytes > 0, let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         let fileSize = (try? handle.seekToEnd()) ?? 0
         if fileSize == 0 { return nil }
@@ -1619,37 +1823,30 @@ enum AntigravitySubagentSupport: Sendable {
         try? handle.seek(toOffset: tailStart)
         let data = (try? handle.readToEnd()) ?? Data()
         guard !data.isEmpty else { return nil }
-        var slice = data
-        if tailStart > 0, let firstNewline = slice.firstIndex(of: 0x0A) {
-            slice = slice[slice.index(after: firstNewline)...]
+        var slice = data[...]
+        if tailStart > 0 {
+            if let firstNewline = slice.firstIndex(of: 0x0A) {
+                slice = slice[slice.index(after: firstNewline)...]
+            } else {
+                // Single long line exceeding `maxBytes`: drop leading UTF-8 continuation bytes (10xxxxxx).
+                while let first = slice.first, (first & 0xC0) == 0x80 {
+                    slice = slice.dropFirst()
+                }
+            }
         }
-        return String(data: slice, encoding: .utf8)
+        while let first = slice.first, (first & 0xC0) == 0x80 {
+            slice = slice.dropFirst()
+        }
+        guard !slice.isEmpty else { return nil }
+        return String(decoding: slice, as: UTF8.self)
     }
 
     private static func parseISO8601Date(_ raw: String) -> Date? {
-        let withFractional = ISO8601DateFormatter()
-        withFractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = withFractional.date(from: raw) { return d }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        return plain.date(from: raw)
+        ProviderDateParsing.parseISO8601(raw)
     }
 
     private static func parseSwarmTimestamp(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if let iso = parseISO8601Date(trimmed) {
-            return iso
-        }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        if let date = formatter.date(from: trimmed) {
-            return date
-        }
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        return formatter.date(from: trimmed)
+        ProviderDateParsing.parseSwarmTimestamp(raw)
     }
 
     /// Generates a stable UUID v5-like deterministic identifier so transcript polls update items in place without SwiftUI identity churn.

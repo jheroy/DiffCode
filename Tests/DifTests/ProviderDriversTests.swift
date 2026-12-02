@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import DifKit
 
@@ -2223,6 +2224,340 @@ server.serve_forever()
         let fallbackBlocks = GenericACPSession.buildPromptBlocks(prompt: prompt, attachments: [att1, att2], supportsImages: false)
         XCTAssertEqual(fallbackBlocks.map { $0["type"]?.stringValue }, ["text", "text", "text", "text", "text"])
         XCTAssertEqual(fallbackBlocks[1]["text"]?.stringValue, "@\(img1URL.path)")
+    }
+
+    // MARK: - Pipe Deadlock, Cancellation, UTF-8 Subagent & Multi-Driver Regression Tests
+
+    func testInteractiveLineProcessBlockedWriteTerminateDoesNotDeadlockAndDeinitKillsChild() async throws {
+        let dir = try makeTempDir("pipe-deadlock")
+        let pidFile = dir.appendingPathComponent("child.pid")
+        let stallScript = try makeExecutable(
+            """
+            #!/bin/sh
+            echo $$ > "\(pidFile.path)"
+            sleep 30
+            """,
+            name: "stall-stdin",
+            in: dir
+        )
+
+        let proc = try InteractiveLineProcess(
+            executable: stallScript.path,
+            arguments: [],
+            environment: ProcessInfo.processInfo.environment,
+            workingDirectory: dir
+        )
+
+        // Fill kernel stdin pipe (>256 KB) on a background task while child never reads stdin.
+        let hugeLine = Data(repeating: 0x41, count: 300_000)
+        let writeTask = Task.detached(priority: .userInitiated) {
+            try? proc.sendLine(hugeLine)
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        let t0 = Date()
+        proc.terminate()
+        let termElapsed = Date().timeIntervalSince(t0)
+        XCTAssertLessThan(termElapsed, 0.5, "terminate() must never deadlock waiting on blocked writeLock")
+        let writeDone = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { _ = await writeTask.value; return true }
+            group.addTask { try? await Task.sleep(nanoseconds: 2_000_000_000); return false }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        XCTAssertTrue(writeDone)
+
+        // Also verify deinit automatically terminates child process so no orphan remains.
+        let pidFile2 = dir.appendingPathComponent("child2.pid")
+        let stallScript2 = try makeExecutable(
+            """
+            #!/bin/sh
+            echo $$ > "\(pidFile2.path)"
+            exec sleep 30
+            """,
+            name: "stall-deinit",
+            in: dir
+        )
+        do {
+            let scoped: InteractiveLineProcess? = try InteractiveLineProcess(
+                executable: stallScript2.path,
+                arguments: [],
+                environment: ProcessInfo.processInfo.environment,
+                workingDirectory: dir
+            )
+            XCTAssertNotNil(scoped)
+            try await Task.sleep(nanoseconds: 150_000_000)
+        }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        if let pidStr = try? String(contentsOf: pidFile2, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let pid = Int32(pidStr), pid > 0 {
+            XCTAssertNotEqual(Darwin.kill(pid, 0), 0, "deinit must terminate child process")
+        }
+    }
+
+    func testAntigravityBrowserCommandEscapesSpacesAndPreservesServiceAccountCreds() throws {
+        let dir = try makeTempDir("Application Support")
+        let spacedDir = dir.appendingPathComponent("DiffCode App Support", isDirectory: true)
+        try fm.createDirectory(at: spacedDir, withIntermediateDirectories: true)
+        let captureFile = spacedDir.appendingPathComponent("browser-capture.txt")
+        let scriptURL = try makeExecutable(
+            """
+            #!/bin/sh
+            printf '%s\\n' "$1" > "\(captureFile.path)"
+            """,
+            name: "browser helper.sh",
+            in: spacedDir
+        )
+
+        let cmd = AntigravityDriver.makeBrowserCommand(scriptURL: scriptURL)
+        XCTAssertTrue(cmd.hasPrefix("'"), "BROWSER command must single-quote paths containing spaces")
+        XCTAssertTrue(cmd.hasSuffix(" %s"))
+
+        // Execute through /bin/sh replacing %s just like CLI BROWSER launchers do.
+        let invoked = cmd.replacingOccurrences(of: "%s", with: "'https://accounts.google.com/o/oauth2/auth?code=ok'")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", invoked]
+        try p.run()
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0)
+        let captured = try String(contentsOf: captureFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertEqual(captured, "https://accounts.google.com/o/oauth2/auth?code=ok")
+
+        // Verify GOOGLE_APPLICATION_CREDENTIALS is preserved for oauthBusiness/agentPlatform and stripped for oauthPersonal.
+        let profile = dir.appendingPathComponent("profile", isDirectory: true)
+        let baseEnv = ["PATH": "/usr/bin:/bin", "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/ambient-leak.json"]
+        let bizCfg = ProviderInstanceConfig(
+            id: "biz",
+            kind: .agy,
+            authMethod: .oauthBusiness,
+            environmentOverrides: [
+                "GOOGLE_CLOUD_PROJECT": "proj-1",
+                "GOOGLE_CLOUD_LOCATION": "us-central1",
+                "GOOGLE_APPLICATION_CREDENTIALS": "/path/to/sa.json",
+            ]
+        )
+        let bizEnv = AntigravityDriver.sanitizedEnvironment(baseEnvironment: baseEnv, config: bizCfg, profileDirectory: profile)
+        XCTAssertEqual(bizEnv["GOOGLE_APPLICATION_CREDENTIALS"], "/path/to/sa.json")
+
+        let personalCfg = ProviderInstanceConfig(id: "personal", kind: .agy, authMethod: .oauthPersonal)
+        let personalEnv = AntigravityDriver.sanitizedEnvironment(baseEnvironment: baseEnv, config: personalCfg, profileDirectory: profile)
+        XCTAssertNil(personalEnv["GOOGLE_APPLICATION_CREDENTIALS"])
+    }
+
+    func testAntigravitySubagentReadTailUTF8HalfCharacterAndIncrementalScanCache() throws {
+        let dir = try makeTempDir("subagent-utf8-cache")
+        let tailFile = dir.appendingPathComponent("transcript.jsonl")
+        // Build a file whose tail slice starts mid-character and ends with a half-written 3-byte Chinese UTF-8 char ("中" = E4 B8 AD).
+        var raw = Data(repeating: 0x41, count: 64)
+        raw.append(contentsOf: "第一行中文记录\n第二行正常输出\n".utf8)
+        raw.append(contentsOf: [0xE4, 0xB8]) // truncated 2 of 3 bytes of '中'
+        try raw.write(to: tailFile)
+
+        // Slice right into the middle of a multi-byte character AND include trailing half-char.
+        let decoded = AntigravitySubagentSupport.readTailUTF8(at: tailFile, maxBytes: 30)
+        XCTAssertNotNil(decoded, "readTailUTF8 must never return nil on truncated multi-byte UTF-8")
+        XCTAssertTrue(decoded?.contains("第二行正常输出") == true)
+
+        // Incremental scan cache hit & invalidation on mtime/size change.
+        let profile = dir.appendingPathComponent("profile", isDirectory: true)
+        let rootSID = "root-session-1"
+        let childSID = "child-session-1"
+        let brainRoot = profile.appendingPathComponent("antigravity-acp/brain", isDirectory: true)
+        let rootSubagents = brainRoot.appendingPathComponent("\(rootSID)/.system_generated/subagents", isDirectory: true)
+        let childLogs = brainRoot.appendingPathComponent("\(childSID)/.system_generated/logs", isDirectory: true)
+        try fm.createDirectory(at: rootSubagents, withIntermediateDirectories: true)
+        try fm.createDirectory(at: childLogs, withIntermediateDirectories: true)
+
+        let childTranscript = childLogs.appendingPathComponent("transcript.jsonl")
+        let entry1 = #"{"type":"assistant","content":"正在分析模块"}"# + "\n"
+        try Data(entry1.utf8).write(to: childTranscript)
+
+        let launch = AntigravitySubagentSupport.LaunchDescriptor(
+            subagentID: childSID,
+            parentToolCallID: "tc-1",
+            role: "研究员",
+            agentType: "research",
+            modelID: "gemini-3",
+            prompt: "分析架构",
+            title: "模块分析",
+            childSessionID: childSID,
+            resultText: nil,
+            isSwarm: false
+        )
+        var cache = AntigravitySubagentSupport.IncrementalScanCache()
+        let first = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profile,
+            rootSessionID: rootSID,
+            knownLaunchesBySubagentID: [childSID: launch],
+            finalize: false,
+            cache: &cache
+        )
+        XCTAssertEqual(first.count, 1)
+        XCTAssertGreaterThanOrEqual(cache.transcriptCacheMisses, 1)
+        let hitsBefore = cache.transcriptCacheHits
+
+        let second = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profile,
+            rootSessionID: rootSID,
+            knownLaunchesBySubagentID: [childSID: launch],
+            finalize: false,
+            cache: &cache
+        )
+        XCTAssertEqual(second.count, 1)
+        XCTAssertGreaterThan(cache.transcriptCacheHits, hitsBefore, "Unchanged transcript must hit IncrementalScanCache")
+
+        // Modify file and confirm cache invalidates and picks up new content.
+        let entry2 = entry1 + #"{"type":"assistant","content":"已完成全部核查"}"# + "\n"
+        try Data(entry2.utf8).write(to: childTranscript)
+        let missesBefore = cache.transcriptCacheMisses
+        let third = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profile,
+            rootSessionID: rootSID,
+            knownLaunchesBySubagentID: [childSID: launch],
+            finalize: true,
+            cache: &cache
+        )
+        XCTAssertEqual(third.count, 1)
+        XCTAssertGreaterThan(cache.transcriptCacheMisses, missesBefore)
+    }
+
+    func testProviderDriverErrorBilingualDescriptions() {
+        let samples: [ProviderDriverError] = [
+            .unavailableInAppStore,
+            .notInstalled(.claude, detail: "missing binary"),
+            .unsupportedVersion(.agy, version: "1.4.0", minimum: "1.5.1"),
+            .configurationInvalid(.openAIAPI, detail: "bad url"),
+            .authenticationRequired(.anthropicAPI, detail: "no key"),
+            .transportClosed(.codex, "EOF"),
+            .protocolError(.opencode, detail: "invalid json"),
+            .timedOut(.pi, operation: "listModels"),
+            .sessionNotStarted(.grok),
+        ]
+
+        for err in samples {
+            let desc = err.errorDescription ?? ""
+            XCTAssertFalse(desc.isEmpty)
+            let hasCJK = desc.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+            XCTAssertEqual(hasCJK, Localization.isChinese, "ProviderDriverError.\(err) should match active locale")
+        }
+    }
+
+    func testHTTPImageCacheOversizedPrecheckBoundedTextAndToolCallFixes() throws {
+        let dir = try makeTempDir("http-img-cache")
+        let imgURL = dir.appendingPathComponent("sample.png")
+        let pngBytes = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01, 0x02, 0x03])
+        try pngBytes.write(to: imgURL)
+        let att = ChatAttachment(kind: .image, name: "sample.png", path: imgURL.path, mimeType: "image/png")
+
+        let cache = ProviderEncodedImageCache()
+        let enc1 = try ProviderAttachmentEncoder.encodeImage(for: att, maxBytes: 1024, cache: cache)
+        let enc2 = try ProviderAttachmentEncoder.encodeImage(for: att, maxBytes: 1024, cache: cache)
+        XCTAssertEqual(enc1, enc2)
+        let stats = cache.stats
+        XCTAssertEqual(stats.misses, 1)
+        XCTAssertEqual(stats.hits, 1)
+
+        // Oversized image must be rejected via pre-read attributes check.
+        XCTAssertThrowsError(try ProviderAttachmentEncoder.encodeImage(for: att, maxBytes: 4, cache: cache))
+
+        // Bounded text read accepts files <= maxBytes and skips huge files without reading them into memory.
+        let okTextURL = dir.appendingPathComponent("ok64k.txt")
+        try Data(repeating: 0x61, count: 64_000).write(to: okTextURL)
+        XCTAssertEqual(ProviderAttachmentEncoder.readBoundedTextFile(at: okTextURL.path, maxBytes: 64_000)?.utf8.count, 64_000)
+        let bigTextURL = dir.appendingPathComponent("big.txt")
+        try Data(repeating: 0x61, count: 100_000).write(to: bigTextURL)
+        XCTAssertNil(ProviderAttachmentEncoder.readBoundedTextFile(at: bigTextURL.path, maxBytes: 64_000))
+
+        // Duplicate streamed function name deduplication (proxies repeating full name on each chunk).
+        XCTAssertEqual(
+            HTTPStreamToolCallAccumulator.mergeStreamedFunctionName(existing: "ask_question", incoming: "ask_question"),
+            "ask_question"
+        )
+        XCTAssertEqual(
+            HTTPStreamToolCallAccumulator.mergeStreamedFunctionName(existing: "ask_", incoming: "question"),
+            "ask_question"
+        )
+        XCTAssertEqual(
+            HTTPStreamToolCallAccumulator.mergeStreamedFunctionName(existing: "ask_", incoming: "ask_question"),
+            "ask_question"
+        )
+
+        // Responses multi-tool calls must preserve emission order rather than Swift Dictionary hash order.
+        var acc = HTTPStreamToolCallAccumulator()
+        _ = acc.ingestOpenAIFrame(
+            payload: #"{"type":"response.output_item.added","item":{"type":"function_call","id":"item_z","call_id":"call_1","name":"tool_first","arguments":"{}"}}"#,
+            wireProtocol: .openAIResponses,
+            eventName: nil
+        )
+        _ = acc.ingestOpenAIFrame(
+            payload: #"{"type":"response.output_item.added","item":{"type":"function_call","id":"item_a","call_id":"call_2","name":"tool_second","arguments":"{}"}}"#,
+            wireProtocol: .openAIResponses,
+            eventName: nil
+        )
+        _ = acc.ingestOpenAIFrame(
+            payload: #"{"type":"response.output_item.added","item":{"type":"function_call","id":"item_m","call_id":"call_3","name":"tool_third","arguments":"{}"}}"#,
+            wireProtocol: .openAIResponses,
+            eventName: nil
+        )
+        let orderedCalls = acc.collectedToolCalls(for: .openAIResponses)
+        XCTAssertEqual(orderedCalls.map(\.name), ["tool_first", "tool_second", "tool_third"])
+    }
+
+    func testClaudePrimaryModelContextWindowAndIsolatedHomeSlashCommands() async throws {
+        let usage: [String: JSONValue] = [
+            "claude-haiku-4-5": .object(["contextWindow": .int(200_000), "inputTokens": .int(500), "outputTokens": .int(100)]),
+            "claude-sonnet-4-6": .object(["contextWindow": .int(1_000_000), "inputTokens": .int(12_000), "outputTokens": .int(3_000)]),
+        ]
+        XCTAssertEqual(
+            ClaudeDriver.resolvePrimaryModelContextWindow(from: usage, preferredModelID: "claude-sonnet-4-6"),
+            1_000_000
+        )
+        XCTAssertEqual(
+            ClaudeDriver.resolvePrimaryModelContextWindow(from: usage, preferredModelID: nil),
+            1_000_000
+        )
+
+        let dir = try makeTempDir("claude-isolated-home")
+        let cmdDir = dir.appendingPathComponent("commands", isDirectory: true)
+        try fm.createDirectory(at: cmdDir, withIntermediateDirectories: true)
+        try Data("---\ndescription: Custom isolated command\n---\nRun check\n".utf8)
+            .write(to: cmdDir.appendingPathComponent("isolated-check.md"))
+
+        let driver = ClaudeDriver(searchPaths: [])
+        let cfg = ProviderInstanceConfig(
+            id: "claude-iso",
+            kind: .claude,
+            isolatedHomePath: dir.path
+        )
+        let commands = await driver.listSlashCommands(config: cfg, cwd: nil)
+        XCTAssertTrue(commands.contains(where: { $0.name == "isolated-check" }))
+    }
+
+    func testSSEFrameParserMaxLineCapAndProviderPrimitives() async throws {
+        // Oversized line is safely discarded without OOM while following frames still parse cleanly.
+        var parser = SSEFrameParser(maxLineBytes: 1024, maxEventDataBytes: 4096)
+        let hugeBadLine = "data: " + String(repeating: "x", count: 2048) + "\n\n"
+        let goodFrame = "event: message\ndata: {\"ok\":true}\n\n"
+        let frames = parser.append(Data((hugeBadLine + goodFrame).utf8))
+        XCTAssertEqual(frames.count, 1)
+        XCTAssertEqual(frames.first?.event, "message")
+        XCTAssertEqual(frames.first?.data, "{\"ok\":true}")
+
+        // ProviderTurnCompletionGate handles early completion before register() without hanging.
+        actor GateBox {
+            var gate = ProviderTurnCompletionGate<String?>()
+            func runEarly() async throws -> String? {
+                gate.beginTurn()
+                gate.complete(.success("end_turn"))
+                return try await withCheckedThrowingContinuation { cont in
+                    gate.register(cont)
+                }
+            }
+        }
+        let reason = try await GateBox().runEarly()
+        XCTAssertEqual(reason, "end_turn")
     }
 }
 

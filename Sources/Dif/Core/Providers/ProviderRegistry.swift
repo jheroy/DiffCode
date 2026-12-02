@@ -1,4 +1,162 @@
+import Darwin
 import Foundation
+import Security
+
+/// Sensitive credential fields stored separately from plaintext JSON whenever Keychain is available.
+enum ProviderCredentialField: String, Sendable {
+    case apiKey = "api_key"
+    case serverPassword = "server_password"
+}
+
+/// Abstract secret storage used by `ProviderRegistry` so production stores secrets in macOS Keychain
+/// while tests and restricted environments degrade safely without losing user configuration.
+protocol ProviderCredentialStoring: Sendable {
+    func loadSecret(instanceID: String, field: ProviderCredentialField) -> String?
+    func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool
+    func deleteSecret(instanceID: String, field: ProviderCredentialField)
+}
+
+/// macOS Keychain-backed credential store for provider API keys and server passwords.
+struct KeychainProviderCredentialStore: ProviderCredentialStoring {
+    let service: String
+
+    init(service: String = "com.dif.provider-credentials") {
+        self.service = service
+    }
+
+    private func accountKey(instanceID: String, field: ProviderCredentialField) -> String {
+        "\(instanceID):\(field.rawValue)"
+    }
+
+    func loadSecret(instanceID: String, field: ProviderCredentialField) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountKey(instanceID: instanceID, field: field),
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return ProviderInstanceConfig.nonEmpty(String(data: data, encoding: .utf8))
+    }
+
+    func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool {
+        guard let trimmed = ProviderInstanceConfig.nonEmpty(value),
+              let data = trimmed.data(using: .utf8) else {
+            deleteSecret(instanceID: instanceID, field: field)
+            return true
+        }
+        let account = accountKey(instanceID: instanceID, field: field)
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecValueData as String: data,
+        ]
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+            return true
+        }
+        if addStatus == errSecDuplicateItem {
+            let matchQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: service,
+                kSecAttrAccount as String: account,
+            ]
+            let updateAttrs: [String: Any] = [
+                kSecValueData as String: data,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            ]
+            return SecItemUpdate(matchQuery as CFDictionary, updateAttrs as CFDictionary) == errSecSuccess
+        }
+        return false
+    }
+
+    func deleteSecret(instanceID: String, field: ProviderCredentialField) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountKey(instanceID: instanceID, field: field),
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
+/// Safe fallback store used in tests or restricted environments: refuses Keychain redaction so secrets
+/// remain persisted in the `0600` `providers.json` file instead of being lost.
+struct NoopProviderCredentialStore: ProviderCredentialStoring {
+    func loadSecret(instanceID: String, field: ProviderCredentialField) -> String? { nil }
+    func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool { false }
+    func deleteSecret(instanceID: String, field: ProviderCredentialField) {}
+}
+
+/// Thread-safe in-memory credential store for deterministic migration and fallback verification.
+final class InMemoryProviderCredentialStore: @unchecked Sendable, ProviderCredentialStoring {
+    private let lock = NSLock()
+    private var secrets: [String: String] = [:]
+    private var failSaves: Bool
+
+    init(failSaves: Bool = false) {
+        self.failSaves = failSaves
+    }
+
+    private func key(_ instanceID: String, _ field: ProviderCredentialField) -> String {
+        "\(instanceID):\(field.rawValue)"
+    }
+
+    func setFailSaves(_ shouldFail: Bool) {
+        lock.lock()
+        failSaves = shouldFail
+        lock.unlock()
+    }
+
+    func snapshot() -> [String: String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return secrets
+    }
+
+    func loadSecret(instanceID: String, field: ProviderCredentialField) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return secrets[key(instanceID, field)]
+    }
+
+    func saveSecret(_ value: String, instanceID: String, field: ProviderCredentialField) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if failSaves { return false }
+        if let trimmed = ProviderInstanceConfig.nonEmpty(value) {
+            secrets[key(instanceID, field)] = trimmed
+        } else {
+            secrets.removeValue(forKey: key(instanceID, field))
+        }
+        return true
+    }
+
+    func deleteSecret(instanceID: String, field: ProviderCredentialField) {
+        lock.lock()
+        secrets.removeValue(forKey: key(instanceID, field))
+        lock.unlock()
+    }
+}
+
+/// Optional capability for drivers that natively honor a JSON Schema constraint for structured output.
+protocol StructuredOutputSupportingDriver: T3ProviderDriver {
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        jsonSchema: String?
+    ) async throws -> any T3ProviderSession
+}
 
 /// Central registry managing all pure-Swift `T3ProviderDriver`s, per-instance configuration persistence
 /// (`~/Library/Application Support/DiffCode/providers.json` with XCTest temp isolation), health probes,
@@ -57,6 +215,7 @@ actor ProviderRegistry {
     private let fileURL: URL
     private let modelCacheFileURL: URL
     private let drivers: [T3ProviderKind: any T3ProviderDriver]
+    private let credentialStore: any ProviderCredentialStoring
     private var cachedConfigs: [ProviderInstanceConfig]?
     private var hasLoadedModelCache = false
     private var modelCache: [String: [ProviderModelDescriptor]] = [:]
@@ -64,12 +223,22 @@ actor ProviderRegistry {
 
     init(
         fileURL: URL = ProviderRegistry.defaultFileURL,
-        drivers: [T3ProviderKind: any T3ProviderDriver]? = nil
+        drivers: [T3ProviderKind: any T3ProviderDriver]? = nil,
+        credentialStore: (any ProviderCredentialStoring)? = nil
     ) {
         self.fileURL = fileURL
         self.modelCacheFileURL = fileURL
             .deletingLastPathComponent()
             .appendingPathComponent("provider-models-cache.json", isDirectory: false)
+        if let credentialStore {
+            self.credentialStore = credentialStore
+        } else if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil,
+                  !AppEnvironment.isAppStore,
+                  fileURL.standardizedFileURL.path == Self.defaultFileURL.standardizedFileURL.path {
+            self.credentialStore = KeychainProviderCredentialStore()
+        } else {
+            self.credentialStore = NoopProviderCredentialStore()
+        }
         if let drivers {
             self.drivers = drivers
         } else {
@@ -93,7 +262,153 @@ actor ProviderRegistry {
         drivers[kind]
     }
 
-    // MARK: Persistence
+    // MARK: Persistence & Credential Protection
+
+    private nonisolated static func shouldTightenDirectoryPermissions(_ dirURL: URL) -> Bool {
+        let resolved = dirURL.standardizedFileURL.resolvingSymlinksInPath().path
+        let sysTemp = FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let protectedRoots: Set<String> = [
+            "/",
+            "/tmp",
+            "/private/tmp",
+            "/var/tmp",
+            "/private/var/tmp",
+            sysTemp,
+            NSHomeDirectory(),
+        ]
+        return !protectedRoots.contains(resolved)
+    }
+
+    private nonisolated static func ensureSecureDirectory(_ dirURL: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        if shouldTightenDirectoryPermissions(dirURL) {
+            _ = Darwin.chmod(dirURL.path, S_IRWXU) // 0o700
+        }
+    }
+
+    /// Writes sensitive JSON atomically with `0600` permissions from creation (never exposing `0644` even briefly).
+    nonisolated static func writeSecureFile(_ data: Data, to url: URL) throws {
+        let parent = url.deletingLastPathComponent()
+        try ensureSecureDirectory(parent)
+        let tmpName = ".\(url.lastPathComponent).tmp-\(UUID().uuidString)"
+        let tmpURL = parent.appendingPathComponent(tmpName, isDirectory: false)
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer {
+            if !closed {
+                _ = Darwin.close(fd)
+            }
+        }
+        _ = Darwin.fchmod(fd, S_IRUSR | S_IWUSR) // 0o600 regardless of process umask
+        var writeFailedErrno: Int32 = 0
+        data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var offset = 0
+            var remaining = rawBuffer.count
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written > 0 {
+                    offset += written
+                    remaining -= written
+                } else if written == -1 && errno == EINTR {
+                    continue
+                } else {
+                    writeFailedErrno = errno
+                    return
+                }
+            }
+        }
+        _ = Darwin.close(fd)
+        closed = true
+        if writeFailedErrno != 0 {
+            _ = Darwin.unlink(tmpURL.path)
+            throw POSIXError(POSIXErrorCode(rawValue: writeFailedErrno) ?? .EIO)
+        }
+        if Darwin.rename(tmpURL.path, url.path) != 0 {
+            let err = errno
+            _ = Darwin.unlink(tmpURL.path)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+    }
+
+    private func encodeConfigEnvelope(_ configs: [ProviderInstanceConfig]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(ConfigEnvelope(version: 1, instances: configs))
+    }
+
+    private func hydrateAndMigrateSecrets(for rawConfigs: [ProviderInstanceConfig]) -> (hydrated: [ProviderInstanceConfig], diskRedacted: [ProviderInstanceConfig], needsMigrationRewrite: Bool) {
+        var hydrated: [ProviderInstanceConfig] = []
+        var diskRedacted: [ProviderInstanceConfig] = []
+        hydrated.reserveCapacity(rawConfigs.count)
+        diskRedacted.reserveCapacity(rawConfigs.count)
+        var needsMigrationRewrite = false
+
+        for item in rawConfigs {
+            var live = item
+            var persisted = item
+
+            if let plainKey = ProviderInstanceConfig.nonEmpty(item.apiKey) {
+                live.apiKey = plainKey
+                if credentialStore.saveSecret(plainKey, instanceID: item.id, field: .apiKey) {
+                    persisted.apiKey = nil
+                    needsMigrationRewrite = true
+                }
+            } else if let storedKey = credentialStore.loadSecret(instanceID: item.id, field: .apiKey) {
+                live.apiKey = storedKey
+                persisted.apiKey = nil
+            }
+
+            if let plainPass = ProviderInstanceConfig.nonEmpty(item.serverPassword) {
+                live.serverPassword = plainPass
+                if credentialStore.saveSecret(plainPass, instanceID: item.id, field: .serverPassword) {
+                    persisted.serverPassword = nil
+                    needsMigrationRewrite = true
+                }
+            } else if let storedPass = credentialStore.loadSecret(instanceID: item.id, field: .serverPassword) {
+                live.serverPassword = storedPass
+                persisted.serverPassword = nil
+            }
+
+            hydrated.append(live)
+            diskRedacted.append(persisted)
+        }
+        return (hydrated, diskRedacted, needsMigrationRewrite)
+    }
+
+    private func preparePersistedConfigs(_ configs: [ProviderInstanceConfig]) -> [ProviderInstanceConfig] {
+        var persisted: [ProviderInstanceConfig] = []
+        persisted.reserveCapacity(configs.count)
+        for item in configs {
+            var copy = item
+            if let key = ProviderInstanceConfig.nonEmpty(item.apiKey) {
+                if credentialStore.saveSecret(key, instanceID: item.id, field: .apiKey) {
+                    copy.apiKey = nil
+                } else {
+                    copy.apiKey = key
+                }
+            } else {
+                credentialStore.deleteSecret(instanceID: item.id, field: .apiKey)
+                copy.apiKey = nil
+            }
+            if let password = ProviderInstanceConfig.nonEmpty(item.serverPassword) {
+                if credentialStore.saveSecret(password, instanceID: item.id, field: .serverPassword) {
+                    copy.serverPassword = nil
+                } else {
+                    copy.serverPassword = password
+                }
+            } else {
+                credentialStore.deleteSecret(instanceID: item.id, field: .serverPassword)
+                copy.serverPassword = nil
+            }
+            persisted.append(copy)
+        }
+        return persisted
+    }
 
     func loadConfigs() -> [ProviderInstanceConfig] {
         if let cachedConfigs {
@@ -106,27 +421,48 @@ actor ProviderRegistry {
             cachedConfigs = defaults
             return defaults
         }
+        let decoded: [ProviderInstanceConfig]?
         if let envelope = try? JSONDecoder().decode(ConfigEnvelope.self, from: data) {
-            cachedConfigs = envelope.instances
-            return envelope.instances
+            decoded = envelope.instances
+        } else if let direct = try? JSONDecoder().decode([ProviderInstanceConfig].self, from: data) {
+            decoded = direct
+        } else {
+            decoded = nil
         }
-        if let direct = try? JSONDecoder().decode([ProviderInstanceConfig].self, from: data) {
-            cachedConfigs = direct
-            return direct
+        guard let rawConfigs = decoded else {
+            let defaults = Self.defaultConfigs
+            cachedConfigs = defaults
+            return defaults
         }
-        let defaults = Self.defaultConfigs
-        cachedConfigs = defaults
-        return defaults
+
+        let processed = hydrateAndMigrateSecrets(for: rawConfigs)
+        cachedConfigs = processed.hydrated
+        if processed.needsMigrationRewrite {
+            if let redactedData = try? encodeConfigEnvelope(processed.diskRedacted) {
+                try? Self.writeSecureFile(redactedData, to: fileURL)
+            }
+        } else {
+            // Tighten permissions on legacy plaintext files even when Keychain migration is not active.
+            let parent = fileURL.deletingLastPathComponent()
+            if Self.shouldTightenDirectoryPermissions(parent) {
+                _ = Darwin.chmod(parent.path, S_IRWXU)
+            }
+            _ = Darwin.chmod(fileURL.path, S_IRUSR | S_IWUSR)
+        }
+        return processed.hydrated
     }
 
     func saveConfigs(_ configs: [ProviderInstanceConfig]) throws {
+        let previousIDs = Set((cachedConfigs ?? []).map(\.id))
+        let nextIDs = Set(configs.map(\.id))
+        for removedID in previousIDs.subtracting(nextIDs) {
+            credentialStore.deleteSecret(instanceID: removedID, field: .apiKey)
+            credentialStore.deleteSecret(instanceID: removedID, field: .serverPassword)
+        }
         cachedConfigs = configs
-        let fm = FileManager.default
-        try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(ConfigEnvelope(version: 1, instances: configs))
-        try data.write(to: fileURL, options: .atomic)
+        let persisted = preparePersistedConfigs(configs)
+        let data = try encodeConfigEnvelope(persisted)
+        try Self.writeSecureFile(data, to: fileURL)
     }
 
     func upsertConfig(_ config: ProviderInstanceConfig) throws {
@@ -142,6 +478,8 @@ actor ProviderRegistry {
     func removeConfig(id: String) throws {
         var current = loadConfigs()
         current.removeAll { $0.id == id }
+        credentialStore.deleteSecret(instanceID: id, field: .apiKey)
+        credentialStore.deleteSecret(instanceID: id, field: .serverPassword)
         try saveConfigs(current)
         clearModelCache(for: id)
     }
@@ -559,24 +897,57 @@ actor ProviderRegistry {
         persistModelCache()
     }
 
+    /// Injects read-only Git environment variables when a session runs in `.readOnly` or `.disabled` mode
+    /// so inspection or one-shot generation never modifies the user's repository or takes `index.lock`.
+    nonisolated static func applyingReadOnlyGitEnvironment(
+        to config: ProviderInstanceConfig,
+        runtimeMode: RuntimeMode
+    ) -> ProviderInstanceConfig {
+        guard runtimeMode == .readOnly || runtimeMode == .disabled else { return config }
+        var updated = config
+        if updated.environmentOverrides["GIT_OPTIONAL_LOCKS"] == nil {
+            updated.environmentOverrides["GIT_OPTIONAL_LOCKS"] = "0"
+        }
+        if updated.environmentOverrides["GIT_PAGER"] == nil {
+            updated.environmentOverrides["GIT_PAGER"] = "cat"
+        }
+        if updated.environmentOverrides["GIT_TERMINAL_PROMPT"] == nil {
+            updated.environmentOverrides["GIT_TERMINAL_PROMPT"] = "0"
+        }
+        return updated
+    }
+
     func startSession(
         config overrideConfig: ProviderInstanceConfig? = nil,
         kind: T3ProviderKind? = nil,
         cwd: URL,
         resumeSessionID: String? = nil,
         runtimeMode: RuntimeMode = .approvalRequired,
-        modelSelection: ModelSelection? = nil
+        modelSelection: ModelSelection? = nil,
+        jsonSchema: String? = nil
     ) async throws -> any T3ProviderSession {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
         }
         let resolvedKind = overrideConfig?.kind ?? modelSelection?.provider ?? kind ?? .agy
-        let cfg = overrideConfig ?? config(for: resolvedKind, instanceID: modelSelection?.instanceID)
-        guard cfg.isEnabled else {
-            throw ProviderDriverError.configurationInvalid(cfg.kind, detail: "Provider instance '\(cfg.label)' is disabled.")
+        let rawConfig = overrideConfig ?? config(for: resolvedKind, instanceID: modelSelection?.instanceID)
+        guard rawConfig.isEnabled else {
+            throw ProviderDriverError.configurationInvalid(rawConfig.kind, detail: "Provider instance '\(rawConfig.label)' is disabled.")
         }
-        guard let drv = drivers[cfg.kind] else {
-            throw ProviderDriverError.notInstalled(cfg.kind, detail: "Driver not registered")
+        guard let drv = drivers[rawConfig.kind] else {
+            throw ProviderDriverError.notInstalled(rawConfig.kind, detail: "Driver not registered")
+        }
+        let cfg = Self.applyingReadOnlyGitEnvironment(to: rawConfig, runtimeMode: runtimeMode)
+        if let schema = ProviderInstanceConfig.nonEmpty(jsonSchema),
+           let structuredDriver = drv as? any StructuredOutputSupportingDriver {
+            return try await structuredDriver.startSession(
+                config: cfg,
+                cwd: cwd,
+                resumeSessionID: resumeSessionID,
+                runtimeMode: runtimeMode,
+                modelSelection: modelSelection,
+                jsonSchema: schema
+            )
         }
         return try await drv.startSession(
             config: cfg,
@@ -594,6 +965,7 @@ actor ProviderRegistry {
         cwd: URL? = nil,
         runtimeMode: RuntimeMode = .disabled,
         resumeSessionID: String? = nil,
+        jsonSchema: String? = nil,
         timeoutSeconds: TimeInterval = 120,
         onEvent: (@Sendable (AgentStreamEvent) -> Void)? = nil
     ) async throws -> AgentGenerateResult {
@@ -606,7 +978,8 @@ actor ProviderRegistry {
             cwd: workDir,
             resumeSessionID: resumeSessionID,
             runtimeMode: runtimeMode,
-            modelSelection: modelSelection
+            modelSelection: modelSelection,
+            jsonSchema: jsonSchema
         )
         let holder = OneShotSessionHolder(session: session)
         defer {
@@ -709,6 +1082,7 @@ actor ProviderRegistry {
         prompt: String,
         modelSelection: ModelSelection,
         cwd: URL? = nil,
+        jsonSchema: String? = nil,
         timeoutSeconds: TimeInterval = 25
     ) async throws -> String {
         try await generateTextWithStream(
@@ -717,6 +1091,7 @@ actor ProviderRegistry {
             cwd: cwd,
             runtimeMode: .disabled,
             resumeSessionID: nil,
+            jsonSchema: jsonSchema,
             timeoutSeconds: timeoutSeconds,
             onEvent: nil
         ).text

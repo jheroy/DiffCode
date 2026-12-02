@@ -455,7 +455,45 @@ enum AgentSubprocess {
         _ = fcntl(fd, F_SETNOSIGPIPE, 1)
     }
 
-    /// Runs a one-shot process, optionally feeding `stdinData` asynchronously to avoid pipe deadlocks.
+    /// Non-blocking drain of `fd` into `buffer`. Returns `true` when EOF or an unrecoverable error is reached.
+    private static func drainNonBlocking(fd: Int32, into buffer: inout Data) -> Bool {
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let count = chunk.withUnsafeMutableBytes { ptr -> Int in
+                guard let base = ptr.baseAddress else { return 0 }
+                return Darwin.read(fd, base, ptr.count)
+            }
+            if count > 0 {
+                buffer.append(contentsOf: chunk[..<count])
+            } else if count == 0 {
+                return true
+            } else {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK { return false }
+                return true
+            }
+        }
+    }
+
+    private final class OneShotIOState: @unchecked Sendable {
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        var outData = Data()
+        var errData = Data()
+        var outClosed = false
+        var errClosed = false
+        var exited = false
+        var terminationStatus: Int32 = 0
+        var finished = false
+        var outSource: DispatchSourceRead?
+        var errSource: DispatchSourceRead?
+        var watchdog: DispatchSourceTimer?
+        var stdinWriter: FileHandle?
+    }
+
+    /// Runs a one-shot process with non-blocking concurrent stdout/stderr draining, optional async `stdinData`,
+    /// immediate cancellation/timeout termination (even when a grandchild inherits stdio pipes), and `SIGKILL` escalation.
     static func runOneShot(
         provider: AgentProvider,
         executable: String,
@@ -470,12 +508,14 @@ enum AgentSubprocess {
         let box = AgentProcessBox(killGracePeriod: killGracePeriod)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Output, Error>) in
-                DispatchQueue.global(qos: .userInitiated).async {
+                let ioQueue = DispatchQueue(label: "com.dif.agentsubprocess.oneshot", qos: .userInitiated)
+                ioQueue.async {
                     if box.cancelled {
                         cont.resume(throwing: CancellationError())
                         return
                     }
 
+                    let state = OneShotIOState()
                     let p = Process()
                     p.executableURL = URL(fileURLWithPath: executable)
                     p.arguments = arguments
@@ -488,14 +528,84 @@ enum AgentSubprocess {
                     } else {
                         p.standardInput = FileHandle.nullDevice
                     }
-                    let outPipe = Pipe()
-                    let errPipe = Pipe()
-                    p.standardOutput = outPipe
-                    p.standardError = errPipe
+                    p.standardOutput = state.outPipe
+                    p.standardError = state.errPipe
+
+                    @Sendable func finishIfReady(forceAbortPipes: Bool = false) {
+                        guard !state.finished else { return }
+                        if forceAbortPipes {
+                            if !state.outClosed {
+                                state.outClosed = true
+                                state.outSource?.cancel()
+                            }
+                            if !state.errClosed {
+                                state.errClosed = true
+                                state.errSource?.cancel()
+                            }
+                        }
+                        guard state.exited && state.outClosed && state.errClosed else { return }
+                        state.finished = true
+                        state.watchdog?.cancel()
+                        state.watchdog = nil
+                        state.outSource = nil
+                        state.errSource = nil
+                        if let writer = state.stdinWriter {
+                            state.stdinWriter = nil
+                            try? writer.close()
+                        }
+                        if box.cancelled {
+                            cont.resume(throwing: CancellationError())
+                        } else if box.timedOut {
+                            cont.resume(throwing: LocalAgentError.timedOut(provider))
+                        } else {
+                            cont.resume(returning: Output(
+                                status: state.terminationStatus,
+                                stdout: state.outData,
+                                stderr: state.errData
+                            ))
+                        }
+                    }
+
+                    p.terminationHandler = { proc in
+                        ioQueue.async {
+                            state.exited = true
+                            state.terminationStatus = proc.terminationStatus
+                            box.detach()
+                            state.watchdog?.cancel()
+                            if !state.outClosed {
+                                let outFD = state.outPipe.fileHandleForReading.fileDescriptor
+                                if outFD >= 0, drainNonBlocking(fd: outFD, into: &state.outData) {
+                                    state.outClosed = true
+                                    state.outSource?.cancel()
+                                }
+                            }
+                            if !state.errClosed {
+                                let errFD = state.errPipe.fileHandleForReading.fileDescriptor
+                                if errFD >= 0, drainNonBlocking(fd: errFD, into: &state.errData) {
+                                    state.errClosed = true
+                                    state.errSource?.cancel()
+                                }
+                            }
+                            finishIfReady()
+                            // If cancelled or timed out and a detached grandchild inherited stdout/stderr pipes,
+                            // stop waiting for pipe EOF after a short drain window so callers never hang.
+                            if !state.finished && (box.cancelled || box.timedOut) {
+                                ioQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
+                                    finishIfReady(forceAbortPipes: true)
+                                }
+                            }
+                        }
+                    }
 
                     do {
                         try p.run()
                     } catch {
+                        p.terminationHandler = nil
+                        try? state.outPipe.fileHandleForReading.close()
+                        try? state.errPipe.fileHandleForReading.close()
+                        if let inPipe {
+                            try? inPipe.fileHandleForWriting.close()
+                        }
                         cont.resume(throwing: LocalAgentError.executionFailed(
                             provider: provider,
                             status: -1,
@@ -505,50 +615,61 @@ enum AgentSubprocess {
                     }
                     box.attach(p)
 
-                    let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                    let watchdog = DispatchSource.makeTimerSource(queue: ioQueue)
                     let timeoutMs = max(500, Int(timeout * 1000))
                     watchdog.schedule(deadline: .now() + .milliseconds(timeoutMs))
                     watchdog.setEventHandler {
                         box.markTimedOut()
                     }
+                    state.watchdog = watchdog
                     watchdog.resume()
 
-                    let group = DispatchGroup()
+                    let outHandle = state.outPipe.fileHandleForReading
+                    let errHandle = state.errPipe.fileHandleForReading
+                    let outFD = outHandle.fileDescriptor
+                    let errFD = errHandle.fileDescriptor
+                    _ = fcntl(outFD, F_SETFL, fcntl(outFD, F_GETFL) | O_NONBLOCK)
+                    _ = fcntl(errFD, F_SETFL, fcntl(errFD, F_GETFL) | O_NONBLOCK)
+
+                    let outSource = DispatchSource.makeReadSource(fileDescriptor: outFD, queue: ioQueue)
+                    outSource.setEventHandler {
+                        guard !state.outClosed else { return }
+                        if drainNonBlocking(fd: outFD, into: &state.outData) {
+                            state.outClosed = true
+                            outSource.cancel()
+                            finishIfReady()
+                        }
+                    }
+                    outSource.setCancelHandler {
+                        try? outHandle.close()
+                    }
+                    state.outSource = outSource
+
+                    let errSource = DispatchSource.makeReadSource(fileDescriptor: errFD, queue: ioQueue)
+                    errSource.setEventHandler {
+                        guard !state.errClosed else { return }
+                        if drainNonBlocking(fd: errFD, into: &state.errData) {
+                            state.errClosed = true
+                            errSource.cancel()
+                            finishIfReady()
+                        }
+                    }
+                    errSource.setCancelHandler {
+                        try? errHandle.close()
+                    }
+                    state.errSource = errSource
+
+                    outSource.resume()
+                    errSource.resume()
 
                     if let inPipe, let payload = stdinData {
                         let writer = inPipe.fileHandleForWriting
                         disableSigPipe(on: writer.fileDescriptor)
-                        group.enter()
+                        state.stdinWriter = writer
                         DispatchQueue.global(qos: .utility).async {
                             writeAll(payload, to: writer.fileDescriptor)
                             try? writer.close()
-                            group.leave()
                         }
-                    }
-
-                    let errBuffer = DataBuffer()
-                    group.enter()
-                    DispatchQueue.global(qos: .utility).async {
-                        errBuffer.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        group.leave()
-                    }
-
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.wait()
-                    p.waitUntilExit()
-                    box.detach()
-                    watchdog.cancel()
-
-                    if box.cancelled {
-                        cont.resume(throwing: CancellationError())
-                    } else if box.timedOut {
-                        cont.resume(throwing: LocalAgentError.timedOut(provider))
-                    } else {
-                        cont.resume(returning: Output(
-                            status: p.terminationStatus,
-                            stdout: outData,
-                            stderr: errBuffer.data
-                        ))
                     }
                 }
             }

@@ -4,7 +4,7 @@ import Foundation
 
 /// Pure-Swift driver for Claude Code CLI (`--output-format stream-json --verbose`),
 /// or `claude-agent-acp` / `claude-code-acp` when configured.
-final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
+final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable {
     static let supportedEfforts = ["low", "medium", "high", "max"]
 
     let kind: T3ProviderKind = .claude
@@ -155,13 +155,7 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
     func listSlashCommands(config: ProviderInstanceConfig, cwd: URL?) async -> [ProviderSlashCommandDescriptor] {
         guard !AppEnvironment.isAppStore else { return [] }
         let realHome = URL(fileURLWithPath: Sandbox.realHome, isDirectory: true)
-        let claudeHome: URL = {
-            if let custom = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["CLAUDE_CONFIG_DIR"]),
-               let expanded = ProviderInstanceConfig.expandTildePath(custom) {
-                return URL(fileURLWithPath: expanded, isDirectory: true)
-            }
-            return realHome.appendingPathComponent(".claude", isDirectory: true)
-        }()
+        let claudeHome = resolvedConfigDirectory(config: config)
 
         var commandDirs: [URL] = [claudeHome.appendingPathComponent("commands", isDirectory: true)]
         var skillDirs: [URL] = [
@@ -204,7 +198,27 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
             resumeSessionID: resumeSessionID,
             resumeAtMessageID: nil,
             runtimeMode: runtimeMode,
-            modelSelection: modelSelection
+            modelSelection: modelSelection,
+            jsonSchema: nil
+        )
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        jsonSchema: String?
+    ) async throws -> any T3ProviderSession {
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            resumeAtMessageID: nil,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection,
+            jsonSchema: jsonSchema
         )
     }
 
@@ -215,6 +229,26 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         resumeAtMessageID: String?,
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            resumeAtMessageID: resumeAtMessageID,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection,
+            jsonSchema: nil
+        )
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        resumeAtMessageID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        jsonSchema: String?
     ) async throws -> any T3ProviderSession {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
@@ -234,8 +268,13 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
             )
-            try await acpSession.connect(resumeSessionID: resumeSessionID)
-            return acpSession
+            do {
+                try await acpSession.connect(resumeSessionID: resumeSessionID)
+                return acpSession
+            } catch {
+                await acpSession.close()
+                throw error
+            }
         case .streamJson(let cliPath):
             return ClaudeSession(
                 executable: cliPath,
@@ -246,7 +285,8 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                 forkOnFirstTurn: false,
                 resumeSessionAt: resumeAtMessageID,
                 initialRuntimeMode: runtimeMode,
-                initialModelSelection: modelSelection
+                initialModelSelection: modelSelection,
+                jsonSchema: jsonSchema
             )
         }
     }
@@ -277,8 +317,17 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
             )
-            let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
-            return forked ? acpSession : nil
+            do {
+                let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
+                if !forked {
+                    await acpSession.close()
+                    return nil
+                }
+                return acpSession
+            } catch {
+                await acpSession.close()
+                throw error
+            }
         case .streamJson(let cliPath):
             return ClaudeSession(
                 executable: cliPath,
@@ -377,7 +426,8 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         interactionMode: InteractionMode,
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?,
-        customArguments: [String] = []
+        customArguments: [String] = [],
+        jsonSchema: String? = nil
     ) -> [String] {
         var args = [
             "-p",
@@ -402,6 +452,9 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         if let effort = modelSelection?.reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines),
            supportedEfforts.contains(effort.lowercased()) {
             args += ["--effort", effort.lowercased()]
+        }
+        if let trimmedSchema = jsonSchema?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedSchema.isEmpty {
+            args += ["--json-schema", trimmedSchema]
         }
         if interactionMode == .plan {
             args += ["--permission-mode", "plan"]
@@ -429,22 +482,15 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     private static func makeImageContentBlock(for att: ChatAttachment) -> JSONValue? {
-        guard att.kind == .image,
-              let path = att.path,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              !data.isEmpty,
-              data.count <= 10_000_000 else {
+        guard let img = try? ProviderAttachmentEncoder.encodeImage(for: att) else {
             return nil
         }
-        let mediaType = att.mimeType ?? AgentAttachmentImageStore.mimeType(
-            forExtension: (path as NSString).pathExtension
-        )
         return .object([
             "type": .string("image"),
             "source": .object([
                 "type": .string("base64"),
-                "media_type": .string(mediaType),
-                "data": .string(data.base64EncodedString()),
+                "media_type": .string(img.mimeType),
+                "data": .string(img.base64),
             ]),
         ])
     }
@@ -746,19 +792,22 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
         case "result":
             let usageObj = frame["usage"]
             if let usageObj, !usageObj.isNull {
-                let modelUsageCtx = frame["modelUsage"]?.objectValue?.values.first?["contextWindow"]?.intValue
+                let modelUsageCtx = Self.resolvePrimaryModelContextWindow(
+                    from: frame["modelUsage"]?.objectValue,
+                    preferredModelID: frame["model"]?.stringValue
+                )
                 let ctxWindow = modelUsageCtx
                     ?? frame["contextWindow"]?.intValue
                     ?? frame["context_window"]?.intValue
                     ?? usageObj["size"]?.intValue
                     ?? usageObj["contextWindow"]?.intValue
                 let usage = MessageTraceUsage(
-                    inputTokens: usageObj["input_tokens"]?.intValue ?? usageObj["inputTokens"]?.intValue,
-                    outputTokens: usageObj["output_tokens"]?.intValue ?? usageObj["outputTokens"]?.intValue,
-                    cachedInputTokens: usageObj["cache_read_input_tokens"]?.intValue ?? usageObj["cachedReadTokens"]?.intValue,
-                    cacheWriteInputTokens: usageObj["cache_creation_input_tokens"]?.intValue ?? usageObj["cachedWriteTokens"]?.intValue,
-                    reasoningTokens: usageObj["reasoning_tokens"]?.intValue ?? usageObj["thoughtTokens"]?.intValue,
-                    totalTokens: usageObj["total_tokens"]?.intValue ?? usageObj["totalTokens"]?.intValue,
+                    inputTokens: ProviderUsageParser.firstInt(in: usageObj, keys: ["input_tokens", "inputTokens"]),
+                    outputTokens: ProviderUsageParser.firstInt(in: usageObj, keys: ["output_tokens", "outputTokens"]),
+                    cachedInputTokens: ProviderUsageParser.firstInt(in: usageObj, keys: ["cache_read_input_tokens", "cachedReadTokens"]),
+                    cacheWriteInputTokens: ProviderUsageParser.firstInt(in: usageObj, keys: ["cache_creation_input_tokens", "cachedWriteTokens"]),
+                    reasoningTokens: ProviderUsageParser.firstInt(in: usageObj, keys: ["reasoning_tokens", "thoughtTokens"]),
+                    totalTokens: ProviderUsageParser.firstInt(in: usageObj, keys: ["total_tokens", "totalTokens"]),
                     contextWindowTokens: ctxWindow,
                     durationMs: frame["duration_ms"]?.intValue,
                     stopReason: frame["subtype"]?.stringValue,
@@ -771,6 +820,13 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
                 let detail = frame["result"]?.stringValue ?? frame["error"]?.stringValue ?? "Claude error"
                 emit(.turnFailed(detail))
             } else {
+                if let structured = frame["structured_output"], !structured.isNull,
+                   let data = try? structured.encodedData() {
+                    let encoded = String(decoding: data, as: UTF8.self)
+                    if !encoded.isEmpty {
+                        emit(.messageDelta(encoded))
+                    }
+                }
                 emit(.turnCompleted(stopReason: frame["subtype"]?.stringValue ?? "end_turn"))
             }
 
@@ -778,6 +834,41 @@ final class ClaudeDriver: T3ProviderDriver, @unchecked Sendable {
             break
         }
         return (sid, deltas)
+    }
+
+    /// Deterministically selects the primary model's `contextWindow` from Claude's `modelUsage` dictionary,
+    /// avoiding Swift dictionary hash-order randomness when subagent models are also present.
+    static func resolvePrimaryModelContextWindow(
+        from modelUsage: [String: JSONValue]?,
+        preferredModelID: String? = nil
+    ) -> Int? {
+        guard let modelUsage, !modelUsage.isEmpty else { return nil }
+        if let preferred = ProviderInstanceConfig.nonEmpty(preferredModelID) {
+            if let exact = modelUsage[preferred]?["contextWindow"]?.intValue, exact > 0 {
+                return exact
+            }
+            if let ciMatch = modelUsage.keys.sorted().first(where: { $0.caseInsensitiveCompare(preferred) == .orderedSame }),
+               let ctx = modelUsage[ciMatch]?["contextWindow"]?.intValue, ctx > 0 {
+                return ctx
+            }
+        }
+        var bestKey: String?
+        var bestTokens = -1
+        var bestCtx: Int?
+        for key in modelUsage.keys.sorted() {
+            guard let entry = modelUsage[key],
+                  let ctx = entry["contextWindow"]?.intValue, ctx > 0 else { continue }
+            let tokens = (entry["inputTokens"]?.intValue ?? entry["input_tokens"]?.intValue ?? 0)
+                + (entry["outputTokens"]?.intValue ?? entry["output_tokens"]?.intValue ?? 0)
+                + (entry["cacheReadInputTokens"]?.intValue ?? entry["cache_read_input_tokens"]?.intValue ?? 0)
+                + (entry["cacheCreationInputTokens"]?.intValue ?? entry["cache_creation_input_tokens"]?.intValue ?? 0)
+            if bestKey == nil || tokens > bestTokens {
+                bestKey = key
+                bestTokens = tokens
+                bestCtx = ctx
+            }
+        }
+        return bestCtx
     }
 
     private static func isSubagentToolName(_ name: String) -> Bool {
@@ -837,7 +928,8 @@ final class ClaudeSession: T3ProviderSession, @unchecked Sendable {
         forkOnFirstTurn: Bool = false,
         resumeSessionAt: String? = nil,
         initialRuntimeMode: RuntimeMode,
-        initialModelSelection: ModelSelection?
+        initialModelSelection: ModelSelection?,
+        jsonSchema: String? = nil
     ) {
         self.stateActor = ClaudeSessionActor(
             executable: executable,
@@ -848,7 +940,8 @@ final class ClaudeSession: T3ProviderSession, @unchecked Sendable {
             forkOnFirstTurn: forkOnFirstTurn,
             resumeSessionAt: resumeSessionAt,
             runtimeMode: initialRuntimeMode,
-            modelSelection: initialModelSelection
+            modelSelection: initialModelSelection,
+            jsonSchema: jsonSchema
         )
     }
 
@@ -895,37 +988,12 @@ final class ClaudeSession: T3ProviderSession, @unchecked Sendable {
     }
 }
 
-private final class LockedSessionIDBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: String
-
-    init(_ initial: String) {
-        self.value = initial
-    }
-
-    func get() -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        return value
-    }
-
-    func set(_ newValue: String) {
-        lock.lock()
-        value = newValue
-        lock.unlock()
-    }
-}
-
 private actor ClaudeSessionActor {
-    private enum PendingReply {
-        case permission(CheckedContinuation<RuntimeRequestDecision, Never>)
-        case userInput(CheckedContinuation<[String: [String]], Never>)
-    }
-
     private let executable: String
     private let customArguments: [String]
     private let environment: [String: String]
     private let cwd: URL
+    private let jsonSchema: String?
     private var runtimeMode: RuntimeMode
     private var modelSelection: ModelSelection?
     private let sessionIDBox: LockedSessionIDBox
@@ -934,7 +1002,7 @@ private actor ClaudeSessionActor {
         sessionIDBox.set(newID)
     }
     private var activeProcess: InteractiveLineProcess?
-    private var pendingReplies: [String: PendingReply] = [:]
+    private var pendingReplies = ProviderPendingReplyStore()
     private var pendingForkOnNextTurn: Bool
     private var pendingResumeSessionAt: String?
 
@@ -947,12 +1015,14 @@ private actor ClaudeSessionActor {
         forkOnFirstTurn: Bool = false,
         resumeSessionAt: String? = nil,
         runtimeMode: RuntimeMode,
-        modelSelection: ModelSelection?
+        modelSelection: ModelSelection?,
+        jsonSchema: String? = nil
     ) {
         self.executable = executable
         self.customArguments = customArguments
         self.environment = environment
         self.cwd = cwd
+        self.jsonSchema = jsonSchema
         self.sessionIDBox = LockedSessionIDBox(initialSessionID ?? "")
         self.pendingForkOnNextTurn = forkOnFirstTurn
         self.pendingResumeSessionAt = resumeSessionAt
@@ -981,7 +1051,8 @@ private actor ClaudeSessionActor {
             interactionMode: interactionMode,
             runtimeMode: runtimeMode,
             modelSelection: self.modelSelection,
-            customArguments: customArguments
+            customArguments: customArguments,
+            jsonSchema: jsonSchema
         )
         pendingForkOnNextTurn = false
         pendingResumeSessionAt = nil
@@ -1002,6 +1073,15 @@ private actor ClaudeSessionActor {
             workingDirectory: cwd
         )
         self.activeProcess = proc
+        defer {
+            drainPendingReplies()
+            if proc.isRunning {
+                proc.terminate()
+            }
+            if activeProcess === proc {
+                activeProcess = nil
+            }
+        }
 
         let effectivePrompt = ImageReferenceCodec.containsImageReferences(in: prompt)
             ? prompt
@@ -1013,86 +1093,87 @@ private actor ClaudeSessionActor {
         ))
 
         try await withTaskCancellationHandler {
-            defer {
-                drainPendingReplies()
-                if activeProcess === proc {
-                    activeProcess = nil
-                }
-            }
             var sawPartialTextByStream: [String: Bool] = [:]
             var sawPartialThinkingByStream: [String: Bool] = [:]
             var trackedSubagentsByID: [String: SubagentUpdatePayload] = [:]
-            var isThinking = false
-            var thinkingStart: Date?
+            var thinkingTimer = ProviderThinkingTimer()
             var completed = false
 
-            for await lineData in proc.lines {
-                if Task.isCancelled { break }
-                guard let frame = try? JSONValue.decode(from: lineData) else { continue }
-
-                if frame["type"]?.stringValue == "control_request",
-                   let reqID = frame["request_id"]?.stringValue,
-                   let req = frame["request"] {
-                    Task { [weak self] in
-                        await self?.handleControlRequest(requestID: reqID, request: req, onDelta: onDelta, process: proc)
-                    }
-                    continue
-                }
-
-                let parsed = ClaudeDriver.parseStreamFrame(
-                    frame,
-                    sawPartialTextByStream: &sawPartialTextByStream,
-                    sawPartialThinkingByStream: &sawPartialThinkingByStream,
-                    trackedSubagentsByID: &trackedSubagentsByID
-                )
-                if let sid = parsed.sessionID, !sid.isEmpty, sid != currentSessionID {
-                    updateSessionID(sid)
-                    onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
-                }
-                for delta in parsed.deltas {
-                    switch delta {
-                    case .thinkingDelta:
-                        if !isThinking {
-                            isThinking = true
-                            thinkingStart = Date()
-                        }
-                        onDelta(delta)
-                    case .messageDelta, .toolCallStarted:
-                        if isThinking {
-                            isThinking = false
-                            let dur = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
-                            thinkingStart = nil
-                            onDelta(.thinkingFinished(durationSeconds: max(0, dur)))
-                        }
-                        onDelta(delta)
-                    case .turnCompleted:
-                        completed = true
-                        if isThinking {
-                            isThinking = false
-                            let dur = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
-                            thinkingStart = nil
-                            onDelta(.thinkingFinished(durationSeconds: max(0, dur)))
-                        }
-                        onDelta(delta)
-                        proc.closeStdin()
-                    case .turnFailed(let detail):
-                        completed = true
-                        onDelta(delta)
-                        proc.closeStdin()
-                        throw ProviderDriverError.protocolError(.claude, detail: detail)
-                    default:
-                        onDelta(delta)
-                    }
+            func convergeUnfinishedSubagents(status: AgentSubagentStatus) {
+                for key in trackedSubagentsByID.keys.sorted() {
+                    guard var sub = trackedSubagentsByID[key], !sub.status.isTerminal else { continue }
+                    sub.status = status
+                    trackedSubagentsByID[key] = sub
+                    onDelta(.subagentUpdated(sub))
                 }
             }
 
-            try Task.checkCancellation()
-            if !completed {
-                if let status = proc.terminationStatus, status != 0 {
-                    let tail = proc.stderrTail
-                    throw ProviderDriverError.transportClosed(.claude, tail.isEmpty ? "Exited with status \(status)" : tail)
+            do {
+                for await lineData in proc.lines {
+                    if Task.isCancelled { break }
+                    guard let frame = try? JSONValue.decode(from: lineData) else { continue }
+
+                    if frame["type"]?.stringValue == "control_request",
+                       let reqID = frame["request_id"]?.stringValue,
+                       let req = frame["request"] {
+                        Task { [weak self] in
+                            await self?.handleControlRequest(requestID: reqID, request: req, onDelta: onDelta, process: proc)
+                        }
+                        continue
+                    }
+
+                    let parsed = ClaudeDriver.parseStreamFrame(
+                        frame,
+                        sawPartialTextByStream: &sawPartialTextByStream,
+                        sawPartialThinkingByStream: &sawPartialThinkingByStream,
+                        trackedSubagentsByID: &trackedSubagentsByID
+                    )
+                    if let sid = parsed.sessionID, !sid.isEmpty, sid != currentSessionID {
+                        updateSessionID(sid)
+                        onDelta(.sessionStarted(sessionID: sid, metadata: [:]))
+                    }
+                    for delta in parsed.deltas {
+                        switch delta {
+                        case .thinkingDelta:
+                            thinkingTimer.noteThinkingDelta()
+                            onDelta(delta)
+                        case .messageDelta, .toolCallStarted:
+                            thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                            onDelta(delta)
+                        case .turnCompleted:
+                            completed = true
+                            thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                            convergeUnfinishedSubagents(status: .completed)
+                            onDelta(delta)
+                            proc.closeStdin()
+                        case .turnFailed(let detail):
+                            completed = true
+                            thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                            convergeUnfinishedSubagents(status: .failed)
+                            onDelta(delta)
+                            proc.terminate()
+                            throw ProviderDriverError.protocolError(.claude, detail: detail)
+                        default:
+                            onDelta(delta)
+                        }
+                    }
                 }
-                onDelta(.turnCompleted(stopReason: "end_turn"))
+
+                try Task.checkCancellation()
+                if !completed {
+                    if let status = proc.terminationStatus, status != 0 {
+                        convergeUnfinishedSubagents(status: .failed)
+                        let tail = proc.stderrTail
+                        throw ProviderDriverError.transportClosed(.claude, tail.isEmpty ? "Exited with status \(status)" : tail)
+                    }
+                    thinkingTimer.finishIfNeeded(onDelta: onDelta)
+                    convergeUnfinishedSubagents(status: .completed)
+                    onDelta(.turnCompleted(stopReason: "end_turn"))
+                }
+            } catch {
+                let isCancel = Task.isCancelled || (error is CancellationError)
+                convergeUnfinishedSubagents(status: isCancel ? .cancelled : .failed)
+                throw error
             }
         } onCancel: {
             proc.terminate()
@@ -1103,14 +1184,7 @@ private actor ClaudeSessionActor {
     }
 
     private func drainPendingReplies() {
-        let replies = pendingReplies
-        pendingReplies.removeAll()
-        for (_, reply) in replies {
-            switch reply {
-            case .permission(let c): c.resume(returning: .cancel)
-            case .userInput(let c): c.resume(returning: [:])
-            }
-        }
+        pendingReplies.drainAll()
     }
 
     func steer(_ prompt: String) async throws {
@@ -1131,15 +1205,15 @@ private actor ClaudeSessionActor {
     }
 
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) {
-        if case .permission(let cont) = pendingReplies.removeValue(forKey: requestID) {
-            cont.resume(returning: decision)
-        }
+        pendingReplies.resolvePermission(id: requestID, decision: decision)
     }
 
     func respondToUserInput(requestID: String, answers: [String: [String]]) {
-        if case .userInput(let cont) = pendingReplies.removeValue(forKey: requestID) {
-            cont.resume(returning: answers)
-        }
+        pendingReplies.resolveUserInput(id: requestID, answers: answers)
+    }
+
+    private func cancelPendingReply(id: String) {
+        pendingReplies.cancel(id: id)
     }
 
     func updateModelSelection(_ selection: ModelSelection) {
@@ -1192,8 +1266,14 @@ private actor ClaudeSessionActor {
                 )
             }
             onDelta(.userInputRequested(id: requestID, title: "Question", questions: questions))
-            let answers: [String: [String]] = await withCheckedContinuation { cont in
-                pendingReplies[requestID] = .userInput(cont)
+            let answers: [String: [String]] = await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    pendingReplies.registerUserInput(id: requestID, continuation: cont)
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPendingReply(id: requestID)
+                }
             }
             if answers.isEmpty {
                 try? process.sendJSON(ClaudeDriver.makePermissionControlResponse(requestID: requestID, allow: false, denyMessage: "Cancelled"))
@@ -1223,8 +1303,14 @@ private actor ClaudeSessionActor {
             rawCommand: cmd,
             targetPaths: targetPath.map { [$0] } ?? []
         ))
-        let decision: RuntimeRequestDecision = await withCheckedContinuation { cont in
-            pendingReplies[requestID] = .permission(cont)
+        let decision: RuntimeRequestDecision = await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                pendingReplies.registerPermission(id: requestID, continuation: cont)
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.cancelPendingReply(id: requestID)
+            }
         }
         let allow = decision == .allowOnce || decision == .allowAlways || decision == .submitAnswers
         try? process.sendJSON(ClaudeDriver.makePermissionControlResponse(requestID: requestID, allow: allow))

@@ -1640,6 +1640,30 @@ enum AICodeReviewer {
     }
 
     /// Inserts a concise metadata blockquote below the top-level heading (or at top) if not already present.
+    private static let dateFormatterLock = NSLock()
+    private static let metadataDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter
+    }()
+    private static let filenameDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        return formatter
+    }()
+
+    private static func formatMetadataDate(_ date: Date) -> String {
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        return metadataDateFormatter.string(from: date)
+    }
+
+    private static func formatFilenameDate(_ date: Date) -> String {
+        dateFormatterLock.lock()
+        defer { dateFormatterLock.unlock() }
+        return filenameDateFormatter.string(from: date)
+    }
+
     static func withMetadataHeader(
         _ markdown: String,
         repoName: String,
@@ -1653,9 +1677,7 @@ enum AICodeReviewer {
         generatedAt: Date = Date(),
         isChinese: Bool = true
     ) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let timestamp = formatter.string(from: generatedAt)
+        let timestamp = formatMetadataDate(generatedAt)
         let providerLabel = providerDisplayName ?? provider.displayName
         let modelLabel = model.flatMap { $0.isEmpty ? nil : "\(providerLabel) · \($0)" } ?? providerLabel
         let trimmedRevision = revisionSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1719,9 +1741,7 @@ enum AICodeReviewer {
             throw AIReviewError.writeFailed(error.localizedDescription)
         }
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
-        let stamp = formatter.string(from: now)
+        let stamp = formatFilenameDate(now)
         let slug = sanitizePathComponent(scopeSlug, fallback: "review", maxLength: 48)
 
         var targetURL = dir.appendingPathComponent("\(stamp)-\(slug).md", isDirectory: false)
@@ -1801,6 +1821,7 @@ enum AICodeReviewer {
         reportsDirectory: URL? = nil,
         timeout: TimeInterval = defaultTimeout,
         service: LocalAgentService = .shared,
+        providerRegistry: ProviderRegistry = .shared,
         onSummaryReady: (@Sendable (String) -> Void)? = nil,
         onPromptReady: (@Sendable (String) -> Void)? = nil,
         onEvent: AgentStreamHandler? = nil
@@ -1825,7 +1846,7 @@ enum AICodeReviewer {
         onPromptReady?(prompt)
         let generated: AgentGenerateResult
         if let modelSelection, service === LocalAgentService.shared {
-            generated = try await ProviderRegistry.shared.generateTextWithStream(
+            generated = try await providerRegistry.generateTextWithStream(
                 prompt: prompt,
                 modelSelection: modelSelection,
                 cwd: repoRoot,

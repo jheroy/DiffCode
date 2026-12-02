@@ -878,4 +878,158 @@ final class AICodeReviewerTests: XCTestCase {
         XCTAssertTrue(nonContigLines.contains("11"))
         XCTAssertEqual(nonContigScope.revisionSummary(), String(c3.prefix(7)))
     }
+
+    func testAICodeReviewerAndAIHunkGrouperPassReadOnlyGitEnvAndJSONSchemaViaProviderRegistry() async throws {
+        let repo = try makeRepo(prefix: "dif-provider-registry-bridge")
+        try writeFile("App.swift", content: "let x = 1\n", in: repo)
+        try runGit(["add", "-A"], in: repo)
+        try runGit(["commit", "-q", "-m", "init"], in: repo)
+        try writeFile("App.swift", content: "let x = 2\n", in: repo)
+
+        let spy = SpyStructuredDriver(kind: .claude)
+        let storeFile = repo.appendingPathComponent(".tmp-providers.json")
+        let registry = ProviderRegistry(
+            fileURL: storeFile,
+            drivers: [.claude: spy],
+            credentialStore: NoopProviderCredentialStore()
+        )
+        try await registry.saveConfigs([
+            ProviderInstanceConfig(id: "claude-test", kind: .claude, label: "Claude", isEnabled: true)
+        ])
+
+        let selection = ModelSelection(provider: .claude, instanceID: "claude-test", modelID: "claude-sonnet-4-6")
+
+        // 1. AICodeReviewer in .readOnly mode must inject read-only Git env vars.
+        let status = try await Git.status(in: repo)
+        spy.nextResponse = "# Review\n\nLooks good."
+        let review = try await AICodeReviewer.generate(
+            repoRoot: repo,
+            scope: .workingTree(files: status.changes, excludedLines: [:], isInitial: false, isPartialSelection: false),
+            modelSelection: selection,
+            toolAccess: .readOnly,
+            reportsDirectory: try makeTempDir("reports"),
+            providerRegistry: registry
+        )
+        XCTAssertTrue(review.markdown.contains("Looks good."))
+        let reviewCaptured = spy.lastCapture()
+        XCTAssertEqual(reviewCaptured?.config.environmentOverrides["GIT_OPTIONAL_LOCKS"], "0")
+        XCTAssertEqual(reviewCaptured?.config.environmentOverrides["GIT_PAGER"], "cat")
+        XCTAssertEqual(reviewCaptured?.config.environmentOverrides["GIT_TERMINAL_PROMPT"], "0")
+
+        // 2. AIHunkGrouper must pass responseJSONSchema through ProviderRegistry to StructuredOutputSupportingDriver.
+        spy.nextResponse = #"{"groups":[{"name":"Update value","summary":"Change x","hunk_ids":["App.swift#0"]}]}"#
+        let grouped = try await AIHunkGrouper.generateGroups(
+            repoRoot: repo,
+            source: .workingTree,
+            files: status.changes,
+            modelSelection: selection,
+            providerRegistry: registry
+        )
+        XCTAssertEqual(grouped.groups.count, 1)
+        let groupCaptured = spy.lastCapture()
+        XCTAssertEqual(groupCaptured?.jsonSchema, AIHunkGrouper.responseJSONSchema)
+        XCTAssertEqual(groupCaptured?.config.environmentOverrides["GIT_OPTIONAL_LOCKS"], "0")
+
+        // 3. AICommitGenerator maps ProviderDriverError cleanly.
+        XCTAssertEqual(AICommitGenerator.mapProviderError(.unavailableInAppStore), .unavailableInAppStore)
+        XCTAssertEqual(AICommitGenerator.mapProviderError(.notInstalled(.agy, detail: "missing")), .cliNotFound)
+        XCTAssertEqual(AICommitGenerator.mapProviderError(.timedOut(.claude, operation: "turn")), .timedOut)
+        if case .executionFailed(let code, let detail) = AICommitGenerator.mapProviderError(.authenticationRequired(.openAIAPI, detail: "bad key")) {
+            XCTAssertEqual(code, 1)
+            XCTAssertTrue(detail.contains("bad key"))
+        } else {
+            XCTFail("Expected .executionFailed for authenticationRequired")
+        }
+    }
+}
+
+private final class SpyStructuredSession: T3ProviderSession, @unchecked Sendable {
+    let provider: T3ProviderKind
+    let sessionID: String = "spy-session-1"
+    private let response: String
+
+    init(provider: T3ProviderKind, response: String) {
+        self.provider = provider
+        self.response = response
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        onDelta(.sessionStarted(sessionID: sessionID, metadata: [:]))
+        onDelta(.messageDelta(response))
+        onDelta(.turnCompleted(stopReason: "end_turn"))
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {}
+    func interrupt() async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {}
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func close() async {}
+}
+
+private final class SpyStructuredDriver: StructuredOutputSupportingDriver, @unchecked Sendable {
+    struct Capture: Sendable {
+        let config: ProviderInstanceConfig
+        let runtimeMode: RuntimeMode
+        let jsonSchema: String?
+    }
+
+    let kind: T3ProviderKind
+    let transportKind: ProviderTransportKind = .cliStreamJson
+    private let lock = NSLock()
+    private var capture: Capture?
+    var nextResponse: String = ""
+
+    init(kind: T3ProviderKind) {
+        self.kind = kind
+    }
+
+    func lastCapture() -> Capture? {
+        lock.withLock { capture }
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] { [] }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        try await startSession(
+            config: config,
+            cwd: cwd,
+            resumeSessionID: resumeSessionID,
+            runtimeMode: runtimeMode,
+            modelSelection: modelSelection,
+            jsonSchema: nil
+        )
+    }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        jsonSchema: String?
+    ) async throws -> any T3ProviderSession {
+        lock.withLock {
+            capture = Capture(config: config, runtimeMode: runtimeMode, jsonSchema: jsonSchema)
+        }
+        return SpyStructuredSession(provider: kind, response: nextResponse)
+    }
 }

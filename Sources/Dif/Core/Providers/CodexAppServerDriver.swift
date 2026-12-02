@@ -254,8 +254,13 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
             )
-            try await acpSession.connect(resumeSessionID: resumeSessionID)
-            return acpSession
+            do {
+                try await acpSession.connect(resumeSessionID: resumeSessionID)
+                return acpSession
+            } catch {
+                await acpSession.close()
+                throw error
+            }
         case .appServer(let exePath):
             var args = Self.appServerArguments()
             args.append(contentsOf: config.customArguments)
@@ -267,8 +272,13 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 initialRuntimeMode: runtimeMode,
                 initialModelSelection: modelSelection
             )
-            try await session.connect(resumeSessionID: resumeSessionID)
-            return session
+            do {
+                try await session.connect(resumeSessionID: resumeSessionID)
+                return session
+            } catch {
+                await session.close()
+                throw error
+            }
         }
     }
 
@@ -299,8 +309,17 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
                 runtimeMode: runtimeMode,
                 modelSelection: modelSelection
             )
-            let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
-            return forked ? acpSession : nil
+            do {
+                let forked = try await acpSession.connectFork(sourceSessionID: sourceSessionID)
+                if !forked {
+                    await acpSession.close()
+                    return nil
+                }
+                return acpSession
+            } catch {
+                await acpSession.close()
+                throw error
+            }
         case .appServer(let exePath):
             var args = Self.appServerArguments()
             args.append(contentsOf: config.customArguments)
@@ -755,8 +774,9 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
 
 final class CodexSession: T3ProviderSession, @unchecked Sendable {
     let provider: T3ProviderKind = .codex
-    private(set) var sessionID: String = ""
+    var sessionID: String { sessionIDBox.get() }
 
+    private let sessionIDBox = LockedSessionIDBox()
     private let stateActor: CodexSessionActor
 
     init(
@@ -778,11 +798,13 @@ final class CodexSession: T3ProviderSession, @unchecked Sendable {
     }
 
     func connect(resumeSessionID: String?) async throws {
-        self.sessionID = try await stateActor.connect(resumeSessionID: resumeSessionID)
+        let sid = try await stateActor.connect(resumeSessionID: resumeSessionID)
+        sessionIDBox.set(sid)
     }
 
     func connectFork(sourceSessionID: String, lastTurnID: String?) async throws {
-        self.sessionID = try await stateActor.connectFork(sourceSessionID: sourceSessionID, lastTurnID: lastTurnID)
+        let sid = try await stateActor.connectFork(sourceSessionID: sourceSessionID, lastTurnID: lastTurnID)
+        sessionIDBox.set(sid)
     }
 
     func performRollback(
@@ -843,11 +865,6 @@ final class CodexSession: T3ProviderSession, @unchecked Sendable {
 }
 
 private actor CodexSessionActor {
-    private enum PendingReply {
-        case permission(CheckedContinuation<RuntimeRequestDecision, Never>)
-        case userInput(CheckedContinuation<[String: [String]], Never>)
-    }
-
     private let executable: String
     private let arguments: [String]
     private let environment: [String: String]
@@ -858,11 +875,9 @@ private actor CodexSessionActor {
     private var activeTurnID: String?
     private var rpc: JSONRPCConnection?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
-    private var turnCompletionContinuation: CheckedContinuation<String?, Error>?
-    private var turnCancelled = false
-    private var pendingReplies: [String: PendingReply] = [:]
-    private var isThinking = false
-    private var thinkingStart: Date?
+    private var turnGate = ProviderTurnCompletionGate<String?>()
+    private var pendingReplies = ProviderPendingReplyStore()
+    private var thinkingTimer = ProviderThinkingTimer()
     private var streamedReasoningItemIDs: Set<String> = []
 
     init(
@@ -882,82 +897,70 @@ private actor CodexSessionActor {
     }
 
     func connect(resumeSessionID: String?) async throws -> String {
-        let process = try InteractiveLineProcess(
-            executable: executable,
-            arguments: arguments,
-            environment: environment,
-            workingDirectory: cwd
-        )
-        let conn = JSONRPCConnection(provider: .codex, process: process)
-        await conn.setHandlers(
-            onNotification: { [weak self] method, params in
-                await self?.handleNotification(method: method, params: params)
-            },
-            onServerRequest: { [weak self] id, method, params in
-                await self?.handleServerRequest(id: id, method: method, params: params)
-            },
-            onDisconnect: { [weak self] detail in
-                Task { await self?.handleDisconnect(detail: detail) }
-            }
-        )
-        self.rpc = conn
-
-        _ = try await conn.request(method: "initialize", params: CodexDriver.makeInitializeParams())
-        try await conn.notify(method: "initialized", params: .object([:]))
-
-        let resolvedThreadID: String
-        if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
-            let resumed = try await conn.request(
-                method: "thread/resume",
-                params: .object(["threadId": .string(resume)])
-            )
-            resolvedThreadID = resumed["thread"]?["id"]?.stringValue ?? resume
-        } else {
-            let started = try await conn.request(
-                method: "thread/start",
-                params: CodexDriver.makeThreadStartParams(
-                    cwd: cwd,
-                    model: modelSelection?.modelID,
-                    runtimeMode: runtimeMode
+        let conn = try await startRPCConnection()
+        do {
+            let resolvedThreadID: String
+            if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
+                let resumed = try await conn.request(
+                    method: "thread/resume",
+                    params: .object(["threadId": .string(resume)])
                 )
-            )
-            guard let tid = started["thread"]?["id"]?.stringValue, !tid.isEmpty else {
-                throw ProviderDriverError.protocolError(.codex, detail: "thread/start returned no thread.id")
+                resolvedThreadID = resumed["thread"]?["id"]?.stringValue ?? resume
+            } else {
+                let started = try await conn.request(
+                    method: "thread/start",
+                    params: CodexDriver.makeThreadStartParams(
+                        cwd: cwd,
+                        model: modelSelection?.modelID,
+                        runtimeMode: runtimeMode
+                    )
+                )
+                guard let tid = started["thread"]?["id"]?.stringValue, !tid.isEmpty else {
+                    throw ProviderDriverError.protocolError(.codex, detail: "thread/start returned no thread.id")
+                }
+                resolvedThreadID = tid
             }
-            resolvedThreadID = tid
+            self.threadID = resolvedThreadID
+            return resolvedThreadID
+        } catch {
+            await close()
+            throw error
         }
-        self.threadID = resolvedThreadID
-        return resolvedThreadID
     }
 
     func connectFork(sourceSessionID: String, lastTurnID: String?) async throws -> String {
         let conn = try await startRPCConnection()
-        let forkParams = CodexDriver.makeThreadForkParams(
-            sourceThreadID: sourceSessionID,
-            cwd: cwd,
-            model: modelSelection?.modelID,
-            runtimeMode: runtimeMode,
-            lastTurnID: lastTurnID
-        )
-        let forked: JSONValue
         do {
-            forked = try await conn.request(method: "thread/fork", params: forkParams)
-        } catch {
-            if error.localizedDescription.lowercased().contains("archived") {
-                _ = try? await conn.request(
-                    method: "thread/unarchive",
-                    params: .object(["threadId": .string(sourceSessionID)])
-                )
+            let forkParams = CodexDriver.makeThreadForkParams(
+                sourceThreadID: sourceSessionID,
+                cwd: cwd,
+                model: modelSelection?.modelID,
+                runtimeMode: runtimeMode,
+                lastTurnID: lastTurnID
+            )
+            let forked: JSONValue
+            do {
                 forked = try await conn.request(method: "thread/fork", params: forkParams)
-            } else {
-                throw error
+            } catch {
+                if error.localizedDescription.lowercased().contains("archived") {
+                    _ = try? await conn.request(
+                        method: "thread/unarchive",
+                        params: .object(["threadId": .string(sourceSessionID)])
+                    )
+                    forked = try await conn.request(method: "thread/fork", params: forkParams)
+                } else {
+                    throw error
+                }
             }
+            guard let tid = forked["thread"]?["id"]?.stringValue, !tid.isEmpty else {
+                throw ProviderDriverError.protocolError(.codex, detail: "thread/fork returned no thread.id")
+            }
+            self.threadID = tid
+            return tid
+        } catch {
+            await close()
+            throw error
         }
-        guard let tid = forked["thread"]?["id"]?.stringValue, !tid.isEmpty else {
-            throw ProviderDriverError.protocolError(.codex, detail: "thread/fork returned no thread.id")
-        }
-        self.threadID = tid
-        return tid
     }
 
     func performRollback(
@@ -1038,9 +1041,14 @@ private actor CodexSessionActor {
             }
         )
         self.rpc = conn
-        _ = try await conn.request(method: "initialize", params: CodexDriver.makeInitializeParams())
-        try await conn.notify(method: "initialized", params: .object([:]))
-        return conn
+        do {
+            _ = try await conn.request(method: "initialize", params: CodexDriver.makeInitializeParams())
+            try await conn.notify(method: "initialized", params: .object([:]))
+            return conn
+        } catch {
+            await close()
+            throw error
+        }
     }
 
     func sendPrompt(
@@ -1059,9 +1067,17 @@ private actor CodexSessionActor {
             self.modelSelection = modelSelection
         }
         self.activeDeltaHandler = onDelta
-        self.isThinking = false
-        self.thinkingStart = nil
+        self.thinkingTimer.reset()
         onDelta(.sessionStarted(sessionID: threadID, metadata: [:]))
+
+        // Arm the turn completion gate BEFORE `turn/start` so an early `turn/completed` or `turn/failed`
+        // notification arriving before `withCheckedThrowingContinuation` is buffered rather than lost.
+        turnGate.beginTurn()
+        defer {
+            drainPendingReplies()
+            turnGate.reset()
+            self.activeTurnID = nil
+        }
 
         let startParams = CodexDriver.makeTurnStartParams(
             threadID: threadID,
@@ -1079,33 +1095,22 @@ private actor CodexSessionActor {
         }
 
         try Task.checkCancellation()
-        self.turnCancelled = false
         let stopReason = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String?, Error>) in
-                if self.turnCancelled || Task.isCancelled {
-                    self.turnCancelled = false
-                    cont.resume(throwing: CancellationError())
-                } else {
-                    self.turnCompletionContinuation = cont
-                }
+                self.turnGate.register(cont)
             }
         } onCancel: {
             Task { [weak self] in
                 await self?.cancelActiveTurn()
             }
         }
-        finishThinkingIfNeeded(onDelta: onDelta)
+        thinkingTimer.finishIfNeeded(onDelta: onDelta)
         onDelta(.turnCompleted(stopReason: stopReason))
-        self.activeTurnID = nil
     }
 
     private func cancelActiveTurn() async {
-        turnCancelled = true
         drainPendingReplies()
-        if let cont = turnCompletionContinuation {
-            turnCompletionContinuation = nil
-            cont.resume(throwing: CancellationError())
-        }
+        turnGate.cancel()
         try? await interrupt()
     }
 
@@ -1132,15 +1137,15 @@ private actor CodexSessionActor {
     }
 
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) {
-        if case .permission(let cont) = pendingReplies.removeValue(forKey: requestID) {
-            cont.resume(returning: decision)
-        }
+        pendingReplies.resolvePermission(id: requestID, decision: decision)
     }
 
     func respondToUserInput(requestID: String, answers: [String: [String]]) {
-        if case .userInput(let cont) = pendingReplies.removeValue(forKey: requestID) {
-            cont.resume(returning: answers)
-        }
+        pendingReplies.resolveUserInput(id: requestID, answers: answers)
+    }
+
+    private func cancelPendingReply(id: String) {
+        pendingReplies.cancel(id: id)
     }
 
     func updateModelSelection(_ selection: ModelSelection) {
@@ -1149,31 +1154,18 @@ private actor CodexSessionActor {
 
     func close() async {
         drainPendingReplies()
-        if let cont = turnCompletionContinuation {
-            turnCompletionContinuation = nil
-            cont.resume(throwing: CancellationError())
-        }
+        turnGate.reset()
         await rpc?.close()
         self.rpc = nil
     }
 
     private func drainPendingReplies() {
-        let replies = pendingReplies
-        pendingReplies.removeAll()
-        for (_, reply) in replies {
-            switch reply {
-            case .permission(let c): c.resume(returning: .cancel)
-            case .userInput(let c): c.resume(returning: [:])
-            }
-        }
+        pendingReplies.drainAll()
     }
 
     private func handleDisconnect(detail: String) {
         drainPendingReplies()
-        if let cont = turnCompletionContinuation {
-            turnCompletionContinuation = nil
-            cont.resume(throwing: ProviderDriverError.transportClosed(.codex, detail))
-        }
+        turnGate.complete(.failure(ProviderDriverError.transportClosed(.codex, detail)))
     }
 
     private func handleNotification(method: String, params: JSONValue?) {
@@ -1194,47 +1186,28 @@ private actor CodexSessionActor {
            item["type"]?.stringValue == "reasoning",
            let itemID = item["id"]?.stringValue,
            streamedReasoningItemIDs.contains(itemID) {
-            finishThinkingIfNeeded(onDelta: activeDeltaHandler)
+            thinkingTimer.finishIfNeeded(onDelta: activeDeltaHandler)
             return
         }
         let deltas = CodexDriver.parseNotification(method: method, params: params)
         for delta in deltas {
             switch delta {
             case .thinkingDelta:
-                if !isThinking {
-                    isThinking = true
-                    thinkingStart = Date()
-                }
+                thinkingTimer.noteThinkingDelta()
                 activeDeltaHandler?(delta)
             case .thinkingFinished:
-                if isThinking {
-                    finishThinkingIfNeeded(onDelta: activeDeltaHandler)
-                }
+                thinkingTimer.finishIfNeeded(onDelta: activeDeltaHandler)
             case .messageDelta, .toolCallStarted:
-                finishThinkingIfNeeded(onDelta: activeDeltaHandler)
+                thinkingTimer.finishIfNeeded(onDelta: activeDeltaHandler)
                 activeDeltaHandler?(delta)
             case .turnCompleted(let reason):
-                if let cont = turnCompletionContinuation {
-                    turnCompletionContinuation = nil
-                    cont.resume(returning: reason)
-                }
+                turnGate.complete(.success(reason))
             case .turnFailed(let message):
-                if let cont = turnCompletionContinuation {
-                    turnCompletionContinuation = nil
-                    cont.resume(throwing: ProviderDriverError.protocolError(.codex, detail: message))
-                }
+                turnGate.complete(.failure(ProviderDriverError.protocolError(.codex, detail: message)))
             default:
                 activeDeltaHandler?(delta)
             }
         }
-    }
-
-    private func finishThinkingIfNeeded(onDelta: (@Sendable (ProviderStreamDelta) -> Void)?) {
-        guard isThinking else { return }
-        isThinking = false
-        let duration = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
-        thinkingStart = nil
-        onDelta?(.thinkingFinished(durationSeconds: max(0, duration)))
     }
 
     private func handleServerRequest(id: JSONValue, method: String, params: JSONValue?) async -> JSONValue? {
@@ -1305,8 +1278,14 @@ private actor CodexSessionActor {
                 )
             }
             activeDeltaHandler?(.userInputRequested(id: reqID, title: "Input requested", questions: questions))
-            let answers: [String: [String]] = await withCheckedContinuation { cont in
-                pendingReplies[reqID] = .userInput(cont)
+            let answers: [String: [String]] = await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    pendingReplies.registerUserInput(id: reqID, continuation: cont)
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPendingReply(id: reqID)
+                }
             }
             let encodedAnswers: [String: JSONValue] = answers.mapValues { list in
                 .object(["answers": .array(list.map { .string($0) })])
@@ -1348,8 +1327,14 @@ private actor CodexSessionActor {
                 rawCommand: rawCommand,
                 targetPaths: targetPaths
             ))
-            return await withCheckedContinuation { cont in
-                pendingReplies[requestID] = .permission(cont)
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    pendingReplies.registerPermission(id: requestID, continuation: cont)
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPendingReply(id: requestID)
+                }
             }
         }
     }

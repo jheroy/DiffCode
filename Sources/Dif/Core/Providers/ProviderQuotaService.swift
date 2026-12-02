@@ -12,7 +12,19 @@ actor ProviderQuotaService {
         let brandIcon: ProviderQuotaIconBrand?
     }
 
+    private final class CoalescedFlight: @unchecked Sendable {
+        let id: UUID
+        let task: Task<ProviderQuotaSnapshot, Never>
+        var waiters: Int = 0
+
+        init(id: UUID, task: Task<ProviderQuotaSnapshot, Never>) {
+            self.id = id
+            self.task = task
+        }
+    }
+
     private var cacheByInstanceID: [String: ProviderQuotaSnapshot] = [:]
+    private var inFlightByInstanceID: [String: CoalescedFlight] = [:]
     private let minimumAutoRefreshInterval: TimeInterval = 45
 
     private let realHomeDirectory: String
@@ -109,6 +121,80 @@ actor ProviderQuotaService {
             )
         }
 
+        if Task.isCancelled {
+            return cacheByInstanceID[config.id] ?? ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: nil,
+                errorMessage: nil
+            )
+        }
+
+        let flight: CoalescedFlight
+        if let existing = inFlightByInstanceID[config.id] {
+            flight = existing
+        } else {
+            let flightID = UUID()
+            let created = CoalescedFlight(id: flightID, task: Task { [self] in
+                await self.executeFetchQuota(for: config, forceRefresh: forceRefresh, flightID: flightID)
+            })
+            inFlightByInstanceID[config.id] = created
+            flight = created
+        }
+        flight.waiters += 1
+
+        final class WaiterReleasedFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var released = false
+            func tryClaimRelease() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if released { return false }
+                released = true
+                return true
+            }
+        }
+        let releaseFlag = WaiterReleasedFlag()
+        let instanceID = config.id
+
+        let snapshot = await withTaskCancellationHandler {
+            let value = await flight.task.value
+            if releaseFlag.tryClaimRelease() {
+                releaseFlightWaiter(instanceID: instanceID, flightID: flight.id, cancelIfIdle: false)
+            }
+            return value
+        } onCancel: {
+            if releaseFlag.tryClaimRelease() {
+                Task { [weak self] in
+                    await self?.releaseFlightWaiter(instanceID: instanceID, flightID: flight.id, cancelIfIdle: true)
+                }
+            }
+        }
+        return snapshot
+    }
+
+    private func releaseFlightWaiter(instanceID: String, flightID: UUID, cancelIfIdle: Bool) {
+        guard let current = inFlightByInstanceID[instanceID], current.id == flightID else { return }
+        current.waiters = max(0, current.waiters - 1)
+        if current.waiters == 0 {
+            inFlightByInstanceID.removeValue(forKey: instanceID)
+            if cancelIfIdle {
+                current.task.cancel()
+            }
+        }
+    }
+
+    private func executeFetchQuota(
+        for config: ProviderInstanceConfig,
+        forceRefresh: Bool,
+        flightID: UUID
+    ) async -> ProviderQuotaSnapshot {
+        defer {
+            if inFlightByInstanceID[config.id]?.id == flightID {
+                inFlightByInstanceID.removeValue(forKey: config.id)
+            }
+        }
         let snapshot: ProviderQuotaSnapshot
         if let customScript = ProviderInstanceConfig.nonEmpty(config.usageScript) {
             snapshot = await runCustomUsageScript(customScript, config: config)
@@ -133,6 +219,10 @@ actor ProviderQuotaService {
                     errorMessage: nil
                 )
             }
+        }
+
+        if Task.isCancelled {
+            return cacheByInstanceID[config.id] ?? snapshot
         }
 
         if !snapshot.items.isEmpty || snapshot.errorMessage == nil || cacheByInstanceID[config.id] == nil {
@@ -261,32 +351,21 @@ actor ProviderQuotaService {
             profileDirectory: profile
         )
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: exe)
-        proc.arguments = ["-p", "/usage", "--output-format", "json"]
-        proc.environment = env
-        proc.currentDirectoryURL = FileManager.default.temporaryDirectory
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-        proc.standardInput = FileHandle.nullDevice
-
+        let output: AgentSubprocess.Output
         do {
-            try proc.run()
-        } catch {
+            output = try await AgentSubprocess.runOneShot(
+                provider: .agy,
+                executable: exe,
+                arguments: ["-p", "/usage", "--output-format", "json"],
+                environment: env,
+                workingDirectory: FileManager.default.temporaryDirectory,
+                stdinData: nil,
+                timeout: 18.0,
+                killGracePeriod: 0.5
+            )
+        } catch is CancellationError {
             return nil
-        }
-
-        let box = AgentProcessBox()
-        box.attach(proc)
-        let deadline = Date().addingTimeInterval(18.0)
-        while proc.isRunning && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        if proc.isRunning {
-            box.cancel()
+        } catch LocalAgentError.timedOut {
             return ProviderQuotaSnapshot(
                 instanceID: config.id,
                 provider: .agy,
@@ -294,19 +373,20 @@ actor ProviderQuotaService {
                 sourceDescription: "Antigravity CLI (/usage)",
                 errorMessage: L("`agy -p /usage` timed out after 18s.", "`agy -p /usage` 查询超过 18 秒已超时。")
             )
+        } catch {
+            return nil
         }
-        box.detach()
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        guard proc.terminationStatus == 0 else {
+        let outData = output.stdout
+        let errData = output.stderr
+        guard output.status == 0 else {
             let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             return ProviderQuotaSnapshot(
                 instanceID: config.id,
                 provider: .agy,
                 items: [],
                 sourceDescription: "Antigravity CLI (/usage)",
-                errorMessage: errText.isEmpty ? "agy exit \(proc.terminationStatus)" : errText
+                errorMessage: errText.isEmpty ? "agy exit \(output.status)" : errText
             )
         }
 
@@ -657,19 +737,34 @@ actor ProviderQuotaService {
             env["DIF_ISOLATED_HOME"] = home
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = ["-l", "-c", script]
-        proc.environment = env
-        proc.currentDirectoryURL = URL(fileURLWithPath: realHomeDirectory, isDirectory: true)
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
+        let output: AgentSubprocess.Output
         do {
-            try proc.run()
+            output = try await AgentSubprocess.runOneShot(
+                provider: config.kind.legacyAgentProvider ?? .agy,
+                executable: "/bin/zsh",
+                arguments: ["-l", "-c", script],
+                environment: env,
+                workingDirectory: URL(fileURLWithPath: realHomeDirectory, isDirectory: true),
+                stdinData: nil,
+                timeout: 10.0,
+                killGracePeriod: 0.5
+            )
+        } catch is CancellationError {
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: L("Custom Script", "自定义脚本"),
+                errorMessage: nil
+            )
+        } catch LocalAgentError.timedOut {
+            return ProviderQuotaSnapshot(
+                instanceID: config.id,
+                provider: config.kind,
+                items: [],
+                sourceDescription: L("Custom Script", "自定义脚本"),
+                errorMessage: L("Usage script timed out after 10s.", "用量脚本执行超过 10 秒已超时。")
+            )
         } catch {
             return ProviderQuotaSnapshot(
                 instanceID: config.id,
@@ -680,29 +775,11 @@ actor ProviderQuotaService {
             )
         }
 
-        let box = AgentProcessBox()
-        box.attach(proc)
-        let deadline = Date().addingTimeInterval(10.0)
-        while proc.isRunning && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        if proc.isRunning {
-            box.cancel()
-            return ProviderQuotaSnapshot(
-                instanceID: config.id,
-                provider: config.kind,
-                items: [],
-                sourceDescription: L("Custom Script", "自定义脚本"),
-                errorMessage: L("Usage script timed out after 10s.", "用量脚本执行超过 10 秒已超时。")
-            )
-        }
-        box.detach()
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        guard proc.terminationStatus == 0 else {
+        let outData = output.stdout
+        let errData = output.stderr
+        guard output.status == 0 else {
             let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            let msg = errText.isEmpty ? "Exit status \(proc.terminationStatus)" : errText
+            let msg = errText.isEmpty ? "Exit status \(output.status)" : errText
             return ProviderQuotaSnapshot(
                 instanceID: config.id,
                 provider: config.kind,
@@ -1236,13 +1313,6 @@ actor ProviderQuotaService {
     }
 
     nonisolated static func parseISO8601Date(_ raw: String) -> Date? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fractional.date(from: trimmed) { return d }
-        let basic = ISO8601DateFormatter()
-        basic.formatOptions = [.withInternetDateTime]
-        return basic.date(from: trimmed)
+        ProviderDateParsing.parseISO8601(raw)
     }
 }

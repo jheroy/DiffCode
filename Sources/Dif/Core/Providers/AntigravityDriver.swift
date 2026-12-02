@@ -19,24 +19,51 @@ enum ProviderDriverError: Error, LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .unavailableInAppStore:
-            return "Local AI provider drivers are unavailable in the Mac App Store edition."
+            return L(
+                "Local AI provider drivers are unavailable in the Mac App Store edition.",
+                "Mac App Store 版本不支持本地 AI 模型驱动。"
+            )
         case .notInstalled(let kind, let detail):
-            return "\(kind.displayName) is not installed: \(detail)"
+            return L(
+                "\(kind.displayName) is not installed: \(detail)",
+                "未安装 \(kind.displayName)：\(detail)"
+            )
         case .unsupportedVersion(let kind, let version, let minimum):
-            let found = version ?? "unknown"
-            return "\(kind.displayName) version \(found) is unsupported; requires >= \(minimum)."
+            let found = version ?? L("unknown", "未知")
+            return L(
+                "\(kind.displayName) version \(found) is unsupported; requires >= \(minimum).",
+                "\(kind.displayName) 版本 \(found) 不受支持，要求版本 >= \(minimum)。"
+            )
         case .configurationInvalid(let kind, let detail):
-            return "\(kind.displayName) configuration error: \(detail)"
+            return L(
+                "\(kind.displayName) configuration error: \(detail)",
+                "\(kind.displayName) 配置错误：\(detail)"
+            )
         case .authenticationRequired(let kind, let detail):
-            return "\(kind.displayName) requires authentication: \(detail)"
+            return L(
+                "\(kind.displayName) requires authentication: \(detail)",
+                "\(kind.displayName) 需要身份验证：\(detail)"
+            )
         case .transportClosed(let kind, let detail):
-            return "\(kind.displayName) connection closed: \(detail)"
+            return L(
+                "\(kind.displayName) connection closed: \(detail)",
+                "\(kind.displayName) 连接已关闭：\(detail)"
+            )
         case .protocolError(let kind, let detail):
-            return "\(kind.displayName) protocol error: \(detail)"
+            return L(
+                "\(kind.displayName) protocol error: \(detail)",
+                "\(kind.displayName) 协议错误：\(detail)"
+            )
         case .timedOut(let kind, let operation):
-            return "\(kind.displayName) timed out during \(operation)."
+            return L(
+                "\(kind.displayName) timed out during \(operation).",
+                "\(kind.displayName) 执行 \(operation) 超时。"
+            )
         case .sessionNotStarted(let kind):
-            return "\(kind.displayName) session is not active."
+            return L(
+                "\(kind.displayName) session is not active.",
+                "\(kind.displayName) 会话尚未启动。"
+            )
         }
     }
 }
@@ -131,13 +158,16 @@ struct SemVer: Comparable, Sendable, Equatable {
         return lhs.patch < rhs.patch
     }
 
+    private static let versionRegex = try! NSRegularExpression(
+        pattern: #"(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)"#,
+        options: [.caseInsensitive]
+    )
+
     static func parse(_ raw: String?) -> SemVer? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let pattern = #"(?:v|agy_acp_server_)?(\d+)\.(\d+)\.(\d+)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+        guard let match = versionRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
               match.numberOfRanges >= 4,
               let r1 = Range(match.range(at: 1), in: trimmed),
               let r2 = Range(match.range(at: 2), in: trimmed),
@@ -161,9 +191,14 @@ final class InteractiveLineProcess: @unchecked Sendable {
     private let inPipe: Pipe
     private let outPipe: Pipe
     private let errPipe: Pipe
+    private let cancelReadFD: Int32
+    private let cancelWriteFD: Int32
     private let writeLock = NSLock()
     private let stateLock = NSLock()
     private var stdinClosed = false
+    private var wantCloseStdin = false
+    private var isTerminated = false
+    private var cancelSignaled = false
     private var stderrTailData = Data()
     private let maxStderrBytes = 64 * 1024
 
@@ -188,7 +223,8 @@ final class InteractiveLineProcess: @unchecked Sendable {
         arguments: [String],
         environment: [String: String],
         workingDirectory: URL,
-        killGracePeriod: TimeInterval = AgentProcessBox.defaultKillGracePeriod
+        killGracePeriod: TimeInterval = AgentProcessBox.defaultKillGracePeriod,
+        onStderrLine: (@Sendable (String) -> Void)? = nil
     ) throws {
         guard !AppEnvironment.isAppStore else {
             throw ProviderDriverError.unavailableInAppStore
@@ -205,7 +241,26 @@ final class InteractiveLineProcess: @unchecked Sendable {
         proc.standardInput = inP
         proc.standardOutput = outP
         proc.standardError = errP
-        _ = fcntl(inP.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+
+        let inWriteFD = inP.fileHandleForWriting.fileDescriptor
+        _ = fcntl(inWriteFD, F_SETNOSIGPIPE, 1)
+        let inFlags = fcntl(inWriteFD, F_GETFL)
+        if inFlags >= 0 {
+            _ = fcntl(inWriteFD, F_SETFL, inFlags | O_NONBLOCK)
+        }
+
+        var wakeFDs: [Int32] = [-1, -1]
+        if Darwin.pipe(&wakeFDs) == 0 {
+            for fd in wakeFDs {
+                _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                let flags = fcntl(fd, F_GETFL)
+                if flags >= 0 {
+                    _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                }
+            }
+        }
+        self.cancelReadFD = wakeFDs[0]
+        self.cancelWriteFD = wakeFDs[1]
 
         var continuationRef: AsyncStream<Data>.Continuation?
         self.lines = AsyncStream<Data> { cont in
@@ -218,7 +273,14 @@ final class InteractiveLineProcess: @unchecked Sendable {
         self.outPipe = outP
         self.errPipe = errP
 
-        try proc.run()
+        do {
+            try proc.run()
+        } catch {
+            continuationRef?.finish()
+            if wakeFDs[0] >= 0 { Darwin.close(wakeFDs[0]) }
+            if wakeFDs[1] >= 0 { Darwin.close(wakeFDs[1]) }
+            throw error
+        }
         box.attach(proc)
 
         let cont = continuationRef!
@@ -229,14 +291,34 @@ final class InteractiveLineProcess: @unchecked Sendable {
             defer { errGroup.leave() }
             let fd = errHandle.fileDescriptor
             var buf = [UInt8](repeating: 0, count: 4096)
+            var lineBuf = Data()
             while true {
                 let n = Darwin.read(fd, &buf, buf.count)
                 if n > 0 {
-                    self?.appendStderr(Data(buf[0..<n]))
+                    let slice = Data(buf[0..<n])
+                    self?.appendStderr(slice)
+                    if let onStderrLine {
+                        lineBuf.append(slice)
+                        while let nl = lineBuf.firstIndex(of: 0x0A) {
+                            var rawLine = lineBuf[lineBuf.startIndex..<nl]
+                            lineBuf.removeSubrange(lineBuf.startIndex...nl)
+                            if rawLine.last == 0x0D { rawLine = rawLine.dropLast() }
+                            if !rawLine.isEmpty {
+                                onStderrLine(String(decoding: rawLine, as: UTF8.self))
+                            }
+                        }
+                    }
                 } else if n == -1 && errno == EINTR {
                     continue
                 } else {
                     break
+                }
+            }
+            if let onStderrLine, !lineBuf.isEmpty {
+                var tail = lineBuf
+                if tail.last == 0x0D { tail = tail.dropLast() }
+                if !tail.isEmpty {
+                    onStderrLine(String(decoding: tail, as: UTF8.self))
                 }
             }
         }
@@ -250,14 +332,22 @@ final class InteractiveLineProcess: @unchecked Sendable {
                 let n = Darwin.read(fd, &chunk, chunk.count)
                 if n > 0 {
                     buffer.append(contentsOf: chunk[0..<n])
-                    while let nlIndex = buffer.firstIndex(of: 0x0A) {
-                        var line = buffer[buffer.startIndex..<nlIndex]
-                        buffer.removeSubrange(buffer.startIndex...nlIndex)
+                    var scanStart = buffer.startIndex
+                    while let nlIndex = buffer[scanStart...].firstIndex(of: 0x0A) {
+                        var line = buffer[scanStart..<nlIndex]
+                        scanStart = buffer.index(after: nlIndex)
                         if line.last == 0x0D {
                             line = line.dropLast()
                         }
                         if !line.isEmpty {
                             cont.yield(Data(line))
+                        }
+                    }
+                    if scanStart > buffer.startIndex {
+                        if scanStart == buffer.endIndex {
+                            buffer.removeAll(keepingCapacity: true)
+                        } else {
+                            buffer.removeSubrange(buffer.startIndex..<scanStart)
                         }
                     }
                 } else if n == 0 {
@@ -282,6 +372,16 @@ final class InteractiveLineProcess: @unchecked Sendable {
         }
     }
 
+    deinit {
+        terminateForDeinit()
+        if cancelReadFD >= 0 {
+            Darwin.close(cancelReadFD)
+        }
+        if cancelWriteFD >= 0 {
+            Darwin.close(cancelWriteFD)
+        }
+    }
+
     private func appendStderr(_ chunk: Data) {
         stateLock.lock()
         stderrTailData.append(chunk)
@@ -291,10 +391,75 @@ final class InteractiveLineProcess: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    func sendLine(_ data: Data) throws {
+    private func isStdinUnavailable() -> Bool {
+        stateLock.lock()
+        let unavailable = isTerminated || wantCloseStdin || stdinClosed
+        stateLock.unlock()
+        return unavailable
+    }
+
+    private func signalCancelPipe() {
+        stateLock.lock()
+        let shouldWrite = !cancelSignaled && cancelWriteFD >= 0
+        if shouldWrite {
+            cancelSignaled = true
+        }
+        let fd = cancelWriteFD
+        stateLock.unlock()
+        if shouldWrite {
+            var byte: UInt8 = 1
+            _ = Darwin.write(fd, &byte, 1)
+        }
+    }
+
+    private func closeStdinUnderWriteLock() {
+        stateLock.lock()
+        let shouldClose = !stdinClosed
+        if shouldClose {
+            stdinClosed = true
+            wantCloseStdin = true
+        }
+        stateLock.unlock()
+        if shouldClose {
+            try? inPipe.fileHandleForWriting.close()
+        }
+    }
+
+    private func drainDeferredStdinClose() {
         writeLock.lock()
         defer { writeLock.unlock() }
-        guard !stdinClosed else {
+        stateLock.lock()
+        let shouldClose = wantCloseStdin && !stdinClosed
+        stateLock.unlock()
+        if shouldClose {
+            closeStdinUnderWriteLock()
+        }
+    }
+
+    private func terminateForDeinit() {
+        stateLock.lock()
+        isTerminated = true
+        wantCloseStdin = true
+        stateLock.unlock()
+        signalCancelPipe()
+        box.cancel()
+        writeLock.lock()
+        closeStdinUnderWriteLock()
+        writeLock.unlock()
+    }
+
+    func sendLine(_ data: Data) throws {
+        writeLock.lock()
+        defer {
+            stateLock.lock()
+            let shouldClose = wantCloseStdin && !stdinClosed
+            stateLock.unlock()
+            if shouldClose {
+                closeStdinUnderWriteLock()
+            }
+            writeLock.unlock()
+        }
+        guard !isStdinUnavailable() else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPIPE))
         }
         var payload = data
@@ -303,25 +468,56 @@ final class InteractiveLineProcess: @unchecked Sendable {
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(EPIPE))
         }
+        var writeErrno: Int32 = 0
         let ok = payload.withUnsafeBytes { rawBuffer -> Bool in
             guard let base = rawBuffer.baseAddress else { return true }
             var remaining = rawBuffer.count
             var offset = 0
             while remaining > 0 {
+                if isStdinUnavailable() {
+                    writeErrno = EPIPE
+                    return false
+                }
                 let written = Darwin.write(fd, base.advanced(by: offset), remaining)
                 if written > 0 {
                     offset += written
                     remaining -= written
                 } else if written == -1 && errno == EINTR {
                     continue
+                } else if written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    if isStdinUnavailable() {
+                        writeErrno = EPIPE
+                        return false
+                    }
+                    var fds: [pollfd] = [pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)]
+                    if cancelReadFD >= 0 {
+                        fds.append(pollfd(fd: cancelReadFD, events: Int16(POLLIN), revents: 0))
+                    }
+                    let ready = fds.withUnsafeMutableBufferPointer { buf in
+                        Darwin.poll(buf.baseAddress, nfds_t(buf.count), 200)
+                    }
+                    if ready < 0 {
+                        if errno == EINTR { continue }
+                        writeErrno = errno
+                        return false
+                    }
+                    if fds.count > 1 && fds[1].revents != 0 {
+                        writeErrno = EPIPE
+                        return false
+                    }
+                    if (fds[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        writeErrno = EPIPE
+                        return false
+                    }
                 } else {
+                    writeErrno = errno == 0 ? EPIPE : errno
                     return false
                 }
             }
             return true
         }
         if !ok {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeErrno == 0 ? EPIPE : writeErrno))
         }
     }
 
@@ -331,12 +527,18 @@ final class InteractiveLineProcess: @unchecked Sendable {
     }
 
     func closeStdin() {
-        writeLock.lock()
-        if !stdinClosed {
-            stdinClosed = true
-            try? inPipe.fileHandleForWriting.close()
+        stateLock.lock()
+        wantCloseStdin = true
+        stateLock.unlock()
+        signalCancelPipe()
+        if writeLock.try() {
+            closeStdinUnderWriteLock()
+            writeLock.unlock()
+        } else {
+            DispatchQueue.global(qos: .utility).async { [self] in
+                self.drainDeferredStdinClose()
+            }
         }
-        writeLock.unlock()
     }
 
     func signalInterrupt() {
@@ -347,8 +549,20 @@ final class InteractiveLineProcess: @unchecked Sendable {
     }
 
     func terminate() {
-        closeStdin()
+        stateLock.lock()
+        isTerminated = true
+        wantCloseStdin = true
+        stateLock.unlock()
+        signalCancelPipe()
         box.cancel()
+        if writeLock.try() {
+            closeStdinUnderWriteLock()
+            writeLock.unlock()
+        } else {
+            DispatchQueue.global(qos: .utility).async { [self] in
+                self.drainDeferredStdinClose()
+            }
+        }
     }
 }
 
@@ -357,25 +571,57 @@ final class InteractiveLineProcess: @unchecked Sendable {
 final class ACPDispatchOnceSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Error>?
+    private var earlyResult: Result<Void, Error>?
+    private var completed = false
+
+    init() {}
 
     init(_ continuation: CheckedContinuation<Void, Error>) {
         self.continuation = continuation
     }
 
-    func succeed() {
+    func attach(_ cont: CheckedContinuation<Void, Error>) {
         lock.lock()
-        let cont = continuation
-        continuation = nil
+        if let early = earlyResult {
+            earlyResult = nil
+            completed = true
+            lock.unlock()
+            cont.resume(with: early)
+            return
+        }
+        if completed {
+            lock.unlock()
+            cont.resume(throwing: CancellationError())
+            return
+        }
+        continuation = cont
         lock.unlock()
-        cont?.resume()
+    }
+
+    func succeed() {
+        complete(with: .success(()))
     }
 
     func fail(_ error: Error) {
+        complete(with: .failure(error))
+    }
+
+    private func complete(with result: Result<Void, Error>) {
         lock.lock()
-        let cont = continuation
-        continuation = nil
-        lock.unlock()
-        cont?.resume(throwing: error)
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        if let cont = continuation {
+            continuation = nil
+            completed = true
+            lock.unlock()
+            cont.resume(with: result)
+        } else {
+            earlyResult = result
+            completed = true
+            lock.unlock()
+        }
     }
 }
 
@@ -389,6 +635,8 @@ actor JSONRPCConnection {
     private let process: InteractiveLineProcess
     private var nextID: Int = 1
     private var pending: [String: CheckedContinuation<JSONValue, Error>] = [:]
+    private var timeoutTasks: [String: Task<Void, Never>] = [:]
+    private var cancelledKeys: Set<String> = []
     private var readerTask: Task<Void, Never>?
     private var isClosed = false
     private var onNotification: NotificationHandler?
@@ -434,6 +682,7 @@ actor JSONRPCConnection {
         timeout: TimeInterval? = nil,
         onDispatched: (@Sendable () -> Void)? = nil
     ) async throws -> JSONValue {
+        try Task.checkCancellation()
         guard !isClosed else {
             throw ProviderDriverError.transportClosed(provider, "Connection is closed")
         }
@@ -454,6 +703,15 @@ actor JSONRPCConnection {
         let payload = JSONValue.object(frame)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { cont in
+                if isClosed {
+                    cancelledKeys.remove(key)
+                    cont.resume(throwing: ProviderDriverError.transportClosed(provider, "Connection is closed"))
+                    return
+                }
+                if Task.isCancelled || cancelledKeys.remove(key) != nil {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
                 pending[key] = cont
                 do {
                     try process.sendJSON(payload)
@@ -464,15 +722,20 @@ actor JSONRPCConnection {
                     return
                 }
                 if let timeout, timeout > 0 {
-                    Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                        await self?.failPending(key: key, error: ProviderDriverError.timedOut(self?.provider ?? .agy, operation: method))
+                    let providerKind = provider
+                    timeoutTasks[key] = Task { [weak self] in
+                        do {
+                            try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                        } catch {
+                            return
+                        }
+                        await self?.failPending(key: key, error: ProviderDriverError.timedOut(providerKind, operation: method))
                     }
                 }
             }
         } onCancel: {
             Task { [weak self] in
-                await self?.failPending(key: key, error: CancellationError())
+                await self?.cancelPending(key: key)
             }
         }
     }
@@ -501,6 +764,11 @@ actor JSONRPCConnection {
         isClosed = true
         readerTask?.cancel()
         readerTask = nil
+        for (_, task) in timeoutTasks {
+            task.cancel()
+        }
+        timeoutTasks.removeAll()
+        cancelledKeys.removeAll()
         process.terminate()
         let err = ProviderDriverError.transportClosed(provider, "Session closed")
         let remaining = pending
@@ -510,7 +778,17 @@ actor JSONRPCConnection {
         }
     }
 
+    private func cancelPending(key: String) {
+        timeoutTasks.removeValue(forKey: key)?.cancel()
+        if let cont = pending.removeValue(forKey: key) {
+            cont.resume(throwing: CancellationError())
+        } else if !isClosed {
+            cancelledKeys.insert(key)
+        }
+    }
+
     private func failPending(key: String, error: Error) {
+        timeoutTasks.removeValue(forKey: key)?.cancel()
         if let cont = pending.removeValue(forKey: key) {
             cont.resume(throwing: error)
         }
@@ -527,6 +805,11 @@ actor JSONRPCConnection {
         }
         if !isClosed {
             isClosed = true
+            for (_, task) in timeoutTasks {
+                task.cancel()
+            }
+            timeoutTasks.removeAll()
+            cancelledKeys.removeAll()
             let tail = process.stderrTail
             let detail = tail.isEmpty ? "Process exited" : tail
             let err = ProviderDriverError.transportClosed(provider, detail)
@@ -584,13 +867,17 @@ actor JSONRPCConnection {
             case .double(let d): key = String(Int(d))
             default: key = nil
             }
-            if let key, let cont = pending.removeValue(forKey: key) {
-                if let errObj = dict["error"] {
-                    let msg = errObj["message"]?.stringValue ?? "JSON-RPC error"
-                    let code = errObj["code"]?.intValue ?? -1
-                    cont.resume(throwing: ProviderDriverError.protocolError(provider, detail: "[\(code)] \(msg)"))
-                } else {
-                    cont.resume(returning: dict["result"] ?? .null)
+            if let key {
+                timeoutTasks.removeValue(forKey: key)?.cancel()
+                cancelledKeys.remove(key)
+                if let cont = pending.removeValue(forKey: key) {
+                    if let errObj = dict["error"] {
+                        let msg = errObj["message"]?.stringValue ?? "JSON-RPC error"
+                        let code = errObj["code"]?.intValue ?? -1
+                        cont.resume(throwing: ProviderDriverError.protocolError(provider, detail: "[\(code)] \(msg)"))
+                    } else {
+                        cont.resume(returning: dict["result"] ?? .null)
+                    }
                 }
             }
             return
@@ -599,6 +886,640 @@ actor JSONRPCConnection {
         if let method = dict["method"]?.stringValue {
             await onNotification?(method, dict["params"])
         }
+    }
+}
+
+// MARK: - Shared Thread-Safe Primitives, Attachment Encoding & ACP Helpers
+
+/// Thread-safe string box allowing `@unchecked Sendable` session facades to expose `sessionID` without data races.
+final class LockedSessionIDBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String
+
+    init(_ initial: String = "") {
+        self.value = initial
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: String) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
+/// Shared lock-protected date formatters eliminating per-call `ISO8601DateFormatter` / `DateFormatter` allocations.
+enum ProviderDateParsing {
+    private static let lock = NSLock()
+
+    nonisolated(unsafe) private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    nonisolated(unsafe) private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let swarmPlain: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private static let swarmFractional: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone.current
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return f
+    }()
+
+    static func parseISO8601(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        return isoFractional.date(from: trimmed) ?? isoPlain.date(from: trimmed)
+    }
+
+    static func parseSwarmTimestamp(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if let iso = isoFractional.date(from: trimmed) ?? isoPlain.date(from: trimmed) {
+            return iso
+        }
+        let tz = TimeZone.current
+        if swarmPlain.timeZone != tz {
+            swarmPlain.timeZone = tz
+            swarmFractional.timeZone = tz
+        }
+        return swarmPlain.date(from: trimmed) ?? swarmFractional.date(from: trimmed)
+    }
+}
+
+/// Shared thinking-duration tracker for streaming provider sessions.
+struct ProviderThinkingTimer: Sendable {
+    private(set) var isThinking = false
+    private var startDate: Date?
+
+    mutating func reset() {
+        isThinking = false
+        startDate = nil
+    }
+
+    mutating func noteThinkingDelta() {
+        if !isThinking {
+            isThinking = true
+            startDate = Date()
+        }
+    }
+
+    mutating func finishIfNeeded(onDelta: @Sendable (ProviderStreamDelta) -> Void) {
+        guard isThinking else { return }
+        isThinking = false
+        let duration = startDate.map { Date().timeIntervalSince($0) } ?? 0
+        startDate = nil
+        onDelta(.thinkingFinished(durationSeconds: max(0, duration)))
+    }
+
+    mutating func finishIfNeeded(onDelta: (@Sendable (ProviderStreamDelta) -> Void)?) {
+        guard let onDelta else {
+            if isThinking {
+                isThinking = false
+                startDate = nil
+            }
+            return
+        }
+        finishIfNeeded(onDelta: onDelta)
+    }
+}
+
+/// Actor-isolated continuation registry for permission and user-input replies.
+/// Prevents duplicate-ID continuation leaks, early-reply loss, and cancellation races.
+struct ProviderPendingReplyStore {
+    private enum Pending {
+        case permission(CheckedContinuation<RuntimeRequestDecision, Never>)
+        case userInput(CheckedContinuation<[String: [String]], Never>)
+    }
+
+    private enum EarlyReply {
+        case permission(RuntimeRequestDecision)
+        case userInput([String: [String]])
+    }
+
+    private var pendingByID: [String: Pending] = [:]
+    private var earlyRepliesByID: [String: EarlyReply] = [:]
+    private var cancelledIDs: Set<String> = []
+
+    var pendingIDs: Set<String> {
+        Set(pendingByID.keys)
+    }
+
+    mutating func registerPermission(
+        id: String,
+        continuation: CheckedContinuation<RuntimeRequestDecision, Never>
+    ) {
+        if Task.isCancelled || cancelledIDs.remove(id) != nil {
+            earlyRepliesByID.removeValue(forKey: id)
+            continuation.resume(returning: .cancel)
+            return
+        }
+        if case .permission(let decision) = earlyRepliesByID.removeValue(forKey: id) {
+            continuation.resume(returning: decision)
+            return
+        }
+        if let previous = pendingByID.updateValue(.permission(continuation), forKey: id) {
+            resumeCancelled(previous)
+        }
+    }
+
+    mutating func registerUserInput(
+        id: String,
+        continuation: CheckedContinuation<[String: [String]], Never>
+    ) {
+        if Task.isCancelled || cancelledIDs.remove(id) != nil {
+            earlyRepliesByID.removeValue(forKey: id)
+            continuation.resume(returning: [:])
+            return
+        }
+        if case .userInput(let answers) = earlyRepliesByID.removeValue(forKey: id) {
+            continuation.resume(returning: answers)
+            return
+        }
+        if let previous = pendingByID.updateValue(.userInput(continuation), forKey: id) {
+            resumeCancelled(previous)
+        }
+    }
+
+    mutating func resolvePermission(id: String, decision: RuntimeRequestDecision) {
+        cancelledIDs.remove(id)
+        if case .permission(let cont) = pendingByID.removeValue(forKey: id) {
+            cont.resume(returning: decision)
+        } else {
+            if earlyRepliesByID.count >= 64 {
+                earlyRepliesByID.removeAll(keepingCapacity: true)
+            }
+            earlyRepliesByID[id] = .permission(decision)
+        }
+    }
+
+    mutating func resolveUserInput(id: String, answers: [String: [String]]) {
+        cancelledIDs.remove(id)
+        if case .userInput(let cont) = pendingByID.removeValue(forKey: id) {
+            cont.resume(returning: answers)
+        } else {
+            if earlyRepliesByID.count >= 64 {
+                earlyRepliesByID.removeAll(keepingCapacity: true)
+            }
+            earlyRepliesByID[id] = .userInput(answers)
+        }
+    }
+
+    mutating func cancel(id: String) {
+        earlyRepliesByID.removeValue(forKey: id)
+        if let pending = pendingByID.removeValue(forKey: id) {
+            resumeCancelled(pending)
+        } else {
+            if cancelledIDs.count >= 128 {
+                cancelledIDs.removeAll(keepingCapacity: true)
+            }
+            cancelledIDs.insert(id)
+        }
+    }
+
+    mutating func drainAll() {
+        let replies = pendingByID
+        pendingByID.removeAll()
+        earlyRepliesByID.removeAll()
+        cancelledIDs.removeAll()
+        for (_, reply) in replies {
+            resumeCancelled(reply)
+        }
+    }
+
+    private func resumeCancelled(_ pending: Pending) {
+        switch pending {
+        case .permission(let cont): cont.resume(returning: .cancel)
+        case .userInput(let cont): cont.resume(returning: [:])
+        }
+    }
+}
+
+/// Actor-isolated one-shot turn completion gate that buffers early completion/failure events arriving
+/// before `withCheckedThrowingContinuation` installs the waiter.
+struct ProviderTurnCompletionGate<Output: Sendable> {
+    private var isTurnActive = false
+    private var continuation: CheckedContinuation<Output, Error>?
+    private var bufferedResult: Result<Output, Error>?
+
+    mutating func beginTurn() {
+        if let existing = continuation {
+            continuation = nil
+            existing.resume(throwing: CancellationError())
+        }
+        bufferedResult = nil
+        isTurnActive = true
+    }
+
+    mutating func register(_ cont: CheckedContinuation<Output, Error>) {
+        if let buffered = bufferedResult {
+            bufferedResult = nil
+            isTurnActive = false
+            cont.resume(with: buffered)
+            return
+        }
+        if Task.isCancelled || !isTurnActive {
+            isTurnActive = false
+            cont.resume(throwing: CancellationError())
+            return
+        }
+        if let previous = continuation {
+            previous.resume(throwing: CancellationError())
+        }
+        continuation = cont
+    }
+
+    mutating func complete(_ result: Result<Output, Error>) {
+        guard isTurnActive else { return }
+        if let cont = continuation {
+            continuation = nil
+            isTurnActive = false
+            bufferedResult = nil
+            cont.resume(with: result)
+        } else if bufferedResult == nil {
+            bufferedResult = result
+        }
+    }
+
+    mutating func cancel() {
+        complete(.failure(CancellationError()))
+    }
+
+    mutating func reset() {
+        isTurnActive = false
+        bufferedResult = nil
+        if let cont = continuation {
+            continuation = nil
+            cont.resume(throwing: CancellationError())
+        }
+    }
+}
+
+/// Encoded image payload shared across multimodal drivers so base64 strings and data URIs are allocated once.
+struct ProviderEncodedImage: Sendable, Equatable {
+    let mimeType: String
+    let base64: String
+    let dataURI: String
+}
+
+/// Thread-safe bounded cache of base64-encoded image attachments keyed by `(path, size, mtime)`.
+final class ProviderEncodedImageCache: @unchecked Sendable {
+    struct Key: Hashable, Sendable {
+        let path: String
+        let size: UInt64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private let lock = NSLock()
+    private let maxEntries: Int
+    private var entries: [Key: ProviderEncodedImage] = [:]
+    private var insertionOrder: [Key] = []
+    private var hits = 0
+    private var misses = 0
+
+    init(maxEntries: Int = 64) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    var stats: (hits: Int, misses: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (hits, misses)
+    }
+
+    func lookup(_ key: Key) -> ProviderEncodedImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let found = entries[key] {
+            hits += 1
+            return found
+        }
+        misses += 1
+        return nil
+    }
+
+    func store(_ value: ProviderEncodedImage, for key: Key) {
+        lock.lock()
+        defer { lock.unlock() }
+        if entries[key] == nil {
+            insertionOrder.append(key)
+        }
+        entries[key] = value
+        while insertionOrder.count > maxEntries {
+            let oldest = insertionOrder.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+    }
+
+    func clear() {
+        lock.lock()
+        entries.removeAll(keepingCapacity: false)
+        insertionOrder.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+}
+
+/// Shared multimodal attachment validator & encoder enforcing pre-read file size checks (`attributesOfItem` / `stat`)
+/// and bounded `FileHandle.read(upToCount:)` text reads.
+enum ProviderAttachmentEncoder {
+    static let defaultMaxImageBytes = 10 * 1024 * 1024
+    static let defaultMaxTextAttachmentBytes = 64_000
+
+    enum ImageError: Error, LocalizedError, Equatable, Sendable {
+        case missingPath(name: String)
+        case unreadable(name: String, path: String, reason: String)
+        case empty(name: String, path: String)
+        case tooLarge(name: String, path: String, sizeBytes: UInt64, maxBytes: Int)
+
+        var errorDescription: String? {
+            switch self {
+            case .missingPath(let name):
+                return L("Missing file path for image attachment '\(name)'.", "图片附件“\(name)”缺少文件路径。")
+            case .unreadable(let name, let path, let reason):
+                return L("Failed to read image attachment '\(name)' at '\(path)': \(reason)", "无法读取图片附件“\(name)”（\(path)）：\(reason)")
+            case .empty(let name, let path):
+                return L("Image attachment '\(name)' at '\(path)' is empty.", "图片附件“\(name)”（\(path)）内容为空。")
+            case .tooLarge(let name, _, let sizeBytes, let maxBytes):
+                let mb = String(format: "%.1f", Double(sizeBytes) / (1024 * 1024))
+                let maxMB = String(format: "%.0f", Double(maxBytes) / (1024 * 1024))
+                return L(
+                    "Image attachment '\(name)' (\(mb) MB) exceeds the \(maxMB) MB limit.",
+                    "图片附件“\(name)”（\(mb) MB）超过 \(maxMB) MB 大小上限。"
+                )
+            }
+        }
+    }
+
+    static func encodeImage(
+        for attachment: ChatAttachment,
+        maxBytes: Int = defaultMaxImageBytes,
+        cache: ProviderEncodedImageCache? = nil
+    ) throws -> ProviderEncodedImage {
+        guard attachment.kind == .image,
+              let path = ProviderInstanceConfig.nonEmpty(attachment.path) else {
+            throw ImageError.missingPath(name: attachment.name)
+        }
+        let attrs: [FileAttributeKey: Any]
+        do {
+            attrs = try FileManager.default.attributesOfItem(atPath: path)
+        } catch {
+            throw ImageError.unreadable(name: attachment.name, path: path, reason: error.localizedDescription)
+        }
+        let fileSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        guard fileSize > 0 else {
+            throw ImageError.empty(name: attachment.name, path: path)
+        }
+        guard fileSize <= UInt64(max(1, maxBytes)) else {
+            throw ImageError.tooLarge(name: attachment.name, path: path, sizeBytes: fileSize, maxBytes: maxBytes)
+        }
+
+        let mime = ProviderInstanceConfig.nonEmpty(attachment.mimeType)
+            ?? AgentAttachmentImageStore.mimeType(forExtension: (path as NSString).pathExtension)
+
+        let cacheKey: ProviderEncodedImageCache.Key? = {
+            guard cache != nil else { return nil }
+            var st = stat()
+            if Darwin.fstatat(AT_FDCWD, path, &st, 0) == 0 {
+                return ProviderEncodedImageCache.Key(
+                    path: "\(path)|\(mime)",
+                    size: UInt64(max(0, st.st_size)),
+                    mtimeSec: Int(st.st_mtimespec.tv_sec),
+                    mtimeNsec: Int(st.st_mtimespec.tv_nsec)
+                )
+            }
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let sec = Int(mtime)
+            let nsec = Int((mtime - Double(sec)) * 1_000_000_000)
+            return ProviderEncodedImageCache.Key(path: "\(path)|\(mime)", size: fileSize, mtimeSec: sec, mtimeNsec: nsec)
+        }()
+
+        if let cache, let cacheKey, let cached = cache.lookup(cacheKey) {
+            return cached
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: URL(fileURLWithPath: path))
+        } catch {
+            throw ImageError.unreadable(name: attachment.name, path: path, reason: error.localizedDescription)
+        }
+        guard !data.isEmpty else {
+            throw ImageError.empty(name: attachment.name, path: path)
+        }
+        guard data.count <= maxBytes else {
+            throw ImageError.tooLarge(name: attachment.name, path: path, sizeBytes: UInt64(data.count), maxBytes: maxBytes)
+        }
+
+        let base64 = data.base64EncodedString()
+        let encoded = ProviderEncodedImage(
+            mimeType: mime,
+            base64: base64,
+            dataURI: "data:\(mime);base64,\(base64)"
+        )
+        if let cache, let cacheKey {
+            cache.store(encoded, for: cacheKey)
+        }
+        return encoded
+    }
+
+    /// Reads a UTF-8 text attachment up to `maxBytes` using `FileHandle.read(upToCount:)` without loading huge files into RAM.
+    static func readBoundedTextFile(at path: String, maxBytes: Int = defaultMaxTextAttachmentBytes) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
+              fileSize <= UInt64(maxBytes) else {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: maxBytes + 1),
+              data.count <= maxBytes,
+              let text = String(data: data, encoding: .utf8),
+              text.count <= maxBytes else {
+            return nil
+        }
+        return text
+    }
+
+    static func buildACPPromptBlocks(
+        prompt: String,
+        attachments: [ChatAttachment],
+        supportsImages: Bool,
+        strictImageErrors: Bool,
+        provider: T3ProviderKind,
+        cache: ProviderEncodedImageCache? = nil
+    ) throws -> [JSONValue] {
+        let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: prompt, attachments: attachments)
+        var blocks: [JSONValue] = []
+        blocks.reserveCapacity(items.count)
+        for item in items {
+            switch item {
+            case .text(let chunk):
+                blocks.append(.object(["type": .string("text"), "text": .string(chunk)]))
+            case .attachment(let att):
+                switch att.kind {
+                case .pastedText:
+                    if let inline = att.inlineText, !inline.isEmpty {
+                        blocks.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
+                    }
+                case .file, .repoPath:
+                    if let path = att.path, !path.isEmpty {
+                        let range = (att.startLine != nil && att.endLine != nil) ? ":\(att.startLine!)-\(att.endLine!)" : ""
+                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)\(range)")]))
+                    }
+                case .image:
+                    if supportsImages {
+                        do {
+                            let img = try encodeImage(for: att, cache: cache)
+                            blocks.append(.object([
+                                "type": .string("image"),
+                                "mimeType": .string(img.mimeType),
+                                "data": .string(img.base64),
+                            ]))
+                        } catch {
+                            if strictImageErrors {
+                                throw ProviderDriverError.protocolError(
+                                    provider,
+                                    detail: error.localizedDescription
+                                )
+                            }
+                            if let path = att.path, !path.isEmpty {
+                                blocks.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
+                            }
+                        }
+                    } else if let path = att.path, !path.isEmpty {
+                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)")]))
+                    }
+                }
+            }
+        }
+        return blocks
+    }
+}
+
+/// Shared usage token extraction helper reused across ACP, Claude, OpenCode, and HTTP drivers.
+enum ProviderUsageParser {
+    static func firstInt(in primary: JSONValue?, fallback secondary: JSONValue? = nil, keys: [String]) -> Int? {
+        for key in keys {
+            if let val = primary?[key]?.intValue { return val }
+            if let val = secondary?[key]?.intValue { return val }
+        }
+        return nil
+    }
+}
+
+/// Shared ACP permission outcome & interaction helpers reused by `AntigravitySessionActor` and `GenericACPSessionActor`.
+enum ACPSharedHelpers {
+    static func selectPermissionOutcome(
+        options: [JSONValue],
+        preferredKinds: [String],
+        allow: Bool
+    ) -> JSONValue {
+        for kind in preferredKinds {
+            for option in options {
+                if option["kind"]?.stringValue == kind,
+                   let oid = option["optionId"]?.stringValue ?? option["id"]?.stringValue,
+                   !oid.isEmpty {
+                    return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(oid)])])
+                }
+            }
+        }
+        let keyword = allow ? "allow" : "reject"
+        for option in options {
+            if let oid = option["optionId"]?.stringValue ?? option["id"]?.stringValue,
+               oid.lowercased().contains(keyword) {
+                return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(oid)])])
+            }
+        }
+        return .object(["outcome": .object(["outcome": .string("cancelled")])])
+    }
+
+    static func resolveInteractionSelectionOutcome(
+        requestID: String,
+        answers: [String: [String]],
+        params: JSONValue?
+    ) -> JSONValue {
+        if let chosen = answers[requestID]?.first, !chosen.isEmpty {
+            let options = params?["options"]?.arrayValue ?? []
+            let match = options.first {
+                ($0["optionId"]?.stringValue ?? $0["id"]?.stringValue) == chosen
+                    || $0["name"]?.stringValue == chosen
+            }
+            if let optionID = match?["optionId"]?.stringValue ?? match?["id"]?.stringValue {
+                return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(optionID)])])
+            }
+        }
+        return .object(["outcome": .object(["outcome": .string("cancelled")])])
+    }
+
+    static func executePromptWithBusyRetry(
+        rpc: JSONRPCConnection,
+        sessionID: String,
+        promptBlocks: [JSONValue],
+        signal: ACPDispatchOnceSignal?,
+        isStillActive: @Sendable () async -> Bool
+    ) async -> Result<JSONValue, Error> {
+        defer {
+            signal?.fail(CancellationError())
+        }
+        let maxAttempts = 8
+        for attempt in 0..<maxAttempts {
+            if Task.isCancelled {
+                return .failure(CancellationError())
+            }
+            if !(await isStillActive()) {
+                return .failure(CancellationError())
+            }
+            do {
+                let response = try await rpc.request(
+                    method: "session/prompt",
+                    params: .object([
+                        "sessionId": .string(sessionID),
+                        "prompt": .array(promptBlocks),
+                    ]),
+                    onDispatched: {
+                        signal?.succeed()
+                    }
+                )
+                return .success(response)
+            } catch {
+                if attempt + 1 < maxAttempts,
+                   !Task.isCancelled,
+                   await isStillActive(),
+                   AntigravityDriver.isBusyPromptRPCError(error) {
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    continue
+                }
+                signal?.fail(error)
+                return .failure(error)
+            }
+        }
+        return .failure(CancellationError())
     }
 }
 
@@ -870,6 +1791,9 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 env["GOOGLE_CLOUD_LOCATION"] = location
                 env["VERTEXAI_LOCATION"] = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["VERTEXAI_LOCATION"]) ?? location
             }
+            if let creds = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_APPLICATION_CREDENTIALS"]) {
+                env["GOOGLE_APPLICATION_CREDENTIALS"] = ProviderInstanceConfig.expandTildePath(creds) ?? creds
+            }
         case .geminiApiKey, .apiKey:
             if let apiKey = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GEMINI_API_KEY"])
                 ?? ProviderInstanceConfig.nonEmpty(config.apiKey) {
@@ -893,6 +1817,9 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 env["GOOGLE_CLOUD_LOCATION"] = location
                 env["VERTEXAI_LOCATION"] = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["VERTEXAI_LOCATION"]) ?? location
             }
+            if let creds = ProviderInstanceConfig.nonEmpty(config.environmentOverrides["GOOGLE_APPLICATION_CREDENTIALS"]) {
+                env["GOOGLE_APPLICATION_CREDENTIALS"] = ProviderInstanceConfig.expandTildePath(creds) ?? creds
+            }
         case .none:
             break
         }
@@ -907,10 +1834,21 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         return env
     }
 
+    /// Formats a shell- and Python `shlex.split`-safe `BROWSER` command value that preserves paths containing spaces
+    /// such as `~/Library/Application Support/...`.
+    static func makeBrowserCommand(scriptURL: URL) -> String {
+        let escaped = scriptURL.path.replacingOccurrences(of: "'", with: "'\"'\"'")
+        return "'\(escaped)' %s"
+    }
+
     /// Creates a `/bin/sh` `BROWSER` wrapper script at a colon-free path capturing auth URLs
     /// instead of launching Safari.
-    func makeBrowserWrapperScript(in directory: URL, captureFile: URL) throws -> URL {
-        let scriptURL = directory.appendingPathComponent("dif-agy-browser.sh", isDirectory: false)
+    func makeBrowserWrapperScript(
+        in directory: URL,
+        captureFile: URL,
+        scriptName: String = "dif-agy-browser.sh"
+    ) throws -> URL {
+        let scriptURL = directory.appendingPathComponent(scriptName, isDirectory: false)
         guard !scriptURL.path.contains(":"), !captureFile.path.contains(":") else {
             throw ProviderDriverError.configurationInvalid(
                 .agy,
@@ -929,6 +1867,39 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         try Data(script.utf8).write(to: scriptURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
         return scriptURL
+    }
+
+    private func pruneStaleBrowserTempFiles(in tmpDir: URL) {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: tmpDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let cutoff = Date().addingTimeInterval(-3600)
+        for url in entries {
+            let name = url.lastPathComponent
+            let isBrowserTmp = (name.hasPrefix("browser-") && name.hasSuffix(".txt"))
+                || (name.hasPrefix("dif-agy-browser-") && name.hasSuffix(".sh"))
+            guard isBrowserTmp else { continue }
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    private func makeScopedBrowserHelper(in tmpDir: URL) -> (command: String?, cleanupPaths: [URL]) {
+        pruneStaleBrowserTempFiles(in: tmpDir)
+        let token = UUID().uuidString
+        let captureFile = tmpDir.appendingPathComponent("browser-\(token).txt")
+        let scriptName = "dif-agy-browser-\(token).sh"
+        guard let scriptURL = try? makeBrowserWrapperScript(in: tmpDir, captureFile: captureFile, scriptName: scriptName) else {
+            return (nil, [captureFile])
+        }
+        return (Self.makeBrowserCommand(scriptURL: scriptURL), [captureFile, scriptURL])
     }
 
     // MARK: Binary & Non-Spawning Version Probe
@@ -952,27 +1923,30 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         return (size, mtime)
     }
 
-    private func loadVersionCache() -> [String: CachedVersionEntry] {
-        cacheLock.lock()
-        let mem = memoryVersionCache
-        cacheLock.unlock()
-        if !mem.isEmpty { return mem }
+    private func loadVersionCacheLocked() -> [String: CachedVersionEntry] {
+        if !memoryVersionCache.isEmpty {
+            return memoryVersionCache
+        }
         guard let data = try? Data(contentsOf: versionCacheFileURL),
               let decoded = try? JSONDecoder().decode([String: CachedVersionEntry].self, from: data) else {
             return [:]
         }
-        cacheLock.lock()
         memoryVersionCache = decoded
-        cacheLock.unlock()
         return decoded
     }
 
-    private func saveVersionCacheEntry(_ entry: CachedVersionEntry) {
-        var current = loadVersionCache()
-        current[entry.executablePath] = entry
+    private func loadVersionCache() -> [String: CachedVersionEntry] {
         cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return loadVersionCacheLocked()
+    }
+
+    private func saveVersionCacheEntry(_ entry: CachedVersionEntry) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        var current = loadVersionCacheLocked()
+        current[entry.executablePath] = entry
         memoryVersionCache = current
-        cacheLock.unlock()
         try? FileManager.default.createDirectory(at: versionCacheFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(current) {
             try? data.write(to: versionCacheFileURL, options: .atomic)
@@ -1396,12 +2370,76 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             baseEnvironment: LocalAgentEnvironment.environment(),
             config: config,
             profileDirectory: profile,
-            browserCommand: "\(browserScript.path) %s",
+            browserCommand: Self.makeBrowserCommand(scriptURL: browserScript),
             includeSSHConnectionForPersonalOAuth: true
         )
         env.removeValue(forKey: "DISPLAY")
         env.removeValue(forKey: "WAYLAND_DISPLAY")
 
+        final class LoginCaptureCoordinator: @unchecked Sendable {
+            private let lock = NSLock()
+            private var capturedURL: String?
+            private var codeTask: Task<Void, Never>?
+            private var proc: InteractiveLineProcess?
+            private var cancelled = false
+
+            func attach(_ process: InteractiveLineProcess) {
+                lock.lock()
+                proc = process
+                lock.unlock()
+            }
+
+            var url: String? {
+                lock.lock()
+                defer { lock.unlock() }
+                return capturedURL
+            }
+
+            func recordIfNeeded(
+                _ candidateURL: String,
+                onAuthorizationURL: @escaping @Sendable (String) -> Void,
+                provideAuthCode: @escaping @Sendable () async -> String?
+            ) {
+                lock.lock()
+                guard capturedURL == nil, !cancelled else {
+                    lock.unlock()
+                    return
+                }
+                capturedURL = candidateURL
+                let processRef = proc
+                let pending = AntigravityDriver.parseAuthorizationURL(candidateURL)
+                let task = Task {
+                    if let rawCode = await provideAuthCode(),
+                       let code = try? AntigravityDriver.extractAuthorizationCode(from: rawCode, pending: pending),
+                       !code.isEmpty {
+                        try? processRef?.sendLine(Data(code.utf8))
+                        processRef?.closeStdin()
+                    } else {
+                        processRef?.terminate()
+                    }
+                }
+                codeTask = task
+                lock.unlock()
+                onAuthorizationURL(candidateURL)
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let current = codeTask
+                let processRef = proc
+                lock.unlock()
+                current?.cancel()
+                processRef?.terminate()
+            }
+
+            func waitForCodeTask() async {
+                let current = lock.withLock { codeTask }
+                await current?.value
+            }
+        }
+
+        let coordinator = LoginCaptureCoordinator()
         let args = [
             "acp",
             "--gemini-dir", profile.path,
@@ -1412,52 +2450,69 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             executable: exe,
             arguments: args,
             environment: env,
-            workingDirectory: tmpWork
+            workingDirectory: tmpWork,
+            onStderrLine: { line in
+                if let markerRange = line.range(of: Self.authBrowserMarker) {
+                    let candidate = String(line[markerRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !candidate.isEmpty {
+                        coordinator.recordIfNeeded(
+                            candidate,
+                            onAuthorizationURL: onAuthorizationURL,
+                            provideAuthCode: provideAuthCode
+                        )
+                        return
+                    }
+                }
+                if let urlText = Self.extractGoogleAuthURL(fromLine: line) {
+                    coordinator.recordIfNeeded(
+                        urlText,
+                        onAuthorizationURL: onAuthorizationURL,
+                        provideAuthCode: provideAuthCode
+                    )
+                }
+            }
         )
+        coordinator.attach(proc)
+        defer { proc.terminate() }
 
-        final class LoginCodeTaskBox: @unchecked Sendable {
-            private let lock = NSLock()
-            private var task: Task<Void, Never>?
-            func set(_ newTask: Task<Void, Never>) {
-                lock.lock()
-                task = newTask
-                lock.unlock()
-            }
-            func cancel() {
-                lock.lock()
-                let current = task
-                lock.unlock()
-                current?.cancel()
-            }
-            func wait() async {
-                lock.lock()
-                let current = task
-                lock.unlock()
-                await current?.value
+        let captureWatcher = Task {
+            while !Task.isCancelled && coordinator.url == nil {
+                if let fileText = try? String(contentsOf: captureFile, encoding: .utf8) {
+                    for rawLine in fileText.split(separator: "\n", omittingEmptySubsequences: true) {
+                        let candidate = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !candidate.isEmpty {
+                            coordinator.recordIfNeeded(
+                                candidate,
+                                onAuthorizationURL: onAuthorizationURL,
+                                provideAuthCode: provideAuthCode
+                            )
+                            return
+                        }
+                    }
+                }
+                if let urlFromStderr = Self.extractGoogleAuthURL(fromLine: proc.stderrTail) {
+                    coordinator.recordIfNeeded(
+                        urlFromStderr,
+                        onAuthorizationURL: onAuthorizationURL,
+                        provideAuthCode: provideAuthCode
+                    )
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 80_000_000)
             }
         }
+        defer { captureWatcher.cancel() }
 
-        let codeTaskBox = LoginCodeTaskBox()
-        var capturedURL: String?
         var stdoutErrors: [String] = []
         await withTaskCancellationHandler {
             for await lineData in proc.lines {
                 let text = String(decoding: lineData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                if capturedURL == nil, let urlText = Self.extractGoogleAuthURL(fromLine: text) {
-                    capturedURL = urlText
-                    onAuthorizationURL(urlText)
-                    let pending = Self.parseAuthorizationURL(urlText)
-                    let task = Task {
-                        if let rawCode = await provideAuthCode(),
-                           let code = try? Self.extractAuthorizationCode(from: rawCode, pending: pending),
-                           !code.isEmpty {
-                            try? proc.sendLine(Data(code.utf8))
-                            proc.closeStdin()
-                        } else {
-                            proc.terminate()
-                        }
-                    }
-                    codeTaskBox.set(task)
+                if let urlText = Self.extractGoogleAuthURL(fromLine: text) {
+                    coordinator.recordIfNeeded(
+                        urlText,
+                        onAuthorizationURL: onAuthorizationURL,
+                        provideAuthCode: provideAuthCode
+                    )
                 } else if !text.isEmpty,
                           !text.hasPrefix("Open this link"),
                           !text.hasPrefix("Please enter") {
@@ -1467,20 +2522,27 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     }
                 }
             }
-            await codeTaskBox.wait()
+            captureWatcher.cancel()
+            await coordinator.waitForCodeTask()
         } onCancel: {
-            codeTaskBox.cancel()
-            proc.terminate()
+            captureWatcher.cancel()
+            coordinator.cancel()
         }
 
-        if capturedURL == nil,
+        if coordinator.url == nil,
            let fileText = try? String(contentsOf: captureFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !fileText.isEmpty {
-            capturedURL = fileText
-            onAuthorizationURL(fileText)
+            let firstURL = fileText.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? fileText
+            onAuthorizationURL(firstURL)
+            return InteractiveLoginResult(
+                authorizationURL: firstURL,
+                succeeded: (proc.terminationStatus ?? 1) == 0,
+                errorMessage: nil
+            )
         }
 
+        let capturedURL = coordinator.url
         let succeeded = (proc.terminationStatus ?? 1) == 0
         var errorMessage: String?
         if !succeeded && !Task.isCancelled {
@@ -1511,13 +2573,17 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         let profile = try prepareProfile(for: config)
         let workDir = cwd ?? FileManager.default.temporaryDirectory
         let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
-        let captureFile = tmpDir.appendingPathComponent("browser-\(UUID().uuidString).txt")
-        let browserScript = try? makeBrowserWrapperScript(in: tmpDir, captureFile: captureFile)
+        let browserHelper = makeScopedBrowserHelper(in: tmpDir)
+        defer {
+            for path in browserHelper.cleanupPaths {
+                try? FileManager.default.removeItem(at: path)
+            }
+        }
         let env = Self.sanitizedEnvironment(
             baseEnvironment: LocalAgentEnvironment.environment(),
             config: config,
             profileDirectory: profile,
-            browserCommand: browserScript.map { "\($0.path) %s" }
+            browserCommand: browserHelper.command
         )
 
         let args = Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments)
@@ -1584,6 +2650,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         if !sessionID.isEmpty, models.contains(where: { !$0.supportedReasoningEfforts.isEmpty }) || sessionResult["configOptions"] != nil {
             var enriched: [ProviderModelDescriptor] = []
             for model in models where model.id != Self.defaultModelSentinel {
+                await collector.resetConfigOptions()
                 var setResp: JSONValue?
                 if let resp = try? await rpc.request(
                     method: "session/set_config_option",
@@ -1603,15 +2670,31 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 ) {
                     setResp = resp
                 }
-                if let updatedOpts = setResp?["configOptions"] {
-                    await collector.record(configOptions: updatedOpts)
-                }
-                let latestOpts = await collector.latestConfigOptions
                 var copy = model
-                if let thinking = Self.parseThinkingOption(from: latestOpts) {
-                    copy.supportedReasoningEfforts = thinking.choices.map(\.value)
-                    copy.defaultReasoningEffort = thinking.currentValue ?? thinking.choices.first(where: \.isDefault)?.value
-                    copy.options = [thinking]
+                if let setResp {
+                    if let updatedOpts = setResp["configOptions"] {
+                        await collector.record(configOptions: updatedOpts)
+                    }
+                    if let latestOpts = await collector.latestConfigOptions {
+                        if let thinking = Self.parseThinkingOption(from: latestOpts) {
+                            copy.supportedReasoningEfforts = thinking.choices.map(\.value)
+                            copy.defaultReasoningEffort = thinking.currentValue ?? thinking.choices.first(where: \.isDefault)?.value
+                            copy.options = [thinking]
+                        } else {
+                            copy.supportedReasoningEfforts = []
+                            copy.defaultReasoningEffort = nil
+                            copy.options = []
+                        }
+                    } else if !model.isDefault {
+                        copy.supportedReasoningEfforts = []
+                        copy.defaultReasoningEffort = nil
+                        copy.options = []
+                    }
+                } else if !model.isDefault {
+                    // Model switch failed: do not inherit another model's stale thinking configuration.
+                    copy.supportedReasoningEfforts = []
+                    copy.defaultReasoningEffort = nil
+                    copy.options = []
                 }
                 enriched.append(copy)
             }
@@ -1681,13 +2764,17 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }
         let workDir = cwd.standardizedFileURL.resolvingSymlinksInPath()
         let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
-        let captureFile = tmpDir.appendingPathComponent("browser-\(UUID().uuidString).txt")
-        let browserScript = try? makeBrowserWrapperScript(in: tmpDir, captureFile: captureFile)
+        let browserHelper = makeScopedBrowserHelper(in: tmpDir)
+        defer {
+            for path in browserHelper.cleanupPaths {
+                try? FileManager.default.removeItem(at: path)
+            }
+        }
         let env = Self.sanitizedEnvironment(
             baseEnvironment: LocalAgentEnvironment.environment(),
             config: config,
             profileDirectory: profile,
-            browserCommand: browserScript.map { "\($0.path) %s" }
+            browserCommand: browserHelper.command
         )
         let args = Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments)
         guard let proc = try? InteractiveLineProcess(
@@ -1857,13 +2944,12 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }
         let profile = try prepareProfile(for: config)
         let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
-        let captureFile = tmpDir.appendingPathComponent("browser-\(UUID().uuidString).txt")
-        let browserScript = try? makeBrowserWrapperScript(in: tmpDir, captureFile: captureFile)
+        let browserHelper = makeScopedBrowserHelper(in: tmpDir)
         let env = Self.sanitizedEnvironment(
             baseEnvironment: LocalAgentEnvironment.environment(),
             config: config,
             profileDirectory: profile,
-            browserCommand: browserScript.map { "\($0.path) %s" }
+            browserCommand: browserHelper.command
         )
 
         let instanceID = config.id
@@ -1873,14 +2959,20 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             environment: env,
             cwd: cwd,
             profileDirectory: profile,
+            temporaryFilesToClean: browserHelper.cleanupPaths,
             initialRuntimeMode: runtimeMode,
             initialModelSelection: modelSelection,
             onSlashCommandsUpdated: { [weak self] cmds in
                 self?.recordRuntimeSlashCommands(cmds, for: instanceID, cwd: cwd)
             }
         )
-        try await session.connect(resumeSessionID: resumeSessionID)
-        return session
+        do {
+            try await session.connect(resumeSessionID: resumeSessionID)
+            return session
+        } catch {
+            await session.close()
+            throw error
+        }
     }
 
     var nativeCapabilities: ProviderNativeCapabilities {
@@ -1909,13 +3001,12 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         }
         let profile = try prepareProfile(for: config)
         let tmpDir = profile.appendingPathComponent("antigravity-acp/tmp", isDirectory: true)
-        let captureFile = tmpDir.appendingPathComponent("browser-\(UUID().uuidString).txt")
-        let browserScript = try? makeBrowserWrapperScript(in: tmpDir, captureFile: captureFile)
+        let browserHelper = makeScopedBrowserHelper(in: tmpDir)
         let env = Self.sanitizedEnvironment(
             baseEnvironment: LocalAgentEnvironment.environment(),
             config: config,
             profileDirectory: profile,
-            browserCommand: browserScript.map { "\($0.path) %s" }
+            browserCommand: browserHelper.command
         )
 
         let instanceID = config.id
@@ -1925,18 +3016,24 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             environment: env,
             cwd: cwd,
             profileDirectory: profile,
+            temporaryFilesToClean: browserHelper.cleanupPaths,
             initialRuntimeMode: runtimeMode,
             initialModelSelection: modelSelection,
             onSlashCommandsUpdated: { [weak self] cmds in
                 self?.recordRuntimeSlashCommands(cmds, for: instanceID, cwd: cwd)
             }
         )
-        let forked = try await session.connectFork(sourceSessionID: sourceSessionID)
-        if !forked {
+        do {
+            let forked = try await session.connectFork(sourceSessionID: sourceSessionID)
+            if !forked {
+                await session.close()
+                return nil
+            }
+            return session
+        } catch {
             await session.close()
-            return nil
+            throw error
         }
-        return session
     }
 
     // MARK: Pure ACP Frame Helpers (Unit-Testable)
@@ -2922,22 +4019,14 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         guard let raw, !raw.isNull else { return nil }
         let nested = raw["usage"]
 
-        func intField(_ keys: [String]) -> Int? {
-            for key in keys {
-                if let val = raw[key]?.intValue { return val }
-                if let val = nested?[key]?.intValue { return val }
-            }
-            return nil
-        }
-
-        let inputTokens = intField(["inputTokens", "input_tokens"])
-        let outputTokens = intField(["outputTokens", "output_tokens"])
-        let cachedInputTokens = intField(["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens"])
-        let cacheWriteInputTokens = intField(["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"])
-        let reasoningTokens = intField(["thoughtTokens", "reasoningTokens", "thought_tokens", "reasoning_tokens", "reasoningOutputTokens"])
-        let totalTokens = intField(["totalTokens", "total_tokens"])
-        let contextWindowTokens = intField(["size", "contextWindow", "contextWindowTokens", "context_window", "context_window_tokens", "modelContextWindow"])
-        let usedContextTokens = intField(["used", "usedContextTokens", "used_context_tokens"])
+        let inputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["inputTokens", "input_tokens"])
+        let outputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["outputTokens", "output_tokens"])
+        let cachedInputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["cachedReadTokens", "cachedInputTokens", "cached_read_tokens", "cache_read_input_tokens", "cached_input_tokens"])
+        let cacheWriteInputTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["cachedWriteTokens", "cacheWriteInputTokens", "cached_write_tokens", "cache_creation_input_tokens", "cache_write_input_tokens"])
+        let reasoningTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["thoughtTokens", "reasoningTokens", "thought_tokens", "reasoning_tokens", "reasoningOutputTokens"])
+        let totalTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["totalTokens", "total_tokens"])
+        let contextWindowTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["size", "contextWindow", "contextWindowTokens", "context_window", "context_window_tokens", "modelContextWindow"])
+        let usedContextTokens = ProviderUsageParser.firstInt(in: raw, fallback: nested, keys: ["used", "usedContextTokens", "used_context_tokens"])
 
         guard inputTokens != nil
             || outputTokens != nil
@@ -3062,6 +4151,10 @@ private actor ConfigOptionCollector {
     var latestConfigOptions: JSONValue?
     var latestAvailableCommands: [ProviderSlashCommandDescriptor] = []
 
+    func resetConfigOptions() {
+        latestConfigOptions = nil
+    }
+
     func record(configOptions: JSONValue) {
         latestConfigOptions = configOptions
     }
@@ -3071,16 +4164,48 @@ private actor ConfigOptionCollector {
     }
 }
 
+/// Dedicated background actor for incremental `(mtime, size)` disk scanning so 350ms subagent/swarm
+/// polling never blocks `AntigravitySessionActor`'s live ACP stream.
+private actor AntigravitySubagentBackgroundScanner {
+    private var cache = AntigravitySubagentSupport.IncrementalScanCache()
+
+    func scan(
+        profileDirectory: URL,
+        rootSessionID: String,
+        knownLaunchesBySubagentID: [String: AntigravitySubagentSupport.LaunchDescriptor],
+        finalize: Bool,
+        preExistingChildTranscriptSizes: [String: Int64]
+    ) -> (snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot], boardState: SwarmBoardState?) {
+        let snapshots = AntigravitySubagentSupport.scanSubagentSnapshots(
+            profileDirectory: profileDirectory,
+            rootSessionID: rootSessionID,
+            knownLaunchesBySubagentID: knownLaunchesBySubagentID,
+            finalize: finalize,
+            preExistingChildTranscriptSizes: preExistingChildTranscriptSizes,
+            cache: &cache
+        )
+        let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
+            profileDirectory: profileDirectory,
+            rootSessionID: rootSessionID,
+            finalize: finalize,
+            cache: &cache
+        )
+        return (snapshots, boardState)
+    }
+
+    func reset() {
+        cache = AntigravitySubagentSupport.IncrementalScanCache()
+    }
+}
+
 // MARK: - Antigravity Session
 
 final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
     let provider: T3ProviderKind = .agy
-    private(set) var sessionID: String = ""
+    var sessionID: String { sessionIDBox.get() }
 
-    private let executable: String
-    private let arguments: [String]
-    private let environment: [String: String]
-    private let cwd: URL
+    private let sessionIDBox = LockedSessionIDBox()
+    private let temporaryFilesToClean: [URL]
     private let stateActor: AntigravitySessionActor
 
     init(
@@ -3089,14 +4214,12 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
         environment: [String: String],
         cwd: URL,
         profileDirectory: URL? = nil,
+        temporaryFilesToClean: [URL] = [],
         initialRuntimeMode: RuntimeMode,
         initialModelSelection: ModelSelection?,
         onSlashCommandsUpdated: (@Sendable ([ProviderSlashCommandDescriptor]) -> Void)? = nil
     ) {
-        self.executable = executable
-        self.arguments = arguments
-        self.environment = environment
-        self.cwd = cwd
+        self.temporaryFilesToClean = temporaryFilesToClean
         self.stateActor = AntigravitySessionActor(
             executable: executable,
             arguments: arguments,
@@ -3109,14 +4232,20 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
         )
     }
 
+    deinit {
+        for url in temporaryFilesToClean {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     func connect(resumeSessionID: String?) async throws {
         let sid = try await stateActor.connect(resumeSessionID: resumeSessionID)
-        self.sessionID = sid
+        sessionIDBox.set(sid)
     }
 
     func connectFork(sourceSessionID: String) async throws -> Bool {
         if let sid = try await stateActor.connectFork(sourceSessionID: sourceSessionID) {
-            self.sessionID = sid
+            sessionIDBox.set(sid)
             return true
         }
         return false
@@ -3166,6 +4295,9 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
 
     func close() async {
         await stateActor.close()
+        for url in temporaryFilesToClean {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     static func buildPromptBlocks(prompt: String, attachments: [ChatAttachment]) throws -> [JSONValue] {
@@ -3174,11 +4306,6 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
 }
 
 private actor AntigravitySessionActor {
-    private enum PendingReply {
-        case permission(CheckedContinuation<RuntimeRequestDecision, Never>)
-        case userInput(CheckedContinuation<[String: [String]], Never>)
-    }
-
     private let executable: String
     private let arguments: [String]
     private let environment: [String: String]
@@ -3186,6 +4313,8 @@ private actor AntigravitySessionActor {
     private let profileDirectory: URL?
     private var runtimeMode: RuntimeMode
     private var modelSelection: ModelSelection?
+    private var appliedInteractionMode: InteractionMode = .default
+    private var defaultModeID: String = "default"
     private var agentVersion: SemVer?
     private var steersWithPrompt = true
     private var sessionID: String?
@@ -3193,9 +4322,8 @@ private actor AntigravitySessionActor {
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
     private var pendingSlashCommands: [ProviderSlashCommandDescriptor] = []
     private let onSlashCommandsUpdated: (@Sendable ([ProviderSlashCommandDescriptor]) -> Void)?
-    private var pendingReplies: [String: PendingReply] = [:]
-    private var isThinking = false
-    private var thinkingStart: Date?
+    private var pendingReplies = ProviderPendingReplyStore()
+    private var thinkingTimer = ProviderThinkingTimer()
     private var sessionConfigModelIDs: [String] = []
     private var sessionCatalogModelIDs: [String] = []
     private var sessionHasThoughtLevelOption: Bool = true
@@ -3204,10 +4332,12 @@ private actor AntigravitySessionActor {
     private var turnCancelled = false
     private var trackedSubagentLaunches: [String: AntigravitySubagentSupport.LaunchDescriptor] = [:]
     private var emittedSubagentSnapshots: [String: AntigravitySubagentSupport.ScannedSubagentSnapshot] = [:]
+    private var emittedSubagentStatuses: [String: AgentSubagentStatus] = [:]
     private var emittedSwarmBoardState: SwarmBoardState?
     private var pendingSwarmBoardState: SwarmBoardState?
     private var preExistingChildTranscriptSizes: [String: Int64] = [:]
     private var subagentPollTask: Task<Void, Never>?
+    private let backgroundScanner = AntigravitySubagentBackgroundScanner()
     private var suppressedTaskStepToolCallIDs: Set<String> = []
     private var toolCallTracker = AntigravityToolCallTracker()
 
@@ -3252,86 +4382,100 @@ private actor AntigravitySessionActor {
         )
         self.rpc = conn
 
-        let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
-        let versionStr = initResult["agentInfo"]?["version"]?.stringValue
-        try AntigravityDriver.validateVersion(versionStr)
-        let parsedVer = SemVer.parse(versionStr)
-        self.agentVersion = parsedVer
-        if let parsedVer {
-            self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
-        }
+        do {
+            let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+            let versionStr = initResult["agentInfo"]?["version"]?.stringValue
+            try AntigravityDriver.validateVersion(versionStr)
+            let parsedVer = SemVer.parse(versionStr)
+            self.agentVersion = parsedVer
+            if let parsedVer {
+                self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
+            }
 
-        let resolvedSessionID: String
-        let sessionResult: JSONValue
-        if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
-            if let resumed = try? await conn.request(
-                method: "session/resume",
-                params: .object([
-                    "sessionId": .string(resume),
-                    "cwd": .string(cwd.path),
-                    "mcpServers": .array([]),
-                ])
-            ) {
-                sessionResult = resumed
-                resolvedSessionID = resumed["sessionId"]?.stringValue ?? resume
-            } else {
-                let loaded = try await conn.request(
-                    method: "session/load",
+            let resolvedSessionID: String
+            let sessionResult: JSONValue
+            if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
+                if let resumed = try? await conn.request(
+                    method: "session/resume",
                     params: .object([
                         "sessionId": .string(resume),
                         "cwd": .string(cwd.path),
                         "mcpServers": .array([]),
                     ])
-                )
-                sessionResult = loaded
-                resolvedSessionID = loaded["sessionId"]?.stringValue ?? resume
-            }
-        } else {
-            let created = try await conn.request(
-                method: "session/new",
-                params: .object([
-                    "cwd": .string(cwd.path),
-                    "mcpServers": .array([]),
-                ])
-            )
-            guard let sid = created["sessionId"]?.stringValue, !sid.isEmpty else {
-                throw ProviderDriverError.protocolError(.agy, detail: "session/new returned no sessionId")
-            }
-            sessionResult = created
-            resolvedSessionID = sid
-        }
-        self.sessionID = resolvedSessionID
-        if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !resume.isEmpty,
-           let profileDirectory {
-            self.preExistingChildTranscriptSizes = AntigravitySubagentSupport.captureExistingChildTranscriptSizes(
-                profileDirectory: profileDirectory,
-                rootSessionID: resolvedSessionID
-            )
-            if let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
-                profileDirectory: profileDirectory,
-                rootSessionID: resolvedSessionID,
-                finalize: true
-            ), boardState != emittedSwarmBoardState {
-                if let onDelta = activeDeltaHandler {
-                    pendingSwarmBoardState = nil
-                    emittedSwarmBoardState = boardState
-                    onDelta(.swarmBoardUpdated(boardState))
+                ) {
+                    sessionResult = resumed
+                    resolvedSessionID = resumed["sessionId"]?.stringValue ?? resume
                 } else {
-                    pendingSwarmBoardState = boardState
+                    let loaded = try await conn.request(
+                        method: "session/load",
+                        params: .object([
+                            "sessionId": .string(resume),
+                            "cwd": .string(cwd.path),
+                            "mcpServers": .array([]),
+                        ])
+                    )
+                    sessionResult = loaded
+                    resolvedSessionID = loaded["sessionId"]?.stringValue ?? resume
                 }
+            } else {
+                let created = try await conn.request(
+                    method: "session/new",
+                    params: .object([
+                        "cwd": .string(cwd.path),
+                        "mcpServers": .array([]),
+                    ])
+                )
+                guard let sid = created["sessionId"]?.stringValue, !sid.isEmpty else {
+                    throw ProviderDriverError.protocolError(.agy, detail: "session/new returned no sessionId")
+                }
+                sessionResult = created
+                resolvedSessionID = sid
             }
-        } else {
-            self.preExistingChildTranscriptSizes = [:]
-            self.emittedSwarmBoardState = nil
-            self.pendingSwarmBoardState = nil
-        }
-        recordSessionCatalogMetadata(from: sessionResult)
+            self.sessionID = resolvedSessionID
+            if let currentMode = ProviderInstanceConfig.nonEmpty(sessionResult["modes"]?["currentModeId"]?.stringValue),
+               currentMode.lowercased() != "plan" {
+                self.defaultModeID = currentMode
+            }
+            self.appliedInteractionMode = .default
+            await backgroundScanner.reset()
+            if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !resume.isEmpty,
+               let profileDirectory {
+                self.preExistingChildTranscriptSizes = AntigravitySubagentSupport.captureExistingChildTranscriptSizes(
+                    profileDirectory: profileDirectory,
+                    rootSessionID: resolvedSessionID
+                )
+                let initialScan = await backgroundScanner.scan(
+                    profileDirectory: profileDirectory,
+                    rootSessionID: resolvedSessionID,
+                    knownLaunchesBySubagentID: [:],
+                    finalize: true,
+                    preExistingChildTranscriptSizes: preExistingChildTranscriptSizes
+                )
+                if let boardState = initialScan.boardState, boardState != emittedSwarmBoardState {
+                    if let onDelta = activeDeltaHandler {
+                        pendingSwarmBoardState = nil
+                        emittedSwarmBoardState = boardState
+                        onDelta(.swarmBoardUpdated(boardState))
+                    } else {
+                        pendingSwarmBoardState = boardState
+                    }
+                }
+            } else {
+                self.preExistingChildTranscriptSizes = [:]
+                self.emittedSwarmBoardState = nil
+                self.pendingSwarmBoardState = nil
+            }
+            recordSessionCatalogMetadata(from: sessionResult)
 
-        if let modelSelection {
-            try await applyModelSelection(modelSelection, on: conn, sessionID: resolvedSessionID)
+            if let modelSelection {
+                try await applyModelSelection(modelSelection, on: conn, sessionID: resolvedSessionID)
+            }
+            return resolvedSessionID
+        } catch {
+            await close()
+            throw error
         }
-        return resolvedSessionID
     }
 
     func connectFork(sourceSessionID: String) async throws -> String? {
@@ -3355,40 +4499,53 @@ private actor AntigravitySessionActor {
         )
         self.rpc = conn
 
-        let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
-        let versionStr = initResult["agentInfo"]?["version"]?.stringValue
-        try AntigravityDriver.validateVersion(versionStr)
-        let parsedVer = SemVer.parse(versionStr)
-        self.agentVersion = parsedVer
-        if let parsedVer {
-            self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
-        }
+        do {
+            let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+            let versionStr = initResult["agentInfo"]?["version"]?.stringValue
+            try AntigravityDriver.validateVersion(versionStr)
+            let parsedVer = SemVer.parse(versionStr)
+            self.agentVersion = parsedVer
+            if let parsedVer {
+                self.steersWithPrompt = parsedVer >= AntigravityDriver.promptSteeringVersion
+            }
 
-        let forkCap = initResult["agentCapabilities"]?["sessionCapabilities"]?["fork"]
-        guard let forkCap, !forkCap.isNull else {
-            return nil
+            let forkCap = initResult["agentCapabilities"]?["sessionCapabilities"]?["fork"]
+            guard let forkCap, !forkCap.isNull else {
+                await close()
+                return nil
+            }
+            guard let forked = try? await conn.request(
+                method: "session/fork",
+                params: .object([
+                    "sessionId": .string(sourceSessionID),
+                    "cwd": .string(cwd.path),
+                    "mcpServers": .array([]),
+                ])
+            ),
+            let sid = forked["sessionId"]?.stringValue,
+            !sid.isEmpty else {
+                await close()
+                return nil
+            }
+            self.sessionID = sid
+            if let currentMode = ProviderInstanceConfig.nonEmpty(forked["modes"]?["currentModeId"]?.stringValue),
+               currentMode.lowercased() != "plan" {
+                self.defaultModeID = currentMode
+            }
+            self.appliedInteractionMode = .default
+            self.preExistingChildTranscriptSizes = [:]
+            self.emittedSwarmBoardState = nil
+            self.pendingSwarmBoardState = nil
+            await backgroundScanner.reset()
+            recordSessionCatalogMetadata(from: forked)
+            if let modelSelection {
+                try await applyModelSelection(modelSelection, on: conn, sessionID: sid)
+            }
+            return sid
+        } catch {
+            await close()
+            throw error
         }
-        guard let forked = try? await conn.request(
-            method: "session/fork",
-            params: .object([
-                "sessionId": .string(sourceSessionID),
-                "cwd": .string(cwd.path),
-                "mcpServers": .array([]),
-            ])
-        ),
-        let sid = forked["sessionId"]?.stringValue,
-        !sid.isEmpty else {
-            return nil
-        }
-        self.sessionID = sid
-        self.preExistingChildTranscriptSizes = [:]
-        self.emittedSwarmBoardState = nil
-        self.pendingSwarmBoardState = nil
-        recordSessionCatalogMetadata(from: forked)
-        if let modelSelection {
-            try await applyModelSelection(modelSelection, on: conn, sessionID: sid)
-        }
-        return sid
     }
 
     private func recordSessionCatalogMetadata(from sessionResult: JSONValue) {
@@ -3437,8 +4594,7 @@ private actor AntigravitySessionActor {
         }
         self.runtimeMode = runtimeMode
         self.activeDeltaHandler = onDelta
-        self.isThinking = false
-        self.thinkingStart = nil
+        self.thinkingTimer.reset()
         self.toolCallTracker.reset()
         onDelta(.sessionStarted(sessionID: sessionID, metadata: ["version": agentVersion?.description ?? "unknown"]))
         if !pendingSlashCommands.isEmpty {
@@ -3459,11 +4615,13 @@ private actor AntigravitySessionActor {
             try await applyModelSelection(modelSelection, on: rpc, sessionID: sessionID)
         }
 
-        if interactionMode == .plan {
+        if interactionMode != appliedInteractionMode {
+            let targetModeID = interactionMode == .plan ? "plan" : defaultModeID
             _ = try? await rpc.request(
                 method: "session/set_mode",
-                params: .object(["sessionId": .string(sessionID), "modeId": .string("plan")])
+                params: .object(["sessionId": .string(sessionID), "modeId": .string(targetModeID)])
             )
+            appliedInteractionMode = interactionMode
         }
 
         let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
@@ -3511,14 +4669,16 @@ private actor AntigravitySessionActor {
                 }
             }
         } catch {
-            stopSubagentPollingAndFlush(onDelta: onDelta)
+            let wasCancelled = turnCancelled || Task.isCancelled || (error is CancellationError)
+            await stopSubagentPollingAndFlush(onDelta: onDelta, wasCancelled: wasCancelled, didFail: !wasCancelled)
             throw error
         }
-        finishThinkingIfNeeded(onDelta: onDelta)
-        stopSubagentPollingAndFlush(onDelta: onDelta)
+        thinkingTimer.finishIfNeeded(onDelta: onDelta)
         let stopReason = response["stopReason"]?.stringValue
-        if !turnCancelled && stopReason?.lowercased() != "cancelled" {
-            let pendingIDs = Set(pendingReplies.keys)
+        let wasCancelled = turnCancelled || stopReason?.lowercased() == "cancelled"
+        await stopSubagentPollingAndFlush(onDelta: onDelta, wasCancelled: wasCancelled, didFail: false)
+        if !wasCancelled {
+            let pendingIDs = pendingReplies.pendingIDs
             for reconciled in toolCallTracker.drainReconcilableCompletions(excluding: pendingIDs) {
                 onDelta(reconciled)
             }
@@ -3533,7 +4693,7 @@ private actor AntigravitySessionActor {
         guard let rpc, let sessionID else {
             throw ProviderDriverError.sessionNotStarted(.agy)
         }
-        guard activePromptSlot != nil, !turnCancelled else {
+        guard let previousSlot = activePromptSlot, !turnCancelled else {
             throw ProviderDriverError.protocolError(.agy, detail: "Turn already completed before steer could be delivered.")
         }
         promptGeneration &+= 1
@@ -3541,26 +4701,40 @@ private actor AntigravitySessionActor {
         let needsInterruptFirst = !steersWithPrompt
         let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
 
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let signal = ACPDispatchOnceSignal(cont)
-            let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
-                guard let self else {
+        let signal = ACPDispatchOnceSignal()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                signal.attach(cont)
+                if Task.isCancelled {
                     signal.fail(CancellationError())
-                    return .failure(CancellationError())
+                    return
                 }
-                if needsInterruptFirst {
-                    try? await self.interrupt()
+                previousSlot.task.cancel()
+                let steerTask = Task<Result<JSONValue, Error>, Never> { [weak self] in
+                    guard let self else {
+                        signal.fail(CancellationError())
+                        return .failure(CancellationError())
+                    }
+                    if needsInterruptFirst {
+                        try? await self.interrupt()
+                    }
+                    return await self.executeSessionPromptTask(
+                        rpc: rpc,
+                        sessionID: sessionID,
+                        promptBlocks: promptBlocks,
+                        generation: steerGen,
+                        signal: signal
+                    )
                 }
-                return await self.executeSessionPromptTask(
-                    rpc: rpc,
-                    sessionID: sessionID,
-                    promptBlocks: promptBlocks,
-                    generation: steerGen,
-                    signal: signal
-                )
+                self.activePromptSlot = (steerGen, steerTask)
             }
-            self.activePromptSlot = (steerGen, steerTask)
+        } onCancel: {
+            signal.fail(CancellationError())
         }
+    }
+
+    private func isPromptGenerationActive(_ generation: UInt64) -> Bool {
+        !turnCancelled && promptGeneration == generation
     }
 
     private func cancelActiveTurn() async {
@@ -3579,40 +4753,16 @@ private actor AntigravitySessionActor {
         generation: UInt64,
         signal: ACPDispatchOnceSignal?
     ) async -> Result<JSONValue, Error> {
-        defer {
-            signal?.fail(CancellationError())
-        }
-        let maxAttempts = 8
-        for attempt in 0..<maxAttempts {
-            if turnCancelled || Task.isCancelled || promptGeneration != generation {
-                return .failure(CancellationError())
+        await ACPSharedHelpers.executePromptWithBusyRetry(
+            rpc: rpc,
+            sessionID: sessionID,
+            promptBlocks: promptBlocks,
+            signal: signal,
+            isStillActive: { [weak self] in
+                guard let self else { return false }
+                return await self.isPromptGenerationActive(generation)
             }
-            do {
-                let response = try await rpc.request(
-                    method: "session/prompt",
-                    params: .object([
-                        "sessionId": .string(sessionID),
-                        "prompt": .array(promptBlocks),
-                    ]),
-                    onDispatched: {
-                        signal?.succeed()
-                    }
-                )
-                return .success(response)
-            } catch {
-                if attempt + 1 < maxAttempts,
-                   !turnCancelled,
-                   !Task.isCancelled,
-                   promptGeneration == generation,
-                   AntigravityDriver.isBusyPromptRPCError(error) {
-                    try? await Task.sleep(nanoseconds: 60_000_000)
-                    continue
-                }
-                signal?.fail(error)
-                return .failure(error)
-            }
-        }
-        return .failure(CancellationError())
+        )
     }
 
     func interrupt() async throws {
@@ -3624,15 +4774,15 @@ private actor AntigravitySessionActor {
     }
 
     func respondToPermission(requestID: String, decision: RuntimeRequestDecision) {
-        if case .permission(let cont) = pendingReplies.removeValue(forKey: requestID) {
-            cont.resume(returning: decision)
-        }
+        pendingReplies.resolvePermission(id: requestID, decision: decision)
     }
 
     func respondToUserInput(requestID: String, answers: [String: [String]]) {
-        if case .userInput(let cont) = pendingReplies.removeValue(forKey: requestID) {
-            cont.resume(returning: answers)
-        }
+        pendingReplies.resolveUserInput(id: requestID, answers: answers)
+    }
+
+    private func cancelPendingReply(id: String) {
+        pendingReplies.cancel(id: id)
     }
 
     func updateModelSelection(_ selection: ModelSelection) async throws {
@@ -3653,14 +4803,7 @@ private actor AntigravitySessionActor {
     }
 
     private func drainPendingReplies() {
-        let replies = pendingReplies
-        pendingReplies.removeAll()
-        for (_, reply) in replies {
-            switch reply {
-            case .permission(let c): c.resume(returning: .cancel)
-            case .userInput(let c): c.resume(returning: [:])
-            }
-        }
+        pendingReplies.drainAll()
     }
 
     private func applyModelSelection(_ selection: ModelSelection, on rpc: JSONRPCConnection, sessionID: String) async throws {
@@ -3746,20 +4889,17 @@ private actor AntigravitySessionActor {
                 }
             }
             guard let onDelta = activeDeltaHandler else { continue }
-            let pendingIDs = Set(pendingReplies.keys)
+            let pendingIDs = pendingReplies.pendingIDs
             for delta in toolCallTracker.process(parsedDelta, pendingReplyIDs: pendingIDs) {
                 switch delta {
                 case .thinkingDelta:
-                    if !isThinking {
-                        isThinking = true
-                        thinkingStart = Date()
-                    }
+                    thinkingTimer.noteThinkingDelta()
                     onDelta(delta)
                 case .messageDelta, .taskStepsUpdated:
-                    finishThinkingIfNeeded(onDelta: onDelta)
+                    thinkingTimer.finishIfNeeded(onDelta: onDelta)
                     onDelta(delta)
                 case .toolCallStarted:
-                    finishThinkingIfNeeded(onDelta: onDelta)
+                    thinkingTimer.finishIfNeeded(onDelta: onDelta)
                     onDelta(delta)
                     if sawSwarmActivity {
                         startSubagentPollingIfNeeded()
@@ -3770,8 +4910,9 @@ private actor AntigravitySessionActor {
                         startSubagentPollingIfNeeded()
                     }
                 case .subagentUpdated(let payload):
-                    finishThinkingIfNeeded(onDelta: onDelta)
+                    thinkingTimer.finishIfNeeded(onDelta: onDelta)
                     recordTrackedSubagentLaunch(payload)
+                    emittedSubagentStatuses[payload.subagentID] = payload.status
                     onDelta(delta)
                     startSubagentPollingIfNeeded()
                 default:
@@ -3800,39 +4941,112 @@ private actor AntigravitySessionActor {
         )
     }
 
+    private struct PollScanInputs: Sendable {
+        let profileDirectory: URL
+        let rootSessionID: String
+        let launches: [String: AntigravitySubagentSupport.LaunchDescriptor]
+        let preExistingSizes: [String: Int64]
+    }
+
+    private func capturePollScanInputs() -> PollScanInputs? {
+        guard activeDeltaHandler != nil, let profileDirectory, let rootSessionID = sessionID else {
+            return nil
+        }
+        return PollScanInputs(
+            profileDirectory: profileDirectory,
+            rootSessionID: rootSessionID,
+            launches: trackedSubagentLaunches,
+            preExistingSizes: preExistingChildTranscriptSizes
+        )
+    }
+
     private func startSubagentPollingIfNeeded() {
         guard subagentPollTask == nil, profileDirectory != nil, sessionID != nil else { return }
-        subagentPollTask = Task { [weak self] in
+        let scanner = backgroundScanner
+        subagentPollTask = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(350))
                 if Task.isCancelled { break }
-                await self?.pollSubagentTranscriptsOnce(finalize: false)
+                guard let self, let inputs = await self.capturePollScanInputs() else { continue }
+                let scanned = await scanner.scan(
+                    profileDirectory: inputs.profileDirectory,
+                    rootSessionID: inputs.rootSessionID,
+                    knownLaunchesBySubagentID: inputs.launches,
+                    finalize: false,
+                    preExistingChildTranscriptSizes: inputs.preExistingSizes
+                )
+                if Task.isCancelled { break }
+                await self.applyScannedSubagentResults(
+                    snapshots: scanned.snapshots,
+                    boardState: scanned.boardState
+                )
             }
         }
     }
 
-    private func stopSubagentPollingAndFlush(onDelta: @Sendable (ProviderStreamDelta) -> Void) {
+    private func stopSubagentPollingAndFlush(
+        onDelta: @Sendable (ProviderStreamDelta) -> Void,
+        wasCancelled: Bool,
+        didFail: Bool
+    ) async {
         subagentPollTask?.cancel()
         subagentPollTask = nil
-        emitScannedSubagentSnapshots(finalize: true, onDelta: onDelta)
+        if let profileDirectory, let rootSessionID = sessionID {
+            let launches = trackedSubagentLaunches
+            let preExisting = preExistingChildTranscriptSizes
+            let scanned = await backgroundScanner.scan(
+                profileDirectory: profileDirectory,
+                rootSessionID: rootSessionID,
+                knownLaunchesBySubagentID: launches,
+                finalize: true,
+                preExistingChildTranscriptSizes: preExisting
+            )
+            applyScannedSubagentResults(
+                snapshots: scanned.snapshots,
+                boardState: scanned.boardState,
+                onDelta: onDelta
+            )
+        }
+        // Converge any tracked subagent launches that never flushed a transcript or subagents/*.json to disk.
+        let terminalFallbackStatus: AgentSubagentStatus = wasCancelled ? .cancelled : (didFail ? .failed : .completed)
+        for subID in trackedSubagentLaunches.keys.sorted() {
+            if emittedSubagentStatuses[subID]?.isTerminal == true {
+                continue
+            }
+            guard let launch = trackedSubagentLaunches[subID] else { continue }
+            emittedSubagentStatuses[subID] = terminalFallbackStatus
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: launch.subagentID,
+                parentToolCallID: launch.parentToolCallID,
+                childSessionID: launch.childSessionID,
+                title: launch.title,
+                role: launch.role,
+                agentType: launch.agentType,
+                modelID: launch.modelID,
+                status: terminalFallbackStatus,
+                prompt: launch.prompt,
+                resultText: launch.resultText,
+                errorMessage: terminalFallbackStatus == .failed ? L("Subagent interrupted before completion.", "子代理在完成前中断。") : nil
+            )))
+        }
     }
 
-    private func pollSubagentTranscriptsOnce(finalize: Bool) {
-        guard let onDelta = activeDeltaHandler else { return }
-        emitScannedSubagentSnapshots(finalize: finalize, onDelta: onDelta)
+    private func applyScannedSubagentResults(
+        snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot],
+        boardState: SwarmBoardState?
+    ) {
+        guard let handler = activeDeltaHandler else { return }
+        applyScannedSubagentResults(snapshots: snapshots, boardState: boardState, onDelta: handler)
     }
 
-    private func emitScannedSubagentSnapshots(finalize: Bool, onDelta: @Sendable (ProviderStreamDelta) -> Void) {
-        guard let profileDirectory, let rootSessionID = sessionID else { return }
-        let snapshots = AntigravitySubagentSupport.scanSubagentSnapshots(
-            profileDirectory: profileDirectory,
-            rootSessionID: rootSessionID,
-            knownLaunchesBySubagentID: trackedSubagentLaunches,
-            finalize: finalize,
-            preExistingChildTranscriptSizes: preExistingChildTranscriptSizes
-        )
+    private func applyScannedSubagentResults(
+        snapshots: [AntigravitySubagentSupport.ScannedSubagentSnapshot],
+        boardState: SwarmBoardState?,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void
+    ) {
         for snap in snapshots {
             let subID = snap.update.subagentID
+            emittedSubagentStatuses[subID] = snap.update.status
             if emittedSubagentSnapshots[subID] == snap { continue }
             emittedSubagentSnapshots[subID] = snap
             onDelta(.subagentUpdated(snap.update))
@@ -3842,23 +5056,11 @@ private actor AntigravitySessionActor {
                 event: .snapshot(snap.transcript)
             ))
         }
-        if let boardState = AntigravitySubagentSupport.scanSwarmBoardState(
-            profileDirectory: profileDirectory,
-            rootSessionID: rootSessionID,
-            finalize: finalize
-        ), boardState != emittedSwarmBoardState {
+        if let boardState, boardState != emittedSwarmBoardState {
             pendingSwarmBoardState = nil
             emittedSwarmBoardState = boardState
             onDelta(.swarmBoardUpdated(boardState))
         }
-    }
-
-    private func finishThinkingIfNeeded(onDelta: @Sendable (ProviderStreamDelta) -> Void) {
-        guard isThinking else { return }
-        isThinking = false
-        let duration = thinkingStart.map { Date().timeIntervalSince($0) } ?? 0
-        thinkingStart = nil
-        onDelta(.thinkingFinished(durationSeconds: max(0, duration)))
     }
 
     private func handleServerRequest(id: JSONValue, method: String, params: JSONValue?) async -> JSONValue? {
@@ -3876,20 +5078,20 @@ private actor AntigravitySessionActor {
             if let interaction = AntigravityDriver.extractInteractionUserInput(from: params) {
                 let requestID = interaction.requestID
                 activeDeltaHandler?(.userInputRequested(id: requestID, title: interaction.title, questions: interaction.questions))
-                let answers: [String: [String]] = await withCheckedContinuation { cont in
-                    pendingReplies[requestID] = .userInput(cont)
-                }
-                if let chosen = answers[requestID]?.first, !chosen.isEmpty {
-                    let options = params?["options"]?.arrayValue ?? []
-                    let match = options.first {
-                        ($0["optionId"]?.stringValue ?? $0["id"]?.stringValue) == chosen
-                            || $0["name"]?.stringValue == chosen
+                let answers: [String: [String]] = await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        pendingReplies.registerUserInput(id: requestID, continuation: cont)
                     }
-                    if let optionID = match?["optionId"]?.stringValue ?? match?["id"]?.stringValue {
-                        return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(optionID)])])
+                } onCancel: {
+                    Task { [weak self] in
+                        await self?.cancelPendingReply(id: requestID)
                     }
                 }
-                return .object(["outcome": .object(["outcome": .string("cancelled")])])
+                return ACPSharedHelpers.resolveInteractionSelectionOutcome(
+                    requestID: requestID,
+                    answers: answers,
+                    params: params
+                )
             }
 
             return await handlePermissionRequest(params: params)
@@ -3900,8 +5102,14 @@ private actor AntigravitySessionActor {
             }
             let requestID = "elicit-\(UUID().uuidString)"
             activeDeltaHandler?(.userInputRequested(id: requestID, title: form.title, questions: form.questions))
-            let answers: [String: [String]] = await withCheckedContinuation { cont in
-                pendingReplies[requestID] = .userInput(cont)
+            let answers: [String: [String]] = await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    pendingReplies.registerUserInput(id: requestID, continuation: cont)
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPendingReply(id: requestID)
+                }
             }
             if answers.isEmpty {
                 return .object(["action": .string("cancel")])
@@ -3920,20 +5128,20 @@ private actor AntigravitySessionActor {
 
         switch runtimeMode {
         case .disabled:
-            return selectOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
+            return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
         case .readOnly:
             let decision = ACPTransport.evaluateReadOnlyPermission(params: paramsObj, repoRoot: cwd)
-            return selectOutcome(
+            return ACPSharedHelpers.selectPermissionOutcome(
                 options: options,
                 preferredKinds: decision.isAllowed ? ["allow_once", "allow_always"] : ["reject_once", "reject_always"],
                 allow: decision.isAllowed
             )
         case .fullAccess:
-            return selectOutcome(options: options, preferredKinds: ["allow_always", "allow_once"], allow: true)
+            return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_always", "allow_once"], allow: true)
         case .autoAcceptEdits:
             let kind = toolCall?["kind"]?.stringValue?.lowercased() ?? ""
             if kind == "edit" || kind == "write" || kind == "read" || kind == "search" {
-                return selectOutcome(options: options, preferredKinds: ["allow_once", "allow_always"], allow: true)
+                return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_once", "allow_always"], allow: true)
             }
             fallthrough
         case .approvalRequired:
@@ -3952,88 +5160,38 @@ private actor AntigravitySessionActor {
                 rawCommand: rawCmd,
                 targetPaths: locations
             ))
-            let decision: RuntimeRequestDecision = await withCheckedContinuation { cont in
-                pendingReplies[reqID] = .permission(cont)
+            let decision: RuntimeRequestDecision = await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    pendingReplies.registerPermission(id: reqID, continuation: cont)
+                }
+            } onCancel: {
+                Task { [weak self] in
+                    await self?.cancelPendingReply(id: reqID)
+                }
             }
             switch decision {
             case .allowOnce, .submitAnswers:
-                return selectOutcome(options: options, preferredKinds: ["allow_once", "allow_always"], allow: true)
+                return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_once", "allow_always"], allow: true)
             case .allowAlways:
-                return selectOutcome(options: options, preferredKinds: ["allow_always", "allow_once"], allow: true)
+                return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_always", "allow_once"], allow: true)
             case .denyOnce:
-                return selectOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
+                return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
             case .denyAlways:
-                return selectOutcome(options: options, preferredKinds: ["reject_always", "reject_once"], allow: false)
+                return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_always", "reject_once"], allow: false)
             case .cancel:
                 return .object(["outcome": .object(["outcome": .string("cancelled")])])
             }
         }
     }
 
-    private func selectOutcome(options: [JSONValue], preferredKinds: [String], allow: Bool) -> JSONValue {
-        for kind in preferredKinds {
-            for option in options {
-                if option["kind"]?.stringValue == kind,
-                   let oid = option["optionId"]?.stringValue ?? option["id"]?.stringValue,
-                   !oid.isEmpty {
-                    return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(oid)])])
-                }
-            }
-        }
-        let keyword = allow ? "allow" : "reject"
-        for option in options {
-            if let oid = option["optionId"]?.stringValue ?? option["id"]?.stringValue,
-               oid.lowercased().contains(keyword) {
-                return .object(["outcome": .object(["outcome": .string("selected"), "optionId": .string(oid)])])
-            }
-        }
-        return .object(["outcome": .object(["outcome": .string("cancelled")])])
-    }
-
     static func buildPromptBlocks(prompt: String, attachments: [ChatAttachment]) throws -> [JSONValue] {
-        let items = ImageReferenceCodec.buildInterleavedPromptItems(prompt: prompt, attachments: attachments)
-        var blocks: [JSONValue] = []
-        blocks.reserveCapacity(items.count)
-        for item in items {
-            switch item {
-            case .text(let chunk):
-                blocks.append(.object(["type": .string("text"), "text": .string(chunk)]))
-            case .attachment(let att):
-                switch att.kind {
-                case .pastedText:
-                    if let inline = att.inlineText, !inline.isEmpty {
-                        blocks.append(.object(["type": .string("text"), "text": .string("[\(att.name)]\n\(inline)")]))
-                    }
-                case .file, .repoPath:
-                    if let path = att.path {
-                        let range = (att.startLine != nil && att.endLine != nil) ? ":\(att.startLine!)-\(att.endLine!)" : ""
-                        blocks.append(.object(["type": .string("text"), "text": .string("@\(path)\(range)")]))
-                    }
-                case .image:
-                    guard let path = att.path, !path.isEmpty else {
-                        throw ProviderDriverError.protocolError(.agy, detail: "Missing file path for image attachment '\(att.name)'.")
-                    }
-                    let data: Data
-                    do {
-                        data = try Data(contentsOf: URL(fileURLWithPath: path))
-                    } catch {
-                        throw ProviderDriverError.protocolError(
-                            .agy,
-                            detail: "Failed to read image attachment '\(att.name)' at '\(path)': \(error.localizedDescription)"
-                        )
-                    }
-                    let mime = att.mimeType ?? AgentAttachmentImageStore.mimeType(
-                        forExtension: (path as NSString).pathExtension
-                    )
-                    blocks.append(.object([
-                        "type": .string("image"),
-                        "mimeType": .string(mime),
-                        "data": .string(data.base64EncodedString()),
-                    ]))
-                }
-            }
-        }
-        return blocks
+        try ProviderAttachmentEncoder.buildACPPromptBlocks(
+            prompt: prompt,
+            attachments: attachments,
+            supportsImages: true,
+            strictImageErrors: true,
+            provider: .agy
+        )
     }
 }
 

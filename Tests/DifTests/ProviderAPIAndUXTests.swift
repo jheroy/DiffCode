@@ -3737,4 +3737,113 @@ extension ProviderAPIAndUXTests {
         XCTAssertEqual(sideWithImage.timelineBottomOverlayInset, sideBaseline.timelineBottomOverlayInset)
         XCTAssertEqual(sideWithImage.taskStepsDockHeight, 148)
     }
+
+    func testProviderRegistryKeychainMigrationPermissionsFallbackAndReadOnlyGitEnv() async throws {
+        let dir = try makeTempDir("registry-sec")
+        let configDir = dir.appendingPathComponent("DiffCode", isDirectory: true)
+        try FileManager.default.createDirectory(at: configDir, withIntermediateDirectories: true)
+        let configFile = configDir.appendingPathComponent("providers.json")
+
+        // Write legacy plaintext providers.json with loose 0644 permissions.
+        let legacyConfig = ProviderInstanceConfig(
+            id: "openai-legacy",
+            kind: .openAIAPI,
+            label: "OpenAI",
+            authMethod: .apiKey,
+            apiKey: "sk-legacy-secret",
+            serverPassword: "srv-legacy-password"
+        )
+        let legacyData = try JSONEncoder().encode([legacyConfig])
+        try legacyData.write(to: configFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: configFile.path)
+
+        // 1. Loading with an active credential store migrates secrets, redacts JSON, and enforces 0700/0600 permissions.
+        let secretStore = InMemoryProviderCredentialStore()
+        let registry = ProviderRegistry(fileURL: configFile, credentialStore: secretStore)
+        let loaded = await registry.loadConfigs()
+        XCTAssertEqual(loaded.first?.apiKey, "sk-legacy-secret")
+        XCTAssertEqual(loaded.first?.serverPassword, "srv-legacy-password")
+        XCTAssertEqual(secretStore.loadSecret(instanceID: "openai-legacy", field: .apiKey), "sk-legacy-secret")
+        XCTAssertEqual(secretStore.loadSecret(instanceID: "openai-legacy", field: .serverPassword), "srv-legacy-password")
+
+        let redactedOnDisk = try String(contentsOf: configFile, encoding: .utf8)
+        XCTAssertFalse(redactedOnDisk.contains("sk-legacy-secret"))
+        XCTAssertFalse(redactedOnDisk.contains("srv-legacy-password"))
+
+        let fileMode = ((try FileManager.default.attributesOfItem(atPath: configFile.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        let dirMode = ((try FileManager.default.attributesOfItem(atPath: configDir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o777
+        XCTAssertEqual(fileMode, 0o600)
+        XCTAssertEqual(dirMode, 0o700)
+
+        // 2. When Keychain save fails, registry safely falls back to keeping secrets in 0600 JSON instead of losing them.
+        let failingStore = InMemoryProviderCredentialStore(failSaves: true)
+        let fallbackFile = dir.appendingPathComponent("Fallback/providers.json")
+        let fallbackRegistry = ProviderRegistry(fileURL: fallbackFile, credentialStore: failingStore)
+        try await fallbackRegistry.saveConfigs([legacyConfig])
+        let fallbackRegistry2 = ProviderRegistry(fileURL: fallbackFile, credentialStore: failingStore)
+        let reloadedFallback = await fallbackRegistry2.loadConfigs()
+        XCTAssertEqual(reloadedFallback.first?.apiKey, "sk-legacy-secret")
+
+        // 3. Read-only Git environment variables injected for .readOnly and .disabled, untouched for .fullAccess.
+        let readOnlyCfg = ProviderRegistry.applyingReadOnlyGitEnvironment(to: legacyConfig, runtimeMode: .readOnly)
+        XCTAssertEqual(readOnlyCfg.environmentOverrides["GIT_OPTIONAL_LOCKS"], "0")
+        XCTAssertEqual(readOnlyCfg.environmentOverrides["GIT_PAGER"], "cat")
+        XCTAssertEqual(readOnlyCfg.environmentOverrides["GIT_TERMINAL_PROMPT"], "0")
+        let fullAccessCfg = ProviderRegistry.applyingReadOnlyGitEnvironment(to: legacyConfig, runtimeMode: .fullAccess)
+        XCTAssertNil(fullAccessCfg.environmentOverrides["GIT_OPTIONAL_LOCKS"])
+    }
+
+    func testProviderQuotaServiceLargeOutputNoPipeDeadlockCancelImmediateAndCoalescing() async throws {
+        let dir = try makeTempDir("quota-service")
+        let service = ProviderQuotaService()
+
+        // 1. >128KB stdout + >128KB stderr must complete cleanly without 64KB pipe deadlock.
+        let bigScript = """
+        python3 -c 'import sys, json; sys.stderr.write("E"*140000); sys.stderr.flush(); pad="P"*140000; print(json.dumps({"items":[{"id":"main","label":"测试额度","remainingPercent":77,"detail":pad[:16]}]}))'
+        """
+        let bigCfg = ProviderInstanceConfig(
+            id: "quota-big-\(UUID().uuidString)",
+            kind: .agy,
+            usageScript: bigScript
+        )
+        let bigSnapshot = await service.fetchQuota(for: bigCfg, forceRefresh: true)
+        XCTAssertEqual(bigSnapshot.errorMessage, nil)
+        XCTAssertEqual(bigSnapshot.items.first?.remainingPercent ?? -1, 77, accuracy: 0.5)
+
+        // 2. Cancelling a long-running script terminates immediately instead of spinning CPU for 10-18s.
+        let slowCfg = ProviderInstanceConfig(
+            id: "quota-slow-\(UUID().uuidString)",
+            kind: .agy,
+            usageScript: "sleep 20"
+        )
+        let start = Date()
+        let task = Task {
+            await service.fetchQuota(for: slowCfg, forceRefresh: true)
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+        task.cancel()
+        _ = await task.value
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0, "Cancelled quota script must terminate immediately")
+
+        // 3. Concurrent refreshes for same instanceID coalesce to a single execution.
+        let countFile = dir.appendingPathComponent("invocations.log")
+        let coalesceScript = """
+        echo 1 >> "\(countFile.path)"
+        sleep 0.25
+        echo '{"items":[{"id":"main","label":"合并额度","remainingPercent":64}]}'
+        """
+        let coalCfg = ProviderInstanceConfig(
+            id: "quota-coalesce-\(UUID().uuidString)",
+            kind: .agy,
+            usageScript: coalesceScript
+        )
+        async let r1 = service.fetchQuota(for: coalCfg, forceRefresh: true)
+        async let r2 = service.fetchQuota(for: coalCfg, forceRefresh: true)
+        async let r3 = service.fetchQuota(for: coalCfg, forceRefresh: true)
+        let results = await [r1, r2, r3]
+        XCTAssertEqual(results.compactMap { $0.items.first?.remainingPercent }.count, 3)
+        let invocations = (try? String(contentsOf: countFile, encoding: .utf8))?
+            .split(whereSeparator: \.isNewline).count ?? 0
+        XCTAssertEqual(invocations, 1, "Concurrent fetchQuota for same instanceID must coalesce into 1 run")
+    }
 }

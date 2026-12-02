@@ -1397,6 +1397,7 @@ enum AIHunkGrouper {
         persistSession: Bool = false,
         timeout: TimeInterval = defaultTimeout,
         service: LocalAgentService = .shared,
+        providerRegistry: ProviderRegistry = .shared,
         onPromptReady: (@Sendable (String) -> Void)? = nil,
         onEvent: AgentStreamHandler? = nil
     ) async throws -> AIHunkGroupingResult {
@@ -1441,12 +1442,13 @@ enum AIHunkGrouper {
         onPromptReady?(prompt)
         let generated: AgentGenerateResult
         if let modelSelection, service === LocalAgentService.shared {
-            generated = try await ProviderRegistry.shared.generateTextWithStream(
+            generated = try await providerRegistry.generateTextWithStream(
                 prompt: prompt,
                 modelSelection: modelSelection,
                 cwd: repoRoot,
                 runtimeMode: .disabled,
                 resumeSessionID: nil,
+                jsonSchema: responseJSONSchema,
                 timeoutSeconds: timeout,
                 onEvent: onEvent
             )

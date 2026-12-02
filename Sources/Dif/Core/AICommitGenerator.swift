@@ -585,7 +585,8 @@ enum AICommitGenerator {
         modelSelection: ModelSelection? = nil,
         workingDirectory: URL? = nil,
         timeoutSeconds: Int = defaultTimeoutSeconds,
-        service: LocalAgentService = .shared
+        service: LocalAgentService = .shared,
+        providerRegistry: ProviderRegistry = .shared
     ) async throws -> String {
         guard !AppEnvironment.isAppStore else {
             throw AICommitError.unavailableInAppStore
@@ -598,7 +599,7 @@ enum AICommitGenerator {
         let raw: String
         do {
             if let modelSelection, service === LocalAgentService.shared {
-                raw = try await ProviderRegistry.shared.generateOneShotText(
+                raw = try await providerRegistry.generateOneShotText(
                     prompt: prompt,
                     modelSelection: modelSelection,
                     cwd: workDir,
@@ -616,6 +617,8 @@ enum AICommitGenerator {
             }
         } catch let error as LocalAgentError {
             throw mapAgentError(error)
+        } catch let error as ProviderDriverError {
+            throw mapProviderError(error)
         }
 
         let cleaned = cleanResponse(raw)
@@ -684,84 +687,30 @@ enum AICommitGenerator {
         }
     }
 
-    private final class OutputBuffer: @unchecked Sendable {
-        var data = Data()
-    }
-
-    private final class ProcessBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var process: Process?
-        private var isCancelled = false
-        private var isTimedOut = false
-        private var killScheduled = false
-        private let killGracePeriod: TimeInterval
-
-        init(killGracePeriod: TimeInterval = AICommitGenerator.defaultKillGracePeriod) {
-            self.killGracePeriod = killGracePeriod
-        }
-
-        var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return isCancelled }
-        var timedOut: Bool { lock.lock(); defer { lock.unlock() }; return isTimedOut }
-
-        func attach(_ p: Process) {
-            lock.lock()
-            process = p
-            let shouldStop = isCancelled || isTimedOut
-            let shouldScheduleKill = shouldStop && !killScheduled
-            if shouldScheduleKill { killScheduled = true }
-            lock.unlock()
-            if shouldStop {
-                terminate(p, scheduleKill: shouldScheduleKill)
-            }
-        }
-
-        func detach() {
-            lock.lock()
-            process = nil
-            lock.unlock()
-        }
-
-        func cancel() {
-            lock.lock()
-            isCancelled = true
-            let p = process
-            let shouldScheduleKill = p != nil && !killScheduled
-            if shouldScheduleKill { killScheduled = true }
-            lock.unlock()
-            if let p {
-                terminate(p, scheduleKill: shouldScheduleKill)
-            }
-        }
-
-        func markTimedOut() {
-            lock.lock()
-            isTimedOut = true
-            let p = process
-            let shouldScheduleKill = p != nil && !killScheduled
-            if shouldScheduleKill { killScheduled = true }
-            lock.unlock()
-            if let p {
-                terminate(p, scheduleKill: shouldScheduleKill)
-            }
-        }
-
-        private func terminate(_ p: Process, scheduleKill: Bool) {
-            guard p.isRunning else { return }
-            let pid = p.processIdentifier
-            p.terminate()
-            guard scheduleKill, pid > 0 else { return }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + killGracePeriod) { [self] in
-                self.lock.lock()
-                let stillAttached = self.process === p
-                self.lock.unlock()
-                if stillAttached, p.isRunning {
-                    kill(pid, SIGKILL)
-                }
-            }
+    static func mapProviderError(_ error: ProviderDriverError) -> AICommitError {
+        switch error {
+        case .unavailableInAppStore:
+            return .unavailableInAppStore
+        case .notInstalled(.agy, _):
+            return .cliNotFound
+        case .notInstalled(_, let detail):
+            return .executionFailed(
+                status: 127,
+                stderr: ProviderInstanceConfig.nonEmpty(detail) ?? error.localizedDescription
+            )
+        case .timedOut:
+            return .timedOut
+        case .unsupportedVersion,
+             .configurationInvalid,
+             .authenticationRequired,
+             .transportClosed,
+             .protocolError,
+             .sessionNotStarted:
+            return .executionFailed(status: 1, stderr: error.localizedDescription)
         }
     }
 
-    /// Runs an external CLI process with cancellation and timeout enforcement.
+    /// Runs an external CLI process with cancellation and timeout enforcement, reusing the shared `AgentSubprocess` runner.
     static func runCLI(
         executable: String,
         arguments: [String],
@@ -771,72 +720,29 @@ enum AICommitGenerator {
         killGracePeriod: TimeInterval = defaultKillGracePeriod
     ) async throws -> String {
         try Task.checkCancellation()
-        let box = ProcessBox(killGracePeriod: killGracePeriod)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    if box.cancelled {
-                        cont.resume(throwing: CancellationError())
-                        return
-                    }
-
-                    let p = Process()
-                    p.executableURL = URL(fileURLWithPath: executable)
-                    p.arguments = arguments
-                    p.currentDirectoryURL = workingDirectory
-                    p.environment = environment
-                    p.standardInput = FileHandle.nullDevice
-                    let outPipe = Pipe()
-                    let errPipe = Pipe()
-                    p.standardOutput = outPipe
-                    p.standardError = errPipe
-
-                    do {
-                        try p.run()
-                    } catch {
-                        cont.resume(throwing: error)
-                        return
-                    }
-                    box.attach(p)
-
-                    let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
-                    watchdog.schedule(deadline: .now() + .seconds(max(1, timeoutSeconds)))
-                    watchdog.setEventHandler {
-                        box.markTimedOut()
-                    }
-                    watchdog.resume()
-
-                    let errBuffer = OutputBuffer()
-                    let group = DispatchGroup()
-                    group.enter()
-                    DispatchQueue.global(qos: .utility).async {
-                        errBuffer.data = errPipe.fileHandleForReading.readDataToEndOfFile()
-                        group.leave()
-                    }
-                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    group.wait()
-                    p.waitUntilExit()
-                    box.detach()
-                    watchdog.cancel()
-
-                    if box.cancelled {
-                        cont.resume(throwing: CancellationError())
-                    } else if box.timedOut {
-                        cont.resume(throwing: AICommitError.timedOut)
-                    } else if p.terminationStatus == 0 {
-                        cont.resume(returning: String(decoding: outData, as: UTF8.self))
-                    } else {
-                        let stderrText = String(decoding: errBuffer.data, as: UTF8.self)
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let stdoutText = String(decoding: outData.prefix(4096), as: UTF8.self)
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        let detail = stderrText.isEmpty ? stdoutText : stderrText
-                        cont.resume(throwing: AICommitError.executionFailed(status: p.terminationStatus, stderr: detail))
-                    }
-                }
-            }
-        } onCancel: {
-            box.cancel()
+        let output: AgentSubprocess.Output
+        do {
+            output = try await AgentSubprocess.runOneShot(
+                provider: .agy,
+                executable: executable,
+                arguments: arguments,
+                environment: environment,
+                workingDirectory: workingDirectory,
+                stdinData: nil,
+                timeout: TimeInterval(max(1, timeoutSeconds)),
+                killGracePeriod: killGracePeriod
+            )
+        } catch let error as LocalAgentError {
+            throw mapAgentError(error)
         }
+        if output.status == 0 {
+            return String(decoding: output.stdout, as: UTF8.self)
+        }
+        let stderrText = String(decoding: output.stderr, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let stdoutText = String(decoding: output.stdout.prefix(4096), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = stderrText.isEmpty ? stdoutText : stderrText
+        throw AICommitError.executionFailed(status: output.status, stderr: detail)
     }
 }
