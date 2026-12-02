@@ -256,22 +256,7 @@ struct MermaidTextStyle: Equatable, Hashable, Sendable {
 }
 
 private enum MermaidTypography {
-    private struct CTFontKey: Hashable, Sendable {
-        let family: String?
-        let sizeCentis: Int
-        let weight: CodeFontWeight
-        let italic: Bool
-        let isMonospaced: Bool
-    }
-
-    private static let ctFontCache = BoundedLRUCache<CTFontKey, CTFont>(
-        maxEntries: 128,
-        maxBytes: 256 * 1024,
-        registerForMemoryPressure: true,
-        clearOnMainActor: false
-    )
-
-    /// Pure CoreText font resolution — 100% thread-safe for background prewarming without touching AppKit `NSFontManager`.
+    /// Pure CoreText font resolution — 100% thread-safe and aligned with `SystemFonts.resolveNSFont` / SwiftUI `Font`.
     static func ctFont(
         size: CGFloat,
         weight: Font.Weight = .regular,
@@ -283,69 +268,13 @@ private enum MermaidTypography {
         let resolvedFamily = (design == .default) ? effective.fontFamily : nil
         let pointSize = max(6, effective.scaledPointSize(size))
         let resolvedWeight = effective.resolvedWeight(requested: weight)
-        let isMono = (design == .monospaced)
-        let key = CTFontKey(
+        return SystemFonts.resolveCTFont(
             family: resolvedFamily,
-            sizeCentis: Int((pointSize * 100).rounded()),
+            size: pointSize,
             weight: resolvedWeight,
             italic: effective.isItalic,
-            isMonospaced: isMono
+            design: design
         )
-        if let hit = ctFontCache.get(key) {
-            return hit
-        }
-
-        let ctWeight = ctWeightTrait(for: resolvedWeight)
-        var base: CTFont
-        if let familyName = resolvedFamily, !familyName.isEmpty {
-            var traits: [CFString: Any] = [kCTFontWeightTrait: ctWeight]
-            if effective.isItalic {
-                traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitItalic.rawValue
-            }
-            let desc = CTFontDescriptorCreateWithAttributes([
-                kCTFontFamilyNameAttribute: familyName as CFString,
-                kCTFontTraitsAttribute: traits as CFDictionary,
-            ] as CFDictionary)
-            base = CTFontCreateWithFontDescriptor(desc, pointSize, nil)
-        } else {
-            let uiType: CTFontUIFontType = isMono ? .userFixedPitch : .system
-            let sysBase = CTFontCreateUIFontForLanguage(uiType, pointSize, nil)
-                ?? CTFontCreateWithName("HelveticaNeue" as CFString, pointSize, nil)
-            var traits: [CFString: Any] = [kCTFontWeightTrait: ctWeight]
-            if effective.isItalic {
-                traits[kCTFontSymbolicTrait] = CTFontSymbolicTraits.traitItalic.rawValue
-            }
-            let desc = CTFontDescriptorCreateWithAttributes([
-                kCTFontTraitsAttribute: traits as CFDictionary,
-            ] as CFDictionary)
-            base = CTFontCreateCopyWithAttributes(sysBase, pointSize, nil, desc)
-        }
-
-        if effective.isItalic, !CTFontGetSymbolicTraits(base).contains(.traitItalic) {
-            if let nativeItalic = CTFontCreateCopyWithSymbolicTraits(base, pointSize, nil, .traitItalic, .traitItalic) {
-                base = nativeItalic
-            } else {
-                var slant = CGAffineTransform(a: 1, b: 0, c: 0.21255656, d: 1, tx: 0, ty: 0)
-                base = CTFontCreateCopyWithAttributes(base, pointSize, &slant, nil)
-            }
-        }
-
-        ctFontCache.set(base, for: key, cost: 1024)
-        return base
-    }
-
-    private static func ctWeightTrait(for weight: CodeFontWeight) -> CGFloat {
-        switch weight {
-        case .thin: return -0.6
-        case .extraLight: return -0.5
-        case .light: return -0.4
-        case .regular: return 0.0
-        case .medium: return 0.23
-        case .semiBold: return 0.3
-        case .bold: return 0.4
-        case .extraBold: return 0.56
-        case .black: return 0.62
-        }
     }
 
     /// Thread-safe CoreText single-line typographic width measurement.
@@ -2056,6 +1985,7 @@ struct GraphLayoutResult: Sendable {
     var subgraphs: [GraphBoxSubgraph]
     var canvasSize: CGSize
     var direction: MermaidFlowDirection
+    var selectableLabels: [MermaidSelectableLabel] = []
 }
 
 enum MermaidGraphLayoutEngine {
@@ -3637,19 +3567,27 @@ struct MermaidDiagramView: View {
         switch diagram {
         case .flowchart(let flowchart):
             return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
-                MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                var result = MermaidGraphLayoutEngine.layoutFlowchart(flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                result.selectableLabels = MermaidGraphCanvasView.selectableLabels(for: result, fontFamily: style.fontFamily, textStyle: style)
+                return result
             }
         case .state(let stateDiagram):
             return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
-                MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                var result = MermaidGraphLayoutEngine.layoutFlowchart(stateDiagram.flowchart, fontSize: 12, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                result.selectableLabels = MermaidGraphCanvasView.selectableLabels(for: result, fontFamily: style.fontFamily, textStyle: style)
+                return result
             }
         case .classDiagram(let classDiagram):
             return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
-                MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                var result = MermaidGraphLayoutEngine.layoutClassDiagram(classDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                result.selectableLabels = MermaidGraphCanvasView.selectableLabels(for: result, fontFamily: style.fontFamily, textStyle: style)
+                return result
             }
         case .erDiagram(let erDiagram):
             return MermaidRenderCache.shared.graphLayout(for: diagram, textStyle: style, widthBucket: bucket) {
-                MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                var result = MermaidGraphLayoutEngine.layoutERDiagram(erDiagram, fontSize: 11.5, fontFamily: style.fontFamily, textStyle: style, availableWidth: normWidth)
+                result.selectableLabels = MermaidGraphCanvasView.selectableLabels(for: result, fontFamily: style.fontFamily, textStyle: style)
+                return result
             }
         case .sequence, .pie:
             return nil
@@ -3736,6 +3674,8 @@ private struct MermaidGraphCanvasView: View {
     var textStyle: MermaidTextStyle = .default
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
 
     var body: some View {
         let effectiveZoom = MermaidSafetyLimits.clampedZoom(for: layout.canvasSize, requestedZoom: zoomScale)
@@ -3835,6 +3775,130 @@ private struct MermaidGraphCanvasView: View {
             }
         }
         .frame(width: scaledSize.width, height: scaledSize.height)
+        .overlay {
+            if !isSnapshotRender {
+                let labels = layout.selectableLabels.isEmpty
+                    ? Self.selectableLabels(for: layout, fontFamily: fontFamily, textStyle: textStyle)
+                    : layout.selectableLabels
+                if !labels.isEmpty {
+                    MermaidTextSelectionOverlay(
+                        labels: labels,
+                        zoomScale: effectiveZoom,
+                        fontFamily: fontFamily,
+                        textStyle: textStyle,
+                        selectionCoordinator: selectionCoordinator
+                    )
+                }
+            }
+        }
+    }
+
+    fileprivate nonisolated static func selectableLabels(
+        for layout: GraphLayoutResult,
+        fontFamily: String?,
+        textStyle: MermaidTextStyle
+    ) -> [MermaidSelectableLabel] {
+        var items: [MermaidSelectableLabel] = []
+
+        for sg in layout.subgraphs where !sg.frame.isEmpty && !sg.title.isEmpty {
+            items.append(MermaidSelectableLabel.measured(
+                text: sg.title,
+                anchorPoint: CGPoint(x: sg.frame.minX + 10, y: sg.frame.minY + 13),
+                anchor: .leading,
+                fontSize: 10.5,
+                weight: .semibold,
+                design: .default,
+                alignment: .left,
+                explicitLineHeight: nil,
+                fontFamily: fontFamily,
+                textStyle: textStyle
+            ))
+        }
+
+        let pillCTFont = MermaidTypography.ctFont(size: 10, weight: .medium, family: fontFamily, textStyle: textStyle)
+        let pillLineHeight = MermaidTypography.lineHeight(for: pillCTFont, extra: 2)
+        for routed in layout.routedEdges {
+            guard let label = routed.wrappedLabel ?? routed.label,
+                  !label.isEmpty,
+                  let point = routed.labelPoint,
+                  routed.pillRect != nil else { continue }
+            let lines = label.split(separator: "\n", omittingEmptySubsequences: false)
+            items.append(MermaidSelectableLabel.measured(
+                text: label,
+                anchorPoint: point,
+                anchor: .center,
+                fontSize: 10,
+                weight: .medium,
+                design: .default,
+                alignment: .center,
+                explicitLineHeight: lines.count > 1 ? pillLineHeight : nil,
+                fontFamily: fontFamily,
+                textStyle: textStyle
+            ))
+        }
+
+        let effective = textStyle.merged(fontFamily: fontFamily)
+        let bodyDesign: Font.Design = effective.fontFamily == nil ? .monospaced : .default
+        for node in layout.nodes where !node.isStartTerminal && !node.isEndTerminal {
+            if node.subtitleLines.isEmpty && node.compartmentHeaderHeight <= 0 {
+                let wrapped = (node.wrappedTitleLines.isEmpty ? [node.title] : node.wrappedTitleLines).joined(separator: "\n")
+                guard !wrapped.isEmpty else { continue }
+                let centerY = node.shape == .database ? node.frame.midY + 4 : node.frame.midY
+                items.append(MermaidSelectableLabel.measured(
+                    text: wrapped,
+                    anchorPoint: CGPoint(x: node.frame.midX, y: centerY),
+                    anchor: .center,
+                    fontSize: 12,
+                    weight: .medium,
+                    design: .default,
+                    alignment: .left,
+                    explicitLineHeight: nil,
+                    fontFamily: fontFamily,
+                    textStyle: textStyle
+                ))
+            } else {
+                let titleLines = node.wrappedTitleLines.isEmpty
+                    ? node.title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                    : node.wrappedTitleLines
+                let headerHeight = node.compartmentHeaderHeight > 0
+                    ? min(node.frame.height, node.compartmentHeaderHeight)
+                    : CGFloat(max(1, titleLines.count)) * 16 + 12
+                let headerRect = CGRect(x: node.frame.minX, y: node.frame.minY, width: node.frame.width, height: headerHeight)
+                let titleStr = titleLines.joined(separator: "\n")
+                if !titleStr.isEmpty {
+                    items.append(MermaidSelectableLabel.measured(
+                        text: titleStr,
+                        anchorPoint: CGPoint(x: headerRect.midX, y: headerRect.midY),
+                        anchor: .center,
+                        fontSize: 11.5,
+                        weight: .semibold,
+                        design: .default,
+                        alignment: .left,
+                        explicitLineHeight: nil,
+                        fontFamily: fontFamily,
+                        textStyle: textStyle
+                    ))
+                }
+                let bodyLines = node.wrappedSubtitleLines.isEmpty ? node.subtitleLines : node.wrappedSubtitleLines
+                let bodyStr = bodyLines.joined(separator: "\n")
+                if !bodyStr.isEmpty {
+                    items.append(MermaidSelectableLabel.measured(
+                        text: bodyStr,
+                        anchorPoint: CGPoint(x: node.frame.minX + 9, y: headerRect.maxY + 6),
+                        anchor: .topLeading,
+                        fontSize: 10,
+                        weight: .regular,
+                        design: bodyDesign,
+                        alignment: .left,
+                        explicitLineHeight: nil,
+                        fontFamily: fontFamily,
+                        textStyle: textStyle
+                    ))
+                }
+            }
+        }
+
+        return items
     }
 
     private func drawNode(_ node: GraphBoxNode, in context: inout GraphicsContext) {
@@ -4009,6 +4073,7 @@ private struct MermaidSequenceLayoutData: Sendable {
     var rows: [MermaidSequenceFlattenedRow]
     var blocks: [MermaidSequenceBlockFrame]
     var size: CGSize
+    var selectableLabels: [MermaidSelectableLabel] = []
 }
 
 fileprivate struct MermaidSequenceCanvasView: View {
@@ -4018,7 +4083,8 @@ fileprivate struct MermaidSequenceCanvasView: View {
     var textStyle: MermaidTextStyle = .default
 
     @Environment(\.colorScheme) private var colorScheme
-
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
     fileprivate typealias FlattenedRow = MermaidSequenceFlattenedRow
     fileprivate typealias BlockFrame = MermaidSequenceBlockFrame
 
@@ -4201,6 +4267,153 @@ fileprivate struct MermaidSequenceCanvasView: View {
             }
         }
         .frame(width: scaledSize.width, height: scaledSize.height)
+        .overlay {
+            if !isSnapshotRender {
+                let labels = computed.selectableLabels.isEmpty
+                    ? Self.selectableLabels(diagram: diagram, computed: computed, fontFamily: fontFamily, textStyle: style)
+                    : computed.selectableLabels
+                if !labels.isEmpty {
+                    MermaidTextSelectionOverlay(
+                        labels: labels,
+                        zoomScale: effectiveZoom,
+                        fontFamily: fontFamily,
+                        textStyle: style,
+                        selectionCoordinator: selectionCoordinator
+                    )
+                }
+            }
+        }
+    }
+
+    private nonisolated static func selectableLabels(
+        diagram: MermaidSequenceDiagram,
+        computed: MermaidSequenceLayoutData,
+        fontFamily: String?,
+        textStyle: MermaidTextStyle
+    ) -> [MermaidSelectableLabel] {
+        var items: [MermaidSelectableLabel] = []
+
+        if let title = diagram.title, !title.isEmpty {
+            items.append(MermaidSelectableLabel.measured(
+                text: title,
+                anchorPoint: CGPoint(x: computed.size.width * 0.5, y: 16),
+                anchor: .center,
+                fontSize: 12.5,
+                weight: .semibold,
+                design: .default,
+                alignment: .left,
+                explicitLineHeight: nil,
+                fontFamily: fontFamily,
+                textStyle: textStyle
+            ))
+        }
+
+        for block in computed.blocks {
+            let badgeText = block.label.isEmpty ? block.kind.rawValue : "\(block.kind.rawValue) [\(block.label)]"
+            if !badgeText.isEmpty {
+                items.append(MermaidSelectableLabel.measured(
+                    text: badgeText,
+                    anchorPoint: CGPoint(x: block.rect.minX + 7, y: block.rect.minY + 9),
+                    anchor: .leading,
+                    fontSize: 10,
+                    weight: .semibold,
+                    design: .default,
+                    alignment: .left,
+                    explicitLineHeight: nil,
+                    fontFamily: fontFamily,
+                    textStyle: textStyle
+                ))
+            }
+            for div in block.dividerYs {
+                if let divLabel = div.label, !divLabel.isEmpty {
+                    items.append(MermaidSelectableLabel.measured(
+                        text: "[\(divLabel)]",
+                        anchorPoint: CGPoint(x: block.rect.minX + 8, y: div.y + 10),
+                        anchor: .leading,
+                        fontSize: 10,
+                        weight: .medium,
+                        design: .default,
+                        alignment: .left,
+                        explicitLineHeight: nil,
+                        fontFamily: fontFamily,
+                        textStyle: textStyle
+                    ))
+                }
+            }
+        }
+
+        func appendSequenceLabel(
+            _ text: String,
+            fontSize: CGFloat,
+            weight: Font.Weight,
+            at point: CGPoint,
+            anchor: MermaidSelectableLabel.Anchor,
+            alignment: NSTextAlignment
+        ) {
+            guard !text.isEmpty else { return }
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            let lineHeight: CGFloat? = if lines.count > 1 {
+                MermaidTypography.lineHeight(
+                    for: MermaidTypography.ctFont(size: fontSize, weight: weight, family: fontFamily, textStyle: textStyle),
+                    extra: 2
+                )
+            } else {
+                nil
+            }
+            items.append(MermaidSelectableLabel.measured(
+                text: text,
+                anchorPoint: point,
+                anchor: anchor,
+                fontSize: fontSize,
+                weight: weight,
+                design: .default,
+                alignment: alignment,
+                explicitLineHeight: lineHeight,
+                fontFamily: fontFamily,
+                textStyle: textStyle
+            ))
+        }
+
+        for (idx, participant) in diagram.participants.enumerated() {
+            let x = computed.columnXs[idx]
+            let w = computed.columnWidths[idx]
+            let wrappedTitle = idx < computed.wrappedParticipantTitles.count
+                ? computed.wrappedParticipantTitles[idx]
+                : (participant.isActor ? "◉ \(participant.alias)" : participant.alias)
+            let headerRect = CGRect(x: x - w * 0.5, y: computed.headerTopY, width: w, height: computed.headerBoxHeight)
+            let footerRect = CGRect(x: x - w * 0.5, y: computed.footerTopY, width: w, height: computed.footerBoxHeight)
+            appendSequenceLabel(wrappedTitle, fontSize: 11.5, weight: .semibold, at: CGPoint(x: headerRect.midX, y: headerRect.midY), anchor: .center, alignment: .center)
+            appendSequenceLabel(wrappedTitle, fontSize: 11.5, weight: .semibold, at: CGPoint(x: footerRect.midX, y: footerRect.midY), anchor: .center, alignment: .center)
+        }
+
+        for row in computed.rows {
+            switch row.kind {
+            case let .message(number, fromIdx, toIdx, text, _, _):
+                let x1 = computed.columnXs[fromIdx]
+                let x2 = computed.columnXs[toIdx]
+                let labelStr = number.map { "\($0). \(text)" } ?? text
+                if fromIdx == toIdx {
+                    appendSequenceLabel(labelStr, fontSize: 10.5, weight: .medium, at: CGPoint(x: x1 + 42, y: row.y + row.height * 0.5), anchor: .leading, alignment: .left)
+                } else {
+                    let arrowY = row.y + row.height - 10
+                    appendSequenceLabel(labelStr, fontSize: 11, weight: .medium, at: CGPoint(x: (x1 + x2) * 0.5, y: arrowY - 5), anchor: .bottom, alignment: .center)
+                }
+            case let .note(position, pIndices, text, boxW):
+                let xs = pIndices.map { computed.columnXs[$0] }
+                let minX = xs.min() ?? 60
+                let maxX = xs.max() ?? 60
+                let boxX: CGFloat
+                switch position {
+                case .over: boxX = (minX + maxX) * 0.5 - boxW * 0.5
+                case .leftOf: boxX = minX - boxW - 12
+                case .rightOf: boxX = maxX + 12
+                }
+                let noteRect = CGRect(x: max(12, boxX), y: row.y + 4, width: boxW, height: row.height - 8)
+                appendSequenceLabel(text, fontSize: 10.5, weight: .regular, at: CGPoint(x: noteRect.midX, y: noteRect.midY), anchor: .center, alignment: .center)
+            }
+        }
+
+        return items
     }
 
     private func drawParticipantBox(_ p: MermaidSequenceParticipant, title: String, rect: CGRect, in context: inout GraphicsContext) {
@@ -4540,7 +4753,7 @@ fileprivate struct MermaidSequenceCanvasView: View {
         let footerTopY = yCursor + 10
         let totalHeight = footerTopY + footerBoxHeight + 16
 
-        return LayoutData(
+        var data = LayoutData(
             columnXs: colXs,
             columnWidths: colWidths,
             wrappedParticipantTitles: wrappedParticipantTitles,
@@ -4553,6 +4766,13 @@ fileprivate struct MermaidSequenceCanvasView: View {
             blocks: blocks,
             size: CGSize(width: max(280, ceil(maxRightX)), height: max(160, ceil(totalHeight)))
         )
+        data.selectableLabels = Self.selectableLabels(
+            diagram: diagram,
+            computed: data,
+            fontFamily: fontFamily,
+            textStyle: textStyle
+        )
+        return data
     }
 }
 
@@ -4565,6 +4785,9 @@ fileprivate struct MermaidPieCanvasView: View {
     var textStyle: MermaidTextStyle = .default
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
+    @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
+    @State private var measuredLabels: [MermaidSelectableLabel] = []
 
     private enum Metrics {
         static let radius: CGFloat = 68
@@ -4633,12 +4856,31 @@ fileprivate struct MermaidPieCanvasView: View {
         let radius: CGFloat = Metrics.radius * safeZoom
         let diameter = radius * 2
         let legendWidth: CGFloat = Metrics.legendMaxWidth * safeZoom
+        let valueDesign: Font.Design = textStyle.merged(fontFamily: fontFamily).fontFamily == nil ? .monospaced : .default
 
         VStack(alignment: .leading, spacing: Metrics.vSpacing * safeZoom) {
             if let title = chart.title, !title.isEmpty {
                 Text(title)
                     .font(MermaidTypography.font(size: Metrics.titleFontSize * safeZoom, weight: .semibold, family: fontFamily, textStyle: textStyle))
                     .foregroundStyle(Color.difText)
+                    .background {
+                        if !isSnapshotRender {
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: MermaidPieLabelsPreferenceKey.self,
+                                    value: [MermaidSelectableLabel(
+                                        text: title,
+                                        frame: geo.frame(in: .named("mermaidPie")),
+                                        fontSize: Metrics.titleFontSize * safeZoom,
+                                        weight: .semibold,
+                                        design: .default,
+                                        alignment: .left,
+                                        explicitLineHeight: nil
+                                    )]
+                                )
+                            }
+                        }
+                    }
             }
 
             HStack(alignment: .center, spacing: Metrics.hSpacing * safeZoom) {
@@ -4670,6 +4912,9 @@ fileprivate struct MermaidPieCanvasView: View {
                 VStack(alignment: .leading, spacing: Metrics.legendRowSpacing * safeZoom) {
                     ForEach(Array(validSlices.enumerated()), id: \.offset) { index, slice in
                         let pct = total > 0 ? (slice.value / total) * 100 : 0
+                        let pctText = chart.showData
+                            ? String(format: "%.0f%% (%.4g)", pct.isFinite ? pct : 0, slice.value)
+                            : String(format: "%.0f%%", pct.isFinite ? pct : 0)
                         HStack(spacing: Metrics.legendItemSpacing * safeZoom) {
                             RoundedRectangle(cornerRadius: 2.5, style: .continuous)
                                 .fill(Self.slicePalette[index % Self.slicePalette.count])
@@ -4678,17 +4923,52 @@ fileprivate struct MermaidPieCanvasView: View {
                                 .font(MermaidTypography.font(size: Metrics.labelFontSize * safeZoom, weight: .medium, family: fontFamily, textStyle: textStyle))
                                 .foregroundStyle(Color.difText)
                                 .lineLimit(1)
+                                .background {
+                                    if !isSnapshotRender {
+                                        GeometryReader { geo in
+                                            Color.clear.preference(
+                                                key: MermaidPieLabelsPreferenceKey.self,
+                                                value: [MermaidSelectableLabel(
+                                                    text: slice.label,
+                                                    frame: geo.frame(in: .named("mermaidPie")),
+                                                    fontSize: Metrics.labelFontSize * safeZoom,
+                                                    weight: .medium,
+                                                    design: .default,
+                                                    alignment: .left,
+                                                    explicitLineHeight: nil,
+                                                    isSingleLineTruncated: true
+                                                )]
+                                            )
+                                        }
+                                    }
+                                }
                             Spacer(minLength: 6)
-                            Text(chart.showData
-                                 ? String(format: "%.0f%% (%.4g)", pct.isFinite ? pct : 0, slice.value)
-                                 : String(format: "%.0f%%", pct.isFinite ? pct : 0))
+                            Text(pctText)
                                 .font(MermaidTypography.font(
                                     size: Metrics.valueFontSize * safeZoom,
-                                    design: textStyle.merged(fontFamily: fontFamily).fontFamily == nil ? .monospaced : .default,
+                                    design: valueDesign,
                                     family: fontFamily,
                                     textStyle: textStyle
                                 ))
                                 .foregroundStyle(Color.difText2)
+                                .background {
+                                    if !isSnapshotRender {
+                                        GeometryReader { geo in
+                                            Color.clear.preference(
+                                                key: MermaidPieLabelsPreferenceKey.self,
+                                                value: [MermaidSelectableLabel(
+                                                    text: pctText,
+                                                    frame: geo.frame(in: .named("mermaidPie")),
+                                                    fontSize: Metrics.valueFontSize * safeZoom,
+                                                    weight: .regular,
+                                                    design: valueDesign,
+                                                    alignment: .left,
+                                                    explicitLineHeight: nil
+                                                )]
+                                            )
+                                        }
+                                    }
+                                }
                         }
                     }
                 }
@@ -4696,6 +4976,43 @@ fileprivate struct MermaidPieCanvasView: View {
             }
         }
         .padding(Metrics.outerPadding * safeZoom)
+        .coordinateSpace(name: "mermaidPie")
+        .onPreferenceChange(MermaidPieLabelsPreferenceKey.self) { next in
+            if !isSnapshotRender, !Self.labelsApproximatelyEqual(measuredLabels, next) {
+                measuredLabels = next
+            }
+        }
+        .overlay {
+            if !isSnapshotRender, !measuredLabels.isEmpty {
+                MermaidTextSelectionOverlay(
+                    labels: measuredLabels,
+                    zoomScale: 1.0,
+                    fontFamily: fontFamily,
+                    textStyle: textStyle,
+                    selectionCoordinator: selectionCoordinator
+                )
+            }
+        }
+    }
+
+    private static func labelsApproximatelyEqual(_ lhs: [MermaidSelectableLabel], _ rhs: [MermaidSelectableLabel]) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for (a, b) in zip(lhs, rhs) {
+            if a.text != b.text
+                || a.weight != b.weight
+                || a.isMonospaced != b.isMonospaced
+                || a.alignmentRaw != b.alignmentRaw
+                || a.isSingleLineTruncated != b.isSingleLineTruncated
+                || a.explicitLineHeight != b.explicitLineHeight
+                || abs(a.fontSize - b.fontSize) > 0.1
+                || abs(a.frame.minX - b.frame.minX) > 0.5
+                || abs(a.frame.minY - b.frame.minY) > 0.5
+                || abs(a.frame.width - b.frame.width) > 0.5
+                || abs(a.frame.height - b.frame.height) > 0.5 {
+                return false
+            }
+        }
+        return true
     }
 }
 
@@ -4966,5 +5283,1023 @@ struct MermaidFullscreenPreviewSheet: View {
         .onChange(of: textStyle) { _, newStyle in
             zoom = Self.preferredLayout(for: diagram, fontFamily: fontFamily, textStyle: newStyle).initialZoom
         }
+        .environment(\.almaMarkdownSelectionCoordinator, nil)
     }
 }
+
+// MARK: - Selectable Mermaid Text Overlay
+
+struct MermaidSelectableLabel: Equatable, Sendable {
+    enum Anchor: Sendable {
+        case center
+        case leading
+        case topLeading
+        case bottom
+    }
+
+    let text: String
+    let frame: CGRect
+    let fontSize: CGFloat
+    let weight: CodeFontWeight
+    let isMonospaced: Bool
+    let alignmentRaw: Int
+    let explicitLineHeight: CGFloat?
+    let isSingleLineTruncated: Bool
+
+    var alignment: NSTextAlignment {
+        switch alignmentRaw {
+        case 1: return .center
+        case 2: return .right
+        default: return .left
+        }
+    }
+
+    nonisolated init(
+        text: String,
+        frame: CGRect,
+        fontSize: CGFloat,
+        weight: Font.Weight,
+        design: Font.Design,
+        alignment: NSTextAlignment,
+        explicitLineHeight: CGFloat?,
+        isSingleLineTruncated: Bool = false
+    ) {
+        self.text = text
+        self.frame = frame
+        self.fontSize = fontSize
+        self.weight = CodeFontWeight.from(weight)
+        self.isMonospaced = (design == .monospaced)
+        self.alignmentRaw = switch alignment {
+        case .center: 1
+        case .right: 2
+        default: 0
+        }
+        self.explicitLineHeight = explicitLineHeight
+        self.isSingleLineTruncated = isSingleLineTruncated
+    }
+
+    nonisolated static func measured(
+        text: String,
+        anchorPoint: CGPoint,
+        anchor: Anchor,
+        fontSize: CGFloat,
+        weight: Font.Weight,
+        design: Font.Design,
+        alignment: NSTextAlignment,
+        explicitLineHeight: CGFloat?,
+        fontFamily: String?,
+        textStyle: MermaidTextStyle
+    ) -> MermaidSelectableLabel {
+        let effective = textStyle.merged(fontFamily: fontFamily)
+        let resolvedFamily = (design == .default) ? effective.fontFamily : nil
+        let ctFont = MermaidTypography.ctFont(
+            size: fontSize,
+            weight: weight,
+            design: design,
+            family: resolvedFamily,
+            textStyle: textStyle
+        )
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var maxLineW: CGFloat = 0
+        for line in lines {
+            maxLineW = max(maxLineW, MermaidTypography.measureLineWidth(String(line), font: ctFont))
+        }
+        let width = max(4, ceil(maxLineW))
+        let lineH = explicitLineHeight ?? ceil(CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont))
+        let height = max(lineH, CGFloat(max(1, lines.count)) * lineH)
+
+        let origin: CGPoint = switch anchor {
+        case .center:
+            CGPoint(x: anchorPoint.x - width * 0.5, y: anchorPoint.y - height * 0.5)
+        case .leading:
+            CGPoint(x: anchorPoint.x, y: anchorPoint.y - height * 0.5)
+        case .topLeading:
+            anchorPoint
+        case .bottom:
+            CGPoint(x: anchorPoint.x - width * 0.5, y: anchorPoint.y - height)
+        }
+
+        return MermaidSelectableLabel(
+            text: text,
+            frame: CGRect(origin: origin, size: CGSize(width: width, height: height)),
+            fontSize: fontSize,
+            weight: weight,
+            design: design,
+            alignment: alignment,
+            explicitLineHeight: explicitLineHeight
+        )
+    }
+}
+
+private struct MermaidPieLabelsPreferenceKey: PreferenceKey {
+    static let defaultValue: [MermaidSelectableLabel] = []
+
+    static func reduce(value: inout [MermaidSelectableLabel], nextValue: () -> [MermaidSelectableLabel]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+private struct MermaidTextSelectionOverlay: NSViewRepresentable {
+    let labels: [MermaidSelectableLabel]
+    let zoomScale: CGFloat
+    let fontFamily: String?
+    let textStyle: MermaidTextStyle
+    let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
+
+    func makeNSView(context: Context) -> MermaidTextSelectionNSView {
+        let view = MermaidTextSelectionNSView()
+        view.update(
+            labels: labels,
+            zoomScale: zoomScale,
+            fontFamily: fontFamily,
+            textStyle: textStyle,
+            selectionCoordinator: selectionCoordinator
+        )
+        return view
+    }
+
+    func updateNSView(_ nsView: MermaidTextSelectionNSView, context: Context) {
+        nsView.update(
+            labels: labels,
+            zoomScale: zoomScale,
+            fontFamily: fontFamily,
+            textStyle: textStyle,
+            selectionCoordinator: selectionCoordinator
+        )
+    }
+
+    static func dismantleNSView(_ nsView: MermaidTextSelectionNSView, coordinator: ()) {
+        nsView.teardown()
+    }
+}
+
+/// Transparent TextKit-backed overlay enabling character-level selection, multi-node drag selection,
+/// double/triple click, Shift+click, Cmd+A/C, and right-click context menu over rendered Mermaid Canvas diagrams.
+@MainActor
+final class MermaidTextSelectionNSView: NSView, NSMenuItemValidation {
+    final class Entry {
+        let label: MermaidSelectableLabel
+        private let nsFont: NSFont
+        var selectedRange: NSRange = NSRange(location: 0, length: 0)
+        private var cachedTextKit: (storage: NSTextStorage, layoutManager: NSLayoutManager, textContainer: NSTextContainer)?
+
+        init(label: MermaidSelectableLabel, nsFont: NSFont) {
+            self.label = label
+            self.nsFont = nsFont
+        }
+
+        private func ensureTextKit() -> (storage: NSTextStorage, layoutManager: NSLayoutManager, textContainer: NSTextContainer) {
+            if let cachedTextKit { return cachedTextKit }
+            let pStyle = NSMutableParagraphStyle()
+            pStyle.alignment = label.alignment
+            if let explicitLH = label.explicitLineHeight {
+                pStyle.minimumLineHeight = explicitLH
+                pStyle.maximumLineHeight = explicitLH
+            }
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: nsFont,
+                .paragraphStyle: pStyle,
+            ]
+            let storage = NSTextStorage(string: label.text, attributes: attrs)
+            let layoutManager = NSLayoutManager()
+            storage.addLayoutManager(layoutManager)
+            let extraWidth: CGFloat = (label.alignment == .left && !label.isSingleLineTruncated) ? 6 : 2
+            let container = NSTextContainer(size: NSSize(width: max(4, label.frame.width + extraWidth), height: .greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            if label.isSingleLineTruncated {
+                container.maximumNumberOfLines = 1
+                container.lineBreakMode = .byTruncatingTail
+            }
+            layoutManager.addTextContainer(container)
+            layoutManager.ensureLayout(for: container)
+            let built = (storage, layoutManager, container)
+            cachedTextKit = built
+            return built
+        }
+
+        var storage: NSTextStorage { ensureTextKit().storage }
+        var layoutManager: NSLayoutManager { ensureTextKit().layoutManager }
+        var textContainer: NSTextContainer { ensureTextKit().textContainer }
+        var textUTF16Length: Int { (label.text as NSString).length }
+    }
+
+    private struct ClickAnchor {
+        let entryIndex: Int
+        let charIndex: Int
+        let diagramPoint: CGPoint
+    }
+
+    private struct ContentSignature: Equatable {
+        let labels: [MermaidSelectableLabel]
+        let fontFamily: String?
+        let textStyle: MermaidTextStyle
+    }
+
+    private var entries: [Entry] = []
+    private var lastSignature: ContentSignature?
+    private var zoomScale: CGFloat = 1.0
+    private weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator?
+    private var clickAnchor: ClickAnchor?
+    private var selectionEndAnchor: ClickAnchor?
+    nonisolated(unsafe) private var localEventMonitor: Any?
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+
+    deinit {
+        if let monitor = localEventMonitor {
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(monitor)
+            } else {
+                nonisolated(unsafe) let captured = monitor
+                DispatchQueue.main.async {
+                    NSEvent.removeMonitor(captured)
+                }
+            }
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        nextResponder?.scrollWheel(with: event)
+    }
+
+    func teardown() {
+        removeLocalEventMonitor()
+        selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
+        selectionCoordinator = nil
+        clearLocalSelectionState()
+    }
+
+    func update(
+        labels: [MermaidSelectableLabel],
+        zoomScale: CGFloat,
+        fontFamily: String?,
+        textStyle: MermaidTextStyle,
+        selectionCoordinator: AlmaMarkdownSelectionCoordinator?
+    ) {
+        let safeZoom = zoomScale.isFinite && zoomScale > 0.05 ? zoomScale : 1.0
+        let zoomChanged = abs(self.zoomScale - safeZoom) > 0.001
+        self.zoomScale = safeZoom
+
+        if self.selectionCoordinator !== selectionCoordinator {
+            self.selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
+            self.selectionCoordinator = selectionCoordinator
+            if selectionCoordinator != nil {
+                removeLocalEventMonitor()
+            }
+        }
+
+        let sig = ContentSignature(labels: labels, fontFamily: fontFamily, textStyle: textStyle)
+        if sig != lastSignature {
+            let prevSelections = entries.map { (text: $0.label.text, range: $0.selectedRange) }
+            let prevHadSelection = prevSelections.contains { $0.range.length > 0 }
+            let sortedNewTexts = Self.sortedLabels(labels).map(\.text)
+            let canPreserveSelectionAcrossZoom = prevHadSelection
+                && prevSelections.count == sortedNewTexts.count
+                && zip(prevSelections, sortedNewTexts).allSatisfy { $0.text == $1 }
+
+            lastSignature = sig
+            rebuildEntries(from: labels, fontFamily: fontFamily, textStyle: textStyle)
+
+            if canPreserveSelectionAcrossZoom {
+                for idx in entries.indices {
+                    let r = prevSelections[idx].range
+                    let nsLen = entries[idx].textUTF16Length
+                    let loc = max(0, min(nsLen, r.location))
+                    let len = max(0, min(nsLen - loc, r.length))
+                    entries[idx].selectedRange = NSRange(location: loc, length: len)
+                }
+                if let a = clickAnchor, a.entryIndex >= 0, a.entryIndex < entries.count {
+                    let nsLen = entries[a.entryIndex].textUTF16Length
+                    clickAnchor = ClickAnchor(
+                        entryIndex: a.entryIndex,
+                        charIndex: max(0, min(nsLen, a.charIndex)),
+                        diagramPoint: entries[a.entryIndex].label.frame.origin
+                    )
+                }
+                if let e = selectionEndAnchor, e.entryIndex >= 0, e.entryIndex < entries.count {
+                    let nsLen = entries[e.entryIndex].textUTF16Length
+                    selectionEndAnchor = ClickAnchor(
+                        entryIndex: e.entryIndex,
+                        charIndex: max(0, min(nsLen, e.charIndex)),
+                        diagramPoint: entries[e.entryIndex].label.frame.origin
+                    )
+                }
+                window?.invalidateCursorRects(for: self)
+                needsDisplay = true
+                if !currentSelectedText.isEmpty {
+                    publishSelection()
+                }
+            } else {
+                clearLocalSelectionState()
+                self.selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
+                window?.invalidateCursorRects(for: self)
+                needsDisplay = true
+            }
+        } else if zoomChanged {
+            window?.invalidateCursorRects(for: self)
+            needsDisplay = true
+            if !currentSelectedText.isEmpty {
+                publishSelection()
+            }
+        }
+    }
+
+    private static func sortedLabels(_ labels: [MermaidSelectableLabel]) -> [MermaidSelectableLabel] {
+        labels.sorted { lhs, rhs in
+            if abs(lhs.frame.minY - rhs.frame.minY) > 6 {
+                return lhs.frame.minY < rhs.frame.minY
+            }
+            return lhs.frame.minX < rhs.frame.minX
+        }
+    }
+
+    private func rebuildEntries(
+        from labels: [MermaidSelectableLabel],
+        fontFamily: String?,
+        textStyle: MermaidTextStyle
+    ) {
+        let ordered = Self.sortedLabels(labels)
+        let effective = textStyle.merged(fontFamily: fontFamily)
+        entries = ordered.map { label in
+            let design: Font.Design = label.isMonospaced ? .monospaced : .default
+            let resolvedFamily = (design == .default) ? effective.fontFamily : nil
+            let nsFont = SystemFonts.resolveNSFont(
+                family: resolvedFamily,
+                size: effective.scaledPointSize(label.fontSize),
+                weight: effective.resolvedWeight(requested: label.weight.swiftUIWeight),
+                italic: effective.isItalic,
+                design: design
+            )
+            return Entry(label: label, nsFont: nsFont)
+        }
+    }
+
+    override func resetCursorRects() {
+        discardCursorRects()
+        for entry in entries {
+            let scaled = scaledFrame(for: entry).insetBy(dx: -2, dy: -2)
+            let visible = scaled.intersection(bounds)
+            if !visible.isNull, !visible.isEmpty {
+                addCursorRect(visible, cursor: .iBeam)
+            }
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !entries.isEmpty else { return }
+        let hasAnySelection = entries.contains { $0.selectedRange.length > 0 }
+        guard hasAnySelection else { return }
+
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+
+        NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+        for entry in entries where entry.selectedRange.length > 0 {
+            let nsLen = entry.textUTF16Length
+            guard entry.selectedRange.location != NSNotFound,
+                  entry.selectedRange.location + entry.selectedRange.length <= nsLen else { continue }
+            let glyphRange = entry.layoutManager.glyphRange(forCharacterRange: entry.selectedRange, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { continue }
+            entry.layoutManager.enumerateEnclosingRects(
+                forGlyphRange: glyphRange,
+                withinSelectedGlyphRange: glyphRange,
+                in: entry.textContainer
+            ) { rect, _ in
+                let inView = NSRect(
+                    x: (entry.label.frame.minX + rect.minX) * self.zoomScale,
+                    y: (entry.label.frame.minY + rect.minY) * self.zoomScale,
+                    width: rect.width * self.zoomScale,
+                    height: rect.height * self.zoomScale
+                )
+                if inView.intersects(dirtyRect) {
+                    inView.fill(using: .sourceOver)
+                }
+            }
+        }
+    }
+
+    var currentSelectedText: String {
+        let chunks = entries.compactMap { entry -> String? in
+            let r = entry.selectedRange
+            guard r.location != NSNotFound, r.length > 0 else { return nil }
+            let ns = entry.label.text as NSString
+            guard r.location + r.length <= ns.length else { return nil }
+            let sub = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: ns, range: r)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return sub.isEmpty ? nil : sub
+        }
+        return chunks.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var selectableLabels: [MermaidSelectableLabel] {
+        entries.map(\.label)
+    }
+
+    private func scaledFrame(for entry: Entry) -> CGRect {
+        CGRect(
+            x: entry.label.frame.minX * zoomScale,
+            y: entry.label.frame.minY * zoomScale,
+            width: entry.label.frame.width * zoomScale,
+            height: entry.label.frame.height * zoomScale
+        )
+    }
+
+    private func selectionBoundingRectInView() -> CGRect? {
+        var unionRect: CGRect?
+        for entry in entries where entry.selectedRange.length > 0 {
+            let nsLen = entry.textUTF16Length
+            guard entry.selectedRange.location != NSNotFound,
+                  entry.selectedRange.location + entry.selectedRange.length <= nsLen else { continue }
+            let glyphRange = entry.layoutManager.glyphRange(forCharacterRange: entry.selectedRange, actualCharacterRange: nil)
+            guard glyphRange.length > 0 else { continue }
+            let local = entry.layoutManager.boundingRect(forGlyphRange: glyphRange, in: entry.textContainer)
+            let inView = CGRect(
+                x: (entry.label.frame.minX + local.minX) * zoomScale,
+                y: (entry.label.frame.minY + local.minY) * zoomScale,
+                width: max(1, local.width * zoomScale),
+                height: max(1, local.height * zoomScale)
+            )
+            unionRect = unionRect?.union(inView) ?? inView
+        }
+        return unionRect
+    }
+
+    private func diagramPoint(fromWindowPoint winPt: NSPoint) -> CGPoint {
+        let local = convert(winPt, from: nil)
+        return CGPoint(x: local.x / zoomScale, y: local.y / zoomScale)
+    }
+
+    private func hitLabelIndex(at diagramPt: CGPoint) -> Int? {
+        entries.firstIndex { $0.label.frame.insetBy(dx: -4, dy: -3).contains(diagramPt) }
+    }
+
+    private func charIndex(for diagramPt: CGPoint, in entry: Entry) -> Int {
+        let ns = entry.label.text as NSString
+        let nsLen = ns.length
+        guard nsLen > 0 else { return 0 }
+        if diagramPt.y < entry.label.frame.minY - 2 {
+            return 0
+        }
+        if diagramPt.y > entry.label.frame.maxY + 2 {
+            return nsLen
+        }
+        let local = CGPoint(
+            x: max(0, min(entry.label.frame.width, diagramPt.x - entry.label.frame.minX)),
+            y: max(0, min(entry.label.frame.height, diagramPt.y - entry.label.frame.minY))
+        )
+        var fraction: CGFloat = 0
+        let idx = entry.layoutManager.characterIndex(
+            for: local,
+            in: entry.textContainer,
+            fractionOfDistanceBetweenInsertionPoints: &fraction
+        )
+        let clamped = max(0, min(nsLen, idx))
+        guard clamped < nsLen else { return nsLen }
+        let composed = ns.rangeOfComposedCharacterSequence(at: clamped)
+        if fraction >= 0.5 {
+            let unit = ns.character(at: clamped)
+            if unit != 0x0A && unit != 0x0D {
+                return NSMaxRange(composed)
+            }
+        }
+        return composed.location
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !entries.isEmpty, let window else {
+            super.mouseDown(with: event)
+            return
+        }
+        let diagramPt = diagramPoint(fromWindowPoint: event.locationInWindow)
+        let hitIdx = hitLabelIndex(at: diagramPt)
+
+        if event.clickCount >= 3, let hitIdx {
+            let nsLen = entries[hitIdx].textUTF16Length
+            clearRanges()
+            if nsLen > 0 {
+                entries[hitIdx].selectedRange = NSRange(location: 0, length: nsLen)
+                clickAnchor = ClickAnchor(entryIndex: hitIdx, charIndex: 0, diagramPoint: diagramPt)
+                selectionEndAnchor = ClickAnchor(entryIndex: hitIdx, charIndex: nsLen, diagramPoint: diagramPt)
+            }
+            window.makeFirstResponder(self)
+            needsDisplay = true
+            publishSelection()
+            return
+        }
+
+        if event.clickCount == 2, let hitIdx {
+            let entry = entries[hitIdx]
+            let ns = entry.label.text as NSString
+            let nsLen = ns.length
+            if nsLen > 0 {
+                let rawIdx = min(max(0, charIndex(for: diagramPt, in: entry)), nsLen - 1)
+                let cIdx = ns.rangeOfComposedCharacterSequence(at: rawIdx).location
+                let wordRange = (entry.storage as NSAttributedString).doubleClick(at: cIdx)
+                clearRanges()
+                entries[hitIdx].selectedRange = wordRange
+                clickAnchor = ClickAnchor(entryIndex: hitIdx, charIndex: wordRange.location, diagramPoint: diagramPt)
+                selectionEndAnchor = ClickAnchor(entryIndex: hitIdx, charIndex: NSMaxRange(wordRange), diagramPoint: diagramPt)
+                window.makeFirstResponder(self)
+                needsDisplay = true
+                publishSelection()
+                return
+            }
+        }
+
+        let isShift = event.modifierFlags.contains(.shift)
+        if isShift, resolvedShiftOrigin(for: diagramPt) == nil, selectionCoordinator?.hasShiftAnchor == true {
+            // Let parent Markdown coordinator handle cross-block Shift+click without wiping Markdown selection.
+            super.mouseDown(with: event)
+            return
+        }
+        let originAnchor: ClickAnchor
+        if isShift, let resolved = resolvedShiftOrigin(for: diagramPt) {
+            originAnchor = resolved
+            selectionEndAnchor = nil
+            applySelection(from: originAnchor, to: diagramPt, hitIdx: hitIdx)
+        } else {
+            clearRanges()
+            let anchorChar = hitIdx.map { charIndex(for: diagramPt, in: entries[$0]) } ?? 0
+            originAnchor = ClickAnchor(entryIndex: hitIdx ?? -1, charIndex: anchorChar, diagramPoint: diagramPt)
+        }
+
+        var didDrag = false
+        window.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: .greatestFiniteMagnitude,
+            mode: .eventTracking
+        ) { [weak self] nextEvent, stop in
+            guard let self, let nextEvent else {
+                stop.pointee = true
+                return
+            }
+            switch nextEvent.type {
+            case .leftMouseDragged:
+                didDrag = true
+                self.autoScrollIfNeeded(locationInWindow: nextEvent.locationInWindow)
+                let curPt = self.diagramPoint(fromWindowPoint: nextEvent.locationInWindow)
+                let curHit = self.hitLabelIndex(at: curPt)
+                self.applySelection(from: originAnchor, to: curPt, hitIdx: curHit)
+            case .leftMouseUp:
+                stop.pointee = true
+                if !didDrag && !isShift {
+                    if self.selectionCoordinator?.activeExternalCustomAnchorView === self
+                        || !(self.selectionCoordinator?.selectedText.isEmpty ?? true) {
+                        self.selectionCoordinator?.clearSelection()
+                    }
+                    self.clearRanges()
+                    self.removeLocalEventMonitor()
+                    self.clickAnchor = (hitIdx != nil) ? originAnchor : nil
+                    self.selectionEndAnchor = nil
+                    self.needsDisplay = true
+                    if hitIdx != nil {
+                        window.makeFirstResponder(self)
+                    }
+                    return
+                }
+                if self.currentSelectedText.isEmpty {
+                    self.selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
+                    self.clearRanges()
+                    self.removeLocalEventMonitor()
+                    if !isShift {
+                        self.clickAnchor = (hitIdx != nil) ? originAnchor : nil
+                    }
+                    self.selectionEndAnchor = nil
+                    self.needsDisplay = true
+                } else {
+                    self.clickAnchor = originAnchor
+                    self.selectionEndAnchor = nil
+                    window.makeFirstResponder(self)
+                    self.needsDisplay = true
+                    self.publishSelection()
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func resolvedShiftOrigin(for clickPt: CGPoint) -> ClickAnchor? {
+        if let anchor = clickAnchor {
+            if let endAnchor = selectionEndAnchor,
+               anchor.entryIndex >= 0, anchor.entryIndex < entries.count {
+                let entry = entries[anchor.entryIndex]
+                let frame = entry.label.frame
+                let clickBefore: Bool = if hitLabelIndex(at: clickPt) == anchor.entryIndex
+                    || (clickPt.y >= frame.minY - 2 && clickPt.y <= frame.maxY + 2) {
+                    charIndex(for: clickPt, in: entry) < anchor.charIndex
+                } else {
+                    clickPt.y < frame.minY
+                }
+                return clickBefore ? endAnchor : anchor
+            }
+            return anchor
+        }
+        guard let firstIdx = entries.firstIndex(where: { $0.selectedRange.length > 0 }),
+              let lastIdx = entries.lastIndex(where: { $0.selectedRange.length > 0 }) else {
+            return nil
+        }
+        let firstFrame = entries[firstIdx].label.frame
+        let clickBeforeStart = clickPt.y < firstFrame.minY || (clickPt.y <= firstFrame.maxY && clickPt.x < firstFrame.minX)
+        if clickBeforeStart {
+            let r = entries[lastIdx].selectedRange
+            return ClickAnchor(entryIndex: lastIdx, charIndex: NSMaxRange(r), diagramPoint: CGPoint(x: entries[lastIdx].label.frame.maxX, y: entries[lastIdx].label.frame.midY))
+        } else {
+            let r = entries[firstIdx].selectedRange
+            return ClickAnchor(entryIndex: firstIdx, charIndex: r.location, diagramPoint: CGPoint(x: firstFrame.minX, y: firstFrame.midY))
+        }
+    }
+
+    private func applySelection(from anchor: ClickAnchor, to curPt: CGPoint, hitIdx: Int?) {
+        clearRanges()
+        defer { needsDisplay = true }
+
+        // 1. Single-label drag inside the starting label
+        if anchor.entryIndex >= 0, anchor.entryIndex < entries.count {
+            let startEntry = entries[anchor.entryIndex]
+            let stayInStart = (hitIdx == anchor.entryIndex)
+                || (hitIdx == nil && startEntry.label.frame.insetBy(dx: -10, dy: -5).contains(curPt))
+            if stayInStart {
+                let nsLen = startEntry.textUTF16Length
+                let a = max(0, min(nsLen, anchor.charIndex))
+                let c2 = max(0, min(nsLen, charIndex(for: curPt, in: startEntry)))
+                entries[anchor.entryIndex].selectedRange = NSRange(location: min(a, c2), length: abs(c2 - a))
+                return
+            }
+        }
+
+        // 2. Multi-label sweep in reading order (vertical band + horizontal position).
+        let dragBackward = curPt.y < anchor.diagramPoint.y - 4
+            || (abs(curPt.y - anchor.diagramPoint.y) <= 4 && curPt.x < anchor.diagramPoint.x)
+        let startIdx = (anchor.entryIndex >= 0 && anchor.entryIndex < entries.count)
+            ? anchor.entryIndex
+            : endpointEntryIndex(for: anchor.diagramPoint, pickFirstAfter: !dragBackward)
+        let endIdx = hitIdx ?? endpointEntryIndex(for: curPt, pickFirstAfter: dragBackward)
+
+        if let sIdx = startIdx, let eIdx = endIdx {
+            let backward: Bool = if sIdx != eIdx {
+                eIdx < sIdx
+            } else {
+                curPt.x < anchor.diagramPoint.x
+            }
+            let loIdx = backward ? eIdx : sIdx
+            let hiIdx = backward ? sIdx : eIdx
+            let sChar = (anchor.entryIndex == sIdx) ? anchor.charIndex : charIndex(for: anchor.diagramPoint, in: entries[sIdx])
+            let eChar = charIndex(for: curPt, in: entries[eIdx])
+            let loChar = backward ? eChar : sChar
+            let hiChar = backward ? sChar : eChar
+
+            if loIdx == hiIdx {
+                let nsLen = entries[loIdx].textUTF16Length
+                let c1 = max(0, min(nsLen, loChar))
+                let c2 = max(0, min(nsLen, hiChar))
+                entries[loIdx].selectedRange = NSRange(location: min(c1, c2), length: abs(c2 - c1))
+                return
+            }
+
+            let envMinX = min(anchor.diagramPoint.x, curPt.x, entries[loIdx].label.frame.minX, entries[hiIdx].label.frame.minX) - 44
+            let envMaxX = max(anchor.diagramPoint.x, curPt.x, entries[loIdx].label.frame.maxX, entries[hiIdx].label.frame.maxX) + 44
+
+            for idx in loIdx...hiIdx {
+                let nsLen = entries[idx].textUTF16Length
+                guard nsLen > 0 else { continue }
+                if idx == loIdx {
+                    let s = max(0, min(nsLen, loChar))
+                    entries[idx].selectedRange = NSRange(location: s, length: max(0, nsLen - s))
+                } else if idx == hiIdx {
+                    let e = max(0, min(nsLen, hiChar))
+                    entries[idx].selectedRange = NSRange(location: 0, length: e)
+                } else {
+                    let frame = entries[idx].label.frame
+                    if frame.maxX >= envMinX && frame.minX <= envMaxX {
+                        entries[idx].selectedRange = NSRange(location: 0, length: nsLen)
+                    }
+                }
+            }
+            return
+        }
+
+        // 3. Fallback marquee intersection for drags completely outside label centers
+        let dragRect = CGRect(
+            x: min(anchor.diagramPoint.x, curPt.x),
+            y: min(anchor.diagramPoint.y, curPt.y),
+            width: max(1, abs(curPt.x - anchor.diagramPoint.x)),
+            height: max(1, abs(curPt.y - anchor.diagramPoint.y))
+        )
+        for idx in entries.indices where entries[idx].label.frame.intersects(dragRect) {
+            entries[idx].selectedRange = NSRange(location: 0, length: entries[idx].textUTF16Length)
+        }
+    }
+
+    private func endpointEntryIndex(for pt: CGPoint, pickFirstAfter: Bool) -> Int? {
+        if let exact = hitLabelIndex(at: pt) {
+            return exact
+        }
+        if pickFirstAfter {
+            return entries.firstIndex { entry in
+                let f = entry.label.frame
+                return pt.y <= f.maxY + 4 && !(pt.y >= f.minY - 4 && pt.x > f.maxX)
+            }
+        } else {
+            return entries.lastIndex { entry in
+                let f = entry.label.frame
+                return pt.y >= f.minY - 4 && !(pt.y <= f.maxY + 4 && pt.x < f.minX)
+            }
+        }
+    }
+
+    private func autoScrollIfNeeded(locationInWindow: NSPoint) {
+        var cursor: NSView? = self
+        var scrolledX = false
+        var scrolledY = false
+        let threshold: CGFloat = 22
+        while let scrollView = cursor?.enclosingScrollView {
+            cursor = scrollView.superview
+            guard let docView = scrollView.documentView else { continue }
+            let clipView = scrollView.contentView
+            let ptInClip = clipView.convert(locationInWindow, from: nil)
+            let bounds = clipView.bounds
+            var dx: CGFloat = 0
+            var dy: CGFloat = 0
+            if !scrolledX, docView.bounds.width > bounds.width + 1 {
+                if ptInClip.x < bounds.minX + threshold {
+                    dx = -min(24, max(6, (bounds.minX + threshold - ptInClip.x) * 0.45))
+                } else if ptInClip.x > bounds.maxX - threshold {
+                    dx = min(24, max(6, (ptInClip.x - (bounds.maxX - threshold)) * 0.45))
+                }
+            }
+            if !scrolledY, docView.bounds.height > bounds.height + 1 {
+                if clipView.isFlipped {
+                    if ptInClip.y < bounds.minY + threshold {
+                        dy = -min(24, max(6, (bounds.minY + threshold - ptInClip.y) * 0.45))
+                    } else if ptInClip.y > bounds.maxY - threshold {
+                        dy = min(24, max(6, (ptInClip.y - (bounds.maxY - threshold)) * 0.45))
+                    }
+                } else {
+                    if ptInClip.y > bounds.maxY - threshold {
+                        dy = min(24, max(6, (ptInClip.y - (bounds.maxY - threshold)) * 0.45))
+                    } else if ptInClip.y < bounds.minY + threshold {
+                        dy = -min(24, max(6, (bounds.minY + threshold - ptInClip.y) * 0.45))
+                    }
+                }
+            }
+            guard abs(dx) > 0.5 || abs(dy) > 0.5 else { continue }
+            let proposed = NSRect(x: bounds.origin.x + dx, y: bounds.origin.y + dy, width: bounds.width, height: bounds.height)
+            let constrained = clipView.constrainBoundsRect(proposed).origin
+            if abs(constrained.x - bounds.origin.x) > 0.5 { scrolledX = true }
+            if abs(constrained.y - bounds.origin.y) > 0.5 { scrolledY = true }
+            if abs(constrained.x - bounds.origin.x) > 0.5 || abs(constrained.y - bounds.origin.y) > 0.5 {
+                clipView.scroll(to: constrained)
+                scrollView.reflectScrolledClipView(clipView)
+            }
+            if scrolledX && scrolledY { break }
+        }
+    }
+
+    private func clearRanges() {
+        for idx in entries.indices {
+            entries[idx].selectedRange = NSRange(location: 0, length: 0)
+        }
+    }
+
+    private func clearLocalSelectionState() {
+        clearRanges()
+        clickAnchor = nil
+        selectionEndAnchor = nil
+        removeLocalEventMonitor()
+    }
+
+    private func installLocalEventMonitorIfNeeded() {
+        guard selectionCoordinator == nil, localEventMonitor == nil else { return }
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self else { return event }
+            return self.handleLocalMonitoredEvent(event)
+        }
+    }
+
+    private func removeLocalEventMonitor() {
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+            self.localEventMonitor = nil
+        }
+    }
+
+    private func handleLocalMonitoredEvent(_ event: NSEvent) -> NSEvent? {
+        guard selectionCoordinator == nil, !currentSelectedText.isEmpty else {
+            removeLocalEventMonitor()
+            return event
+        }
+        guard let window, event.window === window else {
+            return event
+        }
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown:
+            var cursor: NSView? = self
+            while let scrollView = cursor?.enclosingScrollView {
+                cursor = scrollView.superview
+                for scroller in [scrollView.verticalScroller, scrollView.horizontalScroller].compactMap({ $0 }) {
+                    if !scroller.isHidden, scroller.bounds.contains(scroller.convert(event.locationInWindow, from: nil)) {
+                        return event
+                    }
+                }
+            }
+            let pt = convert(event.locationInWindow, from: nil)
+            if !visibleRect.isEmpty, visibleRect.contains(pt) {
+                return event
+            }
+            if let hitView = window.contentView?.hitTest(event.locationInWindow),
+               hitView is NSControl || hitView.superview is NSControl {
+                return event
+            }
+            clearLocalSelectionState()
+            needsDisplay = true
+            return event
+        case .keyDown:
+            if event.keyCode == 53,
+               (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true {
+                clearLocalSelectionState()
+                needsDisplay = true
+                return nil
+            }
+            return event
+        default:
+            return event
+        }
+    }
+
+    private func publishSelection(suppressFloatingPill: Bool = false) {
+        let text = currentSelectedText
+        guard !text.isEmpty, let rect = selectionBoundingRectInView() else {
+            removeLocalEventMonitor()
+            selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
+            return
+        }
+        if let selectionCoordinator {
+            removeLocalEventMonitor()
+            selectionCoordinator.updateExternalCustomSelection(
+                text: text,
+                localRect: rect,
+                from: self,
+                suppressFloatingPill: suppressFloatingPill
+            ) { [weak self] in
+                guard let self else { return }
+                self.clearLocalSelectionState()
+                self.needsDisplay = true
+            }
+        } else {
+            installLocalEventMonitorIfNeeded()
+        }
+    }
+
+    @discardableResult
+    func copySelectedText(to pasteboard: NSPasteboard) -> Bool {
+        let text = currentSelectedText
+        guard !text.isEmpty else { return false }
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
+    }
+
+    @objc func copy(_ sender: Any?) {
+        copySelectedText(to: .general)
+    }
+
+    @objc override func selectAll(_ sender: Any?) {
+        guard !entries.isEmpty else { return }
+        for idx in entries.indices {
+            entries[idx].selectedRange = NSRange(location: 0, length: entries[idx].textUTF16Length)
+        }
+        if let first = entries.first, let last = entries.last {
+            clickAnchor = ClickAnchor(entryIndex: 0, charIndex: 0, diagramPoint: first.label.frame.origin)
+            selectionEndAnchor = ClickAnchor(entryIndex: entries.count - 1, charIndex: last.textUTF16Length, diagramPoint: CGPoint(x: last.label.frame.maxX, y: last.label.frame.maxY))
+        }
+        window?.makeFirstResponder(self)
+        needsDisplay = true
+        publishSelection()
+    }
+
+    @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(copy(_:)) {
+            return !currentSelectedText.isEmpty
+        }
+        if menuItem.action == #selector(selectAll(_:)) {
+            return !entries.isEmpty
+        }
+        return true
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53, !currentSelectedText.isEmpty {
+            clearLocalSelectionState()
+            needsDisplay = true
+            selectionCoordinator?.clearExternalCustomSelectionIfActive(from: self)
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        if resigned && !currentSelectedText.isEmpty {
+            let capturedVersion = selectionCoordinator?.selectionVersion
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+                guard let self, self.window?.firstResponder !== self else { return }
+                if let coordinator = self.selectionCoordinator {
+                    guard coordinator.activeExternalCustomAnchorView === self,
+                          coordinator.selectionVersion == capturedVersion,
+                          !coordinator.isAnnotatingCitation,
+                          let fr = self.window?.firstResponder as? NSTextView,
+                          fr.isEditable else {
+                        return
+                    }
+                    coordinator.clearExternalCustomSelectionIfActive(from: self)
+                    self.clearLocalSelectionState()
+                    self.needsDisplay = true
+                } else {
+                    self.clearLocalSelectionState()
+                    self.needsDisplay = true
+                }
+            }
+        }
+        return resigned
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let diagramPt = diagramPoint(fromWindowPoint: event.locationInWindow)
+        if currentSelectedText.isEmpty, let hitIdx = hitLabelIndex(at: diagramPt) {
+            let nsLen = entries[hitIdx].textUTF16Length
+            if nsLen > 0 {
+                entries[hitIdx].selectedRange = NSRange(location: 0, length: nsLen)
+                clickAnchor = ClickAnchor(entryIndex: hitIdx, charIndex: 0, diagramPoint: entries[hitIdx].label.frame.origin)
+                selectionEndAnchor = ClickAnchor(entryIndex: hitIdx, charIndex: nsLen, diagramPoint: CGPoint(x: entries[hitIdx].label.frame.maxX, y: entries[hitIdx].label.frame.maxY))
+                window?.makeFirstResponder(self)
+                needsDisplay = true
+                publishSelection(suppressFloatingPill: true)
+            }
+        }
+
+        let menu = NSMenu()
+        let hasSelection = !currentSelectedText.isEmpty
+        if hasSelection {
+            var hasCoordinatorActions = false
+            if selectionCoordinator?.onViewerAskSelection != nil {
+                let item = NSMenuItem(title: L("Ask Agent…", "向 Agent 提问…"), action: #selector(handleViewerAsk(_:)), keyEquivalent: "")
+                item.target = self
+                item.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+                menu.addItem(item)
+                hasCoordinatorActions = true
+            }
+            if selectionCoordinator?.onViewerQuoteSelection != nil {
+                let item = NSMenuItem(title: L("Insert Selection into Agent Thread", "插入到 Agent 会话输入框"), action: #selector(handleViewerQuote(_:)), keyEquivalent: "")
+                item.target = self
+                item.image = NSImage(systemSymbolName: "text.quote", accessibilityDescription: nil)
+                menu.addItem(item)
+                hasCoordinatorActions = true
+            }
+            if selectionCoordinator?.onAskSelection != nil || selectionCoordinator?.onCiteSelection != nil {
+                let item = NSMenuItem(title: L("Cite & Ask in Thread", "引用并在当前会话提问"), action: #selector(handleCiteAndAsk(_:)), keyEquivalent: "")
+                item.target = self
+                item.image = NSImage(systemSymbolName: "quote.bubble", accessibilityDescription: nil)
+                menu.addItem(item)
+                hasCoordinatorActions = true
+            }
+            if selectionCoordinator?.onSideChatSelection != nil {
+                let item = NSMenuItem(title: L("Ask in Side Chat", "Side Chat（旁聊）"), action: #selector(handleSideChat(_:)), keyEquivalent: "")
+                item.target = self
+                item.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
+                menu.addItem(item)
+                hasCoordinatorActions = true
+            }
+            if hasCoordinatorActions {
+                menu.addItem(.separator())
+            }
+            let copyItem = NSMenuItem(title: L("Copy", "复制"), action: #selector(copy(_:)), keyEquivalent: "c")
+            copyItem.keyEquivalentModifierMask = .command
+            copyItem.target = self
+            menu.addItem(copyItem)
+        }
+        let selectAllItem = NSMenuItem(title: L("Select All", "全选"), action: #selector(selectAll(_:)), keyEquivalent: "a")
+        selectAllItem.keyEquivalentModifierMask = .command
+        selectAllItem.target = self
+        menu.addItem(selectAllItem)
+        return menu
+    }
+
+    @objc private func handleViewerAsk(_ sender: Any?) {
+        selectionCoordinator?.triggerViewerAsk()
+    }
+
+    @objc private func handleViewerQuote(_ sender: Any?) {
+        selectionCoordinator?.triggerViewerQuote()
+    }
+
+    @objc private func handleCiteAndAsk(_ sender: Any?) {
+        selectionCoordinator?.triggerAsk()
+    }
+
+    @objc private func handleSideChat(_ sender: Any?) {
+        selectionCoordinator?.triggerSideChat()
+    }
+}
+

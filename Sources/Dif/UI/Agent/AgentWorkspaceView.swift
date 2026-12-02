@@ -8242,6 +8242,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     }
                     .onDisappear {
                         selectionPillHost.activeCoordinator?.clearSelection()
+                        AlmaActiveSelectionRegistry.shared.clearActiveIfBound(to: selectionPillHost)
                         framesCache.scrollMemoryDebounceTimer?.invalidate()
                         framesCache.scrollMemoryDebounceTimer = nil
                         if isLiveScrollMemoryEligible(for: thread.id),
@@ -8284,6 +8285,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     }
                     .onChange(of: thread.id) { oldThreadID, _ in
                         selectionPillHost.activeCoordinator?.clearSelection()
+                        AlmaActiveSelectionRegistry.shared.clearActiveIfBound(to: selectionPillHost)
                         framesCache.scrollMemoryDebounceTimer?.invalidate()
                         framesCache.scrollMemoryDebounceTimer = nil
                         framesCache.prewarmTask?.cancel()
@@ -8468,6 +8470,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     }
                     .onChange(of: externalClearSelectionToken) { _, _ in
                         selectionPillHost.activeCoordinator?.clearSelection()
+                        AlmaActiveSelectionRegistry.shared.clearActiveIfBound(to: selectionPillHost)
                     }
                     .onChange(of: externalSnapToBottomToken) { _, _ in
                         framesCache.pinnedTurnID = nil

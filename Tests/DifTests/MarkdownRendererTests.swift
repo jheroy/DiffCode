@@ -2308,6 +2308,397 @@ final class MarkdownRendererTests: XCTestCase {
         )
         XCTAssertEqual(b1, b2, accuracy: 0.01)
     }
+
+    @MainActor
+    func testUnifiedMultiBlockSelectionColorMatchesAcrossFirstAndNonFirstResponder() throws {
+        let md = "# Heading One\n\nParagraph two with enough text.\n\nParagraph three with more text."
+        let view = AlmaMarkdownView(
+            markdown: md,
+            isStreaming: false,
+            useLazyLayout: false,
+            enableMultiBlockSelection: true,
+            onAskSelection: { _ in }
+        )
+        .environment(\.almaMarkdownMaxWidth, 460)
+        .frame(width: 460)
+        .padding(20)
+        .background(Color(nsColor: NSColor(srgbRed: 0.19, green: 0.20, blue: 0.22, alpha: 1)))
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 520, height: 360),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.appearance = NSAppearance(named: .darkAqua)
+        let host = NSHostingView(rootView: view)
+        win.contentView = host
+        win.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        defer { win.close() }
+
+        func collect(_ v: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+            var out: [AlmaSelectableMarkdownText.SelectableTextView] = []
+            if let tv = v as? AlmaSelectableMarkdownText.SelectableTextView { out.append(tv) }
+            for sub in v.subviews { out += collect(sub) }
+            return out
+        }
+
+        let tvs = collect(host).sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
+        XCTAssertEqual(tvs.count, 3)
+        guard tvs.count == 3 else { return }
+
+        tvs[0].selectAll(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        XCTAssertTrue(win.firstResponder === tvs[0])
+        XCTAssertTrue(tvs[0].isUsingUnifiedSelectionAppearance)
+        XCTAssertTrue(tvs[1].isUsingUnifiedSelectionAppearance)
+        XCTAssertTrue(tvs[2].isUsingUnifiedSelectionAppearance)
+        XCTAssertTrue(tvs[1].markdownLayoutManager.isUsingUnifiedSelectionAppearance)
+        XCTAssertTrue(tvs[2].markdownLayoutManager.isUsingUnifiedSelectionAppearance)
+
+        let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let scale = CGFloat(rep.pixelsHigh) / max(1, host.bounds.height)
+
+        func dominantColor(inWinRect winRect: NSRect) -> String? {
+            let minX = max(0, Int(winRect.minX * scale))
+            let maxX = min(rep.pixelsWide - 1, Int(winRect.maxX * scale))
+            let topY = max(0, Int((host.bounds.height - winRect.maxY) * scale))
+            let botY = min(rep.pixelsHigh - 1, Int((host.bounds.height - winRect.minY) * scale))
+            guard minX <= maxX, topY <= botY else { return nil }
+            var counts: [String: Int] = [:]
+            for y in topY...botY {
+                for x in minX...maxX {
+                    if let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) {
+                        let key = String(format: "#%02x%02x%02x", Int(c.redComponent * 255), Int(c.greenComponent * 255), Int(c.blueComponent * 255))
+                        counts[key, default: 0] += 1
+                    }
+                }
+            }
+            return counts.max(by: { $0.value < $1.value })?.key
+        }
+
+        func dominantSelectionBackground(for tv: AlmaSelectableMarkdownText.SelectableTextView) -> String? {
+            let selRect = tv.boundingRectForSelectedRange(tv.selectedRange())
+            return dominantColor(inWinRect: tv.convert(selRect, to: nil))
+        }
+
+        let baseBg = try XCTUnwrap(dominantColor(inWinRect: NSRect(x: 4, y: 4, width: 12, height: 12)))
+        let c0 = try XCTUnwrap(dominantSelectionBackground(for: tvs[0]))
+        let c1 = try XCTUnwrap(dominantSelectionBackground(for: tvs[1]))
+        let c2 = try XCTUnwrap(dominantSelectionBackground(for: tvs[2]))
+        XCTAssertEqual(c0, c1)
+        XCTAssertEqual(c1, c2)
+        XCTAssertNotEqual(c1, baseBg)
+    }
+
+    @MainActor
+    func testClickThenScrollThenShiftClickSelectsAcrossLazyRows() throws {
+        var md = ""
+        for i in 1...120 {
+            md += "Row \(i): alpha beta gamma delta epsilon zeta.\n\n"
+        }
+        let view = ScrollView {
+            AlmaMarkdownView(
+                markdown: md,
+                isStreaming: false,
+                useLazyLayout: true,
+                showsBuiltInSelectionPill: false,
+                enableMultiBlockSelection: true,
+                onExternalSelectionChanged: { _ in }
+            )
+            .environment(\.almaMarkdownMaxWidth, 460)
+            .frame(width: 460)
+            .padding(20)
+        }
+        .frame(width: 500, height: 360)
+
+        let win = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 520, height: 380),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSHostingView(rootView: view)
+        win.contentView = host
+        win.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        defer { win.close() }
+
+        func collect(_ v: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+            var out: [AlmaSelectableMarkdownText.SelectableTextView] = []
+            if let tv = v as? AlmaSelectableMarkdownText.SelectableTextView { out.append(tv) }
+            for sub in v.subviews { out += collect(sub) }
+            return out
+        }
+        func makeEvent(_ type: NSEvent.EventType, _ point: NSPoint, _ flags: NSEvent.ModifierFlags = []) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
+                with: type,
+                location: point,
+                modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: win.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ))
+        }
+
+        let initial = collect(host).sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
+        let tv1 = try XCTUnwrap(initial.first)
+        let coord = try XCTUnwrap(tv1.selectionCoordinator)
+        XCTAssertEqual(tv1.documentRowIndex, 0)
+
+        let anchorBoundary = try XCTUnwrap(tv1.characterBoundaryAnchor(7, trailing: false, in: tv1))
+        let clickPt = tv1.convert(anchorBoundary.point, to: nil)
+        let up1 = try makeEvent(.leftMouseUp, clickPt)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            NSApp.postEvent(up1, atStart: false)
+        }
+        tv1.mouseDown(with: try makeEvent(.leftMouseDown, clickPt))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        XCTAssertEqual(coord.selectedText, "")
+        XCTAssertTrue(coord.hasShiftAnchor)
+
+        let scrollView = try XCTUnwrap(tv1.enclosingScrollView)
+        let docView = try XCTUnwrap(scrollView.documentView)
+        let clip = scrollView.contentView
+        let docH = docView.bounds.height
+        let bottomY = clip.isFlipped ? max(0, docH - clip.bounds.height - 80) : 80
+        clip.scroll(to: NSPoint(x: 0, y: bottomY))
+        scrollView.reflectScrolledClipView(clip)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        // Confirm intermediate lazy rows remain unmounted before Shift+clicking.
+        let mounted = collect(host).sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
+        let mountedRows = Set(mounted.compactMap(\.documentRowIndex))
+        XCTAssertTrue(mountedRows.isDisjoint(with: 20..<95))
+        let targetTV = try XCTUnwrap(mounted.last)
+        let targetRow = targetTV.documentRowIndex ?? -1
+        XCTAssertGreaterThan(targetRow, 95)
+
+        let targetBoundary = try XCTUnwrap(targetTV.characterBoundaryAnchor(12, trailing: false, in: targetTV))
+        let shiftPt = targetTV.convert(targetBoundary.point, to: nil)
+        let up2 = try makeEvent(.leftMouseUp, shiftPt, .shift)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            NSApp.postEvent(up2, atStart: false)
+        }
+        targetTV.mouseDown(with: try makeEvent(.leftMouseDown, shiftPt, .shift))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        let parts = coord.selectedText.components(separatedBy: "\n\n")
+        XCTAssertEqual(parts.count, targetRow + 1)
+        XCTAssertTrue(coord.hasMultiBlockSelection)
+        XCTAssertTrue(parts.first?.contains("alpha beta") == true)
+        XCTAssertTrue(parts.last?.hasPrefix("Row \(targetRow + 1):") == true)
+    }
+
+    @MainActor
+    func testMermaidFlowchartAndSequenceTextSelectionAndCopy() throws {
+        func findOverlays(_ v: NSView) -> [MermaidTextSelectionNSView] {
+            var out: [MermaidTextSelectionNSView] = []
+            if let m = v as? MermaidTextSelectionNSView { out.append(m) }
+            for s in v.subviews { out += findOverlays(s) }
+            return out
+        }
+
+        let pb = NSPasteboard.withUniqueName()
+        defer { pb.releaseGlobally() }
+
+        // 1. Flowchart
+        let flowDiag = try XCTUnwrap(MermaidDiagramParser.parse(
+            "flowchart TD\nA[\"Alpha Node\"] -->|edge label| B[\"Beta Node\"]"
+        ))
+        let flowWin = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 380, height: 280),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let flowHost = NSHostingView(rootView: MermaidDiagramView(diagram: flowDiag).frame(width: 360, height: 260))
+        flowWin.contentView = flowHost
+        flowWin.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        defer { flowWin.close() }
+
+        let flowOverlay = try XCTUnwrap(findOverlays(flowHost).first)
+        XCTAssertGreaterThanOrEqual(flowOverlay.selectableLabels.count, 3)
+        flowOverlay.selectAll(nil)
+        XCTAssertTrue(flowOverlay.copySelectedText(to: pb))
+        let flowCopied = pb.string(forType: .string) ?? ""
+        XCTAssertTrue(flowCopied.contains("Alpha Node"))
+        XCTAssertTrue(flowCopied.contains("edge label"))
+        XCTAssertTrue(flowCopied.contains("Beta Node"))
+
+        // 2. Sequence diagram
+        let seqDiag = try XCTUnwrap(MermaidDiagramParser.parse(
+            "sequenceDiagram\ntitle Auth Flow\nClient->>Server: 🚀 Send Token\nServer-->>Client: OK 200"
+        ))
+        let seqWin = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 420, height: 320),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let seqHost = NSHostingView(rootView: MermaidDiagramView(diagram: seqDiag, zoomScale: 0.8).frame(width: 400, height: 300))
+        seqWin.contentView = seqHost
+        seqWin.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        defer { seqWin.close() }
+
+        let seqOverlay = try XCTUnwrap(findOverlays(seqHost).first)
+        seqOverlay.selectAll(nil)
+        XCTAssertTrue(seqOverlay.copySelectedText(to: pb))
+        let seqCopied = pb.string(forType: .string) ?? ""
+        XCTAssertTrue(seqCopied.contains("Auth Flow"))
+        XCTAssertTrue(seqCopied.contains("🚀 Send Token"))
+        XCTAssertTrue(seqCopied.contains("OK 200"))
+    }
+
+    @MainActor
+    func testCrossWindowExternalSelectionRejectedByCoordinator() {
+        let coord = AlmaMarkdownSelectionCoordinator()
+        let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let foreignView = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 100))
+        let win1 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        let win2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 120, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        win1.contentView = hostView
+        win2.contentView = foreignView
+        defer { win1.close(); win2.close() }
+
+        coord.documentHostView = hostView
+        coord.updateExternalCustomSelection(text: "Foreign sheet text", localRect: CGRect(x: 0, y: 0, width: 40, height: 20), from: foreignView) {}
+        XCTAssertEqual(coord.selectedText, "")
+        XCTAssertNil(coord.activeExternalCustomAnchorView)
+    }
+
+    @MainActor
+    func testTableCanvasAcceptsFirstResponderAndCrossBlockCopy() throws {
+        let md = "Before.\n\n| ColA | ColB |\n| --- | --- |\n| V1 | V2 |\n\nAfter."
+        let view = AlmaMarkdownView(
+            markdown: md,
+            isStreaming: false,
+            useLazyLayout: false,
+            enableMultiBlockSelection: true,
+            onAskSelection: { _ in }
+        )
+        .environment(\.almaMarkdownMaxWidth, 440)
+        .frame(width: 440)
+
+        let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 480, height: 320), styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: view)
+        win.contentView = host
+        win.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        defer { win.close() }
+
+        func collectTVs(_ v: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+            var out: [AlmaSelectableMarkdownText.SelectableTextView] = []
+            if let tv = v as? AlmaSelectableMarkdownText.SelectableTextView { out.append(tv) }
+            for sub in v.subviews { out += collectTVs(sub) }
+            return out
+        }
+        let tvs = collectTVs(host)
+        XCTAssertEqual(tvs.count, 2)
+        tvs[0].selectAll(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        let coord = try XCTUnwrap(tvs[0].selectionCoordinator)
+        XCTAssertTrue(coord.selectedText.contains("V1\tV2"))
+    }
+
+    @MainActor
+    func testTablePartialCellSelectionSurvivesViewUpdate() throws {
+        let md = "| ColA | ColB |\n| --- | --- |\n| Alpha Beta | Gamma |"
+        let view = AlmaMarkdownView(
+            markdown: md,
+            isStreaming: false,
+            useLazyLayout: false,
+            enableMultiBlockSelection: true,
+            onAskSelection: { _ in }
+        )
+        .environment(\.almaMarkdownMaxWidth, 440)
+        .frame(width: 440)
+
+        let win = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 480, height: 260), styleMask: [.titled], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: view)
+        win.contentView = host
+        win.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        defer { win.close() }
+
+        func findTable(_ v: NSView) -> NSView? {
+            if String(describing: type(of: v)).contains("TableCanvasNSView") { return v }
+            for s in v.subviews { if let found = findTable(s) { return found } }
+            return nil
+        }
+        func collectTVs(_ v: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
+            var out: [AlmaSelectableMarkdownText.SelectableTextView] = []
+            if let tv = v as? AlmaSelectableMarkdownText.SelectableTextView { out.append(tv) }
+            for sub in v.subviews { out += collectTVs(sub) }
+            return out
+        }
+
+        let tableView = try XCTUnwrap(findTable(host))
+        let tvsBefore = collectTVs(tableView)
+        XCTAssertTrue(tvsBefore.isEmpty)
+
+        // Click inside "Alpha Beta" cell to mount activeCellTextView, then select only "Alpha".
+        let ptInWin = tableView.convert(NSPoint(x: 32, y: tableView.bounds.height - 16), to: nil)
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: ptInWin,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) { NSApp.postEvent(up, atStart: false) }
+        tableView.mouseDown(with: try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: ptInWin,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        )))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        let cellTV = try XCTUnwrap(collectTVs(tableView).first)
+        XCTAssertEqual(cellTV.string, "Alpha Beta")
+        cellTV.setSelectedRange(NSRange(location: 0, length: 5))
+        cellTV.publishSelectionIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        let coord = try XCTUnwrap(cellTV.selectionCoordinator)
+        XCTAssertEqual(coord.selectedText, "Alpha")
+
+        // Trigger SwiftUI view update (`syncSelectionToTableView`) and verify cell editor stays alive.
+        host.rootView = AlmaMarkdownView(
+            markdown: md,
+            isStreaming: false,
+            useLazyLayout: false,
+            enableMultiBlockSelection: true,
+            onAskSelection: { _ in }
+        )
+        .environment(\.almaMarkdownMaxWidth, 440)
+        .frame(width: 440)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        XCTAssertTrue(cellTV.window === win)
+        XCTAssertEqual(cellTV.selectedRange(), NSRange(location: 0, length: 5))
+        XCTAssertEqual(coord.selectedText, "Alpha")
+    }
 }
 
 private extension NSColor {

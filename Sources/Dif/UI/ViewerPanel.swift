@@ -131,8 +131,7 @@ struct ViewerPanel: View {
                         project: project,
                         store: store,
                         quickAskDraftTarget: $quickAskDraftTarget,
-                        quickAskQuestion: $quickAskQuestion,
-                        markdownSelectionClearToken: $markdownSelectionClearToken
+                        quickAskQuestion: $quickAskQuestion
                     )
                 }
             }
@@ -911,7 +910,6 @@ private struct ViewerSelectionOverlayHost: View {
     let store: AppStore
     @Binding var quickAskDraftTarget: ViewerSelectionOverlay?
     @Binding var quickAskQuestion: String
-    @Binding var markdownSelectionClearToken: Int
 
     var body: some View {
         Group {
@@ -942,11 +940,6 @@ private struct ViewerSelectionOverlayHost: View {
                         quickAskDraftTarget = nil
                     }
                 )
-            }
-        }
-        .onChange(of: viewer.selectionOverlay) { _, newValue in
-            if newValue == nil {
-                markdownSelectionClearToken &+= 1
             }
         }
     }

@@ -3634,6 +3634,7 @@ struct AlmaMarkdownView: View, Equatable {
     @Environment(\.almaSelectionPillHost) private var selectionPillHost
     @Environment(\.almaMarkdownTypography) private var envTypography
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.colorScheme) private var colorScheme
 
     nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
@@ -3656,11 +3657,12 @@ struct AlmaMarkdownView: View, Equatable {
     }
 
     private var selectionEnabled: Bool {
-        onAskSelection != nil
-            || onCiteSelection != nil
-            || onSideChatSelection != nil
-            || onExternalSelectionChanged != nil
-            || enableMultiBlockSelection
+        !isSnapshotRender
+            && (onAskSelection != nil
+                || onCiteSelection != nil
+                || onSideChatSelection != nil
+                || onExternalSelectionChanged != nil
+                || enableMultiBlockSelection)
     }
 
     private var hasBuiltInPillActions: Bool {
@@ -3815,7 +3817,6 @@ struct AlmaMarkdownView: View, Equatable {
     }
 
     var body: some View {
-        let _ = syncSelectionCallbacks()
         let typography = envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
         let resolvedFontSize = typography.baseFontSize
         let (allBlocks, committedPrefixCount): ([MarkdownBlock], Int) = {
@@ -3836,19 +3837,25 @@ struct AlmaMarkdownView: View, Equatable {
             let prefix = markdown.isEmpty ? [] : MarkdownBlockCache.shared.blocks(for: markdown)
             return (prefix, prefix.count)
         }()
+        let lazyRows: [LazyDisplayRow]? = (useLazyLayout && !isStreaming)
+            ? Self.cachedFlattenedLazyRows(
+                for: markdown,
+                blocks: allBlocks,
+                blockSpacing: typography.blockSpacing,
+                listItemSpacing: typography.listItemSpacing
+            )
+            : nil
+        let _ = selectionEnabled ? syncSelectionCallbacks(lazyRows: lazyRows, allBlocks: allBlocks) : ()
+        let pillHostBindingKey: ObjectIdentifier? = (selectionEnabled && showsBuiltInSelectionPill && hasBuiltInPillActions)
+            ? selectionPillHost.map { ObjectIdentifier($0) }
+            : nil
 
         let canShowInlineSelectionPill = selectionPillHost == nil
             && showsBuiltInSelectionPill
             && hasBuiltInPillActions
 
         Group {
-            if useLazyLayout && !isStreaming {
-                let lazyRows = Self.cachedFlattenedLazyRows(
-                    for: markdown,
-                    blocks: allBlocks,
-                    blockSpacing: typography.blockSpacing,
-                    listItemSpacing: typography.listItemSpacing
-                )
+            if let lazyRows {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(lazyRows.enumerated()), id: \.offset) { rowIndex, row in
                         switch row {
@@ -3860,6 +3867,7 @@ struct AlmaMarkdownView: View, Equatable {
                                 typography: typography
                             )
                             .equatable()
+                            .environment(\.almaMarkdownRowIndex, rowIndex)
                             .padding(.top, topSpacing)
                             .modifier(OptionalRowAnchorModifier(index: rowIndex, registry: rowAnchorRegistry))
                         case let .listItem(item, ordered, ordinal, listDepth, leadingIndent, widthReduction, topSpacing):
@@ -3873,6 +3881,7 @@ struct AlmaMarkdownView: View, Equatable {
                                 fontSize: resolvedFontSize,
                                 typography: typography
                             )
+                            .environment(\.almaMarkdownRowIndex, rowIndex)
                             .environment(
                                 \.almaMarkdownMaxWidth,
                                 widthReduction > 0 ? envMaxWidth.map { max(100, $0 - widthReduction) } : envMaxWidth
@@ -3912,6 +3921,7 @@ struct AlmaMarkdownView: View, Equatable {
                             isStreamingBlock: isTailBlock
                         )
                         .equatable()
+                        .environment(\.almaMarkdownRowIndex, blockIndex)
                         .modifier(OptionalRowAnchorModifier(index: blockIndex, registry: rowAnchorRegistry))
                         .modifier(AlmaStreamingTailRevealModifier(isStreaming: shouldAnimateReveal))
                     }
@@ -3959,26 +3969,36 @@ struct AlmaMarkdownView: View, Equatable {
                 AlmaMarkdownInlinePillOverlay(coordinator: selectionCoordinator)
             }
         }
+        .onAppear {
+            syncPillHostBinding()
+        }
+        .onChange(of: pillHostBindingKey) { _, _ in
+            syncPillHostBinding()
+        }
+        .onChange(of: useLazyLayout && !isStreaming) { _, _ in
+            if selectionCoordinator.hasActiveSelectionOrAnchor {
+                selectionCoordinator.clearSelection()
+            }
+        }
+        .onChange(of: markdown) { _, _ in
+            if !isStreaming, selectionCoordinator.hasActiveSelectionOrAnchor {
+                selectionCoordinator.clearSelection()
+            }
+        }
         .onChange(of: externalSelectionClearToken) { _, _ in
-            if !selectionCoordinator.selectedText.isEmpty {
+            if selectionCoordinator.hasActiveSelectionOrAnchor {
                 selectionCoordinator.clearSelection()
             }
         }
         .onDisappear {
-            if !selectionCoordinator.selectedText.isEmpty {
+            if selectionCoordinator.hasActiveSelectionOrAnchor {
                 selectionCoordinator.clearSelection()
             }
         }
     }
 
-    private func syncSelectionCallbacks() {
-        selectionCoordinator.onAskSelection = onAskSelection
-        selectionCoordinator.onCiteSelection = onCiteSelection
-        selectionCoordinator.onSideChatSelection = onSideChatSelection
-        selectionCoordinator.supportsMultiBlockSelection = enableMultiBlockSelection
-        selectionCoordinator.externalAnchorCoordinateView = externalAnchorView
-        selectionCoordinator.externalAnchorBox = externalAnchorBox
-        let hostToBind = (showsBuiltInSelectionPill && hasBuiltInPillActions) ? selectionPillHost : nil
+    private func syncPillHostBinding() {
+        let hostToBind = (selectionEnabled && showsBuiltInSelectionPill && hasBuiltInPillActions) ? selectionPillHost : nil
         if selectionCoordinator.pillHostController !== hostToBind {
             selectionCoordinator.pillHostController?.deactivateIfActive(selectionCoordinator)
             selectionCoordinator.pillHostController = hostToBind
@@ -3986,9 +4006,108 @@ struct AlmaMarkdownView: View, Equatable {
                 hostToBind?.activate(selectionCoordinator)
             }
         }
+    }
+
+    private func syncSelectionCallbacks(lazyRows: [LazyDisplayRow]?, allBlocks: [MarkdownBlock]) {
+        selectionCoordinator.onAskSelection = onAskSelection
+        selectionCoordinator.onCiteSelection = onCiteSelection
+        selectionCoordinator.onSideChatSelection = onSideChatSelection
+        selectionCoordinator.supportsMultiBlockSelection = enableMultiBlockSelection
+        selectionCoordinator.externalAnchorCoordinateView = externalAnchorView
+        selectionCoordinator.externalAnchorBox = externalAnchorBox
+        let resolvedRepoRoot = repoRootPath
+        if let lazyRows {
+            selectionCoordinator.documentRowCount = lazyRows.count
+            selectionCoordinator.documentPlainTextResolver = { rowIdx in
+                guard rowIdx >= 0, rowIdx < lazyRows.count else { return nil }
+                return Self.plainText(for: lazyRows[rowIdx], repoRootPath: resolvedRepoRoot)
+            }
+        } else {
+            selectionCoordinator.documentRowCount = allBlocks.count
+            selectionCoordinator.documentPlainTextResolver = { blockIdx in
+                guard blockIdx >= 0, blockIdx < allBlocks.count else { return nil }
+                return Self.plainText(for: allBlocks[blockIdx], repoRootPath: resolvedRepoRoot)
+            }
+        }
         selectionCoordinator.onExternalSelectionChanged = onExternalSelectionChanged
         selectionCoordinator.onViewerAskSelection = onViewerAskSelection
         selectionCoordinator.onViewerQuoteSelection = onViewerQuoteSelection
+    }
+
+    private static func plainInlineText(_ raw: String, repoRootPath: String?) -> String {
+        let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: raw)
+        let linked = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: normalized, repoRootPath: repoRootPath).text
+        let runs = MarkdownInlineRichParser.parse(linked)
+        guard !runs.isEmpty else { return raw }
+        return runs.map(\.text).joined()
+    }
+
+    private static func plainText(for row: LazyDisplayRow, repoRootPath: String?) -> String? {
+        switch row {
+        case let .block(block, _):
+            return plainText(for: block, repoRootPath: repoRootPath)
+        case let .listItem(item, _, _, _, _, _, _):
+            var parts: [String] = []
+            let head = plainInlineText(item.text, repoRootPath: repoRootPath)
+            if !head.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parts.append(head)
+            }
+            for child in item.children {
+                if let childText = plainText(for: child, repoRootPath: repoRootPath),
+                   !childText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    parts.append(childText)
+                }
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        }
+    }
+
+    private static func plainText(for block: MarkdownBlock, repoRootPath: String?) -> String? {
+        switch block {
+        case let .heading(_, text), let .paragraph(text):
+            let s = plainInlineText(text, repoRootPath: repoRootPath)
+            return s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : s
+        case let .blockquote(inner):
+            let parts = inner.compactMap { plainText(for: $0, repoRootPath: repoRootPath) }
+                .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        case let .list(_, _, items):
+            var parts: [String] = []
+            for item in items {
+                let head = plainInlineText(item.text, repoRootPath: repoRootPath)
+                if !head.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { parts.append(head) }
+                for child in item.children {
+                    if let childText = plainText(for: child, repoRootPath: repoRootPath),
+                       !childText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        parts.append(childText)
+                    }
+                }
+            }
+            return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        case let .codeBlock(lang, code):
+            let normalizedLang = lang?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            if normalizedLang == "mermaid", case .parsed = MermaidDiagramParser.inspect(code) {
+                return nil
+            }
+            return code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : code
+        case let .diffBlock(code):
+            guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let lines = code.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+                line.isEmpty ? " " : String(line)
+            }
+            return lines.joined(separator: "\n")
+        case let .table(headers, _, rows):
+            var lines: [String] = []
+            let hdr = headers.map { plainInlineText($0, repoRootPath: repoRootPath) }.joined(separator: "\t")
+            if !hdr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lines.append(hdr) }
+            for row in rows {
+                let line = row.map { plainInlineText($0, repoRootPath: repoRootPath) }.joined(separator: "\t")
+                if !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { lines.append(line) }
+            }
+            return lines.isEmpty ? nil : lines.joined(separator: "\n")
+        case .thematicBreak:
+            return nil
+        }
     }
 
     /// Time-sliced idle pre-layout (< 2ms per slice) warming `NSAttributedString`, paragraph heights, and flat table
@@ -4149,7 +4268,7 @@ private struct AlmaMarkdownInlinePillOverlay: View {
     let coordinator: AlmaMarkdownSelectionCoordinator
 
     var body: some View {
-        if !coordinator.selectedText.isEmpty {
+        if !coordinator.selectedText.isEmpty && !coordinator.suppressFloatingPill {
             AlmaMarkdownSelectionOverlay(coordinator: coordinator, clampToVisibleBounds: false)
                 .zIndex(300)
         }
@@ -5227,6 +5346,7 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     let onOpenURL: (URL) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.almaMarkdownRowIndex) private var rowIndex
 
     @MainActor
     final class CellSelectionDelegate: NSObject, NSTextViewDelegate {
@@ -5247,10 +5367,11 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
     }
 
     @MainActor
-    final class TableCanvasNSView: NSView {
+    final class TableCanvasNSView: NSView, NSMenuItemValidation {
         var preparedLayout: MarkdownTablePreparedLayoutCache.Layout? {
             didSet {
                 if preparedLayout !== oldValue {
+                    cachedPlainTextMapping = nil
                     teardownActiveCellTextView()
                     if let inset = preparedLayout?.chipVerticalInset {
                         drawLayoutManager.verticalChipInset = inset
@@ -5266,8 +5387,13 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             }
         }
         var allowsHorizontalScroll: Bool = false
+        var documentRowIndex: Int?
         weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator? {
             didSet {
+                if oldValue !== selectionCoordinator {
+                    oldValue?.unregisterTableView(self)
+                    selectionCoordinator?.registerTableView(self)
+                }
                 activeCellTextView?.selectionCoordinator = selectionCoordinator
             }
         }
@@ -5275,6 +5401,13 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             didSet {
                 cellDelegate.onOpenURL = onOpenURL
                 activeCellTextView?.onOpenURL = onOpenURL
+            }
+        }
+        var tableLogicalSelectionRange: NSRange? {
+            didSet {
+                if oldValue != tableLogicalSelectionRange {
+                    needsDisplay = true
+                }
             }
         }
 
@@ -5287,9 +5420,26 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         private var activeCellCoord: (isHeader: Bool, rowIndex: Int, colIndex: Int)?
         private var trackingAreaRef: NSTrackingArea?
         private var showingPointingHand = false
+        private var needsDeferredSelectionSync = false
+        private var cachedPlainTextMapping: (
+            layout: MarkdownTablePreparedLayoutCache.Layout,
+            mapping: (text: String, headerRanges: [NSRange], dataRanges: [[NSRange]])
+        )?
 
         override var isFlipped: Bool { true }
         override var isOpaque: Bool { false }
+        override var acceptsFirstResponder: Bool { true }
+
+        var activeCellPlainTextRange: NSRange? {
+            guard let tv = activeCellTextView, let active = activeCellCoord else { return nil }
+            let sel = tv.selectedRange()
+            guard sel.location != NSNotFound, sel.length > 0 else { return nil }
+            let cellRange = cellRangeInTablePlainText(isHeader: active.isHeader, rowIndex: active.rowIndex, colIndex: active.colIndex)
+            let start = min(cellRange.length, sel.location)
+            let len = min(cellRange.length - start, sel.length)
+            guard len > 0 else { return nil }
+            return NSRange(location: cellRange.location + start, length: len)
+        }
 
         override init(frame frameRect: NSRect) {
             let tc = NSTextContainer(size: NSSize(width: 200, height: CGFloat.greatestFiniteMagnitude))
@@ -5326,6 +5476,248 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                 activeCellCoord = nil
                 needsDisplay = true
             }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if window != nil && needsDeferredSelectionSync {
+                needsDeferredSelectionSync = false
+                selectionCoordinator?.syncSelectionToTableView(self)
+            }
+        }
+
+        func scheduleDeferredSelectionSync() {
+            needsDeferredSelectionSync = true
+        }
+
+        private func buildPlainTextMapping() -> (text: String, headerRanges: [NSRange], dataRanges: [[NSRange]]) {
+            guard let layout = preparedLayout else { return ("", [], []) }
+            if let cached = cachedPlainTextMapping, cached.layout === layout {
+                return cached.mapping
+            }
+            let output = NSMutableString()
+            var headerRanges: [NSRange] = []
+            var dataRanges: [[NSRange]] = []
+
+            func appendBand(_ band: MarkdownTablePreparedLayoutCache.RowBand) -> [NSRange] {
+                let rowTexts = band.cells.map { $0.attributed.string }
+                let rowLine = rowTexts.joined(separator: "\t")
+                guard !rowLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return Array(repeating: NSRange(location: output.length, length: 0), count: band.cells.count)
+                }
+                if output.length > 0 {
+                    output.append("\n")
+                }
+                var ranges: [NSRange] = []
+                ranges.reserveCapacity(band.cells.count)
+                for (col, cellStr) in rowTexts.enumerated() {
+                    if col > 0 { output.append("\t") }
+                    let loc = output.length
+                    output.append(cellStr)
+                    ranges.append(NSRange(location: loc, length: output.length - loc))
+                }
+                return ranges
+            }
+
+            headerRanges = appendBand(layout.headerBand)
+            dataRanges.reserveCapacity(layout.dataBands.count)
+            for band in layout.dataBands {
+                dataRanges.append(appendBand(band))
+            }
+            let result = (output as String, headerRanges, dataRanges)
+            cachedPlainTextMapping = (layout, result)
+            return result
+        }
+
+        func cellID(at docPt: CGPoint, in host: NSView) -> String {
+            let localPt = convert(docPt, from: host)
+            let clampedPt = NSPoint(
+                x: max(0, min(bounds.width - 0.5, localPt.x)),
+                y: max(0, min(bounds.height - 0.5, localPt.y))
+            )
+            if let hit = resolveCellHit(at: clampedPt) {
+                return "\(hit.isHeader ? "H" : "D"):\(hit.rowIndex):\(hit.colIndex)"
+            }
+            return "BORDER"
+        }
+
+        func tablePlainText() -> String {
+            buildPlainTextMapping().text
+        }
+
+        func cellRangeInTablePlainText(isHeader: Bool, rowIndex: Int, colIndex: Int) -> NSRange {
+            let mapping = buildPlainTextMapping()
+            if isHeader {
+                guard colIndex >= 0, colIndex < mapping.headerRanges.count else { return NSRange(location: 0, length: 0) }
+                return mapping.headerRanges[colIndex]
+            }
+            guard rowIndex >= 0, rowIndex < mapping.dataRanges.count,
+                  colIndex >= 0, colIndex < mapping.dataRanges[rowIndex].count else {
+                return NSRange(location: 0, length: 0)
+            }
+            return mapping.dataRanges[rowIndex][colIndex]
+        }
+
+        func applyLogicalTableSelection(_ range: NSRange?) {
+            let normalized: NSRange? = if let range, range.location != NSNotFound, range.length > 0 {
+                range
+            } else {
+                nil
+            }
+            tableLogicalSelectionRange = normalized
+            if normalized != nil {
+                teardownActiveCellTextView()
+            } else if let activeTV = activeCellTextView, activeTV.selectedRange().length > 0 {
+                teardownActiveCellTextView()
+            }
+        }
+
+        @objc func copy(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, !coordinator.selectedText.isEmpty {
+                coordinator.copySelectedTextToPasteboard()
+                return
+            }
+            if let sub = selectedTableSubstring(), !sub.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(sub, forType: .string)
+            }
+        }
+
+        @objc override func selectAll(_ sender: Any?) {
+            if let coordinator = selectionCoordinator, coordinator.supportsMultiBlockSelection {
+                coordinator.selectAllBlocks(in: nil)
+                return
+            }
+            let len = (tablePlainText() as NSString).length
+            guard len > 0 else { return }
+            applyLogicalTableSelection(NSRange(location: 0, length: len))
+            window?.makeFirstResponder(self)
+        }
+
+        @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+            if menuItem.action == #selector(copy(_:)) {
+                return !(selectionCoordinator?.selectedText.isEmpty ?? true) || selectedTableSubstring() != nil
+            }
+            if menuItem.action == #selector(selectAll(_:)) {
+                return !(tablePlainText().isEmpty)
+            }
+            return true
+        }
+
+        override func menu(for event: NSEvent) -> NSMenu? {
+            let hasSelection = !(selectionCoordinator?.selectedText.isEmpty ?? true) || selectedTableSubstring() != nil
+            guard hasSelection else { return nil }
+            let menu = NSMenu()
+            if let coordinator = selectionCoordinator {
+                let items = coordinator.makeExternalSelectionMenuItems()
+                for item in items { menu.addItem(item) }
+                if !items.isEmpty { menu.addItem(.separator()) }
+            }
+            let copyItem = NSMenuItem(title: L("Copy", "复制"), action: #selector(copy(_:)), keyEquivalent: "c")
+            copyItem.keyEquivalentModifierMask = .command
+            copyItem.target = self
+            menu.addItem(copyItem)
+            let selectAllItem = NSMenuItem(title: L("Select All", "全选"), action: #selector(selectAll(_:)), keyEquivalent: "a")
+            selectAllItem.keyEquivalentModifierMask = .command
+            selectAllItem.target = self
+            menu.addItem(selectAllItem)
+            return menu
+        }
+
+        func selectedTableSubstring() -> String? {
+            guard let range = tableLogicalSelectionRange, range.length > 0 else { return nil }
+            let ns = tablePlainText() as NSString
+            let sub = AlmaMarkdownSelectionCoordinator.safeUTF16Substring(in: ns, range: range)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return sub.isEmpty ? nil : sub
+        }
+
+        func tableCharIndex(at docPt: CGPoint, in host: NSView) -> Int {
+            guard let layout = preparedLayout else { return 0 }
+            let localPt = convert(docPt, from: host)
+            let clampedPt = NSPoint(
+                x: max(0, min(bounds.width - 0.5, localPt.x)),
+                y: max(0, min(bounds.height - 0.5, localPt.y))
+            )
+            if let hit = resolveCellHit(at: clampedPt) {
+                let cellRange = cellRangeInTablePlainText(isHeader: hit.isHeader, rowIndex: hit.rowIndex, colIndex: hit.colIndex)
+                guard hit.cell.attributed.length > 0 else { return cellRange.location }
+                drawStorage.setAttributedString(hit.cell.attributed)
+                drawContainer.containerSize = NSSize(width: hit.textFrame.width, height: .greatestFiniteMagnitude)
+                drawLayoutManager.ensureLayout(for: drawContainer)
+                let cellPt = NSPoint(
+                    x: max(0, min(hit.textFrame.width, localPt.x - hit.textFrame.minX)),
+                    y: max(0, min(hit.textFrame.height, localPt.y - hit.textFrame.minY))
+                )
+                var fraction: CGFloat = 0
+                let idx = drawLayoutManager.characterIndex(for: cellPt, in: drawContainer, fractionOfDistanceBetweenInsertionPoints: &fraction)
+                let len = hit.cell.attributed.length
+                let clamped = max(0, min(len, idx))
+                let localChar: Int
+                if fraction >= 0.5, clamped < len {
+                    let ns = hit.cell.attributed.string as NSString
+                    let composed = ns.rangeOfComposedCharacterSequence(at: clamped)
+                    let unit = ns.character(at: clamped)
+                    localChar = (unit != 0x0A && unit != 0x0D) ? NSMaxRange(composed) : clamped
+                } else {
+                    localChar = clamped
+                }
+                return cellRange.location + min(cellRange.length, localChar)
+            }
+            if localPt.y <= layout.headerBand.rect.minY { return 0 }
+            return (tablePlainText() as NSString).length
+        }
+
+        func characterBoundaryAnchor(forTableCharIndex tableCharIndex: Int, trailing: Bool, in host: NSView) -> (point: CGPoint, lineRect: CGRect)? {
+            guard let layout = preparedLayout else { return nil }
+            let mapping = buildPlainTextMapping()
+            let totalLen = (mapping.text as NSString).length
+            guard totalLen > 0 else { return nil }
+            let clamped = max(0, min(totalLen, tableCharIndex))
+
+            func anchorInBand(
+                _ band: MarkdownTablePreparedLayoutCache.RowBand,
+                ranges: [NSRange],
+                verticalPad: CGFloat
+            ) -> (point: CGPoint, lineRect: CGRect)? {
+                for col in 0..<min(band.cells.count, ranges.count) {
+                    let r = ranges[col]
+                    guard clamped >= r.location, clamped <= r.location + r.length else { continue }
+                    let attr = band.cells[col].attributed
+                    guard attr.length > 0 else { continue }
+                    let textWidth = max(1, layout.colWidths[col] - 20)
+                    let origin = NSPoint(x: layout.colOffsets[col] + 10, y: band.rect.minY + verticalPad)
+                    drawStorage.setAttributedString(attr)
+                    drawContainer.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+                    drawLayoutManager.ensureLayout(for: drawContainer)
+                    let localIdx = max(0, min(attr.length, clamped - r.location))
+                    let useTrailing = localIdx >= attr.length || (trailing && localIdx > 0)
+                    let glyphCharIdx = useTrailing ? localIdx - 1 : localIdx
+                    let glyphRange = drawLayoutManager.glyphRange(forCharacterRange: NSRange(location: glyphCharIdx, length: 1), actualCharacterRange: nil)
+                    guard glyphRange.length > 0 else { continue }
+                    let glyphRect = drawLayoutManager.boundingRect(forGlyphRange: glyphRange, in: drawContainer)
+                    var lineRect = drawLayoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+                    let nudge = min(0.5, max(0, glyphRect.width / 4))
+                    let pt = NSPoint(
+                        x: origin.x + (useTrailing ? glyphRect.maxX - nudge : glyphRect.minX + nudge),
+                        y: origin.y + lineRect.midY
+                    )
+                    lineRect.origin.x += origin.x
+                    lineRect.origin.y += origin.y
+                    return (host.convert(pt, from: self), host.convert(lineRect, from: self))
+                }
+                return nil
+            }
+
+            if let hit = anchorInBand(layout.headerBand, ranges: mapping.headerRanges, verticalPad: 7) {
+                return hit
+            }
+            for (rowIdx, band) in layout.dataBands.enumerated() where rowIdx < mapping.dataRanges.count {
+                if let hit = anchorInBand(band, ranges: mapping.dataRanges[rowIdx], verticalPad: 6) {
+                    return hit
+                }
+            }
+            return nil
         }
 
         override func updateTrackingAreas() {
@@ -5373,16 +5765,26 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
 
         override func mouseDown(with event: NSEvent) {
             let pt = convert(event.locationInWindow, from: nil)
-            if event.clickCount == 1, let url = resolveLink(at: pt) {
+            let isShiftExtend = event.modifierFlags.contains(.shift) && (selectionCoordinator?.hasShiftAnchor == true)
+            if event.clickCount == 1, !isShiftExtend, let url = resolveLink(at: pt) {
                 onOpenURL?(url)
                 return
             }
+            if let coordinator = selectionCoordinator,
+               coordinator.supportsMultiBlockSelection,
+               event.clickCount == 1,
+               isShiftExtend {
+                coordinator.trackDragSelection(startingIn: nil, initialEvent: event)
+                return
+            }
             if let hit = resolveCellHit(at: pt), hit.cell.attributed.length > 0 {
+                tableLogicalSelectionRange = nil
                 mountSelectableCellEditor(hit)
                 activeCellTextView?.mouseDown(with: event)
                 return
             }
             teardownActiveCellTextView()
+            tableLogicalSelectionRange = nil
             super.mouseDown(with: event)
         }
 
@@ -5455,6 +5857,13 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             teardownActiveCellTextView()
             let tv = AlmaSelectableMarkdownText.Pool.acquireInline()
             tv.delegate = cellDelegate
+            tv.documentRowIndex = documentRowIndex
+            tv.explicitRowCharOffset = cellRangeInTablePlainText(
+                isHeader: hit.isHeader,
+                rowIndex: hit.rowIndex,
+                colIndex: hit.colIndex
+            ).location
+            tv.tableCellID = "\(hit.isHeader ? "H" : "D"):\(hit.rowIndex):\(hit.colIndex)"
             tv.selectionCoordinator = selectionCoordinator
             tv.onOpenURL = onOpenURL
             tv.markdownLayoutManager.verticalChipInset = preparedLayout?.chipVerticalInset ?? 0
@@ -5498,8 +5907,10 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
             verticalPad: CGFloat,
             colOffsets: [CGFloat],
             colWidths: [CGFloat],
-            dirtyRect: NSRect
+            dirtyRect: NSRect,
+            cellPlainRanges: [NSRange]?
         ) {
+            let activeTableSelection = (tableLogicalSelectionRange?.length ?? 0) > 0 ? tableLogicalSelectionRange : nil
             for col in 0..<min(band.cells.count, colWidths.count) {
                 if let active = activeCellCoord,
                    active.isHeader == isHeader,
@@ -5523,12 +5934,44 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                 guard glyphRange.length > 0 else { continue }
                 let origin = NSPoint(x: colOffsets[col] + 10, y: band.rect.minY + verticalPad)
                 drawLayoutManager.drawBackground(forGlyphRange: glyphRange, at: origin)
+                if let activeTableSelection,
+                   let cellPlainRanges,
+                   col < cellPlainRanges.count {
+                    let cellRange = cellPlainRanges[col]
+                    let inter = NSIntersectionRange(activeTableSelection, cellRange)
+                    if inter.length > 0 {
+                        let localRange = NSRange(location: inter.location - cellRange.location, length: inter.length)
+                        let selGlyphs = drawLayoutManager.glyphRange(forCharacterRange: localRange, actualCharacterRange: nil)
+                        if selGlyphs.length > 0 {
+                            NSGraphicsContext.saveGraphicsState()
+                            NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
+                            drawLayoutManager.enumerateEnclosingRects(
+                                forGlyphRange: selGlyphs,
+                                withinSelectedGlyphRange: selGlyphs,
+                                in: drawContainer
+                            ) { rect, _ in
+                                let fillRect = NSRect(
+                                    x: origin.x + rect.minX,
+                                    y: origin.y + rect.minY,
+                                    width: rect.width,
+                                    height: rect.height
+                                )
+                                if fillRect.intersects(dirtyRect) {
+                                    fillRect.fill(using: .sourceOver)
+                                }
+                            }
+                            NSGraphicsContext.restoreGraphicsState()
+                        }
+                    }
+                }
                 drawLayoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
             }
         }
 
         override func draw(_ dirtyRect: NSRect) {
             guard let layout = preparedLayout else { return }
+            let mapping: (text: String, headerRanges: [NSRange], dataRanges: [[NSRange]])? =
+                (tableLogicalSelectionRange?.length ?? 0) > 0 ? buildPlainTextMapping() : nil
             let headerFill = Palette.textPrimary.withAlphaComponent(0.06)
             let stripeFill = Palette.textPrimary.withAlphaComponent(0.032)
             let hairlineColor = Palette.hairline
@@ -5544,7 +5987,8 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                     verticalPad: 7,
                     colOffsets: layout.colOffsets,
                     colWidths: layout.colWidths,
-                    dirtyRect: dirtyRect
+                    dirtyRect: dirtyRect,
+                    cellPlainRanges: mapping?.headerRanges
                 )
             }
 
@@ -5581,6 +6025,7 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                     band.rect.intersection(dirtyRect).fill()
                 }
                 if band.rect.intersects(dirtyRect) {
+                    let rowRanges = mapping.flatMap { rowIndex < $0.dataRanges.count ? $0.dataRanges[rowIndex] : nil }
                     drawRowBand(
                         band,
                         isHeader: false,
@@ -5588,7 +6033,8 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
                         verticalPad: 6,
                         colOffsets: layout.colOffsets,
                         colWidths: layout.colWidths,
-                        dirtyRect: dirtyRect
+                        dirtyRect: dirtyRect,
+                        cellPlainRanges: rowRanges
                     )
                 }
                 if rowIndex + 1 < layout.dataBands.count {
@@ -5613,7 +6059,10 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         }
         static func release(_ view: TableCanvasNSView) {
             view.teardownActiveCellTextView()
+            view.tableLogicalSelectionRange = nil
+            view.selectionCoordinator?.unregisterTableView(view)
             view.preparedLayout = nil
+            view.documentRowIndex = nil
             view.selectionCoordinator = nil
             view.onOpenURL = nil
             if views.count < 24 {
@@ -5640,18 +6089,26 @@ private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
         let view = Pool.acquire()
         view.isDark = (colorScheme == .dark)
         view.allowsHorizontalScroll = allowsHorizontalScroll
+        view.documentRowIndex = rowIndex
         view.selectionCoordinator = selectionCoordinator
         view.onOpenURL = onOpenURL
         view.preparedLayout = resolvedLayout
+        view.scheduleDeferredSelectionSync()
         return view
     }
 
     func updateNSView(_ nsView: TableCanvasNSView, context: Context) {
         nsView.isDark = (colorScheme == .dark)
         nsView.allowsHorizontalScroll = allowsHorizontalScroll
+        nsView.documentRowIndex = rowIndex
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
         nsView.preparedLayout = resolvedLayout
+        if nsView.window != nil {
+            selectionCoordinator?.syncSelectionToTableView(nsView)
+        } else {
+            nsView.scheduleDeferredSelectionSync()
+        }
     }
 
     static func dismantleNSView(_ nsView: TableCanvasNSView, coordinator: ()) {
@@ -6372,6 +6829,7 @@ private struct MarkdownCodeBlockView: View {
                     onCopy: { copyToPasteboard(code) },
                     onOpenInBrowser: { openInBrowser() }
                 )
+                .environment(\.almaMarkdownSelectionCoordinator, nil)
             }
         }
     }
@@ -7063,6 +7521,11 @@ final class AlmaActiveSelectionRegistry {
         }
     }
 
+    func clearActiveIfBound(to host: AlmaSelectionPillHost) {
+        guard let active = activeCoordinator, active.pillHostController === host else { return }
+        active.clearSelection()
+    }
+
     func registerExternalPillHost(_ view: NSView) {
         externalPillHosts.removeAll { $0.view == nil || $0.view === view }
         externalPillHosts.append(WeakPillHost(view: view))
@@ -7122,6 +7585,12 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     struct WeakTextView {
         weak var view: AlmaSelectableMarkdownText.SelectableTextView?
     }
+    private struct WeakTableView {
+        weak var view: MarkdownNativeTableRepresentable.TableCanvasNSView?
+    }
+    private struct WeakClipView {
+        weak var view: NSClipView?
+    }
 
     var selectedText: String = ""
     var selectionLocalRect: CGRect = .zero
@@ -7129,6 +7598,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     var selectedPrefix: String? = nil
     var selectedSuffix: String? = nil
     var isAnnotatingCitation: Bool = false
+    var suppressFloatingPill: Bool = false
     weak var activeTextView: NSTextView?
 
     @ObservationIgnored weak var pillHostView: NSView?
@@ -7137,19 +7607,70 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored weak var externalAnchorCoordinateView: NSView?
     @ObservationIgnored var externalAnchorBox: AlmaMarkdownAnchorBox?
     @ObservationIgnored private var registeredTextViews: [ObjectIdentifier: WeakTextView] = [:]
+    @ObservationIgnored private var registeredTableViews: [ObjectIdentifier: WeakTableView] = [:]
     @ObservationIgnored private var selectedTextViews: [WeakTextView] = []
+    @ObservationIgnored private var selectedTableViews: [WeakTableView] = []
     @ObservationIgnored private var isMultiBlockSelectionActive = false
     @ObservationIgnored nonisolated(unsafe) private var eventMonitor: Any?
-    @ObservationIgnored private weak var observedClipView: NSClipView?
-    @ObservationIgnored nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
+    @ObservationIgnored private var observedClipViews: [WeakClipView] = []
+    @ObservationIgnored nonisolated(unsafe) private var clipBoundsObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var selectionActivationID: Int = 0
     @ObservationIgnored private var isScrollRefreshScheduled = false
 
+    struct SelectionAnchor {
+        weak var textView: AlmaSelectableMarkdownText.SelectableTextView?
+        var mountGeneration: Int = 0
+        var tableCellID: String? = nil
+        var rowIndex: Int?
+        var charIndex: Int
+        var rowCharOffset: Int
+        var docPoint: CGPoint
+        var preferTrailing: Bool = false
+    }
+
+    private struct LogicalSelection {
+        let startRow: Int
+        let startChar: Int
+        let endRow: Int
+        let endChar: Int
+    }
+
+    private enum ResolvedShiftAnchor {
+        case mounted(point: CGPoint, anchor: SelectionAnchor)
+        case unmounted(virtualPoint: CGPoint, anchor: SelectionAnchor)
+    }
+
+    @MainActor
+    private enum DragElement {
+        case textView(AlmaSelectableMarkdownText.SelectableTextView, frame: CGRect)
+        case table(MarkdownNativeTableRepresentable.TableCanvasNSView, frame: CGRect)
+
+        var frame: CGRect {
+            switch self {
+            case let .textView(_, frame), let .table(_, frame): return frame
+            }
+        }
+        var rowIndex: Int? {
+            switch self {
+            case let .textView(tv, _): return tv.documentRowIndex
+            case let .table(tbl, _): return tbl.documentRowIndex
+            }
+        }
+    }
+
     @ObservationIgnored var supportsMultiBlockSelection: Bool = false
+    @ObservationIgnored var documentRowCount: Int = 0
     /// True while `trackDragSelection` owns the mouse loop. Each block's `setSelectedRange` posts
     /// `textViewDidChangeSelection` → async `publishSelectionIfNeeded`; if those ran mid-drag they would call
     /// single-block `updateSelection`, which wipes every other block's range and breaks cross-paragraph selection.
     @ObservationIgnored private(set) var isTrackingDragSelection = false
+    @ObservationIgnored private var clickAnchor: SelectionAnchor?
+    @ObservationIgnored private var selectionEndAnchor: SelectionAnchor?
+    @ObservationIgnored private var logicalSelection: LogicalSelection?
+    @ObservationIgnored private weak var externalCustomSourceView: NSView?
+    @ObservationIgnored private var externalCustomLocalRect: CGRect = .zero
+    @ObservationIgnored private var externalCustomClearHandler: (() -> Void)?
+    @ObservationIgnored var documentPlainTextResolver: ((Int) -> String?)?
     @ObservationIgnored var onAskSelection: ((String) -> Void)?
     @ObservationIgnored var onCiteSelection: ((String, String?, String?, String?) -> Void)?
     @ObservationIgnored var onSideChatSelection: ((String) -> Void)?
@@ -7158,11 +7679,41 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored var onViewerQuoteSelection: ((String, CGRect) -> Void)?
 
     var hasMultiBlockSelection: Bool {
-        isMultiBlockSelectionActive && activeSelectedTextViews.count > 1
+        guard isMultiBlockSelectionActive else { return false }
+        if activeSelectedTextViews.count + activeSelectedTableViews.count > 1 { return true }
+        if let logical = logicalSelection, logical.endRow > logical.startRow { return true }
+        if let tbl = activeSelectedTableViews.first,
+           let r = tbl.tableLogicalSelectionRange,
+           r.length > 0 {
+            return true
+        }
+        return false
+    }
+
+    var hasActiveSelectionOrAnchor: Bool {
+        !selectedText.isEmpty || clickAnchor != nil || logicalSelection != nil
+    }
+
+    var hasShiftAnchor: Bool {
+        externalCustomSourceView == nil && (clickAnchor != nil || !selectedText.isEmpty)
+    }
+
+    var primaryMountedSelectedTextView: AlmaSelectableMarkdownText.SelectableTextView? {
+        activeSelectedTextViews.first
+    }
+
+    var activeExternalCustomAnchorView: NSView? {
+        externalCustomSourceView
     }
 
     private var activeSelectedTextViews: [AlmaSelectableMarkdownText.SelectableTextView] {
-        selectedTextViews.compactMap(\.view).filter { $0.selectedRange().length > 0 }
+        selectedTextViews.compactMap(\.view).filter { $0.selectedRange().length > 0 && $0.window != nil }
+    }
+
+    private var activeSelectedTableViews: [MarkdownNativeTableRepresentable.TableCanvasNSView] {
+        selectedTableViews.compactMap(\.view).filter {
+            ($0.tableLogicalSelectionRange?.length ?? 0) > 0 && $0.window != nil
+        }
     }
 
     func registerTextView(_ textView: AlmaSelectableMarkdownText.SelectableTextView) {
@@ -7171,6 +7722,14 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
     func unregisterTextView(_ textView: AlmaSelectableMarkdownText.SelectableTextView) {
         registeredTextViews.removeValue(forKey: ObjectIdentifier(textView))
+    }
+
+    fileprivate func registerTableView(_ tableView: MarkdownNativeTableRepresentable.TableCanvasNSView) {
+        registeredTableViews[ObjectIdentifier(tableView)] = WeakTableView(view: tableView)
+    }
+
+    fileprivate func unregisterTableView(_ tableView: MarkdownNativeTableRepresentable.TableCanvasNSView) {
+        registeredTableViews.removeValue(forKey: ObjectIdentifier(tableView))
     }
 
     deinit {
@@ -7184,8 +7743,8 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 }
             }
         }
-        if let clipBoundsObserver {
-            NotificationCenter.default.removeObserver(clipBoundsObserver)
+        for observer in clipBoundsObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -7212,7 +7771,40 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         return ns.substring(with: NSRange(location: start, length: end - start))
     }
 
-    func updateSelection(text: String, localRect: CGRect, from textView: NSTextView) {
+    private func isAnchorTextViewValid(
+        _ anchor: SelectionAnchor,
+        in host: NSView
+    ) -> AlmaSelectableMarkdownText.SelectableTextView? {
+        guard let tv = anchor.textView,
+              tv.window === host.window,
+              !tv.isHidden,
+              tv.mountGeneration == anchor.mountGeneration,
+              tv.documentRowIndex == anchor.rowIndex,
+              tv.tableCellID == anchor.tableCellID else {
+            return nil
+        }
+        return tv
+    }
+
+    private func clearAllTableSelections(except keeping: MarkdownNativeTableRepresentable.TableCanvasNSView? = nil) {
+        for box in selectedTableViews {
+            guard let tbl = box.view, tbl !== keeping else { continue }
+            tbl.applyLogicalTableSelection(nil)
+        }
+        for box in registeredTableViews.values {
+            guard let tbl = box.view, tbl !== keeping else { continue }
+            if tbl.tableLogicalSelectionRange != nil {
+                tbl.applyLogicalTableSelection(nil)
+            }
+        }
+    }
+
+    func updateSelection(
+        text: String,
+        localRect: CGRect,
+        from textView: NSTextView,
+        preservingAnchor preservedAnchor: SelectionAnchor? = nil
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             if activeTextView === textView && !isMultiBlockSelectionActive {
@@ -7221,19 +7813,72 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             return
         }
         AlmaActiveSelectionRegistry.shared.activate(self)
+        if externalCustomSourceView != nil {
+            let clearExternal = externalCustomClearHandler
+            externalCustomSourceView = nil
+            externalCustomLocalRect = .zero
+            externalCustomClearHandler = nil
+            clearExternal?()
+        }
         clearMultiBlockTextViewHighlights(except: textView)
+        clearAllTableSelections()
+        selectedTableViews = []
         isMultiBlockSelectionActive = false
         isAnnotatingCitation = false
+        suppressFloatingPill = false
+        let sel = textView.selectedRange()
         if let selectable = textView as? AlmaSelectableMarkdownText.SelectableTextView {
             selectable.applyUnifiedSelectionAppearance(false)
             selectedTextViews = [WeakTextView(view: selectable)]
+            let rowIdx = selectable.documentRowIndex
+            let rowOffset = selectable.explicitRowCharOffset ?? (documentHostView.map { rowCharOffset(for: selectable, in: $0) } ?? 0)
+            if let rowIdx, sel.location != NSNotFound, sel.length > 0 {
+                logicalSelection = LogicalSelection(
+                    startRow: rowIdx,
+                    startChar: rowOffset + sel.location,
+                    endRow: rowIdx,
+                    endChar: rowOffset + sel.location + sel.length
+                )
+            } else {
+                logicalSelection = nil
+            }
+            if let preservedAnchor {
+                clickAnchor = preservedAnchor
+                selectionEndAnchor = nil
+            } else if let host = documentHostView, sel.location != NSNotFound {
+                let startPt = selectable.characterBoundaryAnchor(sel.location, trailing: false, in: host)?.point
+                    ?? host.convert(localRect.origin, from: selectable)
+                let endIdx = sel.location + sel.length
+                let endPt = selectable.characterBoundaryAnchor(endIdx, trailing: true, in: host)?.point
+                    ?? host.convert(CGPoint(x: localRect.maxX, y: localRect.maxY), from: selectable)
+                clickAnchor = SelectionAnchor(
+                    textView: selectable,
+                    mountGeneration: selectable.mountGeneration,
+                    tableCellID: selectable.tableCellID,
+                    rowIndex: rowIdx,
+                    charIndex: sel.location,
+                    rowCharOffset: rowOffset,
+                    docPoint: startPt,
+                    preferTrailing: false
+                )
+                selectionEndAnchor = SelectionAnchor(
+                    textView: selectable,
+                    mountGeneration: selectable.mountGeneration,
+                    tableCellID: selectable.tableCellID,
+                    rowIndex: rowIdx,
+                    charIndex: endIdx,
+                    rowCharOffset: rowOffset,
+                    docPoint: endPt,
+                    preferTrailing: true
+                )
+            }
         } else {
             selectedTextViews = []
+            logicalSelection = nil
         }
         activeTextView = textView
         selectedText = trimmed
         let nsFull = textView.string as NSString
-        let sel = textView.selectedRange()
         if sel.location != NSNotFound, sel.location <= nsFull.length {
             let prefixStart = max(0, sel.location - 32)
             let prefixLen = max(0, sel.location - prefixStart)
@@ -7259,57 +7904,231 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         publishExternalSelectionIfNeeded()
     }
 
-    func updateMultiBlockSelection(_ textViews: [AlmaSelectableMarkdownText.SelectableTextView]) {
+    fileprivate func updateMultiBlockSelection(
+        _ textViews: [AlmaSelectableMarkdownText.SelectableTextView],
+        selectedTables: [MarkdownNativeTableRepresentable.TableCanvasNSView] = [],
+        preservingAnchor preservedAnchor: SelectionAnchor? = nil,
+        logicalBounds: (startRow: Int, startChar: Int, endRow: Int, endChar: Int)? = nil
+    ) {
         let ordered = textViews.filter { $0.selectedRange().length > 0 }
-        let chunks = ordered.compactMap { tv -> String? in
-            let range = tv.selectedRange()
-            let ns = tv.string as NSString
-            guard range.location != NSNotFound, range.location + range.length <= ns.length else { return nil }
-            let sub = ns.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
-            return sub.isEmpty ? nil : sub
+        let orderedTables = selectedTables.filter { ($0.tableLogicalSelectionRange?.length ?? 0) > 0 }
+        let logical: LogicalSelection? = logicalBounds.map {
+            LogicalSelection(startRow: $0.startRow, startChar: $0.startChar, endRow: $0.endRow, endChar: $0.endChar)
         }
-        let joined = chunks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !joined.isEmpty, let firstTV = ordered.first else {
+        let joined = resolveJoinedSelectedText(mountedOrdered: ordered, mountedTables: orderedTables, logical: logical)
+        guard !joined.isEmpty else {
             clearSelection()
             return
         }
         AlmaActiveSelectionRegistry.shared.activate(self)
-        isMultiBlockSelectionActive = ordered.count > 1
-        isAnnotatingCitation = false
-        selectedTextViews = ordered.map { WeakTextView(view: $0) }
-        for tv in ordered {
-            tv.applyUnifiedSelectionAppearance(ordered.count > 1)
+        if externalCustomSourceView != nil {
+            let clearExternal = externalCustomClearHandler
+            externalCustomSourceView = nil
+            externalCustomLocalRect = .zero
+            externalCustomClearHandler = nil
+            clearExternal?()
         }
-        activeTextView = firstTV
+        let spansMultiple = ordered.count + orderedTables.count > 1
+            || (logical.map { $0.endRow > $0.startRow } ?? false)
+            || !orderedTables.isEmpty
+        isMultiBlockSelectionActive = spansMultiple
+        isAnnotatingCitation = false
+        suppressFloatingPill = false
+        logicalSelection = logical
+        selectedTextViews = ordered.map { WeakTextView(view: $0) }
+        selectedTableViews = orderedTables.map { WeakTableView(view: $0) }
+        for tv in ordered {
+            tv.applyUnifiedSelectionAppearance(spansMultiple)
+        }
+        if let preservedAnchor {
+            clickAnchor = preservedAnchor
+            selectionEndAnchor = nil
+        }
+        let anchorView = ordered.first
+        activeTextView = anchorView
         selectedText = joined
         selectedPrefix = nil
         selectedSuffix = nil
-        selectionLocalRect = firstTV.boundingRectForSelectedRange(firstTV.selectedRange())
+        if let anchorView {
+            selectionLocalRect = anchorView.boundingRectForSelectedRange(anchorView.selectedRange())
+        } else if let firstTable = orderedTables.first {
+            selectionLocalRect = firstTable.bounds
+        } else {
+            selectionLocalRect = .zero
+        }
         selectionActivationID &+= 1
         selectionVersion &+= 1
         installEventMonitorIfNeeded()
-        installClipBoundsObserverIfNeeded(for: firstTV)
+        if let clipSource: NSView = anchorView ?? orderedTables.first ?? documentHostView {
+            installClipBoundsObserverIfNeeded(for: clipSource)
+        }
         pillHostController?.activate(self)
         publishExternalSelectionIfNeeded()
     }
 
     func clearIfActive(_ textView: NSTextView) {
         if isMultiBlockSelectionActive {
+            if let fr = textView.window?.firstResponder as? NSTextView,
+               fr.isEditable,
+               fr !== textView {
+                clearSelection()
+            }
             return
         }
         guard activeTextView === textView else { return }
         clearSelection()
     }
 
-    func clearSelection() {
+    /// Handles a single `SelectableTextView` being dismantled (e.g. scrolled out of a `LazyVStack`).
+    /// Keeps the logical selection and `clickAnchor` intact while the hosting document remains mounted.
+    func handleTextViewDismantled(_ textView: AlmaSelectableMarkdownText.SelectableTextView) {
+        unregisterTextView(textView)
+        if clickAnchor?.textView === textView {
+            clickAnchor?.textView = nil
+        }
+        if selectionEndAnchor?.textView === textView {
+            selectionEndAnchor?.textView = nil
+        }
+        guard documentHostView?.window != nil else {
+            clearIfActive(textView)
+            return
+        }
+        selectedTextViews.removeAll { $0.view == nil || $0.view === textView }
+        if activeTextView === textView {
+            if let fallback = activeSelectedTextViews.first {
+                activeTextView = fallback
+                selectionLocalRect = fallback.boundingRectForSelectedRange(fallback.selectedRange())
+            } else {
+                activeTextView = nil
+            }
+        }
+    }
+
+    /// Re-applies the active range when `LazyVStack` re-mounts a row on scroll-back.
+    func syncSelectionToNewlyMountedTextView(_ tv: AlmaSelectableMarkdownText.SelectableTextView) {
+        guard tv.tableCellID == nil else { return }
+        guard let logical = logicalSelection,
+              let rowIdx = tv.documentRowIndex else {
+            return
+        }
+        guard tv.window != nil, !tv.bounds.isEmpty else {
+            tv.scheduleDeferredSelectionSync()
+            return
+        }
+        let nsLen = (tv.string as NSString).length
+        guard nsLen > 0 else { return }
+        if rowIdx < logical.startRow || rowIdx > logical.endRow {
+            if tv.selectedRange().length > 0 || tv.isUsingUnifiedSelectionAppearance {
+                tv.isUpdatingFromSwiftUI = true
+                tv.applyUnifiedSelectionAppearance(false)
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+                tv.isUpdatingFromSwiftUI = false
+            }
+            return
+        }
+        // Multi-subview blocks (e.g. blockquotes sharing `rowIdx`) offset within the row.
+        let subOffset = tv.explicitRowCharOffset ?? (documentHostView.map { rowCharOffset(for: tv, in: $0) } ?? 0)
+        let targetRange: NSRange
+        if logical.startRow == logical.endRow {
+            let s = max(0, min(nsLen, logical.startChar - subOffset))
+            let e = max(s, min(nsLen, logical.endChar - subOffset))
+            targetRange = NSRange(location: s, length: e - s)
+        } else if rowIdx == logical.startRow {
+            let s = max(0, min(nsLen, logical.startChar - subOffset))
+            targetRange = NSRange(location: s, length: max(0, nsLen - s))
+        } else if rowIdx == logical.endRow {
+            let e = max(0, min(nsLen, logical.endChar - subOffset))
+            targetRange = NSRange(location: 0, length: e)
+        } else {
+            targetRange = NSRange(location: 0, length: nsLen)
+        }
+        guard targetRange.length > 0 else {
+            if tv.selectedRange().length > 0 || tv.isUsingUnifiedSelectionAppearance {
+                tv.isUpdatingFromSwiftUI = true
+                tv.applyUnifiedSelectionAppearance(false)
+                tv.setSelectedRange(NSRange(location: 0, length: 0))
+                tv.isUpdatingFromSwiftUI = false
+            }
+            return
+        }
+        let spansMultiple = logical.endRow > logical.startRow
+        tv.isUpdatingFromSwiftUI = true
+        tv.applyUnifiedSelectionAppearance(spansMultiple)
+        if tv.selectedRange() != targetRange {
+            tv.setSelectedRange(targetRange)
+        }
+        tv.isUpdatingFromSwiftUI = false
+        if !selectedTextViews.contains(where: { $0.view === tv }) {
+            selectedTextViews.append(WeakTextView(view: tv))
+        }
+        if activeTextView == nil || activeTextView?.window == nil {
+            activeTextView = tv
+            selectionLocalRect = tv.boundingRectForSelectedRange(targetRange)
+            selectionVersion &+= 1
+            installClipBoundsObserverIfNeeded(for: tv)
+            publishExternalSelectionIfNeeded()
+        }
+    }
+
+    fileprivate func syncSelectionToTableView(_ tableView: MarkdownNativeTableRepresentable.TableCanvasNSView) {
+        guard let logical = logicalSelection,
+              let rowIdx = tableView.documentRowIndex else {
+            if tableView.tableLogicalSelectionRange != nil {
+                tableView.applyLogicalTableSelection(nil)
+            }
+            return
+        }
+        guard tableView.window != nil else {
+            tableView.scheduleDeferredSelectionSync()
+            return
+        }
+        if rowIdx < logical.startRow || rowIdx > logical.endRow {
+            if tableView.tableLogicalSelectionRange != nil {
+                tableView.applyLogicalTableSelection(nil)
+            }
+            return
+        }
+        let tableLen = (tableView.tablePlainText() as NSString).length
+        guard tableLen > 0 else { return }
+        let s = (rowIdx == logical.startRow) ? max(0, min(tableLen, logical.startChar)) : 0
+        let e = (rowIdx == logical.endRow) ? max(s, min(tableLen, logical.endChar)) : tableLen
+        guard e > s else { return }
+        let targetRange = NSRange(location: s, length: e - s)
+        if let activeRange = tableView.activeCellPlainTextRange, activeRange == targetRange {
+            return
+        }
+        tableView.applyLogicalTableSelection(targetRange)
+        if !selectedTableViews.contains(where: { $0.view === tableView }) {
+            selectedTableViews.append(WeakTableView(view: tableView))
+        }
+        if activeTextView == nil || activeTextView?.window == nil {
+            selectionLocalRect = tableView.bounds
+            selectionVersion &+= 1
+            installClipBoundsObserverIfNeeded(for: tableView)
+            publishExternalSelectionIfNeeded()
+        }
+    }
+
+    func clearSelection(preservingClickAnchor: Bool = false) {
         removeEventMonitor()
         removeClipBoundsObserver()
         isScrollRefreshScheduled = false
         pillHostView = nil
         let prevActiveTextView = activeTextView
         let prevSelectedTextViews = activeSelectedTextViews
+        let clearExternal = externalCustomClearHandler
+        externalCustomSourceView = nil
+        externalCustomLocalRect = .zero
+        externalCustomClearHandler = nil
         isAnnotatingCitation = false
+        suppressFloatingPill = false
+        logicalSelection = nil
+        if !preservingClickAnchor {
+            clickAnchor = nil
+            selectionEndAnchor = nil
+        }
         clearMultiBlockTextViewHighlights(except: nil)
+        clearAllTableSelections()
         activeTextView?.setSelectedRange(NSRange(location: 0, length: 0))
         prevActiveTextView?.needsDisplay = true
         for tv in prevSelectedTextViews {
@@ -7317,6 +8136,7 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         }
         activeTextView = nil
         selectedTextViews = []
+        selectedTableViews = []
         isMultiBlockSelectionActive = false
         selectedText = ""
         selectedPrefix = nil
@@ -7324,9 +8144,72 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         selectionLocalRect = .zero
         selectionActivationID &+= 1
         selectionVersion &+= 1
+        clearExternal?()
         pillHostController?.deactivateIfActive(self)
-        AlmaActiveSelectionRegistry.shared.deactivateIfActive(self)
+        if !preservingClickAnchor || clickAnchor == nil {
+            AlmaActiveSelectionRegistry.shared.deactivateIfActive(self)
+        }
         onExternalSelectionChanged?(nil)
+    }
+
+    /// Registers a non-`NSTextView` selection (such as rendered Mermaid diagram text) so it shares the
+    /// floating selection pill, external Viewer overlay, and cross-block exclusivity with Markdown text.
+    func updateExternalCustomSelection(
+        text: String,
+        localRect: CGRect,
+        from sourceView: NSView,
+        suppressFloatingPill: Bool = false,
+        onClear: @escaping () -> Void
+    ) {
+        if let hostWindow = documentHostView?.window,
+           let sourceWindow = sourceView.window,
+           hostWindow !== sourceWindow {
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            clearExternalCustomSelectionIfActive(from: sourceView)
+            return
+        }
+        AlmaActiveSelectionRegistry.shared.activate(self)
+        if externalCustomSourceView !== sourceView {
+            let prevClear = externalCustomClearHandler
+            externalCustomSourceView = nil
+            externalCustomClearHandler = nil
+            prevClear?()
+        }
+        clearMultiBlockTextViewHighlights(except: nil)
+        clearAllTableSelections()
+        activeTextView = nil
+        selectedTextViews = []
+        selectedTableViews = []
+        isMultiBlockSelectionActive = false
+        isAnnotatingCitation = false
+        self.suppressFloatingPill = suppressFloatingPill
+        logicalSelection = nil
+        clickAnchor = nil
+        selectionEndAnchor = nil
+        externalCustomSourceView = sourceView
+        externalCustomLocalRect = localRect
+        externalCustomClearHandler = onClear
+        selectedText = trimmed
+        selectedPrefix = nil
+        selectedSuffix = nil
+        selectionLocalRect = localRect
+        selectionActivationID &+= 1
+        selectionVersion &+= 1
+        installEventMonitorIfNeeded()
+        installClipBoundsObserverIfNeeded(for: sourceView)
+        if !suppressFloatingPill {
+            pillHostController?.activate(self)
+            publishExternalSelectionIfNeeded()
+        }
+    }
+
+    func clearExternalCustomSelectionIfActive(from sourceView: NSView) {
+        guard externalCustomSourceView === sourceView else { return }
+        externalCustomClearHandler = nil
+        clearSelection()
     }
 
     func copySelectedTextToPasteboard() {
@@ -7339,7 +8222,9 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     func beginCitationAnnotation() {
         let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !snippet.isEmpty, onCiteSelection != nil else { return }
+        suppressFloatingPill = false
         isAnnotatingCitation = true
+        pillHostController?.activate(self)
         refreshSelectionTextViewsDisplay()
     }
 
@@ -7367,6 +8252,40 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             box.view?.needsDisplay = true
         }
     }
+
+    func makeExternalSelectionMenuItems() -> [NSMenuItem] {
+        var customItems: [NSMenuItem] = []
+        if onViewerAskSelection != nil {
+            let item = NSMenuItem(title: L("Ask Agent…", "向 Agent 提问…"), action: #selector(handleMenuViewerAsk(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+            customItems.append(item)
+        }
+        if onViewerQuoteSelection != nil {
+            let item = NSMenuItem(title: L("Insert Selection into Agent Thread", "插入到 Agent 会话输入框"), action: #selector(handleMenuViewerQuote(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: "text.quote", accessibilityDescription: nil)
+            customItems.append(item)
+        }
+        if onAskSelection != nil || onCiteSelection != nil {
+            let item = NSMenuItem(title: L("Cite & Ask in Thread", "引用并在当前会话提问"), action: #selector(handleMenuCiteAndAsk(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: "quote.bubble", accessibilityDescription: nil)
+            customItems.append(item)
+        }
+        if onSideChatSelection != nil {
+            let item = NSMenuItem(title: L("Ask in Side Chat", "Side Chat（旁聊）"), action: #selector(handleMenuSideChat(_:)), keyEquivalent: "")
+            item.target = self
+            item.image = NSImage(systemSymbolName: "rectangle.split.2x1", accessibilityDescription: nil)
+            customItems.append(item)
+        }
+        return customItems
+    }
+
+    @objc private func handleMenuViewerAsk(_ sender: Any?) { triggerViewerAsk() }
+    @objc private func handleMenuViewerQuote(_ sender: Any?) { triggerViewerQuote() }
+    @objc private func handleMenuCiteAndAsk(_ sender: Any?) { triggerAsk() }
+    @objc private func handleMenuSideChat(_ sender: Any?) { triggerSideChat() }
 
     func triggerAsk() {
         let snippet = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7411,20 +8330,81 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             }
             return
         }
-        let all = discoverSelectableTextViews(in: host)
-        guard !all.isEmpty else { return }
-        var selected: [AlmaSelectableMarkdownText.SelectableTextView] = []
-        for tv in all {
-            let len = (tv.string as NSString).length
-            if len > 0 {
-                tv.setSelectedRange(NSRange(location: 0, length: len))
-                selected.append(tv)
+        let elements = discoverSelectableElements(in: host)
+        guard !elements.isEmpty || documentRowCount > 0 else { return }
+        var selectedTVs: [AlmaSelectableMarkdownText.SelectableTextView] = []
+        var selectedTables: [MarkdownNativeTableRepresentable.TableCanvasNSView] = []
+        for elem in elements {
+            switch elem {
+            case let .textView(tv, _):
+                let len = (tv.string as NSString).length
+                if len > 0 {
+                    tv.setSelectedRange(NSRange(location: 0, length: len))
+                    selectedTVs.append(tv)
+                }
+            case let .table(tbl, _):
+                let len = (tbl.tablePlainText() as NSString).length
+                if len > 0 {
+                    tbl.applyLogicalTableSelection(NSRange(location: 0, length: len))
+                    selectedTables.append(tbl)
+                }
             }
         }
-        if let first = selected.first {
+        if let first = selectedTVs.first {
             (host.window ?? first.window)?.makeFirstResponder(first)
         }
-        updateMultiBlockSelection(selected)
+        let logicalBounds: (startRow: Int, startChar: Int, endRow: Int, endChar: Int)? = {
+            if documentRowCount > 0, let resolver = documentPlainTextResolver {
+                var firstRow: Int?
+                var lastRow: Int?
+                var lastLen = 0
+                for r in 0..<documentRowCount {
+                    if let plain = resolver(r), !plain.isEmpty {
+                        if firstRow == nil { firstRow = r }
+                        lastRow = r
+                        lastLen = (plain as NSString).length
+                    }
+                }
+                if let firstRow, let lastRow {
+                    return (firstRow, 0, lastRow, lastLen)
+                }
+            }
+            if let firstRow = elements.first?.rowIndex, let lastRow = elements.last?.rowIndex {
+                let lastLen: Int = switch elements.last {
+                case let .textView(tv, _): (tv.string as NSString).length
+                case let .table(tbl, _): (tbl.tablePlainText() as NSString).length
+                case nil: 0
+                }
+                return (firstRow, 0, lastRow, lastLen)
+            }
+            return nil
+        }()
+        if let bounds = logicalBounds {
+            clickAnchor = SelectionAnchor(
+                textView: selectedTVs.first,
+                mountGeneration: selectedTVs.first?.mountGeneration ?? 0,
+                tableCellID: selectedTVs.first?.tableCellID,
+                rowIndex: bounds.startRow,
+                charIndex: bounds.startChar,
+                rowCharOffset: 0,
+                docPoint: elements.first?.frame.origin ?? .zero,
+                preferTrailing: false
+            )
+            selectionEndAnchor = SelectionAnchor(
+                textView: selectedTVs.last,
+                mountGeneration: selectedTVs.last?.mountGeneration ?? 0,
+                tableCellID: selectedTVs.last?.tableCellID,
+                rowIndex: bounds.endRow,
+                charIndex: bounds.endChar,
+                rowCharOffset: 0,
+                docPoint: elements.last.map { CGPoint(x: $0.frame.maxX, y: $0.frame.maxY) } ?? .zero,
+                preferTrailing: true
+            )
+        } else {
+            clickAnchor = nil
+            selectionEndAnchor = nil
+        }
+        updateMultiBlockSelection(selectedTVs, selectedTables: selectedTables, logicalBounds: logicalBounds)
     }
 
     func trackDragSelection(
@@ -7446,25 +8426,88 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
         let initialWinPt = locationInTargetWindow(for: initialEvent)
         let clickDocPt = host.convert(initialWinPt, from: nil)
-        // Shift+click extends the current selection (across blocks) from its far end, like a native text view;
-        // subsequent drags keep that anchor.
-        let shiftAnchor = initialEvent.modifierFlags.contains(.shift)
-            ? shiftExtendAnchorDocPoint(in: host, clickDocPt: clickDocPt)
-            : nil
-        let startDocPt = shiftAnchor ?? clickDocPt
-        let startCharIdx: Int = {
-            guard let startTV else { return 0 }
-            let local = startTV.convert(initialWinPt, from: nil)
-            return startTV.characterIndexForInsertion(at: local)
+        let isShiftClick = initialEvent.modifierFlags.contains(.shift)
+        let hitTable: MarkdownNativeTableRepresentable.TableCanvasNSView? = {
+            guard startTV == nil else { return nil }
+            return discoverRegisteredTableViews(in: host).first {
+                $0.frame.insetBy(dx: -4, dy: -4).contains(clickDocPt)
+            }?.view
         }()
-        let startFrameInHost = startTV.map { host.convert($0.bounds, from: $0) } ?? .zero
-        var multiBlockActive = (startTV == nil) || shiftAnchor != nil
+        let startCharIdx: Int = {
+            if let startTV {
+                let local = startTV.convert(initialWinPt, from: nil)
+                return startTV.characterIndexForInsertion(at: local)
+            }
+            if let hitTable {
+                return hitTable.tableCharIndex(at: clickDocPt, in: host)
+            }
+            return 0
+        }()
+        let startRowIdx = startTV?.documentRowIndex
+            ?? hitTable?.documentRowIndex
+            ?? nearestRowIndex(forDocPoint: clickDocPt, in: host)
+        let startRowOffset = startTV.map { $0.explicitRowCharOffset ?? rowCharOffset(for: $0, in: host) } ?? 0
+        let startTableCellID = startTV?.tableCellID ?? hitTable?.cellID(at: clickDocPt, in: host)
+        let pendingOrigin = SelectionAnchor(
+            textView: startTV,
+            mountGeneration: startTV?.mountGeneration ?? 0,
+            tableCellID: startTableCellID,
+            rowIndex: startRowIdx,
+            charIndex: startCharIdx,
+            rowCharOffset: startRowOffset,
+            docPoint: clickDocPt,
+            preferTrailing: false
+        )
 
-        if let startTV, !initialEvent.modifierFlags.contains(.shift) {
-            clearMultiBlockTextViewHighlights(except: startTV)
+        // Shift+click extends from the stored click/selection anchor (survives scrolling & LazyVStack dismantles);
+        // subsequent drags keep that same anchor.
+        let resolvedShift = isShiftClick
+            ? resolveShiftAnchor(in: host, clickDocPt: clickDocPt, clickRowIndex: startRowIdx)
+            : nil
+        let activeOrigin: SelectionAnchor = switch resolvedShift {
+        case let .mounted(_, anchor), let .unmounted(_, anchor): anchor
+        case nil: pendingOrigin
         }
-        if let shiftAnchor {
-            applyMultiBlockDrag(in: host, startDocPt: shiftAnchor, curDocPt: clickDocPt)
+        let startDocPt: CGPoint = switch resolvedShift {
+        case let .mounted(pt, _): pt
+        case let .unmounted(vPt, _): vPt
+        case nil: clickDocPt
+        }
+        let pinnedOriginChar: PinnedTextViewChar? = {
+            if let tv = isAnchorTextViewValid(activeOrigin, in: host) {
+                return PinnedTextViewChar(
+                    tv: tv,
+                    mountGeneration: tv.mountGeneration,
+                    rowIndex: tv.documentRowIndex,
+                    charIndex: activeOrigin.charIndex
+                )
+            }
+            return nil
+        }()
+        let pinnedCurChar: PinnedTextViewChar? = startTV.map {
+            PinnedTextViewChar(
+                tv: $0,
+                mountGeneration: $0.mountGeneration,
+                rowIndex: $0.documentRowIndex,
+                charIndex: startCharIdx
+            )
+        }
+        let startFrameInHost = startTV.map { host.convert($0.bounds, from: $0) } ?? .zero
+        var multiBlockActive = (startTV == nil) || resolvedShift != nil
+
+        if let startTV, !isShiftClick {
+            clearMultiBlockTextViewHighlights(except: startTV)
+            clearAllTableSelections()
+        }
+        if resolvedShift != nil {
+            applyMultiBlockDrag(
+                in: host,
+                startDocPt: startDocPt,
+                curDocPt: clickDocPt,
+                pinnedAnchor: pinnedOriginChar,
+                pinnedCur: pinnedCurChar,
+                originAnchor: activeOrigin
+            )
         }
 
         isTrackingDragSelection = true
@@ -7488,7 +8531,9 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 if !multiBlockActive, let startTV {
                     let verticallyInsideStart = curDocPt.y >= startFrameInHost.minY - 3
                         && curDocPt.y <= startFrameInHost.maxY + 3
-                    if verticallyInsideStart {
+                    let horizontallyInsideCell = startTV.tableCellID == nil
+                        || (curDocPt.x >= startFrameInHost.minX - 4 && curDocPt.x <= startFrameInHost.maxX + 4)
+                    if verticallyInsideStart && horizontallyInsideCell {
                         let local = startTV.convert(curWinPt, from: nil)
                         let curIdx = startTV.characterIndexForInsertion(at: local)
                         let loc = min(startCharIdx, curIdx)
@@ -7499,10 +8544,20 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                     multiBlockActive = true
                 }
 
+                // Refresh `startDocPt` from `activeOrigin.textView` if still mounted (handles dynamic row layout shifts).
+                let liveStartDocPt: CGPoint = {
+                    if let tv = self.isAnchorTextViewValid(activeOrigin, in: host),
+                       let pt = tv.characterBoundaryAnchor(activeOrigin.charIndex, trailing: activeOrigin.preferTrailing, in: host)?.point {
+                        return pt
+                    }
+                    return startDocPt
+                }()
                 self.applyMultiBlockDrag(
                     in: host,
-                    startDocPt: startDocPt,
-                    curDocPt: curDocPt
+                    startDocPt: liveStartDocPt,
+                    curDocPt: curDocPt,
+                    pinnedAnchor: pinnedOriginChar,
+                    originAnchor: activeOrigin
                 )
 
             case .leftMouseUp:
@@ -7514,32 +8569,69 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                         ? ns.substring(with: range)
                         : ""
                     if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        self.clearSelection()
+                        self.clearSelection(preservingClickAnchor: false)
+                        startTV.setSelectedRange(NSRange(location: startCharIdx, length: 0))
+                        self.clickAnchor = pendingOrigin
+                        AlmaActiveSelectionRegistry.shared.activate(self)
                         window.makeFirstResponder(startTV)
                     } else {
                         window.makeFirstResponder(startTV)
                         let rect = startTV.boundingRectForSelectedRange(range)
-                        self.updateSelection(text: raw, localRect: rect, from: startTV)
+                        self.updateSelection(text: raw, localRect: rect, from: startTV, preservingAnchor: activeOrigin)
                     }
                 } else {
-                    let all = self.discoverSelectableTextViews(in: host)
-                    let selected = all.filter { tv in
+                    let elements = self.discoverSelectableElements(in: host)
+                    let allTVs: [AlmaSelectableMarkdownText.SelectableTextView] = elements.compactMap {
+                        if case let .textView(tv, _) = $0 { return tv }
+                        return nil
+                    }
+                    let selectedTVs = allTVs.filter { tv in
                         let r = tv.selectedRange()
                         guard r.location != NSNotFound, r.length > 0 else { return false }
                         let ns = tv.string as NSString
                         guard r.location + r.length <= ns.length else { return false }
                         return !ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     }
-                    if selected.isEmpty {
-                        self.clearSelection()
+                    let selectedTables: [MarkdownNativeTableRepresentable.TableCanvasNSView] = elements.compactMap {
+                        guard case let .table(tbl, _) = $0,
+                              let sub = tbl.selectedTableSubstring(),
+                              !sub.isEmpty else { return nil }
+                        return tbl
+                    }
+                    if selectedTVs.isEmpty && selectedTables.isEmpty {
+                        self.clearSelection(preservingClickAnchor: isShiftClick)
+                        if !isShiftClick {
+                            self.clickAnchor = (startTV != nil || hitTable != nil) ? pendingOrigin : nil
+                            if self.clickAnchor != nil {
+                                AlmaActiveSelectionRegistry.shared.activate(self)
+                            }
+                        }
                         if let startTV {
+                            startTV.setSelectedRange(NSRange(location: startCharIdx, length: 0))
                             window.makeFirstResponder(startTV)
                         }
                     } else {
-                        if let first = selected.first {
+                        if let first = selectedTVs.first {
                             window.makeFirstResponder(first)
+                        } else if let firstTbl = selectedTables.first {
+                            window.makeFirstResponder(firstTbl)
                         }
-                        if selected.count == 1, let only = selected.first {
+                        let logicalBounds = self.computeLogicalBounds(
+                            selectedTVs: selectedTVs,
+                            selectedTables: selectedTables,
+                            allMountedTVs: allTVs,
+                            allElements: elements,
+                            originAnchor: activeOrigin,
+                            host: host
+                        )
+                        let spansUnmountedRows = logicalBounds.map { bounds in
+                            var mountedRows = Set(selectedTVs.compactMap(\.documentRowIndex))
+                            for tbl in selectedTables {
+                                if let r = tbl.documentRowIndex { mountedRows.insert(r) }
+                            }
+                            return (bounds.startRow...bounds.endRow).contains { !mountedRows.contains($0) }
+                        } ?? false
+                        if selectedTables.isEmpty, selectedTVs.count == 1, !spansUnmountedRows, let only = selectedTVs.first {
                             let r = only.selectedRange()
                             let ns = only.string as NSString
                             guard r.location != NSNotFound, r.length > 0, r.location + r.length <= ns.length else {
@@ -7548,9 +8640,14 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                             }
                             let raw = ns.substring(with: r)
                             let rect = only.boundingRectForSelectedRange(r)
-                            self.updateSelection(text: raw, localRect: rect, from: only)
+                            self.updateSelection(text: raw, localRect: rect, from: only, preservingAnchor: activeOrigin)
                         } else {
-                            self.updateMultiBlockSelection(selected)
+                            self.updateMultiBlockSelection(
+                                selectedTVs,
+                                selectedTables: selectedTables,
+                                preservingAnchor: activeOrigin,
+                                logicalBounds: logicalBounds
+                            )
                         }
                     }
                 }
@@ -7559,6 +8656,271 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 break
             }
         }
+    }
+
+    private func resolveShiftAnchor(
+        in host: NSView,
+        clickDocPt: CGPoint,
+        clickRowIndex: Int?
+    ) -> ResolvedShiftAnchor? {
+        if let anchor = clickAnchor {
+            // If selection came from double-click / Select All, pick the far end relative to `clickDocPt` or row.
+            if let endAnchor = selectionEndAnchor {
+                if let startTV = isAnchorTextViewValid(anchor, in: host),
+                   let endTV = isAnchorTextViewValid(endAnchor, in: host),
+                   let startRes = startTV.characterBoundaryAnchor(anchor.charIndex, trailing: false, in: host),
+                   let endRes = endTV.characterBoundaryAnchor(endAnchor.charIndex, trailing: true, in: host) {
+                    let clickBeforeStart = clickDocPt.y < startRes.lineRect.minY
+                        || (clickDocPt.y <= startRes.lineRect.maxY && clickDocPt.x < startRes.point.x)
+                    return clickBeforeStart
+                        ? .mounted(point: endRes.point, anchor: endAnchor)
+                        : .mounted(point: startRes.point, anchor: anchor)
+                }
+                if let anchorRow = anchor.rowIndex,
+                   let targetRow = clickRowIndex ?? nearestRowIndex(forDocPoint: clickDocPt, in: host),
+                   targetRow < anchorRow {
+                    if let endTV = isAnchorTextViewValid(endAnchor, in: host),
+                       let endRes = endTV.characterBoundaryAnchor(endAnchor.charIndex, trailing: endAnchor.preferTrailing, in: host) {
+                        return .mounted(point: endRes.point, anchor: endAnchor)
+                    }
+                    return .unmounted(virtualPoint: CGPoint(x: 100_000, y: 1_000_000), anchor: endAnchor)
+                }
+            }
+            if let tv = isAnchorTextViewValid(anchor, in: host),
+               let res = tv.characterBoundaryAnchor(anchor.charIndex, trailing: anchor.preferTrailing, in: host) {
+                return .mounted(point: res.point, anchor: anchor)
+            }
+            if let rowIdx = anchor.rowIndex {
+                if anchor.tableCellID != nil {
+                    if let tableView = discoverRegisteredTableViews(in: host).first(where: { $0.view.documentRowIndex == rowIdx })?.view,
+                       let res = tableView.characterBoundaryAnchor(
+                           forTableCharIndex: anchor.rowCharOffset + anchor.charIndex,
+                           trailing: anchor.preferTrailing,
+                           in: host
+                       ) {
+                        return .mounted(point: res.point, anchor: anchor)
+                    }
+                } else {
+                    let sameRowTVs = discoverSelectableTextViews(in: host).filter { $0.documentRowIndex == rowIdx }
+                    if !sameRowTVs.isEmpty {
+                        let targetCharInRow = anchor.rowCharOffset + anchor.charIndex
+                        var runningOffset = 0
+                        var matchedTV: AlmaSelectableMarkdownText.SelectableTextView?
+                        var localChar = anchor.charIndex
+                        for candidate in sameRowTVs where candidate.tableCellID == nil {
+                            let len = (candidate.string as NSString).length
+                            if targetCharInRow <= runningOffset + len {
+                                matchedTV = candidate
+                                localChar = max(0, min(len, targetCharInRow - runningOffset))
+                                break
+                            }
+                            runningOffset += len + 2
+                        }
+                        if let mounted = matchedTV,
+                           let res = mounted.characterBoundaryAnchor(localChar, trailing: anchor.preferTrailing, in: host) {
+                            var updated = anchor
+                            updated.textView = mounted
+                            updated.mountGeneration = mounted.mountGeneration
+                            updated.charIndex = localChar
+                            updated.rowCharOffset = runningOffset
+                            return .mounted(point: res.point, anchor: updated)
+                        }
+                    }
+                }
+                if let targetRow = clickRowIndex ?? nearestRowIndex(forDocPoint: clickDocPt, in: host) {
+                    let anchorIsAbove = rowIdx < targetRow
+                    let virtualPt = anchorIsAbove
+                        ? CGPoint(x: 0, y: -1_000_000)
+                        : CGPoint(x: 100_000, y: 1_000_000)
+                    return .unmounted(virtualPoint: virtualPt, anchor: anchor)
+                }
+            }
+            return .mounted(point: anchor.docPoint, anchor: anchor)
+        }
+        if let fallbackPt = shiftExtendAnchorDocPoint(in: host, clickDocPt: clickDocPt) {
+            let fallbackAnchor = SelectionAnchor(
+                textView: nil,
+                rowIndex: nearestRowIndex(forDocPoint: fallbackPt, in: host),
+                charIndex: 0,
+                rowCharOffset: 0,
+                docPoint: fallbackPt
+            )
+            return .mounted(point: fallbackPt, anchor: fallbackAnchor)
+        }
+        return nil
+    }
+
+    private func computeLogicalBounds(
+        selectedTVs: [AlmaSelectableMarkdownText.SelectableTextView],
+        selectedTables: [MarkdownNativeTableRepresentable.TableCanvasNSView],
+        allMountedTVs: [AlmaSelectableMarkdownText.SelectableTextView],
+        allElements: [DragElement],
+        originAnchor: SelectionAnchor,
+        host: NSView
+    ) -> (startRow: Int, startChar: Int, endRow: Int, endChar: Int)? {
+        let selectedRowEndpoints: [(row: Int, startChar: Int, endChar: Int)] = {
+            var list: [(row: Int, startChar: Int, endChar: Int)] = []
+            for tv in selectedTVs {
+                guard let row = tv.documentRowIndex else { continue }
+                let r = tv.selectedRange()
+                let subOff = tv.explicitRowCharOffset ?? rowCharOffset(for: tv, in: host, precomputedAll: allMountedTVs)
+                list.append((row, subOff + r.location, subOff + r.location + r.length))
+            }
+            for tbl in selectedTables {
+                guard let row = tbl.documentRowIndex, let r = tbl.tableLogicalSelectionRange, r.length > 0 else { continue }
+                list.append((row, r.location, r.location + r.length))
+            }
+            return list.sorted { lhs, rhs in
+                if lhs.row != rhs.row { return lhs.row < rhs.row }
+                return lhs.startChar < rhs.startChar
+            }
+        }()
+        guard let firstSel = selectedRowEndpoints.first,
+              let lastSel = selectedRowEndpoints.last else {
+            return nil
+        }
+        let allRowIndices = allElements.compactMap(\.rowIndex)
+        let firstMountedRow = allRowIndices.min() ?? firstSel.row
+        let lastMountedRow = allRowIndices.max() ?? lastSel.row
+        if let originRow = originAnchor.rowIndex {
+            let originCharInRow = originAnchor.rowCharOffset + originAnchor.charIndex
+            if originRow < firstMountedRow {
+                return (originRow, originCharInRow, lastSel.row, lastSel.endChar)
+            }
+            if originRow > lastMountedRow {
+                return (firstSel.row, firstSel.startChar, originRow, originCharInRow)
+            }
+        }
+        return (firstSel.row, firstSel.startChar, lastSel.row, lastSel.endChar)
+    }
+
+    private func resolveJoinedSelectedText(
+        mountedOrdered: [AlmaSelectableMarkdownText.SelectableTextView],
+        mountedTables: [MarkdownNativeTableRepresentable.TableCanvasNSView] = [],
+        logical: LogicalSelection?
+    ) -> String {
+        guard let logical, logical.endRow >= logical.startRow, documentPlainTextResolver != nil else {
+            var items: [String] = mountedOrdered.compactMap { Self.selectedSubstring(in: $0) }
+            items.append(contentsOf: mountedTables.compactMap { $0.selectedTableSubstring() })
+            return items.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var byRow: [Int: [AlmaSelectableMarkdownText.SelectableTextView]] = [:]
+        for tv in mountedOrdered {
+            if let rowIdx = tv.documentRowIndex {
+                byRow[rowIdx, default: []].append(tv)
+            }
+        }
+        var tableByRow: [Int: MarkdownNativeTableRepresentable.TableCanvasNSView] = [:]
+        for tbl in mountedTables {
+            if let rowIdx = tbl.documentRowIndex {
+                tableByRow[rowIdx] = tbl
+            }
+        }
+        var chunks: [String] = []
+        for rowIdx in logical.startRow...logical.endRow {
+            if let tbl = tableByRow[rowIdx], let sub = tbl.selectedTableSubstring() {
+                chunks.append(sub)
+            } else if let tvs = byRow[rowIdx], !tvs.isEmpty {
+                let isSingleTableCellWithWiderLogical = tvs.count == 1
+                    && tvs[0].tableCellID != nil
+                    && (logical.endRow > logical.startRow
+                        || logical.startChar != (tvs[0].explicitRowCharOffset ?? 0) + tvs[0].selectedRange().location
+                        || logical.endChar != (tvs[0].explicitRowCharOffset ?? 0) + NSMaxRange(tvs[0].selectedRange()))
+                if isSingleTableCellWithWiderLogical, let plain = documentPlainTextResolver?(rowIdx) {
+                    let ns = plain as NSString
+                    let start = (rowIdx == logical.startRow) ? max(0, min(ns.length, logical.startChar)) : 0
+                    let end = (rowIdx == logical.endRow) ? max(start, min(ns.length, logical.endChar)) : ns.length
+                    if end > start {
+                        let sub = Self.safeUTF16Substring(in: ns, range: NSRange(location: start, length: end - start))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !sub.isEmpty { chunks.append(sub) }
+                    }
+                } else {
+                    for tv in tvs {
+                        if let sub = Self.selectedSubstring(in: tv) {
+                            chunks.append(sub)
+                        }
+                    }
+                }
+            } else if let plain = documentPlainTextResolver?(rowIdx) {
+                let ns = plain as NSString
+                let start = (rowIdx == logical.startRow) ? max(0, min(ns.length, logical.startChar)) : 0
+                let end = (rowIdx == logical.endRow) ? max(start, min(ns.length, logical.endChar)) : ns.length
+                if end > start {
+                    let sub = Self.safeUTF16Substring(in: ns, range: NSRange(location: start, length: end - start))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !sub.isEmpty {
+                        chunks.append(sub)
+                    }
+                }
+            }
+        }
+        return chunks.joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func selectedSubstring(in tv: NSTextView) -> String? {
+        let range = tv.selectedRange()
+        let ns = tv.string as NSString
+        guard range.location != NSNotFound, range.length > 0, range.location + range.length <= ns.length else {
+            return nil
+        }
+        let sub = ns.substring(with: range).trimmingCharacters(in: .whitespacesAndNewlines)
+        return sub.isEmpty ? nil : sub
+    }
+
+    private func rowCharOffset(
+        for target: AlmaSelectableMarkdownText.SelectableTextView,
+        in host: NSView,
+        precomputedAll: [AlmaSelectableMarkdownText.SelectableTextView]? = nil
+    ) -> Int {
+        if let explicit = target.explicitRowCharOffset {
+            return explicit
+        }
+        guard let rowIdx = target.documentRowIndex else { return 0 }
+        // Fast path: most rows only mount 1 text view; skip coordinate conversion & sorting.
+        var candidateCount = 0
+        for box in registeredTextViews.values {
+            if let tv = box.view, tv.documentRowIndex == rowIdx {
+                candidateCount += 1
+                if candidateCount > 1 { break }
+            }
+        }
+        guard candidateCount > 1 else { return 0 }
+        let all = precomputedAll ?? discoverSelectableTextViews(in: host)
+        let sameRow = all.filter { $0.documentRowIndex == rowIdx }
+        guard sameRow.count > 1 else { return 0 }
+        var offset = 0
+        for tv in sameRow {
+            if tv === target { break }
+            offset += (tv.string as NSString).length + 2
+        }
+        return offset
+    }
+
+    private func nearestRowIndex(forDocPoint point: CGPoint, in host: NSView) -> Int? {
+        let all = discoverSelectableElements(in: host)
+        guard !all.isEmpty else { return nil }
+        if let exact = all.firstIndex(where: { $0.frame.insetBy(dx: -8, dy: -6).contains(point) }) {
+            return all[exact].rowIndex
+        }
+        var bestIdx: Int?
+        var bestDist: CGFloat = .greatestFiniteMagnitude
+        for (idx, elem) in all.enumerated() where elem.rowIndex != nil {
+            let frame = elem.frame
+            let dy: CGFloat
+            if point.y < frame.minY {
+                dy = frame.minY - point.y
+            } else if point.y > frame.maxY {
+                dy = point.y - frame.maxY
+            } else {
+                dy = 0
+            }
+            if dy < bestDist {
+                bestDist = dy
+                bestIdx = idx
+            }
+        }
+        return bestIdx.flatMap { all[$0].rowIndex }
     }
 
     /// Far end of the current selection relative to `clickDocPt` (selection end when clicking before its start,
@@ -7593,60 +8955,119 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         return clickBeforeStart ? end.point : start.point
     }
 
+    private struct PinnedTextViewChar {
+        let tv: AlmaSelectableMarkdownText.SelectableTextView
+        let mountGeneration: Int
+        let rowIndex: Int?
+        let charIndex: Int
+    }
+
     private func applyMultiBlockDrag(
         in host: NSView,
         startDocPt: CGPoint,
-        curDocPt: CGPoint
+        curDocPt: CGPoint,
+        pinnedAnchor: PinnedTextViewChar? = nil,
+        pinnedCur: PinnedTextViewChar? = nil,
+        originAnchor: SelectionAnchor? = nil
     ) {
-        let all = discoverSelectableTextViews(in: host)
-        guard !all.isEmpty else { return }
+        let elements = discoverSelectableElements(in: host)
+        guard !elements.isEmpty else { return }
 
-        let frames: [CGRect] = all.map { host.convert($0.bounds, from: $0) }
-        let draggingBackward = curDocPt.y < startDocPt.y
-            || (abs(curDocPt.y - startDocPt.y) < 1 && curDocPt.x < startDocPt.x)
+        let frames = elements.map(\.frame)
+        let draggingBackward = curDocPt.y < startDocPt.y - 1
+            || (abs(curDocPt.y - startDocPt.y) <= 1 && curDocPt.x < startDocPt.x)
         let topPt = draggingBackward ? curDocPt : startDocPt
         let bottomPt = draggingBackward ? startDocPt : curDocPt
+        let topPinned = draggingBackward ? pinnedCur : pinnedAnchor
+        let bottomPinned = draggingBackward ? pinnedAnchor : pinnedCur
 
         let topIdx = findEndpointTextViewIndex(point: topPt, frames: frames, pickFirstAfter: true)
         let bottomIdx = findEndpointTextViewIndex(point: bottomPt, frames: frames, pickFirstAfter: false)
 
         guard let topIdx, let bottomIdx, topIdx <= bottomIdx else {
-            for tv in all {
-                tv.applyUnifiedSelectionAppearance(false)
-                tv.setSelectedRange(NSRange(location: 0, length: 0))
+            for elem in elements {
+                switch elem {
+                case let .textView(tv, _):
+                    tv.applyUnifiedSelectionAppearance(false)
+                    tv.setSelectedRange(NSRange(location: 0, length: 0))
+                case let .table(tbl, _):
+                    tbl.applyLogicalTableSelection(nil)
+                }
             }
             return
         }
 
-        for (idx, tv) in all.enumerated() {
+        func charIndex(for tv: AlmaSelectableMarkdownText.SelectableTextView, docPt: CGPoint, pinned: PinnedTextViewChar?) -> Int {
             let nsLen = (tv.string as NSString).length
-            guard nsLen > 0 else {
-                tv.setSelectedRange(NSRange(location: 0, length: 0))
-                continue
+            if let pinned,
+               pinned.tv === tv,
+               tv.mountGeneration == pinned.mountGeneration,
+               tv.documentRowIndex == pinned.rowIndex {
+                return max(0, min(nsLen, pinned.charIndex))
             }
-            if idx < topIdx || idx > bottomIdx {
-                tv.applyUnifiedSelectionAppearance(false)
-                tv.setSelectedRange(NSRange(location: 0, length: 0))
-            } else if topIdx == bottomIdx {
-                let p1 = tv.convert(topPt, from: host)
-                let p2 = tv.convert(bottomPt, from: host)
-                let i1 = tv.characterIndexForInsertion(at: p1)
-                let i2 = tv.characterIndexForInsertion(at: p2)
-                tv.applyUnifiedSelectionAppearance(false)
-                tv.setSelectedRange(NSRange(location: min(i1, i2), length: abs(i2 - i1)))
-            } else if idx == topIdx {
-                let p = tv.convert(topPt, from: host)
-                let startChar = min(nsLen, max(0, tv.characterIndexForInsertion(at: p)))
-                tv.applyUnifiedSelectionAppearance(true)
-                tv.setSelectedRange(NSRange(location: startChar, length: max(0, nsLen - startChar)))
-            } else if idx == bottomIdx {
-                let p = tv.convert(bottomPt, from: host)
-                let endChar = min(nsLen, max(0, tv.characterIndexForInsertion(at: p)))
-                tv.applyUnifiedSelectionAppearance(true)
-                tv.setSelectedRange(NSRange(location: 0, length: endChar))
-            } else {
-                tv.applyUnifiedSelectionAppearance(true)
-                tv.setSelectedRange(NSRange(location: 0, length: nsLen))
+            let local = tv.convert(docPt, from: host)
+            return max(0, min(nsLen, tv.characterIndexForInsertion(at: local)))
+        }
+
+        func tableChar(for tbl: MarkdownNativeTableRepresentable.TableCanvasNSView, docPt: CGPoint, isStartEndpoint: Bool) -> Int {
+            if let originAnchor,
+               originAnchor.tableCellID != nil,
+               originAnchor.rowIndex == tbl.documentRowIndex,
+               ((isStartEndpoint && !draggingBackward) || (!isStartEndpoint && draggingBackward)) {
+                return max(0, min((tbl.tablePlainText() as NSString).length, originAnchor.rowCharOffset + originAnchor.charIndex))
+            }
+            return tbl.tableCharIndex(at: docPt, in: host)
+        }
+
+        for (idx, elem) in elements.enumerated() {
+            switch elem {
+            case let .textView(tv, _):
+                let nsLen = (tv.string as NSString).length
+                guard nsLen > 0 else {
+                    tv.setSelectedRange(NSRange(location: 0, length: 0))
+                    continue
+                }
+                if idx < topIdx || idx > bottomIdx {
+                    tv.applyUnifiedSelectionAppearance(false)
+                    tv.setSelectedRange(NSRange(location: 0, length: 0))
+                } else if topIdx == bottomIdx {
+                    let i1 = charIndex(for: tv, docPt: topPt, pinned: topPinned)
+                    let i2 = charIndex(for: tv, docPt: bottomPt, pinned: bottomPinned)
+                    tv.applyUnifiedSelectionAppearance(false)
+                    tv.setSelectedRange(NSRange(location: min(i1, i2), length: abs(i2 - i1)))
+                } else if idx == topIdx {
+                    let startChar = charIndex(for: tv, docPt: topPt, pinned: topPinned)
+                    tv.applyUnifiedSelectionAppearance(true)
+                    tv.setSelectedRange(NSRange(location: startChar, length: max(0, nsLen - startChar)))
+                } else if idx == bottomIdx {
+                    let endChar = charIndex(for: tv, docPt: bottomPt, pinned: bottomPinned)
+                    tv.applyUnifiedSelectionAppearance(true)
+                    tv.setSelectedRange(NSRange(location: 0, length: endChar))
+                } else {
+                    tv.applyUnifiedSelectionAppearance(true)
+                    tv.setSelectedRange(NSRange(location: 0, length: nsLen))
+                }
+            case let .table(tbl, _):
+                let tableLen = (tbl.tablePlainText() as NSString).length
+                guard tableLen > 0 else {
+                    tbl.applyLogicalTableSelection(nil)
+                    continue
+                }
+                if idx < topIdx || idx > bottomIdx {
+                    tbl.applyLogicalTableSelection(nil)
+                } else if topIdx == bottomIdx {
+                    let i1 = tableChar(for: tbl, docPt: topPt, isStartEndpoint: true)
+                    let i2 = tableChar(for: tbl, docPt: bottomPt, isStartEndpoint: false)
+                    tbl.applyLogicalTableSelection(NSRange(location: min(i1, i2), length: abs(i2 - i1)))
+                } else if idx == topIdx {
+                    let startChar = tableChar(for: tbl, docPt: topPt, isStartEndpoint: true)
+                    tbl.applyLogicalTableSelection(NSRange(location: startChar, length: max(0, tableLen - startChar)))
+                } else if idx == bottomIdx {
+                    let endChar = tableChar(for: tbl, docPt: bottomPt, isStartEndpoint: false)
+                    tbl.applyLogicalTableSelection(NSRange(location: 0, length: endChar))
+                } else {
+                    tbl.applyLogicalTableSelection(NSRange(location: 0, length: tableLen))
+                }
             }
         }
     }
@@ -7656,23 +9077,74 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         frames: [CGRect],
         pickFirstAfter: Bool
     ) -> Int? {
-        // First check if point is horizontally & vertically inside a text view (handles multi-column table rows).
+        // First check if point is horizontally & vertically inside a text view (handles multi-column rows).
         if let exact = frames.firstIndex(where: { $0.insetBy(dx: -8, dy: -4).contains(point) }) {
             return exact
         }
         if pickFirstAfter {
-            // Find the first text view whose bottom is at or below `point.y`.
-            if let idx = frames.firstIndex(where: { $0.maxY >= point.y }) {
+            if let idx = frames.firstIndex(where: { f in
+                point.y <= f.maxY + 4 && !(point.y >= f.minY - 4 && point.x > f.maxX)
+            }) {
                 return idx
             }
             return nil
         } else {
-            // Find the last text view whose top is at or above `point.y`.
-            if let idx = frames.lastIndex(where: { $0.minY <= point.y }) {
+            if let idx = frames.lastIndex(where: { f in
+                point.y >= f.minY - 4 && !(point.y <= f.maxY + 4 && point.x < f.minX)
+            }) {
                 return idx
             }
             return nil
         }
+    }
+
+    private func discoverRegisteredTableViews(in root: NSView) -> [(view: MarkdownNativeTableRepresentable.TableCanvasNSView, frame: CGRect)] {
+        var deadKeys: [ObjectIdentifier] = []
+        let targetWindow = root.window
+        var result: [(view: MarkdownNativeTableRepresentable.TableCanvasNSView, frame: CGRect)] = []
+        for (id, box) in registeredTableViews {
+            guard let tbl = box.view else {
+                deadKeys.append(id)
+                continue
+            }
+            guard !tbl.isHidden, tbl.alphaValue > 0.01, !tbl.bounds.isEmpty else { continue }
+            if let targetWindow, tbl.window !== targetWindow { continue }
+            result.append((tbl, root.convert(tbl.bounds, from: tbl)))
+        }
+        for id in deadKeys {
+            registeredTableViews.removeValue(forKey: id)
+        }
+        return result
+    }
+
+    private func discoverSelectableElements(in root: NSView) -> [DragElement] {
+        var deadKeys: [ObjectIdentifier] = []
+        let targetWindow = root.window
+        var elements: [DragElement] = []
+        elements.reserveCapacity(registeredTextViews.count + registeredTableViews.count)
+        for (id, box) in registeredTextViews {
+            guard let tv = box.view else {
+                deadKeys.append(id)
+                continue
+            }
+            guard tv.tableCellID == nil else { continue }
+            guard !tv.isHidden, tv.alphaValue > 0.01, !tv.bounds.isEmpty else { continue }
+            if let targetWindow, tv.window !== targetWindow { continue }
+            elements.append(.textView(tv, frame: root.convert(tv.bounds, from: tv)))
+        }
+        for id in deadKeys {
+            registeredTextViews.removeValue(forKey: id)
+        }
+        for (tbl, frame) in discoverRegisteredTableViews(in: root) {
+            elements.append(.table(tbl, frame: frame))
+        }
+        elements.sort { lhs, rhs in
+            if abs(lhs.frame.minY - rhs.frame.minY) > 3 {
+                return lhs.frame.minY < rhs.frame.minY
+            }
+            return lhs.frame.minX < rhs.frame.minX
+        }
+        return elements
     }
 
     private func discoverSelectableTextViews(in root: NSView) -> [AlmaSelectableMarkdownText.SelectableTextView] {
@@ -7702,39 +9174,53 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     }
 
     private func autoScrollHostIfNeeded(host: NSView, locationInWindow: NSPoint) {
-        guard let scrollView = host.enclosingScrollView,
-              let docView = scrollView.documentView else { return }
-        let clipView = scrollView.contentView
-        let ptInClip = clipView.convert(locationInWindow, from: nil)
-        let bounds = clipView.bounds
+        var cursor: NSView? = host
+        var scrolledX = false
+        var scrolledY = false
         let edgeThreshold: CGFloat = 22
-        var dy: CGFloat = 0
-        if clipView.isFlipped {
-            // Flipped: top visual edge is minY (scroll up = -dy), bottom visual edge is maxY (scroll down = +dy).
-            if ptInClip.y < bounds.minY + edgeThreshold {
-                dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
-            } else if ptInClip.y > bounds.maxY - edgeThreshold {
-                dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
+        while let scrollView = cursor?.enclosingScrollView {
+            cursor = scrollView.superview
+            guard let docView = scrollView.documentView else { continue }
+            let clipView = scrollView.contentView
+            let ptInClip = clipView.convert(locationInWindow, from: nil)
+            let bounds = clipView.bounds
+            var dx: CGFloat = 0
+            var dy: CGFloat = 0
+            if !scrolledX, docView.bounds.width > bounds.width + 1 {
+                if ptInClip.x < bounds.minX + edgeThreshold {
+                    dx = -min(28, max(6, (bounds.minX + edgeThreshold - ptInClip.x) * 0.45))
+                } else if ptInClip.x > bounds.maxX - edgeThreshold {
+                    dx = min(28, max(6, (ptInClip.x - (bounds.maxX - edgeThreshold)) * 0.45))
+                }
             }
-        } else {
-            // Non-flipped (AppKit bottom-up): top visual edge is maxY (scroll up = +dy), bottom visual edge is minY (scroll down = -dy).
-            if ptInClip.y > bounds.maxY - edgeThreshold {
-                dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
-            } else if ptInClip.y < bounds.minY + edgeThreshold {
-                dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
+            if !scrolledY, docView.bounds.height > bounds.height + 1 {
+                if clipView.isFlipped {
+                    if ptInClip.y < bounds.minY + edgeThreshold {
+                        dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
+                    } else if ptInClip.y > bounds.maxY - edgeThreshold {
+                        dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
+                    }
+                } else {
+                    if ptInClip.y > bounds.maxY - edgeThreshold {
+                        dy = min(28, max(6, (ptInClip.y - (bounds.maxY - edgeThreshold)) * 0.45))
+                    } else if ptInClip.y < bounds.minY + edgeThreshold {
+                        dy = -min(28, max(6, (bounds.minY + edgeThreshold - ptInClip.y) * 0.45))
+                    }
+                }
             }
-        }
-        guard abs(dy) > 0.5 else { return }
-        let docHeight = docView.bounds.height
-        guard docHeight > bounds.height else { return }
-        let proposedRect = NSRect(
-            origin: NSPoint(x: bounds.origin.x, y: bounds.origin.y + dy),
-            size: bounds.size
-        )
-        let constrainedOrigin = clipView.constrainBoundsRect(proposedRect).origin
-        if abs(constrainedOrigin.y - bounds.origin.y) > 0.5 {
-            clipView.scroll(to: constrainedOrigin)
-            scrollView.reflectScrolledClipView(clipView)
+            guard abs(dx) > 0.5 || abs(dy) > 0.5 else { continue }
+            let proposedRect = NSRect(
+                origin: NSPoint(x: bounds.origin.x + dx, y: bounds.origin.y + dy),
+                size: bounds.size
+            )
+            let constrainedOrigin = clipView.constrainBoundsRect(proposedRect).origin
+            if abs(constrainedOrigin.x - bounds.origin.x) > 0.5 { scrolledX = true }
+            if abs(constrainedOrigin.y - bounds.origin.y) > 0.5 { scrolledY = true }
+            if abs(constrainedOrigin.x - bounds.origin.x) > 0.5 || abs(constrainedOrigin.y - bounds.origin.y) > 0.5 {
+                clipView.scroll(to: constrainedOrigin)
+                scrollView.reflectScrolledClipView(clipView)
+            }
+            if scrolledX && scrolledY { break }
         }
     }
 
@@ -7757,35 +9243,115 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         }
     }
 
+    fileprivate static func enclosingClipViews(for view: NSView) -> [NSClipView] {
+        var result: [NSClipView] = []
+        var cursor: NSView? = view
+        while let scroll = cursor?.enclosingScrollView {
+            result.append(scroll.contentView)
+            cursor = scroll.superview
+        }
+        return result
+    }
+
+    fileprivate static func verticalScrollClipViews(for view: NSView) -> [NSClipView] {
+        enclosingClipViews(for: view).filter { clipView in
+            guard let scrollView = clipView.enclosingScrollView else { return false }
+            let docHeight = scrollView.documentView?.bounds.height ?? 0
+            return scrollView.hasVerticalScroller || docHeight > clipView.bounds.height + 1
+        }
+    }
+
+    private static func clippedRectInTargetView(
+        _ localRect: CGRect,
+        from sourceView: NSView,
+        to targetView: NSView
+    ) -> CGRect? {
+        var rect = targetView.convert(localRect, from: sourceView)
+        for clipView in enclosingClipViews(for: sourceView) {
+            let visibleInTarget = targetView.convert(clipView.bounds, from: clipView)
+            rect = rect.intersection(visibleInTarget)
+            if rect.isNull || rect.isEmpty {
+                return nil
+            }
+        }
+        return rect
+    }
+
     func resolvedAnchorRectInExternalSpace() -> CGRect? {
         guard !selectedText.isEmpty,
               let coordView = externalAnchorBox?.view ?? externalAnchorCoordinateView ?? documentHostView,
-              coordView.window != nil else {
+              let targetWindow = coordView.window else {
             return nil
         }
 
-        let views = activeSelectedTextViews
+        let views = activeSelectedTextViews.filter { $0.window === targetWindow }
+        let tables = activeSelectedTableViews.filter { $0.window === targetWindow }
         var unionRect: CGRect? = nil
-        if views.isEmpty, let active = activeTextView as? AlmaSelectableMarkdownText.SelectableTextView {
-            let local = active.boundingRectForSelectedRange(active.selectedRange())
-            unionRect = coordView.convert(local, from: active)
+        if views.isEmpty && tables.isEmpty {
+            if let active = activeTextView as? AlmaSelectableMarkdownText.SelectableTextView,
+               active.window === targetWindow,
+               active.selectedRange().length > 0 {
+                let local = active.boundingRectForSelectedRange(active.selectedRange())
+                unionRect = Self.clippedRectInTargetView(local, from: active, to: coordView)
+            } else if let customSource = externalCustomSourceView, customSource.window === targetWindow {
+                unionRect = Self.clippedRectInTargetView(externalCustomLocalRect, from: customSource, to: coordView)
+            }
         } else {
-            for tv in views where tv.window === coordView.window {
+            for tv in views {
                 let local = tv.boundingRectForSelectedRange(tv.selectedRange())
-                let converted = coordView.convert(local, from: tv)
-                unionRect = unionRect?.union(converted) ?? converted
+                if let clipped = Self.clippedRectInTargetView(local, from: tv, to: coordView) {
+                    unionRect = unionRect?.union(clipped) ?? clipped
+                }
+            }
+            for tbl in tables {
+                if let clipped = Self.clippedRectInTargetView(tbl.bounds, from: tbl, to: coordView) {
+                    unionRect = unionRect?.union(clipped) ?? clipped
+                }
             }
         }
-        guard var rect = unionRect else { return nil }
-        if let clipView = (views.first ?? activeTextView)?.enclosingScrollView?.contentView {
-            let visibleInCoord = coordView.convert(clipView.bounds, from: clipView)
-            let clipped = rect.intersection(visibleInCoord)
-            if clipped.isNull || clipped.isEmpty {
-                return nil
+        return unionRect
+    }
+
+    func resolvedAnchorForCoordinateView(_ targetView: NSView) -> (rect: CGRect, clipSources: [NSView])? {
+        guard let targetWindow = targetView.window, !selectedText.isEmpty else { return nil }
+        let views = activeSelectedTextViews.filter { $0.window === targetWindow }
+        let tables = activeSelectedTableViews.filter { $0.window === targetWindow }
+        var unionRect: CGRect?
+        var visibleSources: [NSView] = []
+        for tv in views {
+            let local = tv.boundingRectForSelectedRange(tv.selectedRange())
+            if let clipped = Self.clippedRectInTargetView(local, from: tv, to: targetView) {
+                unionRect = unionRect?.union(clipped) ?? clipped
+                visibleSources.append(tv)
             }
-            rect = clipped
         }
-        return rect
+        for tbl in tables {
+            if let clipped = Self.clippedRectInTargetView(tbl.bounds, from: tbl, to: targetView) {
+                unionRect = unionRect?.union(clipped) ?? clipped
+                visibleSources.append(tbl)
+            }
+        }
+        if unionRect == nil {
+            if let active = activeTextView as? AlmaSelectableMarkdownText.SelectableTextView,
+               active.window === targetWindow,
+               active.selectedRange().length > 0 {
+                let local = active.boundingRectForSelectedRange(active.selectedRange())
+                if let clipped = Self.clippedRectInTargetView(local, from: active, to: targetView) {
+                    unionRect = clipped
+                    visibleSources.append(active)
+                }
+            } else if let customSource = externalCustomSourceView, customSource.window === targetWindow {
+                if let clipped = Self.clippedRectInTargetView(externalCustomLocalRect, from: customSource, to: targetView) {
+                    unionRect = clipped
+                    visibleSources.append(customSource)
+                }
+            }
+        }
+        guard let rect = unionRect else { return nil }
+        if let docHost = documentHostView, docHost.window === targetWindow {
+            visibleSources.append(docHost)
+        }
+        return (rect, visibleSources)
     }
 
     private func publishExternalSelectionIfNeeded() {
@@ -7823,34 +9389,40 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         }
     }
 
-    private func installClipBoundsObserverIfNeeded(for textView: NSTextView) {
-        guard let clipView = textView.enclosingScrollView?.contentView else {
+    private func installClipBoundsObserverIfNeeded(for view: NSView) {
+        let clipViews = Self.enclosingClipViews(for: view)
+        guard !clipViews.isEmpty else {
             removeClipBoundsObserver()
             return
         }
-        if observedClipView === clipView, clipBoundsObserver != nil {
+        if observedClipViews.count == clipViews.count,
+           zip(observedClipViews, clipViews).allSatisfy({ $0.view === $1 }),
+           clipBoundsObservers.count == clipViews.count {
             return
         }
         removeClipBoundsObserver()
-        clipView.postsBoundsChangedNotifications = true
-        observedClipView = clipView
-        clipBoundsObserver = NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: clipView,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.scheduleScrollRefresh()
+        for clipView in clipViews {
+            clipView.postsBoundsChangedNotifications = true
+            observedClipViews.append(WeakClipView(view: clipView))
+            let token = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.scheduleScrollRefresh()
+                }
             }
+            clipBoundsObservers.append(token)
         }
     }
 
     private func removeClipBoundsObserver() {
-        if let clipBoundsObserver {
-            NotificationCenter.default.removeObserver(clipBoundsObserver)
-            self.clipBoundsObserver = nil
+        for observer in clipBoundsObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
-        observedClipView = nil
+        clipBoundsObservers.removeAll()
+        observedClipViews.removeAll()
     }
 
     private func handleMonitoredEvent(_ event: NSEvent) -> NSEvent? {
@@ -7865,6 +9437,14 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
 
         switch event.type {
         case .leftMouseDown, .rightMouseDown:
+            let targetWindow = activeTextView?.window
+                ?? primaryMountedSelectedTextView?.window
+                ?? activeSelectedTableViews.first?.window
+                ?? externalCustomSourceView?.window
+                ?? documentHostView?.window
+            if let targetWindow, event.window !== targetWindow {
+                return event
+            }
             if let pillHostView,
                let pillWindow = pillHostView.window,
                event.window === pillWindow {
@@ -7875,6 +9455,26 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             }
             if AlmaActiveSelectionRegistry.shared.containsPointInExternalPillHost(event) {
                 return event
+            }
+
+            // Clicking or dragging any enclosing scrollbars (including horizontal code/table/Mermaid scrollers) must not clear selection.
+            let scrollerAnchorViews: [NSView] = [
+                documentHostView,
+                activeTextView,
+                activeSelectedTableViews.first,
+                externalCustomSourceView,
+            ].compactMap { $0 }
+            for anchor in scrollerAnchorViews {
+                var cursor: NSView? = anchor
+                while let scrollView = cursor?.enclosingScrollView {
+                    cursor = scrollView.superview
+                    guard event.window === scrollView.window else { continue }
+                    for scroller in [scrollView.verticalScroller, scrollView.horizontalScroller].compactMap({ $0 }) {
+                        if !scroller.isHidden, scroller.bounds.contains(scroller.convert(event.locationInWindow, from: nil)) {
+                            return event
+                        }
+                    }
+                }
             }
 
             // Shift+click inside this document extends the selection (handled by `trackDragSelection`); keep it.
@@ -7901,6 +9501,26 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 }
             }
 
+            let selectedTables = activeSelectedTableViews
+            if !selectedTables.isEmpty {
+                for tbl in selectedTables {
+                    guard let tblWindow = tbl.window, event.window === tblWindow else { continue }
+                    let pt = tbl.convert(event.locationInWindow, from: nil)
+                    if !tbl.visibleRect.isEmpty, tbl.visibleRect.contains(pt) {
+                        return event
+                    }
+                }
+            }
+
+            if let customSource = externalCustomSourceView,
+               let customWindow = customSource.window,
+               event.window === customWindow {
+                let pt = customSource.convert(event.locationInWindow, from: nil)
+                if !customSource.visibleRect.isEmpty, customSource.visibleRect.contains(pt) {
+                    return event
+                }
+            }
+
             guard let textView = activeTextView,
                   let textWindow = textView.window,
                   event.window === textWindow else {
@@ -7917,22 +9537,57 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             return event
 
         case .keyDown:
-            if let textView = activeTextView,
-               let textWindow = textView.window,
-               event.window === textWindow,
-               event.keyCode == 53 {
-                let firstResponderHasMarkedText = (textWindow.firstResponder as? NSTextView)?.hasMarkedText() == true
-                if !textView.hasMarkedText() && !firstResponderHasMarkedText {
+            let targetWindow = activeTextView?.window
+                ?? primaryMountedSelectedTextView?.window
+                ?? externalCustomSourceView?.window
+                ?? documentHostView?.window
+            guard let targetWindow, event.window === targetWindow else {
+                return event
+            }
+            let firstResponderHasMarkedText = (targetWindow.firstResponder as? NSTextInputClient)?.hasMarkedText() == true
+            if event.keyCode == 53 {
+                let activeHasMarked = activeTextView?.hasMarkedText() == true
+                if !activeHasMarked && !firstResponderHasMarkedText {
                     clearSelection()
+                    return nil
+                }
+                return event
+            }
+            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags == .command,
+               event.charactersIgnoringModifiers?.lowercased() == "c",
+               !selectedText.isEmpty {
+                let fr = targetWindow.firstResponder
+                let responderHandlesCopy: Bool = {
+                    if let frTV = fr as? AlmaSelectableMarkdownText.SelectableTextView {
+                        return frTV.selectionCoordinator === self && frTV.selectedRange().length > 0
+                    }
+                    if let frTable = fr as? MarkdownNativeTableRepresentable.TableCanvasNSView {
+                        return frTable.selectionCoordinator === self && (frTable.tableLogicalSelectionRange?.length ?? 0) > 0
+                    }
+                    if let frMermaid = fr as? MermaidTextSelectionNSView, frMermaid === externalCustomSourceView {
+                        return true
+                    }
+                    return false
+                }()
+                let isEditingOrSelectingOtherText: Bool = {
+                    guard let frTV = fr as? NSTextView else { return false }
+                    if frTV.isEditable { return true }
+                    return !responderHandlesCopy && frTV.selectedRange().length > 0
+                }()
+                if !responderHandlesCopy && !isEditingOrSelectingOtherText {
+                    copySelectedTextToPasteboard()
                     return nil
                 }
             }
             return event
 
         case .scrollWheel:
-            guard let textView = activeTextView,
-                  let textWindow = textView.window,
-                  event.window === textWindow else {
+            guard let anchorWindow = activeTextView?.window
+                ?? primaryMountedSelectedTextView?.window
+                ?? externalCustomSourceView?.window
+                ?? documentHostView?.window,
+                  event.window === anchorWindow else {
                 return event
             }
             scheduleScrollRefresh()
@@ -7952,8 +9607,16 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             self.isScrollRefreshScheduled = false
             guard self.selectionActivationID == capturedActivationID,
                   !self.selectedText.isEmpty,
-                  let textView = self.activeTextView,
-                  textView.window != nil else {
+                  let anchorView = self.activeTextView
+                    ?? self.primaryMountedSelectedTextView
+                    ?? self.activeSelectedTableViews.first
+                    ?? self.externalCustomSourceView,
+                  anchorView.window != nil else {
+                // Keep selection alive while scrolled off-screen; hide external pill until scrolled back.
+                if !self.selectedText.isEmpty, self.documentHostView?.window != nil {
+                    self.onExternalSelectionChanged?(nil)
+                    self.selectionVersion &+= 1
+                }
                 return
             }
             if self.onExternalSelectionChanged != nil {
@@ -7961,19 +9624,12 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                     self.selectionVersion &+= 1
                     self.onExternalSelectionChanged?((self.selectedText, rect))
                 } else {
-                    self.clearSelection()
+                    // Selection scrolled out of view: hide only the floating overlay, preserve selection for Shift+click / Copy.
+                    self.onExternalSelectionChanged?(nil)
                 }
                 return
             }
-            let visible = textView.visibleRect
-            let target = self.selectionLocalRect
-            let minVisibleOverlap = min(6, max(1, target.height * 0.35))
-            let intersection = visible.intersection(target)
-            if visible.isEmpty || intersection.isNull || intersection.height < minVisibleOverlap || intersection.width < 1 {
-                self.clearSelection()
-            } else {
-                self.selectionVersion &+= 1
-            }
+            self.selectionVersion &+= 1
         }
     }
 }
@@ -8009,8 +9665,12 @@ private struct AlmaSelectionPillHostKey: EnvironmentKey {
     static let defaultValue: AlmaSelectionPillHost? = nil
 }
 
+private struct AlmaMarkdownRowIndexKey: EnvironmentKey {
+    static let defaultValue: Int? = nil
+}
+
 extension EnvironmentValues {
-    fileprivate var almaMarkdownSelectionCoordinator: AlmaMarkdownSelectionCoordinator? {
+    var almaMarkdownSelectionCoordinator: AlmaMarkdownSelectionCoordinator? {
         get { self[AlmaMarkdownSelectionKey.self] }
         set { self[AlmaMarkdownSelectionKey.self] = newValue }
     }
@@ -8039,6 +9699,11 @@ extension EnvironmentValues {
         get { self[AlmaSelectionPillHostKey.self] }
         set { self[AlmaSelectionPillHostKey.self] = newValue }
     }
+
+    fileprivate var almaMarkdownRowIndex: Int? {
+        get { self[AlmaMarkdownRowIndexKey.self] }
+        set { self[AlmaMarkdownRowIndexKey.self] = newValue }
+    }
 }
 
 /// Lightweight AppKit `NSTextView` wrapper supporting exact substring selection, context menu actions,
@@ -8048,6 +9713,8 @@ extension EnvironmentValues {
 /// below glyph descenders before glyphs render while leaving pure-English/Latin underlines in AppKit's original path.
 final class MarkdownBackgroundLayoutManager: NSLayoutManager {
     var verticalChipInset: CGFloat = 0
+    var isUsingUnifiedSelectionAppearance: Bool = false
+    var isAnnotatingCitation: Bool = false
 
     private static func containsCJKOrFullwidth(in text: NSString, range: NSRange) -> Bool {
         guard range.location != NSNotFound,
@@ -8199,19 +9866,50 @@ final class MarkdownBackgroundLayoutManager: NSLayoutManager {
         }
     }
 
+    private static func colorsMatch(_ lhs: NSColor, _ rhs: NSColor) -> Bool {
+        if lhs == rhs { return true }
+        if let l = lhs.usingColorSpace(.sRGB), let r = rhs.usingColorSpace(.sRGB) {
+            return abs(l.redComponent - r.redComponent) < 0.005
+                && abs(l.greenComponent - r.greenComponent) < 0.005
+                && abs(l.blueComponent - r.blueComponent) < 0.005
+                && abs(l.alphaComponent - r.alphaComponent) < 0.005
+        }
+        return lhs.cgColor == rhs.cgColor
+    }
+
     override func fillBackgroundRectArray(
         _ rectArray: UnsafePointer<NSRect>,
         count rectCount: Int,
         forCharacterRange charRange: NSRange,
         color: NSColor
     ) {
+        let isAttributeBackground: Bool = {
+            guard charRange.location != NSNotFound,
+                  let storage = textStorage,
+                  charRange.location < storage.length,
+                  let attrColor = storage.attribute(.backgroundColor, at: charRange.location, effectiveRange: nil) as? NSColor else {
+                return false
+            }
+            return Self.colorsMatch(attrColor, color)
+        }()
+
+        // AppKit's `super.fillBackgroundRectArray` ignores custom `color` and paints `unemphasizedSelectedContentBackgroundColor`
+        // (gray) on non-firstResponder NSTextViews. Fill the selection rects directly so every block shares the exact same blue.
+        if !isAttributeBackground,
+           (isUsingUnifiedSelectionAppearance || isAnnotatingCitation) {
+            let unifiedColor = NSColor.controlAccentColor.withAlphaComponent(0.28)
+            NSGraphicsContext.saveGraphicsState()
+            unifiedColor.setFill()
+            for idx in 0..<rectCount {
+                rectArray[idx].fill(using: .sourceOver)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            return
+        }
+
         guard verticalChipInset > 0.25,
               rectCount > 0,
-              charRange.location != NSNotFound,
-              let storage = textStorage,
-              charRange.location < storage.length,
-              let attrColor = storage.attribute(.backgroundColor, at: charRange.location, effectiveRange: nil) as? NSColor,
-              attrColor == color else {
+              isAttributeBackground else {
             super.fillBackgroundRectArray(rectArray, count: rectCount, forCharacterRange: charRange, color: color)
             return
         }
@@ -8250,6 +9948,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.almaMarkdownRowIndex) private var rowIndex
 
     final class SelectableTextView: NSTextView {
         weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator? {
@@ -8261,6 +9960,12 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             }
         }
         var onOpenURL: ((URL) -> Void)?
+        var documentRowIndex: Int?
+        var mountGeneration: Int = 0
+        var explicitRowCharOffset: Int?
+        var tableCellID: String?
+        var needsDeferredSelectionSync = false
+        var isDeferredSyncDispatched = false
         var isDraggingSelection = false
         var isUpdatingFromSwiftUI = false
         var lastAppliedSignature: Coordinator.RenderSignature?
@@ -8280,7 +9985,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         private var cachedLineRangesTextLength: Int = -1
         private var cachedLineRangesStringSnapshot: String = ""
         let markdownLayoutManager = MarkdownBackgroundLayoutManager()
-        private var isPublishScheduled = false
+        var isPublishScheduled = false
 
         override init(frame frameRect: NSRect = .zero) {
             let textStorage = NSTextStorage()
@@ -8299,6 +10004,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         func applyUnifiedSelectionAppearance(_ unified: Bool) {
+            markdownLayoutManager.isUsingUnifiedSelectionAppearance = unified
             guard isUsingUnifiedSelectionAppearance != unified else { return }
             isUsingUnifiedSelectionAppearance = unified
             if unified {
@@ -8336,93 +10042,96 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         override func drawBackground(in rect: NSRect) {
-            super.drawBackground(in: rect)
-            if let coordinator = selectionCoordinator,
-               coordinator.isAnnotatingCitation,
-               window?.firstResponder !== self {
-                let sel = selectedRange()
-                if sel.location != NSNotFound,
-                   sel.length > 0,
-                   let layoutManager,
-                   let textContainer,
-                   sel.location + sel.length <= (string as NSString).length {
-                    let glyphRange = layoutManager.glyphRange(forCharacterRange: sel, actualCharacterRange: nil)
-                    if glyphRange.length > 0 {
-                        NSGraphicsContext.saveGraphicsState()
-                        NSColor.controlAccentColor.withAlphaComponent(0.28).setFill()
-                        layoutManager.enumerateEnclosingRects(
-                            forGlyphRange: glyphRange,
-                            withinSelectedGlyphRange: glyphRange,
-                            in: textContainer
-                        ) { enclosingRect, _ in
-                            var r = enclosingRect
-                            r.origin.x += self.textContainerOrigin.x
-                            r.origin.y += self.textContainerOrigin.y
-                            if r.intersects(rect) {
-                                r.fill()
+            markdownLayoutManager.isAnnotatingCitation = selectionCoordinator?.isAnnotatingCitation ?? false
+            if !prestyledLineBackgrounds.isEmpty,
+               let layoutManager,
+               let textContainer {
+                let nsText = string as NSString
+                if nsText.length > 0 {
+                    var containerRect = rect
+                    containerRect.origin.x -= textContainerOrigin.x
+                    containerRect.origin.y -= textContainerOrigin.y
+                    let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+                    if visibleGlyphRange.location != NSNotFound {
+                        let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
+                        if visibleCharRange.location != NSNotFound {
+                            let visibleStart = visibleCharRange.location
+                            let visibleEnd = visibleCharRange.location + visibleCharRange.length
+                            let lineRanges = resolvedPrestyledLineRanges(for: nsText)
+                            if !lineRanges.isEmpty {
+                                // Binary-search first line whose end >= visibleStart.
+                                var lo = 0
+                                var hi = lineRanges.count - 1
+                                var firstLine = lineRanges.count
+                                while lo <= hi {
+                                    let mid = (lo + hi) / 2
+                                    let r = lineRanges[mid]
+                                    if r.location + r.length > visibleStart {
+                                        firstLine = mid
+                                        hi = mid - 1
+                                    } else {
+                                        lo = mid + 1
+                                    }
+                                }
+                                if firstLine < lineRanges.count {
+                                    NSGraphicsContext.saveGraphicsState()
+                                    for lineIndex in firstLine..<min(lineRanges.count, prestyledLineBackgrounds.count) {
+                                        let lineRange = lineRanges[lineIndex]
+                                        if lineRange.location > visibleEnd { break }
+                                        guard let bg = prestyledLineBackgrounds[lineIndex] else { continue }
+                                        let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
+                                        if glyphRange.length > 0 {
+                                            var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+                                            lineRect.origin.y += textContainerOrigin.y
+                                            if lineRect.minY > rect.maxY { break }
+                                            let band = NSRect(x: rect.minX, y: lineRect.minY, width: rect.width, height: lineRect.height)
+                                            if band.intersects(rect) {
+                                                bg.setFill()
+                                                band.fill(using: .sourceOver)
+                                            }
+                                        }
+                                    }
+                                    NSGraphicsContext.restoreGraphicsState()
+                                }
                             }
                         }
-                        NSGraphicsContext.restoreGraphicsState()
                     }
                 }
             }
-            guard !prestyledLineBackgrounds.isEmpty,
-                  let layoutManager,
-                  let textContainer else {
-                return
-            }
-            let nsText = string as NSString
-            guard nsText.length > 0 else { return }
+            super.drawBackground(in: rect)
+        }
 
-            var containerRect = rect
-            containerRect.origin.x -= textContainerOrigin.x
-            containerRect.origin.y -= textContainerOrigin.y
-            let visibleGlyphRange = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
-            guard visibleGlyphRange.location != NSNotFound else { return }
-            let visibleCharRange = layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil)
-            guard visibleCharRange.location != NSNotFound else { return }
-            let visibleStart = visibleCharRange.location
-            let visibleEnd = visibleCharRange.location + visibleCharRange.length
+        func scheduleDeferredSelectionSync() {
+            needsDeferredSelectionSync = true
+        }
 
-            let lineRanges = resolvedPrestyledLineRanges(for: nsText)
-            guard !lineRanges.isEmpty else { return }
-
-            // Binary-search first line whose end >= visibleStart.
-            var lo = 0
-            var hi = lineRanges.count - 1
-            var firstLine = lineRanges.count
-            while lo <= hi {
-                let mid = (lo + hi) / 2
-                let r = lineRanges[mid]
-                if r.location + r.length > visibleStart {
-                    firstLine = mid
-                    hi = mid - 1
-                } else {
-                    lo = mid + 1
+        private func flushDeferredSelectionSyncIfReady() {
+            guard needsDeferredSelectionSync, window != nil, !bounds.isEmpty else { return }
+            guard !isDeferredSyncDispatched else { return }
+            isDeferredSyncDispatched = true
+            let capturedGen = mountGeneration
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isDeferredSyncDispatched = false
+                guard self.mountGeneration == capturedGen,
+                      self.needsDeferredSelectionSync,
+                      self.window != nil,
+                      !self.bounds.isEmpty else {
+                    return
                 }
+                self.needsDeferredSelectionSync = false
+                self.selectionCoordinator?.syncSelectionToNewlyMountedTextView(self)
             }
-            guard firstLine < lineRanges.count else { return }
+        }
 
-            NSGraphicsContext.saveGraphicsState()
-            defer { NSGraphicsContext.restoreGraphicsState() }
-            for lineIndex in firstLine..<min(lineRanges.count, prestyledLineBackgrounds.count) {
-                let lineRange = lineRanges[lineIndex]
-                if lineRange.location > visibleEnd {
-                    break
-                }
-                guard let bg = prestyledLineBackgrounds[lineIndex] else { continue }
-                let glyphRange = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
-                if glyphRange.length > 0 {
-                    var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
-                    lineRect.origin.y += textContainerOrigin.y
-                    if lineRect.minY > rect.maxY { break }
-                    let band = NSRect(x: rect.minX, y: lineRect.minY, width: rect.width, height: lineRect.height)
-                    if band.intersects(rect) {
-                        bg.setFill()
-                        band.fill()
-                    }
-                }
-            }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            flushDeferredSelectionSyncIfReady()
+        }
+
+        override func layout() {
+            super.layout()
+            flushDeferredSelectionSyncIfReady()
         }
 
         override func setFrameSize(_ newSize: NSSize) {
@@ -8434,6 +10143,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                textContainer.widthTracksTextView {
                 let targetContainerWidth = max(1, newSize.width - textContainerInset.width * 2)
                 if let prev = lastLaidOutWidth, abs(prev - targetContainerWidth) <= 0.5 {
+                    flushDeferredSelectionSyncIfReady()
                     return
                 }
                 textContainer.containerSize = NSSize(
@@ -8443,6 +10153,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 lastLaidOutWidth = targetContainerWidth
                 needsDisplay = true
             }
+            flushDeferredSelectionSyncIfReady()
         }
 
         override func scrollWheel(with event: NSEvent) {
@@ -8476,10 +10187,12 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         override func mouseDown(with event: NSEvent) {
             if let coordinator = selectionCoordinator,
                coordinator.supportsMultiBlockSelection,
-               event.clickCount == 1,
-               !isClickOnLink(event) {
-                coordinator.trackDragSelection(startingIn: self, initialEvent: event)
-                return
+               event.clickCount == 1 {
+                let isShiftExtend = event.modifierFlags.contains(.shift) && coordinator.hasShiftAnchor
+                if isShiftExtend || !isClickOnLink(event) {
+                    coordinator.trackDragSelection(startingIn: self, initialEvent: event)
+                    return
+                }
             }
             isDraggingSelection = true
             defer {
@@ -8682,10 +10395,16 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             guard !isUpdatingFromSwiftUI, !isDraggingSelection else { return }
             guard !isPublishScheduled else { return }
             isPublishScheduled = true
+            let capturedGen = mountGeneration
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.isPublishScheduled = false
-                guard !self.isUpdatingFromSwiftUI, !self.isDraggingSelection else { return }
+                guard self.mountGeneration == capturedGen,
+                      self.window != nil,
+                      !self.isUpdatingFromSwiftUI,
+                      !self.isDraggingSelection else {
+                    return
+                }
                 if self.selectionCoordinator?.hasMultiBlockSelection == true
                     || self.selectionCoordinator?.isTrackingDragSelection == true {
                     return
@@ -9066,8 +10785,15 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
 
         private static func resetCommonState(_ tv: SelectableTextView) {
-            tv.selectionCoordinator?.clearIfActive(tv)
+            tv.selectionCoordinator?.handleTextViewDismantled(tv)
             tv.selectionCoordinator = nil
+            tv.documentRowIndex = nil
+            tv.explicitRowCharOffset = nil
+            tv.tableCellID = nil
+            tv.needsDeferredSelectionSync = false
+            tv.isDeferredSyncDispatched = false
+            tv.isPublishScheduled = false
+            tv.mountGeneration &+= 1
             tv.delegate = nil
             tv.onOpenURL = nil
             tv.isDraggingSelection = false
@@ -9075,6 +10801,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             tv.applyUnifiedSelectionAppearance(false)
             tv.setSelectedRange(NSRange(location: 0, length: 0))
             tv.prestyledLineBackgrounds = []
+            tv.markdownLayoutManager.isAnnotatingCitation = false
+            tv.markdownLayoutManager.verticalChipInset = 0
             if (tv.textStorage?.length ?? 0) > 4096 {
                 tv.textStorage?.setAttributedString(NSAttributedString())
             }
@@ -9092,6 +10820,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     func makeNSView(context: Context) -> SelectableTextView {
         let tv = Pool.acquireInline()
         tv.delegate = context.coordinator
+        tv.documentRowIndex = rowIndex
         tv.selectionCoordinator = selectionCoordinator
         tv.onOpenURL = onOpenURL
         tv.linkTextAttributes = [
@@ -9115,11 +10844,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         tv.lastAppliedSignature = sig
         tv.lastAppliedEnvMaxWidth = envMaxWidth
         tv.lastLaidOutWidth = nil
+        tv.scheduleDeferredSelectionSync()
         return tv
     }
 
     func updateNSView(_ nsView: SelectableTextView, context: Context) {
         context.coordinator.parent = self
+        nsView.documentRowIndex = rowIndex
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
         let (sig, resolvedTypography) = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
@@ -9175,6 +10906,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
             nsView.needsLayout = true
             nsView.needsDisplay = true
         }
+        selectionCoordinator?.syncSelectionToNewlyMountedTextView(nsView)
     }
 
     static func dismantleNSView(_ nsView: SelectableTextView, coordinator: Coordinator) {
@@ -9882,15 +11614,16 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
         var onResolveRect: ((CGRect, CGFloat, CGFloat) -> Void)?
         var onClearAnchor: (() -> Void)?
         private var pendingResolve = false
-        private weak var observedClipView: NSClipView?
-        nonisolated(unsafe) private var clipBoundsObserver: NSObjectProtocol?
+        private struct WeakClipView { weak var view: NSClipView? }
+        private var observedClipViews: [WeakClipView] = []
+        nonisolated(unsafe) private var clipBoundsObservers: [NSObjectProtocol] = []
 
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
         deinit {
-            if let clipBoundsObserver {
-                NotificationCenter.default.removeObserver(clipBoundsObserver)
+            for observer in clipBoundsObservers {
+                NotificationCenter.default.removeObserver(observer)
             }
         }
 
@@ -9924,57 +11657,82 @@ private struct AlmaSelectionCoordinateBridge: NSViewRepresentable {
             }
         }
 
-        private func syncClipBoundsObserver(for source: NSTextView) {
-            guard let clipView = source.enclosingScrollView?.contentView else {
+        private func syncClipBoundsObserver(for sources: [NSView]) {
+            var clipViews: [NSClipView] = []
+            var seen = Set<ObjectIdentifier>()
+            for src in sources {
+                for cv in AlmaMarkdownSelectionCoordinator.enclosingClipViews(for: src) {
+                    if seen.insert(ObjectIdentifier(cv)).inserted {
+                        clipViews.append(cv)
+                    }
+                }
+            }
+            guard !clipViews.isEmpty else {
                 removeClipBoundsObserver()
                 return
             }
-            if observedClipView === clipView, clipBoundsObserver != nil {
+            if observedClipViews.count == clipViews.count,
+               zip(observedClipViews, clipViews).allSatisfy({ $0.view === $1 }),
+               clipBoundsObservers.count == clipViews.count {
                 return
             }
             removeClipBoundsObserver()
-            clipView.postsBoundsChangedNotifications = true
-            observedClipView = clipView
-            clipBoundsObserver = NotificationCenter.default.addObserver(
-                forName: NSView.boundsDidChangeNotification,
-                object: clipView,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.scheduleResolveIfReady()
+            for clipView in clipViews {
+                clipView.postsBoundsChangedNotifications = true
+                observedClipViews.append(WeakClipView(view: clipView))
+                let token = NotificationCenter.default.addObserver(
+                    forName: NSView.boundsDidChangeNotification,
+                    object: clipView,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.scheduleResolveIfReady()
+                    }
                 }
+                clipBoundsObservers.append(token)
             }
         }
 
         private func removeClipBoundsObserver() {
-            if let clipBoundsObserver {
-                NotificationCenter.default.removeObserver(clipBoundsObserver)
-                self.clipBoundsObserver = nil
+            for observer in clipBoundsObservers {
+                NotificationCenter.default.removeObserver(observer)
             }
-            observedClipView = nil
+            clipBoundsObservers.removeAll()
+            observedClipViews.removeAll()
         }
 
         private func resolveNow() {
-            guard let window,
+            guard window != nil,
                   bounds.width > 0,
                   let coordinator,
                   !coordinator.selectedText.isEmpty,
-                  let source = coordinator.activeTextView,
-                  source.window === window else {
+                  let resolved = coordinator.resolvedAnchorForCoordinateView(self) else {
                 onClearAnchor?()
                 return
             }
-            syncClipBoundsObserver(for: source)
-            let converted = convert(coordinator.selectionLocalRect, from: source)
-            let visibleTopY: CGFloat
-            let visibleBottomY: CGFloat
-            if let clipView = source.enclosingScrollView?.contentView {
-                let clipInOverlay = convert(clipView.bounds, from: clipView)
-                visibleTopY = max(0, clipInOverlay.minY)
-                visibleBottomY = min(bounds.height, clipInOverlay.maxY)
-            } else {
-                visibleTopY = 0
-                visibleBottomY = bounds.height
+            syncClipBoundsObserver(for: resolved.clipSources)
+            let converted = resolved.rect
+            var visibleTopY: CGFloat = 0
+            var visibleBottomY: CGFloat = bounds.height
+            var verticalClipViews: [NSClipView] = []
+            var seenVertical = Set<ObjectIdentifier>()
+            for src in resolved.clipSources {
+                for cv in AlmaMarkdownSelectionCoordinator.verticalScrollClipViews(for: src) {
+                    if seenVertical.insert(ObjectIdentifier(cv)).inserted {
+                        verticalClipViews.append(cv)
+                    }
+                }
+            }
+            if !verticalClipViews.isEmpty {
+                for clipView in verticalClipViews {
+                    let clipInOverlay = convert(clipView.bounds, from: clipView)
+                    visibleTopY = max(visibleTopY, clipInOverlay.minY)
+                    visibleBottomY = min(visibleBottomY, clipInOverlay.maxY)
+                }
+                if visibleBottomY <= visibleTopY || converted.maxY < visibleTopY || converted.minY > visibleBottomY {
+                    onClearAnchor?()
+                    return
+                }
             }
             onResolveRect?(converted, visibleTopY, visibleBottomY)
         }
@@ -10008,6 +11766,8 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     var allowSizeCache: Bool = true
     var onOpenURL: (URL) -> Void = { _ in }
 
+    @Environment(\.almaMarkdownRowIndex) private var rowIndex
+
     @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: AlmaSelectablePrestyledText
@@ -10035,6 +11795,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     func makeNSView(context: Context) -> AlmaSelectableMarkdownText.SelectableTextView {
         let tv = AlmaSelectableMarkdownText.Pool.acquirePrestyled()
         tv.delegate = context.coordinator
+        tv.documentRowIndex = rowIndex
         tv.selectionCoordinator = selectionCoordinator
         tv.onOpenURL = onOpenURL
         tv.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
@@ -10043,11 +11804,13 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
         tv.textStorage?.setAttributedString(attributedString)
         tv.isUpdatingFromSwiftUI = false
         tv.lastAppliedPrestyledKey = contentKey
+        tv.scheduleDeferredSelectionSync()
         return tv
     }
 
     func updateNSView(_ nsView: AlmaSelectableMarkdownText.SelectableTextView, context: Context) {
         context.coordinator.parent = self
+        nsView.documentRowIndex = rowIndex
         nsView.selectionCoordinator = selectionCoordinator
         nsView.onOpenURL = onOpenURL
         nsView.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
@@ -10074,6 +11837,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
             nsView.needsLayout = true
             nsView.needsDisplay = true
         }
+        selectionCoordinator?.syncSelectionToNewlyMountedTextView(nsView)
     }
 
     static func dismantleNSView(_ nsView: AlmaSelectableMarkdownText.SelectableTextView, coordinator: Coordinator) {
@@ -10179,11 +11943,12 @@ private struct AlmaMarkdownDocumentHostBridge: NSViewRepresentable {
                 coordinator?.documentHostView = self
             } else if coordinator?.documentHostView === self {
                 coordinator?.documentHostView = nil
-                if let coordinator, !coordinator.selectedText.isEmpty {
+                if let coordinator, coordinator.hasActiveSelectionOrAnchor {
                     DispatchQueue.main.async { [weak coordinator] in
                         guard let coordinator,
-                              !coordinator.selectedText.isEmpty,
-                              coordinator.activeTextView?.window == nil else {
+                              coordinator.hasActiveSelectionOrAnchor,
+                              coordinator.documentHostView?.window == nil,
+                              coordinator.activeExternalCustomAnchorView?.window == nil else {
                             return
                         }
                         coordinator.clearSelection()
