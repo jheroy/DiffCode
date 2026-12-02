@@ -33,6 +33,58 @@ extension AppStore {
         }
     }
 
+    /// Streams full `ProviderStreamDelta`s strictly FIFO into `OrchestrationEngine` for an externally driven
+    /// `.review` turn (preserving subagent, swarm board, usage, and approval deltas), and bridges interactive
+    /// runtime approval/user-input requests back to the live `T3ProviderSession`.
+    func withOrchestrationDeltaStream<T: Sendable>(
+        coordinator: AgentServicesCoordinator,
+        threadID: UUID,
+        turnID: UUID,
+        operation: (
+            _ onDelta: @escaping @Sendable (ProviderStreamDelta) -> Void,
+            _ onRuntimeRequest: @escaping @Sendable (_ delta: ProviderStreamDelta, _ session: any T3ProviderSession) async -> Void
+        ) async throws -> T
+    ) async throws -> T {
+        let (stream, continuation) = AsyncStream.makeStream(of: ProviderStreamDelta.self)
+        let consumer = Task {
+            for await delta in stream {
+                await coordinator.orchestration.applyExternalStreamDelta(delta, threadID: threadID, turnID: turnID)
+            }
+        }
+        let runtimeRequestHandler: @Sendable (ProviderStreamDelta, any T3ProviderSession) async -> Void = { [weak coordinator] delta, session in
+            guard let coordinator else { return }
+            switch delta {
+            case .permissionRequested(let requestID, _, _, _, _, _):
+                let resolution = await coordinator.orchestration.awaitRuntimeRequestResolution(
+                    threadID: threadID,
+                    requestID: requestID
+                )
+                try? await session.respondToPermission(requestID: requestID, decision: resolution.decision)
+            case .userInputRequested(let requestID, _, _):
+                let resolution = await coordinator.orchestration.awaitRuntimeRequestResolution(
+                    threadID: threadID,
+                    requestID: requestID
+                )
+                try? await session.respondToUserInput(requestID: requestID, answers: resolution.answers)
+            default:
+                break
+            }
+        }
+        do {
+            let value = try await operation(
+                { delta in continuation.yield(delta) },
+                runtimeRequestHandler
+            )
+            continuation.finish()
+            await consumer.value
+            return value
+        } catch {
+            continuation.finish()
+            await consumer.value
+            throw error
+        }
+    }
+
     /// Returns `true` when `record` belongs to `project` (comparing canonical worktree path first so
     /// parent repositories and derived worktrees stay strictly isolated).
     nonisolated static func readOnlyThread(
@@ -119,7 +171,7 @@ extension AppStore {
         if agentServices == nil {
             Task { @MainActor [weak self] in
                 let entries = await ThreadStore.shared.indexEntries(includeArchived: true)
-                guard entries.contains(where: { $0.origin.isReadOnlyContext }) else { return }
+                guard entries.contains(where: { $0.origin.isContextArtifactOrigin }) else { return }
                 guard let self else { return }
                 self.startAgentServicesIfNeeded()
                 guard let coordinator = self.agentServices else { return }

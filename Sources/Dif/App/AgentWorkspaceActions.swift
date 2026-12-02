@@ -1599,7 +1599,7 @@ extension AppStore {
         }
         // Preserve any concurrent in-flight or newly created read-only context threads created while bootstrap was loading.
         var merged = hydrated
-        for existing in agentWorkspace.threads where existing.isRunning || existing.origin.isReadOnlyContext {
+        for existing in agentWorkspace.threads where existing.isRunning || existing.origin.isContextArtifactOrigin {
             if !merged.contains(where: { $0.id == existing.id }) {
                 merged.append(existing)
             }
@@ -1737,7 +1737,7 @@ extension AppStore {
             if case .threadCreated = event {
                 coordinator.lastAgentTurnActivityAt = Date()
                 if !record.origin.isChildThread,
-                   !record.origin.isReadOnlyContext,
+                   !record.origin.isContextArtifactOrigin,
                    !agentWorkspace.hasActiveDraftInput {
                     agentWorkspace.selectRealThread(record.id)
                 }
@@ -2897,8 +2897,14 @@ extension AppStore {
             let activeThread = threadID.flatMap { id in
                 self.agentWorkspace.threads.first(where: { $0.id == id })
             }
+            if activeThread?.origin.locksReadOnlyRuntimeMode == true {
+                self.agentWorkspace.selectedRuntimeMode = .readOnly
+                return
+            }
             let provider = activeThread?.modelSelection.provider ?? self.agentWorkspace.selectedModelSelection.provider
-            self.settings.setRuntimeMode(mode, for: provider)
+            if activeThread?.origin.isContextArtifactOrigin != true {
+                self.settings.setRuntimeMode(mode, for: provider)
+            }
             self.agentWorkspace.selectedRuntimeMode = mode
             if threadID == nil {
                 self.agentWorkspace.syncActiveDraftContent()
@@ -6269,6 +6275,7 @@ extension AppStore {
         let providerLabel = selection.provider.displayName
         let isChinese = Localization.isChinese
         let preset = promptPreset ?? settings.defaultReviewPromptPreset
+        let reviewRuntimeMode = settings.aiReviewRuntimeMode
         let sourceThread = agentWorkspace.threads.first(where: { $0.id == threadID })
 
         runChangedFilesAITask(
@@ -6312,7 +6319,7 @@ extension AppStore {
                 worktreePath: scoped.repoURL.path,
                 branch: sourceThread?.branch,
                 modelSelection: selection,
-                runtimeMode: .readOnly,
+                runtimeMode: reviewRuntimeMode,
                 userMessage: "\(scopeTitle)\n" + changedPaths.prefix(4).joined(separator: "\n"),
                 reviewMetadata: initialMeta,
                 onCancel: { [weak self] in
@@ -6333,11 +6340,11 @@ extension AppStore {
                 self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                     state.reviewThreadID = reviewThreadID
                 }
-                result = try await self.withOrchestrationStream(
+                result = try await self.withOrchestrationDeltaStream(
                     coordinator: coordinator,
                     threadID: reviewThreadID,
                     turnID: turnID
-                ) { onEvent in
+                ) { onDelta, onRuntimeRequest in
                     try await AICodeReviewer.generate(
                         repoRoot: scoped.repoURL,
                         scope: scope,
@@ -6349,6 +6356,7 @@ extension AppStore {
                         isChinese: isChinese,
                         promptTemplate: preset.prompt,
                         promptName: preset.displayName,
+                        runtimeMode: reviewRuntimeMode,
                         persistSession: true,
                         onPromptReady: { [weak coordinator] fullPrompt in
                             Task {
@@ -6359,7 +6367,8 @@ extension AppStore {
                                 )
                             }
                         },
-                        onEvent: onEvent
+                        onDelta: onDelta,
+                        onRuntimeRequest: onRuntimeRequest
                     )
                 }
                 try Task.checkCancellation()

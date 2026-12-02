@@ -320,6 +320,7 @@ extension AppStore {
         )
         let isChinese = Localization.isChinese
         let preset = promptPreset ?? settings.defaultReviewPromptPreset
+        let reviewRuntimeMode = settings.aiReviewRuntimeMode
         let token = project.beginAIReview(target: target)
 
         let summaryLines = initialScope.promptContextLines(repoContext: repoContext, isChinese: isChinese)
@@ -352,7 +353,7 @@ extension AppStore {
                     worktreePath: repoRoot.path,
                     branch: repoContext.branch,
                     modelSelection: selection,
-                    runtimeMode: .readOnly,
+                    runtimeMode: reviewRuntimeMode,
                     userMessage: "\(initialScope.displayTitle)\n\(summaryLines)",
                     reviewMetadata: initialMeta,
                     onCancel: { [weak self, weak project] in
@@ -409,11 +410,11 @@ extension AppStore {
 
                 let threadID = managed.record.id
                 let turnID = managed.turnID
-                let result = try await self.withOrchestrationStream(
+                let result = try await self.withOrchestrationDeltaStream(
                     coordinator: coordinator,
                     threadID: threadID,
                     turnID: turnID
-                ) { onEvent in
+                ) { onDelta, onRuntimeRequest in
                     try await AICodeReviewer.generate(
                         repoRoot: repoRoot,
                         scope: resolvedScope,
@@ -425,6 +426,7 @@ extension AppStore {
                         isChinese: isChinese,
                         promptTemplate: preset.prompt,
                         promptName: preset.displayName,
+                        runtimeMode: reviewRuntimeMode,
                         persistSession: true,
                         service: service,
                         onSummaryReady: { [weak coordinator] summaryText in
@@ -445,7 +447,8 @@ extension AppStore {
                                 )
                             }
                         },
-                        onEvent: onEvent
+                        onDelta: onDelta,
+                        onRuntimeRequest: onRuntimeRequest
                     )
                 }
                 try Task.checkCancellation()
