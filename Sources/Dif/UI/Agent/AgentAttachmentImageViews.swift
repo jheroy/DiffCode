@@ -1050,7 +1050,12 @@ private struct ComposerLiquidGlassPanelModifier: ViewModifier {
                 .clipShape(shape)
                 .glassEffect(.regular.tint(tint), in: shape)
                 .overlay(shape.strokeBorder(border, lineWidth: 0.9))
-                .shadow(color: Color.black.opacity(dark ? 0.34 : 0.12), radius: shadowRadius, y: shadowY)
+                .glassExteriorShadow(
+                    in: shape,
+                    color: Color.black.opacity(dark ? 0.34 : 0.12),
+                    radius: shadowRadius,
+                    y: shadowY
+                )
         } else if !isSnapshotRender {
             content
                 .background(shape.fill(.ultraThinMaterial).overlay(shape.fill(tint)))

@@ -413,7 +413,12 @@ private struct FloatingTaskGlassModifier: ViewModifier {
                 .clipShape(shape)
                 .glassEffect(.regular.tint(tint), in: shape)
                 .overlay(shape.strokeBorder(border, lineWidth: 0.9))
-                .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.12), radius: 14, y: 6)
+                .glassExteriorShadow(
+                    in: shape,
+                    color: Color.black.opacity(isDark ? 0.34 : 0.12),
+                    radius: 14,
+                    y: 6
+                )
         } else {
             content
                 .background(shape.fill(.ultraThinMaterial).overlay(shape.fill(tint)))
