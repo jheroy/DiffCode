@@ -4221,6 +4221,7 @@ struct ProvidersSettingsPanel: View {
         feedbackIsError = false
         session.start(config: clean) { @MainActor in
             await ProviderRegistry.shared.clearModelCache(for: clean.id)
+            viewModel.onResetProviderSessions?(clean.kind, clean.id)
             await probeHealthAsync(for: clean)
             viewModel.onRefreshProviders?()
             viewModel.onRefreshProviderQuota?(clean.id, true)

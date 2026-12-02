@@ -566,6 +566,7 @@ final class AgentWorkspaceViewModel {
     var onPinThread: ((UUID, Bool) -> Void)?
     var onArchiveThread: ((UUID, Bool) -> Void)?
     var onDeleteThread: ((UUID) -> Void)?
+    var onDeleteThreads: (([UUID]) -> Void)?
     var onSetThreadSettled: ((UUID, Bool) -> Void)?
     var onSetThreadPersona: ((UUID?, String?) -> Void)?
     var onSendMessage: ((UUID, String, [ChatAttachment], MessageDispatchMode) -> Void)?
@@ -738,6 +739,7 @@ final class AgentWorkspaceViewModel {
     var onRemoveProviderInstance: ((String) -> Void)?
     var onProbeProviderHealth: ((ProviderInstanceConfig) -> Void)?
     var onRefreshProviders: (() -> Void)?
+    var onResetProviderSessions: ((T3ProviderKind, String?) -> Void)?
     var onCaptureScreenshot: (() -> Void)?
     var onAttachFiles: (() -> Void)?
     var onRefreshWorkspaceFiles: (() -> Void)?

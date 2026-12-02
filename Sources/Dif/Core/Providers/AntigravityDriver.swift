@@ -759,6 +759,22 @@ actor JSONRPCConnection {
         try process.sendJSON(value)
     }
 
+    var isOpen: Bool {
+        !isClosed
+    }
+
+    func failAllPending(with error: Error) {
+        for (_, task) in timeoutTasks {
+            task.cancel()
+        }
+        timeoutTasks.removeAll()
+        let remaining = pending
+        pending.removeAll()
+        for (_, cont) in remaining {
+            cont.resume(throwing: error)
+        }
+    }
+
     func close() {
         guard !isClosed else { return }
         isClosed = true
@@ -812,7 +828,9 @@ actor JSONRPCConnection {
             cancelledKeys.removeAll()
             let tail = process.stderrTail
             let detail = tail.isEmpty ? "Process exited" : tail
-            let err = ProviderDriverError.transportClosed(provider, detail)
+            let err: Error = AntigravityDriver.detectsAuthRequired(in: detail)
+                ? ProviderDriverError.authenticationRequired(provider, detail: detail)
+                : ProviderDriverError.transportClosed(provider, detail)
             let remaining = pending
             pending.removeAll()
             for (_, cont) in remaining {
@@ -874,7 +892,13 @@ actor JSONRPCConnection {
                     if let errObj = dict["error"] {
                         let msg = errObj["message"]?.stringValue ?? "JSON-RPC error"
                         let code = errObj["code"]?.intValue ?? -1
-                        cont.resume(throwing: ProviderDriverError.protocolError(provider, detail: "[\(code)] \(msg)"))
+                        let dataText = errObj["data"]?.stringValue ?? ""
+                        let combined = dataText.isEmpty ? "[\(code)] \(msg)" : "[\(code)] \(msg) (\(dataText))"
+                        if AntigravityDriver.detectsAuthRequired(in: combined) {
+                            cont.resume(throwing: ProviderDriverError.authenticationRequired(provider, detail: combined))
+                        } else {
+                            cont.resume(throwing: ProviderDriverError.protocolError(provider, detail: "[\(code)] \(msg)"))
+                        }
                     } else {
                         cont.resume(returning: dict["result"] ?? .null)
                     }
@@ -909,6 +933,24 @@ final class LockedSessionIDBox: @unchecked Sendable {
     func set(_ newValue: String) {
         lock.lock()
         value = newValue
+        lock.unlock()
+    }
+}
+
+/// Thread-safe weak box holding a `JSONRPCConnection` so stderr callbacks created before the RPC actor can abort pending calls.
+private final class LockedWeakRPCBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private weak var rpc: JSONRPCConnection?
+
+    func get() -> JSONRPCConnection? {
+        lock.lock()
+        defer { lock.unlock() }
+        return rpc
+    }
+
+    func set(_ connection: JSONRPCConnection) {
+        lock.lock()
+        rpc = connection
         lock.unlock()
     }
 }
@@ -1533,6 +1575,31 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
     static let promptSteeringVersion = SemVer(1, 5, 0)
     static let defaultModelSentinel = "antigravity-default"
     static let authBrowserMarker = "__DIF_ANTIGRAVITY_AUTH_URL__"
+    static let controlRPCTimeout: TimeInterval = 30
+    static let configRPCTimeout: TimeInterval = 20
+    static let steerDispatchTimeout: TimeInterval = 15
+
+    /// Detects Antigravity / ACP authentication-required errors from RPC errors or stderr output.
+    static func detectsAuthRequired(in text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains(authBrowserMarker) {
+            return true
+        }
+        let lower = trimmed.lowercased()
+        let markers = [
+            "auth_required",
+            "authentication required",
+            "authentication_required",
+            "silent sign-in failed",
+            "keyringauth: failed to get oauth params",
+            "unauthenticated",
+            "not signed in",
+            "please sign in",
+            "sign in to antigravity",
+        ]
+        return markers.contains(where: { lower.contains($0) })
+    }
 
     static let strippedEnvironmentKeys: Set<String> = [
         "GEMINI_API_KEY",
@@ -1665,6 +1732,167 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         try writeProfileSettings(config: config, acpDir: acpDir)
         linkUserGeminiResources(profileDir: profileDir, realHome: userHome)
         return profileDir
+    }
+
+    func cleanupIntermediateFiles(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async {
+        let appDataDir = profileDirectory(for: config).appendingPathComponent("antigravity-acp", isDirectory: true)
+        var allIDs = [sessionID]
+        allIDs.append(contentsOf: childSessionIDs)
+        await Task.detached(priority: .utility) {
+            Self.cleanupIntermediateFiles(in: appDataDir, sessionIDs: allIDs)
+        }.value
+    }
+
+    func deleteSession(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async {
+        let appDataDir = profileDirectory(for: config).appendingPathComponent("antigravity-acp", isDirectory: true)
+        var allIDs = [sessionID]
+        allIDs.append(contentsOf: childSessionIDs)
+        await Task.detached(priority: .utility) {
+            Self.deleteSessionFiles(in: appDataDir, sessionIDs: allIDs)
+        }.value
+    }
+
+    private static func sanitizeSessionFileID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains(".."),
+              trimmed != "." else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Walks `brain/<id>/.system_generated/{subagents/*.json,swarm/members.json}` to collect all descendant conversation IDs.
+    static func collectDescendantConversationIDs(in appDataDirectory: URL, rootIDs: [String]) -> [String] {
+        let fm = FileManager.default
+        let brainRoot = appDataDirectory.appendingPathComponent("brain", isDirectory: true)
+        var visited = Set<String>()
+        var ordered: [String] = []
+        var queue: [String] = []
+
+        for raw in rootIDs {
+            if let clean = sanitizeSessionFileID(raw), visited.insert(clean).inserted {
+                ordered.append(clean)
+                queue.append(clean)
+            }
+        }
+
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            let sysDir = brainRoot
+                .appendingPathComponent(current, isDirectory: true)
+                .appendingPathComponent(".system_generated", isDirectory: true)
+
+            let subagentsDir = sysDir.appendingPathComponent("subagents", isDirectory: true)
+            if let files = try? fm.contentsOfDirectory(at: subagentsDir, includingPropertiesForKeys: nil) {
+                for file in files where file.pathExtension.lowercased() == "json" {
+                    let baseName = file.deletingPathExtension().lastPathComponent
+                    if let clean = sanitizeSessionFileID(baseName), visited.insert(clean).inserted {
+                        ordered.append(clean)
+                        queue.append(clean)
+                    }
+                    if let data = try? Data(contentsOf: file),
+                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        for key in ["conversationId", "conversation_id", "sessionId", "session_id", "id"] {
+                            if let val = obj[key] as? String,
+                               let clean = sanitizeSessionFileID(val),
+                               visited.insert(clean).inserted {
+                                ordered.append(clean)
+                                queue.append(clean)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let membersFile = sysDir
+                .appendingPathComponent("swarm", isDirectory: true)
+                .appendingPathComponent("members.json", isDirectory: false)
+            if let data = try? Data(contentsOf: membersFile),
+               let json = try? JSONSerialization.jsonObject(with: data) {
+                var memberDicts: [[String: Any]] = []
+                if let arr = json as? [[String: Any]] {
+                    memberDicts = arr
+                } else if let dict = json as? [String: Any],
+                          let members = dict["members"] as? [[String: Any]] {
+                    memberDicts = members
+                } else if let dict = json as? [String: Any],
+                          let membersMap = dict["members"] as? [String: [String: Any]] {
+                    memberDicts = Array(membersMap.values)
+                }
+                for member in memberDicts {
+                    for key in ["conversationId", "conversation_id", "sessionId", "session_id", "cascadeId", "cascade_id"] {
+                        if let val = member[key] as? String,
+                           let clean = sanitizeSessionFileID(val),
+                           visited.insert(clean).inserted {
+                            ordered.append(clean)
+                            queue.append(clean)
+                        }
+                    }
+                }
+            }
+        }
+        return ordered
+    }
+
+    /// Removes only intermediate working files (`brain/<id>/` and stale `tmp/` helpers) for settled sessions.
+    static func cleanupIntermediateFiles(in appDataDirectory: URL, sessionIDs: [String]) {
+        let fm = FileManager.default
+        let allIDs = collectDescendantConversationIDs(in: appDataDirectory, rootIDs: sessionIDs)
+        let brainRoot = appDataDirectory.appendingPathComponent("brain", isDirectory: true)
+        for id in allIDs {
+            let brainDir = brainRoot.appendingPathComponent(id, isDirectory: true)
+            if fm.fileExists(atPath: brainDir.path) {
+                try? fm.removeItem(at: brainDir)
+            }
+        }
+        let tmpDir = appDataDirectory.appendingPathComponent("tmp", isDirectory: true)
+        if fm.fileExists(atPath: tmpDir.path) {
+            pruneStaleBrowserTempFiles(in: tmpDir)
+        }
+    }
+
+    /// Permanently deletes all Antigravity disk artifacts (`conversations/<id>.*`, `annotations/<id>.*`, `brain/<id>/`)
+    /// for the session and any child subagent/swarm conversations.
+    static func deleteSessionFiles(in appDataDirectory: URL, sessionIDs: [String]) {
+        let fm = FileManager.default
+        let allIDs = collectDescendantConversationIDs(in: appDataDirectory, rootIDs: sessionIDs)
+        guard !allIDs.isEmpty else { return }
+
+        let idSet = Set(allIDs)
+        let brainRoot = appDataDirectory.appendingPathComponent("brain", isDirectory: true)
+        for id in allIDs {
+            let brainDir = brainRoot.appendingPathComponent(id, isDirectory: true)
+            if fm.fileExists(atPath: brainDir.path) {
+                try? fm.removeItem(at: brainDir)
+            }
+        }
+
+        for dirName in ["conversations", "annotations"] {
+            let dir = appDataDirectory.appendingPathComponent(dirName, isDirectory: true)
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                continue
+            }
+            for item in items {
+                let name = item.lastPathComponent
+                let matched = idSet.contains(name) || idSet.contains { id in
+                    name.hasPrefix(id + ".")
+                }
+                if matched {
+                    try? fm.removeItem(at: item)
+                }
+            }
+        }
     }
 
     private func writeProfileSettings(config: ProviderInstanceConfig, acpDir: URL) throws {
@@ -1869,7 +2097,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         return scriptURL
     }
 
-    private func pruneStaleBrowserTempFiles(in tmpDir: URL) {
+    private static func pruneStaleBrowserTempFiles(in tmpDir: URL) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: tmpDir,
@@ -1892,7 +2120,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
     }
 
     private func makeScopedBrowserHelper(in tmpDir: URL) -> (command: String?, cleanupPaths: [URL]) {
-        pruneStaleBrowserTempFiles(in: tmpDir)
+        Self.pruneStaleBrowserTempFiles(in: tmpDir)
         let token = UUID().uuidString
         let captureFile = tmpDir.appendingPathComponent("browser-\(token).txt")
         let scriptName = "dif-agy-browser-\(token).sh"
@@ -2587,11 +2815,23 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
         )
 
         let args = Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments)
+        let rpcBox = LockedWeakRPCBox()
         let proc = try InteractiveLineProcess(
             executable: exe,
             arguments: args,
             environment: env,
-            workingDirectory: workDir
+            workingDirectory: workDir,
+            onStderrLine: { line in
+                if Self.detectsAuthRequired(in: line) {
+                    let authErr = ProviderDriverError.authenticationRequired(.agy, detail: line)
+                    Task {
+                        if let activeRPC = rpcBox.get() {
+                            await activeRPC.failAllPending(with: authErr)
+                            await activeRPC.close()
+                        }
+                    }
+                }
+            }
         )
         let collector = ConfigOptionCollector()
         let rpc = JSONRPCConnection(
@@ -2622,13 +2862,15 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 return JSONValue.fromAny(rawReply)
             }
         )
+        rpcBox.set(rpc)
         defer {
             Task { await rpc.close() }
         }
 
         let initResult = try await rpc.request(
             method: "initialize",
-            params: Self.makeInitializeParams()
+            params: Self.makeInitializeParams(),
+            timeout: Self.controlRPCTimeout
         )
         let reportedVersion = initResult["agentInfo"]?["version"]?.stringValue
         try Self.validateVersion(reportedVersion)
@@ -2638,7 +2880,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             params: .object([
                 "cwd": .string(workDir.path),
                 "mcpServers": .array([]),
-            ])
+            ]),
+            timeout: Self.controlRPCTimeout
         )
         let sessionID = sessionResult["sessionId"]?.stringValue ?? ""
         if let opts = sessionResult["configOptions"] {
@@ -2658,7 +2901,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                         "sessionId": .string(sessionID),
                         "configId": .string("model"),
                         "value": .string(model.id),
-                    ])
+                    ]),
+                    timeout: Self.configRPCTimeout
                 ) {
                     setResp = resp
                 } else if let resp = try? await rpc.request(
@@ -2666,7 +2910,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                     params: .object([
                         "sessionId": .string(sessionID),
                         "modelId": .string(model.id),
-                    ])
+                    ]),
+                    timeout: Self.configRPCTimeout
                 ) {
                     setResp = resp
                 }
@@ -2701,7 +2946,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             if !enriched.isEmpty {
                 models = ProviderRegistry.normalizeBaseModels(enriched)
             }
-            _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]))
+            _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 2.0)
         }
 
         // Wait briefly for ACP `available_commands_update` notification emitted right after `session/new`.
@@ -2777,11 +3022,23 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
             browserCommand: browserHelper.command
         )
         let args = Self.buildACPArguments(profileDirectory: profile, customArguments: config.customArguments)
+        let rpcBox = LockedWeakRPCBox()
         guard let proc = try? InteractiveLineProcess(
             executable: exe,
             arguments: args,
             environment: env,
-            workingDirectory: workDir
+            workingDirectory: workDir,
+            onStderrLine: { line in
+                if Self.detectsAuthRequired(in: line) {
+                    let authErr = ProviderDriverError.authenticationRequired(.agy, detail: line)
+                    Task {
+                        if let activeRPC = rpcBox.get() {
+                            await activeRPC.failAllPending(with: authErr)
+                            await activeRPC.close()
+                        }
+                    }
+                }
+            }
         ) else {
             return []
         }
@@ -2810,13 +3067,15 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 return JSONValue.fromAny(rawReply)
             }
         )
+        rpcBox.set(rpc)
         defer {
             Task { await rpc.close() }
         }
         do {
             let initResult = try await rpc.request(
                 method: "initialize",
-                params: Self.makeInitializeParams()
+                params: Self.makeInitializeParams(),
+                timeout: Self.controlRPCTimeout
             )
             try Self.validateVersion(initResult["agentInfo"]?["version"]?.stringValue)
             let sessionResult = try await rpc.request(
@@ -2824,7 +3083,8 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 params: .object([
                     "cwd": .string(workDir.path),
                     "mcpServers": .array([]),
-                ])
+                ]),
+                timeout: Self.controlRPCTimeout
             )
             let sessionID = sessionResult["sessionId"]?.stringValue ?? ""
             for _ in 0..<12 {
@@ -2834,7 +3094,7 @@ final class AntigravityDriver: T3ProviderDriver, @unchecked Sendable {
                 try? await Task.sleep(for: .milliseconds(50))
             }
             if !sessionID.isEmpty {
-                _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]))
+                _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 2.0)
             }
             return await collector.latestAvailableCommands
         } catch {
@@ -4293,6 +4553,12 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
         try await stateActor.updateModelSelection(selection)
     }
 
+    var isAlive: Bool {
+        get async {
+            await stateActor.isAlive
+        }
+    }
+
     func close() async {
         await stateActor.close()
         for url in temporaryFilesToClean {
@@ -4319,6 +4585,8 @@ private actor AntigravitySessionActor {
     private var steersWithPrompt = true
     private var sessionID: String?
     private var rpc: JSONRPCConnection?
+    private var isDisconnected = false
+    private var authRequiredError: ProviderDriverError?
     private var activeDeltaHandler: (@Sendable (ProviderStreamDelta) -> Void)?
     private var pendingSlashCommands: [ProviderSlashCommandDescriptor] = []
     private let onSlashCommandsUpdated: (@Sendable ([ProviderSlashCommandDescriptor]) -> Void)?
@@ -4361,12 +4629,28 @@ private actor AntigravitySessionActor {
         self.onSlashCommandsUpdated = onSlashCommandsUpdated
     }
 
+    var isAlive: Bool {
+        get async {
+            guard !isDisconnected, authRequiredError == nil, let rpc else {
+                return false
+            }
+            return await rpc.isOpen
+        }
+    }
+
     func connect(resumeSessionID: String?) async throws -> String {
+        self.isDisconnected = false
+        self.authRequiredError = nil
         let process = try InteractiveLineProcess(
             executable: executable,
             arguments: arguments,
             environment: environment,
-            workingDirectory: cwd
+            workingDirectory: cwd,
+            onStderrLine: { [weak self] line in
+                if AntigravityDriver.detectsAuthRequired(in: line) {
+                    Task { await self?.handleAuthRequiredDetected(detail: line) }
+                }
+            }
         )
         let conn = JSONRPCConnection(provider: .agy, process: process)
         await conn.setHandlers(
@@ -4376,14 +4660,18 @@ private actor AntigravitySessionActor {
             onServerRequest: { [weak self] id, method, params in
                 await self?.handleServerRequest(id: id, method: method, params: params)
             },
-            onDisconnect: { [weak self] _ in
-                Task { await self?.drainPendingReplies() }
+            onDisconnect: { [weak self] reason in
+                Task { await self?.handleTransportDisconnect(connection: conn, reason: reason) }
             }
         )
         self.rpc = conn
 
         do {
-            let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+            let initResult = try await conn.request(
+                method: "initialize",
+                params: AntigravityDriver.makeInitializeParams(),
+                timeout: AntigravityDriver.controlRPCTimeout
+            )
             let versionStr = initResult["agentInfo"]?["version"]?.stringValue
             try AntigravityDriver.validateVersion(versionStr)
             let parsedVer = SemVer.parse(versionStr)
@@ -4395,24 +4683,30 @@ private actor AntigravitySessionActor {
             let resolvedSessionID: String
             let sessionResult: JSONValue
             if let resume = resumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !resume.isEmpty {
-                if let resumed = try? await conn.request(
-                    method: "session/resume",
-                    params: .object([
-                        "sessionId": .string(resume),
-                        "cwd": .string(cwd.path),
-                        "mcpServers": .array([]),
-                    ])
-                ) {
+                do {
+                    let resumed = try await conn.request(
+                        method: "session/resume",
+                        params: .object([
+                            "sessionId": .string(resume),
+                            "cwd": .string(cwd.path),
+                            "mcpServers": .array([]),
+                        ]),
+                        timeout: AntigravityDriver.controlRPCTimeout
+                    )
                     sessionResult = resumed
                     resolvedSessionID = resumed["sessionId"]?.stringValue ?? resume
-                } else {
+                } catch {
+                    if Self.isFatalSessionConnectionError(error) {
+                        throw error
+                    }
                     let loaded = try await conn.request(
                         method: "session/load",
                         params: .object([
                             "sessionId": .string(resume),
                             "cwd": .string(cwd.path),
                             "mcpServers": .array([]),
-                        ])
+                        ]),
+                        timeout: AntigravityDriver.controlRPCTimeout
                     )
                     sessionResult = loaded
                     resolvedSessionID = loaded["sessionId"]?.stringValue ?? resume
@@ -4423,7 +4717,8 @@ private actor AntigravitySessionActor {
                     params: .object([
                         "cwd": .string(cwd.path),
                         "mcpServers": .array([]),
-                    ])
+                    ]),
+                    timeout: AntigravityDriver.controlRPCTimeout
                 )
                 guard let sid = created["sessionId"]?.stringValue, !sid.isEmpty else {
                     throw ProviderDriverError.protocolError(.agy, detail: "session/new returned no sessionId")
@@ -4473,17 +4768,25 @@ private actor AntigravitySessionActor {
             }
             return resolvedSessionID
         } catch {
+            let resolvedError = authRequiredError ?? error
             await close()
-            throw error
+            throw resolvedError
         }
     }
 
     func connectFork(sourceSessionID: String) async throws -> String? {
+        self.isDisconnected = false
+        self.authRequiredError = nil
         let process = try InteractiveLineProcess(
             executable: executable,
             arguments: arguments,
             environment: environment,
-            workingDirectory: cwd
+            workingDirectory: cwd,
+            onStderrLine: { [weak self] line in
+                if AntigravityDriver.detectsAuthRequired(in: line) {
+                    Task { await self?.handleAuthRequiredDetected(detail: line) }
+                }
+            }
         )
         let conn = JSONRPCConnection(provider: .agy, process: process)
         await conn.setHandlers(
@@ -4493,14 +4796,18 @@ private actor AntigravitySessionActor {
             onServerRequest: { [weak self] id, method, params in
                 await self?.handleServerRequest(id: id, method: method, params: params)
             },
-            onDisconnect: { [weak self] _ in
-                Task { await self?.drainPendingReplies() }
+            onDisconnect: { [weak self] reason in
+                Task { await self?.handleTransportDisconnect(connection: conn, reason: reason) }
             }
         )
         self.rpc = conn
 
         do {
-            let initResult = try await conn.request(method: "initialize", params: AntigravityDriver.makeInitializeParams())
+            let initResult = try await conn.request(
+                method: "initialize",
+                params: AntigravityDriver.makeInitializeParams(),
+                timeout: AntigravityDriver.controlRPCTimeout
+            )
             let versionStr = initResult["agentInfo"]?["version"]?.stringValue
             try AntigravityDriver.validateVersion(versionStr)
             let parsedVer = SemVer.parse(versionStr)
@@ -4514,16 +4821,25 @@ private actor AntigravitySessionActor {
                 await close()
                 return nil
             }
-            guard let forked = try? await conn.request(
-                method: "session/fork",
-                params: .object([
-                    "sessionId": .string(sourceSessionID),
-                    "cwd": .string(cwd.path),
-                    "mcpServers": .array([]),
-                ])
-            ),
-            let sid = forked["sessionId"]?.stringValue,
-            !sid.isEmpty else {
+            let forked: JSONValue
+            do {
+                forked = try await conn.request(
+                    method: "session/fork",
+                    params: .object([
+                        "sessionId": .string(sourceSessionID),
+                        "cwd": .string(cwd.path),
+                        "mcpServers": .array([]),
+                    ]),
+                    timeout: AntigravityDriver.controlRPCTimeout
+                )
+            } catch {
+                if Self.isFatalSessionConnectionError(error) {
+                    throw error
+                }
+                await close()
+                return nil
+            }
+            guard let sid = forked["sessionId"]?.stringValue, !sid.isEmpty else {
                 await close()
                 return nil
             }
@@ -4543,9 +4859,59 @@ private actor AntigravitySessionActor {
             }
             return sid
         } catch {
+            let resolvedError = authRequiredError ?? error
             await close()
-            throw error
+            throw resolvedError
         }
+    }
+
+    private static func isFatalSessionConnectionError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        guard let driverError = error as? ProviderDriverError else { return false }
+        switch driverError {
+        case .authenticationRequired, .transportClosed, .timedOut, .unsupportedVersion, .notInstalled, .unavailableInAppStore:
+            return true
+        case .configurationInvalid, .protocolError, .sessionNotStarted:
+            return false
+        }
+    }
+
+    private func handleAuthRequiredDetected(detail: String) async {
+        let error = ProviderDriverError.authenticationRequired(
+            .agy,
+            detail: L(
+                "Antigravity sign-in expired or failed. Please re-sign in via Settings.",
+                "Antigravity 登录状态已失效或需要重新认证，请在设置中重新登录。"
+            ) + " (\(detail))"
+        )
+        self.authRequiredError = error
+        self.isDisconnected = true
+        if let activeRPC = self.rpc {
+            await activeRPC.failAllPending(with: error)
+            await activeRPC.close()
+        }
+        self.rpc = nil
+        subagentPollTask?.cancel()
+        subagentPollTask = nil
+        let slot = activePromptSlot
+        activePromptSlot = nil
+        slot?.task.cancel()
+        drainPendingReplies()
+    }
+
+    private func handleTransportDisconnect(connection: JSONRPCConnection, reason: String) async {
+        guard self.rpc == nil || self.rpc === connection else { return }
+        self.isDisconnected = true
+        if self.authRequiredError == nil && AntigravityDriver.detectsAuthRequired(in: reason) {
+            self.authRequiredError = ProviderDriverError.authenticationRequired(.agy, detail: reason)
+        }
+        self.rpc = nil
+        subagentPollTask?.cancel()
+        subagentPollTask = nil
+        let slot = activePromptSlot
+        activePromptSlot = nil
+        slot?.task.cancel()
+        drainPendingReplies()
     }
 
     private func recordSessionCatalogMetadata(from sessionResult: JSONValue) {
@@ -4619,7 +4985,8 @@ private actor AntigravitySessionActor {
             let targetModeID = interactionMode == .plan ? "plan" : defaultModeID
             _ = try? await rpc.request(
                 method: "session/set_mode",
-                params: .object(["sessionId": .string(sessionID), "modeId": .string(targetModeID)])
+                params: .object(["sessionId": .string(sessionID), "modeId": .string(targetModeID)]),
+                timeout: AntigravityDriver.configRPCTimeout
             )
             appliedInteractionMode = interactionMode
         }
@@ -4690,8 +5057,11 @@ private actor AntigravitySessionActor {
     }
 
     func steer(_ prompt: String, attachments: [ChatAttachment] = []) async throws {
-        guard let rpc, let sessionID else {
-            throw ProviderDriverError.sessionNotStarted(.agy)
+        if let authError = authRequiredError {
+            throw authError
+        }
+        guard !isDisconnected, let rpc, let sessionID, await rpc.isOpen else {
+            throw ProviderDriverError.transportClosed(.agy, "Session is disconnected")
         }
         guard let previousSlot = activePromptSlot, !turnCancelled else {
             throw ProviderDriverError.protocolError(.agy, detail: "Turn already completed before steer could be delivered.")
@@ -4702,6 +5072,14 @@ private actor AntigravitySessionActor {
         let promptBlocks = try Self.buildPromptBlocks(prompt: prompt, attachments: attachments)
 
         let signal = ACPDispatchOnceSignal()
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(AntigravityDriver.steerDispatchTimeout * 1_000_000_000))
+            if !Task.isCancelled {
+                signal.fail(ProviderDriverError.timedOut(.agy, operation: "session/prompt(steer)"))
+            }
+        }
+        defer { timeoutTask.cancel() }
+
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 signal.attach(cont)
@@ -4729,6 +5107,7 @@ private actor AntigravitySessionActor {
                 self.activePromptSlot = (steerGen, steerTask)
             }
         } onCancel: {
+            timeoutTask.cancel()
             signal.fail(CancellationError())
         }
     }
@@ -4792,10 +5171,14 @@ private actor AntigravitySessionActor {
     }
 
     func close() async {
+        isDisconnected = true
         subagentPollTask?.cancel()
         subagentPollTask = nil
+        let slot = activePromptSlot
+        activePromptSlot = nil
+        slot?.task.cancel()
         drainPendingReplies()
-        if let rpc, let sessionID {
+        if let rpc, let sessionID, await rpc.isOpen {
             _ = try? await rpc.request(method: "session/close", params: .object(["sessionId": .string(sessionID)]), timeout: 1.0)
         }
         await rpc?.close()
@@ -4822,7 +5205,8 @@ private actor AntigravitySessionActor {
                         "sessionId": .string(sessionID),
                         "configId": .string("model"),
                         "value": .string(candidate),
-                    ])
+                    ]),
+                    timeout: AntigravityDriver.configRPCTimeout
                 ) {
                     recordSessionCatalogMetadata(from: resp)
                     applied = true
@@ -4833,7 +5217,8 @@ private actor AntigravitySessionActor {
                 for candidate in (target.fallbackModelIDs.isEmpty ? [primaryModel] : target.fallbackModelIDs) {
                     if let resp = try? await rpc.request(
                         method: "session/set_model",
-                        params: .object(["sessionId": .string(sessionID), "modelId": .string(candidate)])
+                        params: .object(["sessionId": .string(sessionID), "modelId": .string(candidate)]),
+                        timeout: AntigravityDriver.configRPCTimeout
                     ) {
                         recordSessionCatalogMetadata(from: resp)
                         applied = true
@@ -4849,7 +5234,8 @@ private actor AntigravitySessionActor {
                     "sessionId": .string(sessionID),
                     "configId": .string("thought_level"),
                     "value": .string(effort),
-                ])
+                ]),
+                timeout: AntigravityDriver.configRPCTimeout
             )
         }
         for opt in selection.options {
@@ -4865,7 +5251,8 @@ private actor AntigravitySessionActor {
                     "sessionId": .string(sessionID),
                     "configId": .string(opt.optionID),
                     "value": .string(opt.value),
-                ])
+                ]),
+                timeout: AntigravityDriver.configRPCTimeout
             )
         }
     }

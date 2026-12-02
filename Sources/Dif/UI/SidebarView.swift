@@ -1622,12 +1622,87 @@ private struct SidebarActiveThreadRow: View {
     }
 }
 
+/// Shared Shift-range and Cmd-toggle multi-selection reducer for settled thread lists.
+enum SettledThreadMultiSelection {
+    struct ClickOutcome: Equatable {
+        var selectedIDs: Set<UUID>
+        var anchorID: UUID?
+        var shouldOpenClickedThread: Bool
+    }
+
+    static func handleClick(
+        clickedID: UUID,
+        orderedIDs: [UUID],
+        currentSelectedIDs: Set<UUID>,
+        activeThreadID: UUID?,
+        anchorID: UUID?,
+        isCommandPressed: Bool,
+        isShiftPressed: Bool
+    ) -> ClickOutcome {
+        if isCommandPressed {
+            var next = currentSelectedIDs
+            if next.isEmpty, let activeThreadID, orderedIDs.contains(activeThreadID) {
+                next.insert(activeThreadID)
+            }
+            if next.contains(clickedID) {
+                next.remove(clickedID)
+            } else {
+                next.insert(clickedID)
+            }
+            return ClickOutcome(selectedIDs: next, anchorID: clickedID, shouldOpenClickedThread: false)
+        }
+        if isShiftPressed {
+            let resolvedAnchor: UUID
+            if let anchorID, orderedIDs.contains(anchorID) {
+                resolvedAnchor = anchorID
+            } else if let activeThreadID, orderedIDs.contains(activeThreadID) {
+                resolvedAnchor = activeThreadID
+            } else {
+                resolvedAnchor = clickedID
+            }
+            let idStrings = orderedIDs.map(\.uuidString)
+            let rangeStrings = ListSelection.range(
+                in: idStrings,
+                from: resolvedAnchor.uuidString,
+                to: clickedID.uuidString
+            )
+            let rangeIDs = Set(orderedIDs.filter { rangeStrings.contains($0.uuidString) })
+            return ClickOutcome(selectedIDs: rangeIDs, anchorID: resolvedAnchor, shouldOpenClickedThread: false)
+        }
+        return ClickOutcome(selectedIDs: [clickedID], anchorID: clickedID, shouldOpenClickedThread: true)
+    }
+
+    static func targetIDsForContextMenu(
+        rowID: UUID,
+        selectedIDs: Set<UUID>,
+        orderedIDs: [UUID]
+    ) -> [UUID] {
+        guard selectedIDs.contains(rowID), selectedIDs.count > 1 else {
+            return [rowID]
+        }
+        let ordered = orderedIDs.filter { selectedIDs.contains($0) }
+        return ordered.isEmpty ? [rowID] : ordered
+    }
+
+    static func prune(
+        selectedIDs: Set<UUID>,
+        anchorID: UUID?,
+        validIDs: Set<UUID>
+    ) -> (selectedIDs: Set<UUID>, anchorID: UUID?) {
+        let pruned = selectedIDs.intersection(validIDs)
+        let prunedAnchor = anchorID.flatMap { validIDs.contains($0) ? $0 : nil }
+        return (pruned, prunedAnchor)
+    }
+}
+
 private struct SidebarSettledThreadsPanel: View {
     @Environment(AppStore.self) private var store
     @AppStorage("sidebarSettledGroupByProject") private var groupByProject = false
     @State private var showSearch = false
     @State private var searchText = ""
     @State private var collapsedGroupKeys: Set<String> = []
+    @State private var selectedSettledThreadIDs: Set<UUID> = []
+    @State private var settledSelectionAnchorID: UUID? = nil
 
     private var filteredThreads: [SidebarThreadSummary] {
         let source = store.agentWorkspace.sidebarSettledThreads
@@ -1648,10 +1723,49 @@ private struct SidebarSettledThreadsPanel: View {
         }
     }
 
+    private func visibleOrderedIDs(
+        items: [SidebarThreadSummary],
+        groups: [SidebarView.SettledThreadSummaryProjectGroup]?
+    ) -> [UUID] {
+        if let groups {
+            return groups
+                .filter { !collapsedGroupKeys.contains($0.id) }
+                .flatMap { $0.threads.map(\.id) }
+        }
+        return items.map(\.id)
+    }
+
+    private func handleRowClick(
+        item: SidebarThreadSummary,
+        ownerProject: Project?,
+        orderedIDs: [UUID]
+    ) {
+        let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+        let outcome = SettledThreadMultiSelection.handleClick(
+            clickedID: item.id,
+            orderedIDs: orderedIDs,
+            currentSelectedIDs: selectedSettledThreadIDs,
+            activeThreadID: store.agentWorkspace.selectedThreadID,
+            anchorID: settledSelectionAnchorID,
+            isCommandPressed: modifiers.contains(.command),
+            isShiftPressed: modifiers.contains(.shift)
+        )
+        selectedSettledThreadIDs = outcome.selectedIDs
+        settledSelectionAnchorID = outcome.anchorID
+        if outcome.shouldOpenClickedThread {
+            SidebarView.openThread(item.id, in: ownerProject, store: store)
+        }
+    }
+
     var body: some View {
         let allSettled = store.agentWorkspace.sidebarSettledThreads
         let items = filteredThreads
         let (byID, byPath) = SidebarView.projectLookup(for: store.projects)
+        let groups: [SidebarView.SettledThreadSummaryProjectGroup]? = groupByProject
+            ? SidebarView.groupSettledThreadSummaries(items, projects: store.projects)
+            : nil
+        let orderedIDs = visibleOrderedIDs(items: items, groups: groups)
+        let activeMultiCount = selectedSettledThreadIDs.count
 
         VStack(spacing: 0) {
             HStack(spacing: 6) {
@@ -1663,6 +1777,27 @@ private struct SidebarSettledThreadsPanel: View {
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.difText.opacity(0.08)))
+
+                if activeMultiCount > 1 {
+                    HStack(spacing: 3) {
+                        Text(L("\(activeMultiCount) selected", "已选 \(activeMultiCount)"))
+                            .font(.ui(size: 9.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color.difAccent)
+                        Button {
+                            selectedSettledThreadIDs.removeAll()
+                            settledSelectionAnchorID = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.ui(size: 7.5, weight: .bold))
+                                .foregroundStyle(Color.difAccent)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Clear Selection", "取消多选"))
+                    }
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+                }
 
                 Spacer(minLength: 4)
 
@@ -1729,8 +1864,7 @@ private struct SidebarSettledThreadsPanel: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 2) {
-                        if groupByProject {
-                            let groups = SidebarView.groupSettledThreadSummaries(items, projects: store.projects)
+                        if let groups {
                             ForEach(groups) { group in
                                 let isCollapsed = collapsedGroupKeys.contains(group.id)
                                 settledGroupHeader(group, isCollapsed: isCollapsed)
@@ -1744,12 +1878,26 @@ private struct SidebarSettledThreadsPanel: View {
                                                 byID: byID,
                                                 byPath: byPath
                                             ) ?? group.project
+                                            let contextTargets = SettledThreadMultiSelection.targetIDsForContextMenu(
+                                                rowID: item.id,
+                                                selectedIDs: selectedSettledThreadIDs,
+                                                orderedIDs: orderedIDs
+                                            )
                                             SidebarSettledThreadRow(
                                                 thread: item,
                                                 ownerProject: owner,
                                                 iconProject: rootProject,
                                                 subtitle: subtitle(for: item, owner: owner, omitRootProjectName: true),
-                                                isSelected: store.agentWorkspace.selectedThreadID == item.id
+                                                isSelected: store.agentWorkspace.selectedThreadID == item.id,
+                                                isMultiSelected: selectedSettledThreadIDs.count > 1 && selectedSettledThreadIDs.contains(item.id),
+                                                contextMenuTargetIDs: contextTargets,
+                                                onRowClick: {
+                                                    handleRowClick(item: item, ownerProject: owner, orderedIDs: orderedIDs)
+                                                },
+                                                onClearMultiSelection: {
+                                                    selectedSettledThreadIDs.removeAll()
+                                                    settledSelectionAnchorID = nil
+                                                }
                                             )
                                             .padding(.leading, 10)
                                         }
@@ -1765,12 +1913,26 @@ private struct SidebarSettledThreadsPanel: View {
                                     byID: byID,
                                     byPath: byPath
                                 )
+                                let contextTargets = SettledThreadMultiSelection.targetIDsForContextMenu(
+                                    rowID: item.id,
+                                    selectedIDs: selectedSettledThreadIDs,
+                                    orderedIDs: orderedIDs
+                                )
                                 SidebarSettledThreadRow(
                                     thread: item,
                                     ownerProject: owner,
                                     iconProject: rootProject,
                                     subtitle: subtitle(for: item, owner: owner, omitRootProjectName: false),
-                                    isSelected: store.agentWorkspace.selectedThreadID == item.id
+                                    isSelected: store.agentWorkspace.selectedThreadID == item.id,
+                                    isMultiSelected: selectedSettledThreadIDs.count > 1 && selectedSettledThreadIDs.contains(item.id),
+                                    contextMenuTargetIDs: contextTargets,
+                                    onRowClick: {
+                                        handleRowClick(item: item, ownerProject: owner, orderedIDs: orderedIDs)
+                                    },
+                                    onClearMultiSelection: {
+                                        selectedSettledThreadIDs.removeAll()
+                                        settledSelectionAnchorID = nil
+                                    }
                                 )
                             }
                         }
@@ -1779,6 +1941,15 @@ private struct SidebarSettledThreadsPanel: View {
                     .padding(.vertical, 4)
                 }
             }
+        }
+        .onChange(of: allSettled.map(\.id)) { _, newIDs in
+            let pruned = SettledThreadMultiSelection.prune(
+                selectedIDs: selectedSettledThreadIDs,
+                anchorID: settledSelectionAnchorID,
+                validIDs: Set(newIDs)
+            )
+            selectedSettledThreadIDs = pruned.selectedIDs
+            settledSelectionAnchorID = pruned.anchorID
         }
     }
 
@@ -1873,9 +2044,17 @@ private struct SidebarSettledThreadRow: View {
     let iconProject: Project?
     let subtitle: String
     var isSelected: Bool
+    var isMultiSelected: Bool = false
+    var contextMenuTargetIDs: [UUID] = []
+    var onRowClick: (() -> Void)? = nil
+    var onClearMultiSelection: (() -> Void)? = nil
 
     @Environment(AppStore.self) private var store
     @State private var hovering = false
+
+    private var isHighlighted: Bool {
+        isSelected || isMultiSelected
+    }
 
     private var customIconData: Data? {
         if let iconProject,
@@ -1902,8 +2081,17 @@ private struct SidebarSettledThreadRow: View {
     }
 
     var body: some View {
+        let effectiveTargets = contextMenuTargetIDs.isEmpty ? [thread.id] : contextMenuTargetIDs
+        let isBatchContext = effectiveTargets.count > 1
+
         HStack(spacing: 6) {
-            Button(action: openThread) {
+            Button {
+                if let onRowClick {
+                    onRowClick()
+                } else {
+                    openThread()
+                }
+            } label: {
                 HStack(spacing: 6) {
                     Group {
                         if let pendingInput = thread.pendingInputKind {
@@ -1926,8 +2114,8 @@ private struct SidebarSettledThreadRow: View {
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(thread.title)
-                            .font(.ui(size: 12, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Color.difText : Color.difText2)
+                            .font(.ui(size: 12, weight: isHighlighted ? .semibold : .medium))
+                            .foregroundStyle(isHighlighted ? Color.difText : Color.difText2)
                             .lineLimit(1)
                             .truncationMode(.tail)
 
@@ -1963,48 +2151,82 @@ private struct SidebarSettledThreadRow: View {
         .padding(.vertical, 5)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear))
+                .fill(isMultiSelected ? Color.difAccent.opacity(0.18) : (isSelected ? Color.difSelection : (hovering ? Color.difHover : Color.clear)))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear), lineWidth: 0.75)
+                .strokeBorder(
+                    isMultiSelected ? Color.difAccent.opacity(0.55) : (isSelected ? Color.difAccent.opacity(0.32) : (hovering ? Color.difText.opacity(0.08) : Color.clear)),
+                    lineWidth: isMultiSelected ? 1.0 : 0.75
+                )
         )
         .onHover { hovering = $0 }
         .contextMenu {
-            Button {
-                openThread()
-            } label: {
-                Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.text.bubble.right")
-            }
-
-            Button {
-                AgentSnapshotClipboard.copySessionID(thread.id)
-                store.showToast(L("Copied Session ID", "已复制会话 ID"))
-            } label: {
-                Label(L("Copy Session ID", "复制会话 ID"), systemImage: "number")
-            }
-
-            Button {
-                if let record = store.agentWorkspace.thread(forID: thread.id) {
-                    AgentSnapshotClipboard.copySessionMetadata(record)
-                    store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+            if isBatchContext {
+                Button {
+                    for id in effectiveTargets {
+                        store.agentWorkspace.onSetThreadSettled?(id, false)
+                    }
+                    onClearMultiSelection?()
+                } label: {
+                    Label(
+                        L("Reopen \(effectiveTargets.count) Threads", "重新标记 \(effectiveTargets.count) 个会话为待处理"),
+                        systemImage: "arrow.uturn.backward.circle"
+                    )
                 }
-            } label: {
-                Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
-            }
 
-            Button {
-                store.agentWorkspace.onSetThreadSettled?(thread.id, false)
-            } label: {
-                Label(L("Reopen as Active", "重新标记为待处理"), systemImage: "arrow.uturn.backward.circle")
-            }
+                Button {
+                    onClearMultiSelection?()
+                } label: {
+                    Label(L("Clear Selection", "取消多选"), systemImage: "xmark.circle")
+                }
 
-            Divider()
+                Divider()
 
-            Button(role: .destructive) {
-                store.agentWorkspace.onDeleteThread?(thread.id)
-            } label: {
-                Label(L("Delete Thread", "删除会话"), systemImage: "trash")
+                Button(role: .destructive) {
+                    store.agentWorkspace.onDeleteThreads?(effectiveTargets)
+                } label: {
+                    Label(
+                        L("Delete \(effectiveTargets.count) Threads…", "删除选中的 \(effectiveTargets.count) 个会话…"),
+                        systemImage: "trash"
+                    )
+                }
+            } else {
+                Button {
+                    openThread()
+                } label: {
+                    Label(L("Open in Agent", "在 Agent 中打开"), systemImage: "bubble.left.and.text.bubble.right")
+                }
+
+                Button {
+                    AgentSnapshotClipboard.copySessionID(thread.id)
+                    store.showToast(L("Copied Session ID", "已复制会话 ID"))
+                } label: {
+                    Label(L("Copy Session ID", "复制会话 ID"), systemImage: "number")
+                }
+
+                Button {
+                    if let record = store.agentWorkspace.thread(forID: thread.id) {
+                        AgentSnapshotClipboard.copySessionMetadata(record)
+                        store.showToast(L("Copied Session Metadata", "已复制会话元数据"))
+                    }
+                } label: {
+                    Label(L("Copy Session", "复制会话"), systemImage: "doc.on.doc")
+                }
+
+                Button {
+                    store.agentWorkspace.onSetThreadSettled?(thread.id, false)
+                } label: {
+                    Label(L("Reopen as Active", "重新标记为待处理"), systemImage: "arrow.uturn.backward.circle")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    store.agentWorkspace.onDeleteThread?(thread.id)
+                } label: {
+                    Label(L("Delete Thread…", "删除会话…"), systemImage: "trash")
+                }
             }
         }
     }

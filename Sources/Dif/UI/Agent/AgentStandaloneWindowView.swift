@@ -26,6 +26,8 @@ struct AgentStandaloneWindowView: View {
     @State private var schedulesInitialTab: SchedulesAndSkillsSheet.Tab = .schedules
     @State private var showChangedFilesPopover: Bool = false
     @State private var hoveredThreadID: UUID?
+    @State private var selectedSettledThreadIDs: Set<UUID> = []
+    @State private var settledSelectionAnchorID: UUID? = nil
     @State private var renamingThread: AgentThreadRecord? = nil
     @State private var renameDraft: String = ""
     @State private var composerDockHeight: CGFloat = 120
@@ -661,15 +663,39 @@ struct AgentStandaloneWindowView: View {
     }
 
     private var settledThreadsSection: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let settledItems = filteredSettledThreads
+        let orderedSettledIDs = settledItems.map(\.id)
+        let activeMultiCount = selectedSettledThreadIDs.count
+
+        return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 SectionLabel(text: L("Settled", "已收尾"))
-                Text("\(filteredSettledThreads.count)")
+                Text("\(settledItems.count)")
                     .font(.ui(size: 10, weight: .semibold, design: .rounded))
                     .foregroundStyle(Color.difText3)
                     .padding(.horizontal, 5.5)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(Color.difText.opacity(0.08)))
+                if activeMultiCount > 1 {
+                    HStack(spacing: 3) {
+                        Text(L("\(activeMultiCount) selected", "已选 \(activeMultiCount)"))
+                            .font(.ui(size: 9.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(Color.difAccent)
+                        Button {
+                            selectedSettledThreadIDs.removeAll()
+                            settledSelectionAnchorID = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.ui(size: 7.5, weight: .bold))
+                                .foregroundStyle(Color.difAccent)
+                        }
+                        .buttonStyle(.plain)
+                        .help(L("Clear Selection", "取消多选"))
+                    }
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(Color.difAccent.opacity(0.14)))
+                }
                 Spacer()
             }
             .padding(.horizontal, 12)
@@ -678,22 +704,60 @@ struct AgentStandaloneWindowView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
-                    ForEach(filteredSettledThreads) { item in
-                        threadSidebarRow(item, settled: true)
+                    ForEach(settledItems) { item in
+                        threadSidebarRow(item, settled: true, orderedSettledIDs: orderedSettledIDs)
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
             }
         }
+        .onChange(of: orderedSettledIDs) { _, newIDs in
+            let pruned = SettledThreadMultiSelection.prune(
+                selectedIDs: selectedSettledThreadIDs,
+                anchorID: settledSelectionAnchorID,
+                validIDs: Set(newIDs)
+            )
+            selectedSettledThreadIDs = pruned.selectedIDs
+            settledSelectionAnchorID = pruned.anchorID
+        }
     }
 
-    private func threadSidebarRow(_ item: AgentThreadRecord, settled: Bool) -> some View {
+    private func threadSidebarRow(
+        _ item: AgentThreadRecord,
+        settled: Bool,
+        orderedSettledIDs: [UUID] = []
+    ) -> some View {
         let isSelected = item.id == thread?.id
+        let isMultiSelected = settled && selectedSettledThreadIDs.count > 1 && selectedSettledThreadIDs.contains(item.id)
+        let isHighlighted = isSelected || isMultiSelected
         let isHovering = hoveredThreadID == item.id
+        let contextTargets = settled
+            ? SettledThreadMultiSelection.targetIDsForContextMenu(
+                rowID: item.id,
+                selectedIDs: selectedSettledThreadIDs,
+                orderedIDs: orderedSettledIDs
+            )
+            : [item.id]
+        let isBatchContext = settled && contextTargets.count > 1
 
         return HStack(spacing: 6) {
             Button {
+                if settled {
+                    let modifiers = NSApp.currentEvent?.modifierFlags ?? []
+                    let outcome = SettledThreadMultiSelection.handleClick(
+                        clickedID: item.id,
+                        orderedIDs: orderedSettledIDs,
+                        currentSelectedIDs: selectedSettledThreadIDs,
+                        activeThreadID: thread?.id,
+                        anchorID: settledSelectionAnchorID,
+                        isCommandPressed: modifiers.contains(.command),
+                        isShiftPressed: modifiers.contains(.shift)
+                    )
+                    selectedSettledThreadIDs = outcome.selectedIDs
+                    settledSelectionAnchorID = outcome.anchorID
+                    guard outcome.shouldOpenClickedThread else { return }
+                }
                 if let onSelect = viewModel.onSelectThread {
                     onSelect(item.id)
                 } else {
@@ -727,8 +791,8 @@ struct AgentStandaloneWindowView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
-                            .font(.ui(size: 11.5, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(settled && !isSelected ? Color.difText2 : Color.difText)
+                            .font(.ui(size: 11.5, weight: isHighlighted ? .semibold : .medium))
+                            .foregroundStyle(settled && !isHighlighted ? Color.difText2 : Color.difText)
                             .lineLimit(1)
                             .truncationMode(.tail)
 
@@ -778,31 +842,68 @@ struct AgentStandaloneWindowView: View {
         }
         .background(
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(isSelected ? Color.difSelection.opacity(0.65) : (isHovering ? Color.difHover : Color.clear))
+                .fill(isMultiSelected ? Color.difAccent.opacity(0.18) : (isSelected ? Color.difSelection.opacity(0.65) : (isHovering ? Color.difHover : Color.clear)))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(isMultiSelected ? Color.difAccent.opacity(0.55) : Color.clear, lineWidth: 1.0)
         )
         .onHover { hovering in
             hoveredThreadID = hovering ? item.id : (hoveredThreadID == item.id ? nil : hoveredThreadID)
         }
         .contextMenu {
-            Button {
-                if let onSelect = viewModel.onSelectThread {
-                    onSelect(item.id)
-                } else {
-                    viewModel.selectRealThread(item.id)
-                    viewModel.onMarkThreadRead?(item.id)
+            if isBatchContext {
+                Button {
+                    for id in contextTargets {
+                        viewModel.onSetThreadSettled?(id, false)
+                    }
+                    selectedSettledThreadIDs.removeAll()
+                    settledSelectionAnchorID = nil
+                } label: {
+                    Label(
+                        L("Reopen \(contextTargets.count) Threads", "重新标记 \(contextTargets.count) 个会话为待处理"),
+                        systemImage: "arrow.uturn.backward.circle"
+                    )
                 }
-            } label: {
-                Label(L("Select Thread", "切换到此会话"), systemImage: "bubble.left.and.text.bubble.right")
-            }
 
-            Button {
-                renameDraft = item.title
-                renamingThread = item
-            } label: {
-                Label(L("Rename Thread…", "重命名会话…"), systemImage: "pencil")
-            }
+                Button {
+                    selectedSettledThreadIDs.removeAll()
+                    settledSelectionAnchorID = nil
+                } label: {
+                    Label(L("Clear Selection", "取消多选"), systemImage: "xmark.circle")
+                }
 
-            AgentThreadContextMenuItems(viewModel: viewModel, thread: item)
+                Divider()
+
+                Button(role: .destructive) {
+                    viewModel.onDeleteThreads?(contextTargets)
+                } label: {
+                    Label(
+                        L("Delete \(contextTargets.count) Threads…", "删除选中的 \(contextTargets.count) 个会话…"),
+                        systemImage: "trash"
+                    )
+                }
+            } else {
+                Button {
+                    if let onSelect = viewModel.onSelectThread {
+                        onSelect(item.id)
+                    } else {
+                        viewModel.selectRealThread(item.id)
+                        viewModel.onMarkThreadRead?(item.id)
+                    }
+                } label: {
+                    Label(L("Select Thread", "切换到此会话"), systemImage: "bubble.left.and.text.bubble.right")
+                }
+
+                Button {
+                    renameDraft = item.title
+                    renamingThread = item
+                } label: {
+                    Label(L("Rename Thread…", "重命名会话…"), systemImage: "pencil")
+                }
+
+                AgentThreadContextMenuItems(viewModel: viewModel, thread: item)
+            }
         }
     }
 

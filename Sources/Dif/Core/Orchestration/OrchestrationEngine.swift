@@ -589,29 +589,22 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             return nil
 
         case .settleThread(let threadID):
-            guard let updated = try await threadStore.settle(id: threadID) else {
-                throw OrchestrationError.threadNotFound(threadID)
+            return try await withThreadGate(threadID) {
+                try await handleSettleThreadUnlocked(threadID: threadID)
             }
-            broadcast(.threadUpdated(updated))
-            await cascadeSettleDescendantSubagents(of: threadID, at: updated.settledAt ?? Date())
-            return updated
 
         case .setThreadSettled(let threadID, let settled):
-            let now = Date()
-            let updated = try await updateThread(id: threadID) { record in
-                record.settledOverride = settled ? .settled : .active
-                if settled {
-                    record.settledAt = now
-                    record.hasUnread = false
-                } else {
-                    record.unsettledAt = now
+            if settled {
+                return try await withThreadGate(threadID) {
+                    try await handleSettleThreadUnlocked(threadID: threadID)
                 }
+            }
+            let now = Date()
+            return try await updateThread(id: threadID) { record in
+                record.settledOverride = .active
+                record.unsettledAt = now
                 record.updatedAt = now
             }
-            if settled {
-                await cascadeSettleDescendantSubagents(of: threadID, at: now)
-            }
-            return updated
 
         case .setThreadPersona(let threadID, let personaID):
             return try await updateThread(id: threadID) { record in
@@ -1007,18 +1000,266 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return forked
     }
 
-    private func handleDeleteThreadUnlocked(threadID: UUID) async throws {
-        if activeRuns[threadID] != nil {
-            _ = try? await handleStopThreadUnlocked(threadID: threadID)
-        } else if let session = activeSessions.removeValue(forKey: threadID) {
-            await session.close()
+    private struct ProviderSessionCleanupGroup: Sendable {
+        var provider: T3ProviderKind
+        var instanceID: String?
+        var primarySessionID: String
+        var childSessionIDs: [String]
+    }
+
+    /// Returns a standardized URL only when `rawPath` is a DiffCode-managed temporary scratch workspace
+    /// (`dif-scratch-*` directly inside the system temporary directory). Never matches user repositories or git worktrees.
+    static func managedScratchWorkspaceURL(for rawPath: String?) -> URL? {
+        guard let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
         }
-        cancelPendingRequests(for: threadID, decision: .cancel)
-        pruneResolvedRequests(for: threadID)
-        pruneSubagentChildCache(forThreadID: threadID)
+        let candidate = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        let name = candidate.lastPathComponent
+        guard name.hasPrefix("dif-scratch-"), name.count > "dif-scratch-".count else {
+            return nil
+        }
+        let parentPath = candidate.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path
+        let allowedParents: Set<String> = [
+            URL(fileURLWithPath: "/tmp", isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path,
+            URL(fileURLWithPath: "/private/tmp", isDirectory: true).standardizedFileURL.resolvingSymlinksInPath().path,
+            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath().path,
+        ]
+        guard allowedParents.contains(parentPath) else {
+            return nil
+        }
+        return candidate
+    }
+
+    private func handleSettleThreadUnlocked(threadID: UUID) async throws -> AgentThreadRecord {
+        guard await threadStore.thread(id: threadID) != nil else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+        if activeRuns[threadID] != nil {
+            _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+        }
+        if let existing = activeSessions.removeValue(forKey: threadID) {
+            await existing.close()
+        }
+        let now = Date()
+        let updated = try await updateThread(id: threadID) { record in
+            _ = record.settleActiveState(markSettled: true, at: now)
+            for idx in record.turns.indices where record.turns[idx].checkpointID != nil {
+                record.turns[idx].checkpointID = nil
+            }
+            record.updatedAt = now
+        }
+        let settledChildren = await cascadeSettleDescendantSubagents(of: threadID, at: now)
+        let allRecords = [updated] + settledChildren
+        await cleanupIntermediateFiles(forSettledRecords: allRecords)
+        return updated
+    }
+
+    /// Cleans up intermediate temporary files (checkpoints, unshared scratch dirs, provider temp/brain dirs)
+    /// for all already-settled threads while keeping their conversation JSON records intact.
+    @discardableResult
+    func cleanupIntermediateFilesForAllSettledThreads() async -> Int {
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        var settledRecords: [AgentThreadRecord] = []
+        for entry in entries {
+            guard let record = await threadStore.thread(id: entry.id), record.isSettled else {
+                continue
+            }
+            if record.turns.contains(where: { $0.checkpointID != nil }) {
+                if let cleaned = try? await updateThread(id: record.id, mutate: { item in
+                    for idx in item.turns.indices where item.turns[idx].checkpointID != nil {
+                        item.turns[idx].checkpointID = nil
+                    }
+                }) {
+                    settledRecords.append(cleaned)
+                    continue
+                }
+            }
+            settledRecords.append(record)
+        }
+        guard !settledRecords.isEmpty else { return 0 }
+        await cleanupIntermediateFiles(forSettledRecords: settledRecords)
+        return settledRecords.count
+    }
+
+    private func cleanupIntermediateFiles(forSettledRecords records: [AgentThreadRecord]) async {
+        guard !records.isEmpty else { return }
+        let threadIDs = Set(records.map(\.id))
+
+        for record in records {
+            if let existing = activeSessions.removeValue(forKey: record.id) {
+                await existing.close()
+            }
+            await checkpointService.deleteCheckpoints(forThreadID: record.id)
+        }
+
+        let scratchCandidates = collectScratchWorkspaceURLs(from: records)
+        await removeUnsharedScratchWorkspaces(scratchCandidates, excludingThreadIDs: threadIDs, onlyKeepNonSettled: true)
+
+        let sessionGroups = Self.collectProviderSessionCleanupGroups(from: records)
+        for group in sessionGroups {
+            guard let driver = await driverLookup(group.provider) else { continue }
+            let config = await configLookup(group.provider, group.instanceID)
+            await driver.cleanupIntermediateFiles(
+                config: config,
+                sessionID: group.primarySessionID,
+                childSessionIDs: group.childSessionIDs
+            )
+        }
+    }
+
+    private func collectScratchWorkspaceURLs(from records: [AgentThreadRecord]) -> [URL] {
+        var seen = Set<String>()
+        var urls: [URL] = []
+        for record in records {
+            for rawPath in [record.worktreePath, record.repoRootPath] {
+                if let url = Self.managedScratchWorkspaceURL(for: rawPath),
+                   seen.insert(url.path).inserted {
+                    urls.append(url)
+                }
+            }
+        }
+        return urls
+    }
+
+    private func removeUnsharedScratchWorkspaces(
+        _ candidates: [URL],
+        excludingThreadIDs: Set<UUID>,
+        onlyKeepNonSettled: Bool
+    ) async {
+        guard !candidates.isEmpty else { return }
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        var referencedPaths = Set<String>()
+        for entry in entries where !excludingThreadIDs.contains(entry.id) {
+            guard let other = await threadStore.thread(id: entry.id) else { continue }
+            if onlyKeepNonSettled && other.isSettled {
+                continue
+            }
+            for rawPath in [other.worktreePath, other.repoRootPath] {
+                if let url = Self.managedScratchWorkspaceURL(for: rawPath) {
+                    referencedPaths.insert(url.path)
+                }
+            }
+        }
+        let fm = FileManager.default
+        for url in candidates where !referencedPaths.contains(url.path) {
+            if fm.fileExists(atPath: url.path) {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    private static func collectProviderSessionCleanupGroups(from records: [AgentThreadRecord]) -> [ProviderSessionCleanupGroup] {
+        struct Key: Hashable {
+            let provider: T3ProviderKind
+            let instanceID: String?
+        }
+        var orderedKeys: [Key] = []
+        var idsByKey: [Key: [String]] = [:]
+        var seenByKey: [Key: Set<String>] = [:]
+        var rawInstanceByKey: [Key: String?] = [:]
+
+        func appendSessionID(_ raw: String?, provider: T3ProviderKind, instanceID: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return
+            }
+            let effective = ProviderRegistry.effectiveInstanceID(instanceID, for: provider)
+            let key = Key(provider: provider, instanceID: effective)
+            if idsByKey[key] == nil {
+                orderedKeys.append(key)
+                idsByKey[key] = []
+                seenByKey[key] = []
+                rawInstanceByKey[key] = effective
+            }
+            if seenByKey[key]?.insert(trimmed).inserted == true {
+                idsByKey[key]?.append(trimmed)
+            }
+        }
+
+        for record in records {
+            let defaultProvider = record.modelSelection.provider
+            let defaultInstanceID = record.providerInstanceID ?? record.modelSelection.instanceID
+            appendSessionID(record.providerSessionID, provider: defaultProvider, instanceID: defaultInstanceID)
+            for turn in record.turns {
+                let turnProvider = turn.modelSelection?.provider ?? defaultProvider
+                let turnInstanceID = turn.modelSelection?.instanceID ?? defaultInstanceID
+                appendSessionID(turn.providerSessionID, provider: turnProvider, instanceID: turnInstanceID)
+                for item in turn.items {
+                    if case let .subagent(_, _, _, _, _, _, _, _, _, _, childSessionID, _, _) = item.kind {
+                        appendSessionID(childSessionID, provider: turnProvider, instanceID: turnInstanceID)
+                    }
+                }
+            }
+            if let board = record.swarmBoardState {
+                for member in board.members {
+                    appendSessionID(member.conversationID, provider: defaultProvider, instanceID: defaultInstanceID)
+                }
+            }
+        }
+
+        return orderedKeys.compactMap { key -> ProviderSessionCleanupGroup? in
+            guard let ids = idsByKey[key], let first = ids.first else { return nil }
+            return ProviderSessionCleanupGroup(
+                provider: key.provider,
+                instanceID: rawInstanceByKey[key] ?? nil,
+                primarySessionID: first,
+                childSessionIDs: Array(ids.dropFirst())
+            )
+        }
+    }
+
+    private func handleDeleteThreadUnlocked(threadID: UUID) async throws {
+        let rootRecord = await threadStore.thread(id: threadID)
+        let childIDs = await descendantChildThreadIDs(of: threadID, includeSideChats: true)
+        var recordsToClean: [AgentThreadRecord] = []
+        if let rootRecord {
+            recordsToClean.append(rootRecord)
+        }
+        for childID in childIDs {
+            if let childRecord = await threadStore.thread(id: childID) {
+                recordsToClean.append(childRecord)
+            }
+        }
+
+        let allThreadIDs = [threadID] + childIDs
+        let allThreadIDSet = Set(allThreadIDs)
+
+        // Stop active runs and close sessions for the root thread and all descendant child threads.
+        for id in allThreadIDs {
+            if activeRuns[id] != nil {
+                _ = try? await handleStopThreadUnlocked(threadID: id)
+            } else if let session = activeSessions.removeValue(forKey: id) {
+                await session.close()
+            }
+            cancelPendingRequests(for: id, decision: .cancel)
+            pruneResolvedRequests(for: id)
+            pruneSubagentChildCache(forThreadID: id)
+        }
+
+        // Delete DiffCode records and checkpoints for descendants first, then root.
+        for childID in childIDs {
+            try? await threadStore.delete(id: childID)
+            await checkpointService.deleteCheckpoints(forThreadID: childID)
+            broadcast(.threadDeleted(threadID: childID))
+        }
         try await threadStore.delete(id: threadID)
         await checkpointService.deleteCheckpoints(forThreadID: threadID)
         broadcast(.threadDeleted(threadID: threadID))
+
+        // Delete unshared scratch temporary directories owned by the deleted threads.
+        let scratchCandidates = collectScratchWorkspaceURLs(from: recordsToClean)
+        await removeUnsharedScratchWorkspaces(scratchCandidates, excludingThreadIDs: allThreadIDSet, onlyKeepNonSettled: false)
+
+        // Permanently delete agent-side sessions (e.g. Antigravity, Codex, Claude, OpenCode) for both settled and active threads.
+        let sessionGroups = Self.collectProviderSessionCleanupGroups(from: recordsToClean)
+        for group in sessionGroups {
+            guard let driver = await driverLookup(group.provider) else { continue }
+            let config = await configLookup(group.provider, group.instanceID)
+            await driver.deleteSession(
+                config: config,
+                sessionID: group.primarySessionID,
+                childSessionIDs: group.childSessionIDs
+            )
+        }
     }
 
     private func pruneSubagentChildCache(forThreadID threadID: UUID) {
@@ -1171,6 +1412,257 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         }
     }
 
+    enum PromoteQueuedSteerOutcome: Sendable, Equatable {
+        case steered(AgentThreadRecord)
+        case startedNewTurn(AgentThreadRecord)
+        case declined(reason: String)
+        case notFound
+    }
+
+    /// Resets and tears down active sessions and stuck runs belonging to a provider (and optional instance ID),
+    /// e.g. right after re-signing in to Antigravity so stale pre-login processes and wedged turns recover immediately.
+    @discardableResult
+    func resetProviderSessions(for providerKind: T3ProviderKind, instanceID: String? = nil) async -> Int {
+        var candidateThreadIDs = Set<UUID>()
+        for (threadID, session) in activeSessions where session.provider == providerKind {
+            candidateThreadIDs.insert(threadID)
+        }
+        for threadID in activeRuns.keys {
+            candidateThreadIDs.insert(threadID)
+        }
+        let entries = await threadStore.indexEntries(includeArchived: true)
+        for entry in entries where entry.isRunning {
+            candidateThreadIDs.insert(entry.id)
+        }
+
+        let targetInstanceID = instanceID.map { ProviderRegistry.effectiveInstanceID($0, for: providerKind) }
+        var resetCount = 0
+
+        for threadID in candidateThreadIDs {
+            let record = await threadStore.thread(id: threadID)
+            let sessionProvider = activeSessions[threadID]?.provider
+            let threadProvider = record?.modelSelection.provider
+            guard sessionProvider == providerKind || threadProvider == providerKind else {
+                continue
+            }
+            if let targetInstanceID, let record {
+                let recordInstance = ProviderRegistry.effectiveInstanceID(
+                    record.providerInstanceID ?? record.modelSelection.instanceID,
+                    for: providerKind
+                )
+                if recordInstance != targetInstanceID {
+                    continue
+                }
+            }
+
+            let didReset = await withThreadGate(threadID) { () -> Bool in
+                var touched = false
+                let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
+                if activeRuns[threadID] != nil || storedRunning {
+                    _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                    touched = true
+                }
+                if let existing = activeSessions.removeValue(forKey: threadID) {
+                    await existing.close()
+                    touched = true
+                }
+                return touched
+            }
+            if didReset {
+                resetCount += 1
+            }
+        }
+        return resetCount
+    }
+
+    /// Atomically promotes a queued follow-up message to steer the active turn (or start a fresh turn if idle / session dead).
+    /// Unlike removing-then-dispatching, this preserves the queued item in place if the active turn declines steering.
+    func promoteQueuedMessageToSteer(
+        threadID: UUID,
+        messageID: UUID,
+        turnID explicitTurnID: UUID = UUID()
+    ) async throws -> PromoteQueuedSteerOutcome {
+        guard !AppEnvironment.isAppStore else {
+            throw OrchestrationError.unsupportedInAppStore
+        }
+
+        enum Preparation: Sendable {
+            case outcome(PromoteQueuedSteerOutcome)
+            case externalSteer(session: any T3ProviderSession, item: QueuedThreadMessage, targetTurnID: UUID?)
+        }
+
+        let preparation: Preparation = try await withThreadGate(threadID) {
+            guard let initial = await threadStore.thread(id: threadID) else {
+                throw OrchestrationError.threadNotFound(threadID)
+            }
+            if activeRuns[threadID] == nil && activeSessions[threadID] == nil && Self.needsOrphanedRunRecovery(initial) {
+                _ = await recoverOrphanedThreadIfNeeded(id: threadID)
+            }
+            let current = await threadStore.thread(id: threadID) ?? initial
+            guard let item = current.queuedMessages.first(where: { $0.id == messageID }) else {
+                return .outcome(.notFound)
+            }
+
+            let isBusy = activeRuns[threadID] != nil || current.isRunning
+            if isBusy {
+                if let session = activeSessions[threadID] {
+                    if await session.isAlive {
+                        if let modelSelection = item.modelSelection,
+                           !Self.switchesProvider(from: current, to: modelSelection) {
+                            _ = try? await handleSetModelSelectionUnlocked(threadID: threadID, modelSelection: modelSelection)
+                        }
+                        return .externalSteer(
+                            session: session,
+                            item: item,
+                            targetTurnID: activeRuns[threadID]?.turnID
+                        )
+                    } else {
+                        _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                        if let stale = activeSessions.removeValue(forKey: threadID) {
+                            await stale.close()
+                        }
+                    }
+                } else {
+                    return .outcome(.declined(reason: L(
+                        "The current turn is still connecting. The message remains queued.",
+                        "当前回合正在建立连接，暂时无法插队，消息已保留在队列中。"
+                    )))
+                }
+            }
+
+            let started = try await startNewTurnFromQueuedItemUnlocked(
+                threadID: threadID,
+                item: item,
+                turnID: explicitTurnID
+            )
+            return .outcome(.startedNewTurn(started))
+        }
+
+        switch preparation {
+        case .outcome(let outcome):
+            return outcome
+
+        case .externalSteer(let session, let item, let targetTurnID):
+            let extracted = AgentPromptContextEnvelope.extract(from: item.text, composerContext: item.composerContext)
+            let cleanTrimmed = extracted.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                try await session.steer(extracted.fullPrompt ?? extracted.userMessage, attachments: item.attachments)
+                let displayText = cleanTrimmed.isEmpty ? trimmed : cleanTrimmed
+                let now = Date()
+                let updated = try await withThreadGate(threadID) {
+                    let resolvedTurnID = activeRuns[threadID]?.turnID ?? targetTurnID
+                    return try await updateThread(id: threadID) { record in
+                        record.queuedMessages.removeAll { $0.id == messageID }
+                        if let resolvedTurnID,
+                           let idx = record.turns.firstIndex(where: { $0.id == resolvedTurnID }) {
+                            record.turns[idx].items.append(AgentTurnItem(
+                                id: explicitTurnID,
+                                createdAt: now,
+                                kind: .userSteerMessage(
+                                    text: displayText,
+                                    fullPrompt: extracted.fullPrompt,
+                                    attachments: item.attachments,
+                                    timestamp: now
+                                ),
+                                composerContext: item.composerContext
+                            ))
+                            record.updatedAt = now
+                        }
+                    }
+                }
+                return .steered(updated)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                let sessionAlive = await session.isAlive
+                let deadSession = Self.isDeadSessionSteerError(error) || !sessionAlive
+                return try await withThreadGate(threadID) {
+                    let stored = await threadStore.thread(id: threadID)
+                    guard let stillQueued = stored?.queuedMessages.first(where: { $0.id == messageID }) else {
+                        return .notFound
+                    }
+                    let stillBusy = activeRuns[threadID] != nil || stored?.isRunning == true
+                    if stillBusy && deadSession {
+                        _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                        if let stale = activeSessions.removeValue(forKey: threadID) {
+                            await stale.close()
+                        }
+                        let started = try await startNewTurnFromQueuedItemUnlocked(
+                            threadID: threadID,
+                            item: stillQueued,
+                            turnID: explicitTurnID
+                        )
+                        return .startedNewTurn(started)
+                    }
+                    if !stillBusy {
+                        let started = try await startNewTurnFromQueuedItemUnlocked(
+                            threadID: threadID,
+                            item: stillQueued,
+                            turnID: explicitTurnID
+                        )
+                        return .startedNewTurn(started)
+                    }
+                    return .declined(reason: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func startNewTurnFromQueuedItemUnlocked(
+        threadID: UUID,
+        item: QueuedThreadMessage,
+        turnID: UUID
+    ) async throws -> AgentThreadRecord {
+        guard let fresh = await threadStore.thread(id: threadID) else {
+            throw OrchestrationError.threadNotFound(threadID)
+        }
+        var didSwitchProvider = false
+        var updatedModelSelection: ModelSelection? = nil
+        var updatedInstanceID: String? = nil
+        if let queuedSelection = item.modelSelection,
+           queuedSelection != fresh.modelSelection || Self.switchesProvider(from: fresh, to: queuedSelection) {
+            let nextInstanceID = ProviderRegistry.effectiveInstanceID(
+                queuedSelection.instanceID,
+                for: queuedSelection.provider
+            )
+            if Self.switchesProvider(from: fresh, to: queuedSelection) {
+                didSwitchProvider = true
+                if let oldSession = activeSessions.removeValue(forKey: threadID) {
+                    await oldSession.close()
+                }
+            } else if let session = activeSessions[threadID] {
+                try? await session.updateModelSelection(queuedSelection)
+            }
+            updatedModelSelection = queuedSelection
+            updatedInstanceID = nextInstanceID
+        }
+        return try await startTurn(
+            on: fresh,
+            text: item.text,
+            attachments: item.attachments,
+            composerContext: item.composerContext,
+            interactionMode: item.interactionMode,
+            modelSelection: updatedModelSelection ?? fresh.modelSelection,
+            turnID: turnID,
+            clientMessageID: item.clientMessageID,
+            consumeQueuedMessageID: item.id,
+            applyModelSelectionUpdate: updatedModelSelection,
+            applyProviderInstanceID: updatedInstanceID,
+            didSwitchProvider: didSwitchProvider
+        )
+    }
+
+    private static func isDeadSessionSteerError(_ error: Error) -> Bool {
+        guard let driverError = error as? ProviderDriverError else { return false }
+        switch driverError {
+        case .transportClosed, .authenticationRequired, .sessionNotStarted, .timedOut:
+            return true
+        case .unavailableInAppStore, .notInstalled, .unsupportedVersion, .configurationInvalid, .protocolError:
+            return false
+        }
+    }
+
     private enum DispatchSteerPreparation: Sendable {
         case completed(AgentThreadRecord)
         case performExternalSteer(session: any T3ProviderSession, targetTurnID: UUID?)
@@ -1221,12 +1713,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
                 case .steerActive:
                     if let session = activeSessions[threadID] {
-                        if let modelSelection, !Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
-                            _ = try? await handleSetModelSelectionUnlocked(threadID: threadID, modelSelection: modelSelection)
+                        if await session.isAlive {
+                            if let modelSelection, !Self.switchesProvider(from: currentSnapshot, to: modelSelection) {
+                                _ = try? await handleSetModelSelectionUnlocked(threadID: threadID, modelSelection: modelSelection)
+                            }
+                            // Release thread gate before invoking external `session.steer(...)` so concurrent turn finalization
+                            // cannot deadlock if steer waits for turn completion.
+                            return .performExternalSteer(session: session, targetTurnID: activeRuns[threadID]?.turnID)
+                        } else {
+                            // Underlying session died; tear down the stuck run/session and start fresh immediately.
+                            _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                            if let stale = activeSessions.removeValue(forKey: threadID) {
+                                await stale.close()
+                            }
                         }
-                        // Release thread gate before invoking external `session.steer(...)` so concurrent turn finalization
-                        // cannot deadlock if steer waits for turn completion.
-                        return .performExternalSteer(session: session, targetTurnID: activeRuns[threadID]?.turnID)
                     } else {
                         return .completed(try await enqueueQueuedMessage(
                             threadID: threadID,
@@ -1290,11 +1790,30 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                let sessionAlive = await session.isAlive
+                let deadSession = Self.isDeadSessionSteerError(error) || !sessionAlive
                 // Re-acquire thread gate to inspect authoritative post-steer state atomically with `finalizeTurn`:
-                // if still active (steer declined), queue gracefully; if turn finished concurrently, start immediately.
+                // if the session is dead/disconnected, tear down the wedged run and start a fresh turn immediately;
+                // if still active & healthy (steer declined), queue gracefully; if turn finished concurrently, start immediately.
                 return try await withThreadGate(threadID) {
                     let storedRunning = (await threadStore.thread(id: threadID))?.isRunning == true
                     let stillBusy = activeRuns[threadID] != nil || storedRunning
+                    if stillBusy && deadSession {
+                        _ = try? await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
+                        if let stale = activeSessions.removeValue(forKey: threadID) {
+                            await stale.close()
+                        }
+                        return try await startNewTurnAfterIdleCheck(
+                            threadID: threadID,
+                            text: text,
+                            attachments: attachments,
+                            mode: mode,
+                            turnID: explicitTurnID,
+                            clientMessageID: clientMessageID,
+                            composerContext: composerContext,
+                            modelSelection: modelSelection
+                        )
+                    }
                     if stillBusy {
                         return try await enqueueQueuedMessage(
                             threadID: threadID,
@@ -2350,7 +2869,11 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         modelSelection: ModelSelection
     ) async throws -> (session: any T3ProviderSession, reusedActiveSession: Bool) {
         if let existing = activeSessions[threadID], existing.provider == modelSelection.provider {
-            return (existing, true)
+            if await existing.isAlive {
+                return (existing, true)
+            }
+            activeSessions.removeValue(forKey: threadID)
+            await existing.close()
         }
         if let stale = activeSessions.removeValue(forKey: threadID) {
             await stale.close()
@@ -2748,6 +3271,20 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let resolvedStatus = result.1
         let nextQueued = result.2
         let activeSubagentRefs = result.3
+
+        // Evict and close failed, cancelled, or disconnected sessions so subsequent turns never reuse a broken process.
+        if let activeSession = activeSessions[threadID] {
+            let shouldEvictSession: Bool
+            if resolvedStatus.isFailed || resolvedStatus == .cancelled || wasInterrupted {
+                shouldEvictSession = true
+            } else {
+                shouldEvictSession = !(await activeSession.isAlive)
+            }
+            if shouldEvictSession {
+                activeSessions.removeValue(forKey: threadID)
+                await activeSession.close()
+            }
+        }
 
         if !activeSubagentRefs.isEmpty {
             await cancelStillActiveSubagents(
@@ -3561,12 +4098,16 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
     }
 
     private func descendantSubagentThreadIDs(of rootThreadID: UUID) async -> [UUID] {
+        await descendantChildThreadIDs(of: rootThreadID, includeSideChats: false)
+    }
+
+    private func descendantChildThreadIDs(of rootThreadID: UUID, includeSideChats: Bool) async -> [UUID] {
         let indexEntries = await threadStore.indexEntries(includeArchived: true)
-        var subagentEntryIDs: Set<UUID> = []
+        var matchingEntryIDs: Set<UUID> = []
         var childrenByParent: [UUID: [UUID]] = [:]
 
-        for entry in indexEntries where entry.origin == .subagent {
-            subagentEntryIDs.insert(entry.id)
+        for entry in indexEntries where entry.origin == .subagent || (includeSideChats && entry.origin == .sideChat) {
+            matchingEntryIDs.insert(entry.id)
             if let parentID = entry.parentThreadID {
                 childrenByParent[parentID, default: []].append(entry.id)
             } else if let legacy = await threadStore.thread(id: entry.id),
@@ -3587,7 +4128,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             if let currentRecord = await threadStore.thread(id: currentID) {
                 for entry in currentRecord.subagentEntries {
                     if let childID = entry.childThreadID,
-                       subagentEntryIDs.contains(childID) {
+                       matchingEntryIDs.contains(childID) {
                         candidateIDs.append(childID)
                     }
                 }
@@ -3601,16 +4142,30 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         return result
     }
 
-    private func cascadeSettleDescendantSubagents(of parentThreadID: UUID, at now: Date) async {
+    @discardableResult
+    private func cascadeSettleDescendantSubagents(of parentThreadID: UUID, at now: Date) async -> [AgentThreadRecord] {
         let childIDs = await descendantSubagentThreadIDs(of: parentThreadID)
+        var settledRecords: [AgentThreadRecord] = []
         for childID in childIDs {
-            let mutation = try? await threadStore.mutateReturning(id: childID) { record -> Bool in
-                record.settleActiveState(markSettled: true, at: now)
+            if let existing = activeSessions.removeValue(forKey: childID) {
+                await existing.close()
             }
-            if let mutation, mutation.result {
-                broadcast(.threadUpdated(mutation.record))
+            let mutation = try? await threadStore.mutateReturning(id: childID) { record -> Bool in
+                var changed = record.settleActiveState(markSettled: true, at: now)
+                for idx in record.turns.indices where record.turns[idx].checkpointID != nil {
+                    record.turns[idx].checkpointID = nil
+                    changed = true
+                }
+                return changed
+            }
+            if let mutation {
+                if mutation.result {
+                    broadcast(.threadUpdated(mutation.record))
+                }
+                settledRecords.append(mutation.record)
             }
         }
+        return settledRecords
     }
 
     private func cancelStillActiveSubagents(

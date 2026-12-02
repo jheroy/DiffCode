@@ -2470,14 +2470,11 @@ extension AppStore {
         }
 
         agentWorkspace.onDeleteThread = { [weak self, weak coordinator] threadID in
-            self?.agentWorkspace.clearUnsentInput(for: threadID)
-            self?.agentWorkspace.clearTimelineScrollMemory(for: threadID)
-            Task { [weak self, weak coordinator] in
-                _ = try? await coordinator?.orchestration.execute(.deleteThread(threadID: threadID))
-                if self?.agentWorkspace.activeSideChatThread?.id == threadID {
-                    self?.agentWorkspace.closeSideChat()
-                }
-            }
+            self?.requestConfirmedDeleteThreads([threadID], coordinator: coordinator)
+        }
+
+        agentWorkspace.onDeleteThreads = { [weak self, weak coordinator] threadIDs in
+            self?.requestConfirmedDeleteThreads(threadIDs, coordinator: coordinator)
         }
 
         agentWorkspace.onSetThreadSettled = { [weak self, weak coordinator] threadID, settled in
@@ -2790,31 +2787,43 @@ extension AppStore {
 
         agentWorkspace.onPromoteQueuedMessageToSteer = { [weak self, weak coordinator] threadID, messageID in
             guard let coordinator else { return }
-            Task {
-                guard let thread = await coordinator.orchestration.thread(id: threadID),
-                      let item = thread.queuedMessages.first(where: { $0.id == messageID }) else {
-                    return
-                }
-                _ = try? await coordinator.orchestration.execute(
-                    .removeQueuedMessage(threadID: threadID, messageID: messageID)
-                )
-                let mode: MessageDispatchMode = thread.isRunning ? .steerActive : .startImmediately
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let coordinator else { return }
                 let dispatchID = UUID()
-                if mode == .steerActive {
-                    self?.agentWorkspace.markRecentSentTurn(dispatchID)
-                    if thread.origin == .sideChat {
-                        self?.agentWorkspace.sideChatScrollToBottomOnSendToken += 1
-                    } else {
-                        self?.agentWorkspace.scrollToBottomOnSendToken += 1
+                do {
+                    let outcome = try await coordinator.orchestration.promoteQueuedMessageToSteer(
+                        threadID: threadID,
+                        messageID: messageID,
+                        turnID: dispatchID
+                    )
+                    switch outcome {
+                    case .steered(let updated), .startedNewTurn(let updated):
+                        self?.agentWorkspace.markRecentSentTurn(dispatchID)
+                        if updated.origin == .sideChat {
+                            self?.agentWorkspace.sideChatScrollToBottomOnSendToken += 1
+                        } else {
+                            self?.agentWorkspace.scrollToBottomOnSendToken += 1
+                        }
+                    case .declined(let reason):
+                        self?.agentWorkspace.showStandaloneToast(
+                            L(
+                                "Could not steer active turn: \(reason)",
+                                "当前无法插队，消息已留在队列中：\(reason)"
+                            ),
+                            duration: 4.0
+                        )
+                    case .notFound:
+                        break
                     }
+                } catch {
+                    self?.agentWorkspace.showStandaloneToast(
+                        L(
+                            "Failed to steer queued message: \(error.localizedDescription)",
+                            "排队消息插队失败：\(error.localizedDescription)"
+                        ),
+                        duration: 4.0
+                    )
                 }
-                _ = try? await coordinator.orchestration.dispatchMessage(
-                    threadID: threadID,
-                    text: item.text,
-                    attachments: item.attachments,
-                    mode: mode,
-                    turnID: dispatchID
-                )
             }
         }
 
@@ -2839,6 +2848,23 @@ extension AppStore {
         agentWorkspace.onRefreshProviders = { [weak self] in
             Task { [weak self] in
                 await self?.refreshProvidersAndModels(forceRefresh: true)
+            }
+        }
+
+        agentWorkspace.onResetProviderSessions = { [weak self, weak coordinator] providerKind, instanceID in
+            guard let coordinator else { return }
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let coordinator else { return }
+                let count = await coordinator.orchestration.resetProviderSessions(for: providerKind, instanceID: instanceID)
+                if count > 0 {
+                    self?.agentWorkspace.showStandaloneToast(
+                        L(
+                            "Reset \(count) \(providerKind.displayName) session(s) after sign-in.",
+                            "重新登录后已重置 \(count) 个 \(providerKind.displayName) 会话。"
+                        ),
+                        duration: 3.5
+                    )
+                }
             }
         }
 
@@ -4851,6 +4877,206 @@ extension AppStore {
         await SchedulerService.shared.start()
     }
 
+    private func requestConfirmedDeleteThreads(_ rawThreadIDs: [UUID], coordinator: AgentServicesCoordinator?) {
+        var seen = Set<UUID>()
+        let threadIDs = rawThreadIDs.filter { seen.insert($0).inserted }
+        guard !threadIDs.isEmpty else { return }
+
+        let targets: [AgentThreadRecord] = threadIDs.compactMap { id in
+            agentWorkspace.thread(forID: id)
+        }
+        let count = threadIDs.count
+        let hasRunning = targets.contains(where: \.isRunning)
+        let providerNames: [String] = {
+            var unique: [String] = []
+            for t in targets {
+                let name = t.modelSelection.provider.displayName
+                if !unique.contains(name) {
+                    unique.append(name)
+                }
+            }
+            return unique
+        }()
+        let providerSummary = providerNames.isEmpty
+            ? L("Antigravity / Codex / Claude", "Antigravity / Codex / Claude")
+            : providerNames.joined(separator: " / ")
+
+        let firstTitle = count == 1
+            ? L("Delete Thread?", "删除此会话？")
+            : L("Delete \(count) Threads?", "删除选中的 \(count) 个会话？")
+        let firstMessage = count == 1
+            ? L(
+                "This will permanently delete this conversation, its temporary files, and the underlying \(providerSummary) session.",
+                "将永久删除此会话的对话记录、中间临时文件，以及底层 \(providerSummary) 工具端会话。"
+            )
+            : L(
+                "This will permanently delete \(count) conversations, their temporary files, and the underlying \(providerSummary) sessions.",
+                "将永久删除这 \(count) 个会话的对话记录、中间临时文件，以及底层 \(providerSummary) 工具端会话。"
+            )
+
+        let secondTitle = count == 1
+            ? L("Confirm Permanent Deletion", "二次确认：彻底删除此会话？")
+            : L("Confirm Permanent Deletion (\(count) Threads)", "二次确认：彻底删除这 \(count) 个会话？")
+        let secondMessage = L(
+            "This action cannot be undone. Local chat history and agent-side sessions (\(providerSummary)) will be erased immediately.",
+            "此操作不可恢复，本地对话记录及底层工具端会话（\(providerSummary)）将立即彻底清除，确认继续吗？"
+        )
+
+        var warnings: [String] = []
+        if hasRunning {
+            warnings.append(L(
+                "Includes active running session(s). They will be stopped immediately.",
+                "包含正在运行中的会话，删除时将立即中止执行。"
+            ))
+        }
+
+        if agentWorkspace.layoutMode == .detachedWindow,
+           let hostWindow = coordinator?.detachedWindowController?.window ?? NSApp.keyWindow {
+            presentStandaloneDoubleDeleteConfirmation(
+                in: hostWindow,
+                firstTitle: firstTitle,
+                firstMessage: firstMessage,
+                secondTitle: secondTitle,
+                secondMessage: secondMessage,
+                warnings: warnings,
+                targets: targets,
+                count: count
+            ) { [weak self, weak coordinator] in
+                self?.performConfirmedDeleteThreads(threadIDs, coordinator: coordinator)
+            }
+            return
+        }
+
+        let dialogItems: [DialogRequest.Item] = targets.prefix(6).map { record in
+            DialogRequest.Item(
+                title: record.title,
+                detail: record.modelSelection.provider.displayName,
+                symbol: record.isSettled ? "checkmark.circle" : "bubble.left.and.text.bubble.right"
+            )
+        }
+        let hiddenCount = max(0, count - dialogItems.count)
+
+        var firstRequest = DialogRequest(
+            style: .destructive,
+            symbol: "trash",
+            title: firstTitle,
+            message: firstMessage,
+            warnings: warnings,
+            items: dialogItems,
+            hiddenCount: hiddenCount,
+            confirmTitle: L("Continue", "继续删除")
+        )
+        firstRequest.onConfirm = { [weak self, weak coordinator] in
+            Task { @MainActor [weak self, weak coordinator] in
+                guard let self else { return }
+                var secondRequest = DialogRequest(
+                    style: .destructive,
+                    symbol: "exclamationmark.triangle.fill",
+                    title: secondTitle,
+                    message: secondMessage,
+                    warnings: [
+                        L(
+                            "Deletes both DiffCode records and agent-side sessions (\(providerSummary)).",
+                            "将同时删除 DiffCode 记录及工具端（\(providerSummary)）原生会话。"
+                        ),
+                    ],
+                    items: dialogItems,
+                    hiddenCount: hiddenCount,
+                    confirmTitle: L("Delete Permanently", "彻底删除")
+                )
+                secondRequest.onConfirm = { [weak self, weak coordinator] in
+                    self?.performConfirmedDeleteThreads(threadIDs, coordinator: coordinator)
+                }
+                self.ask(secondRequest)
+            }
+        }
+        self.ask(firstRequest)
+    }
+
+    private func presentStandaloneDoubleDeleteConfirmation(
+        in window: NSWindow,
+        firstTitle: String,
+        firstMessage: String,
+        secondTitle: String,
+        secondMessage: String,
+        warnings: [String],
+        targets: [AgentThreadRecord],
+        count: Int,
+        onConfirmed: @escaping @MainActor () -> Void
+    ) {
+        let previewLines = targets.prefix(5).map { "• \($0.title) (\($0.modelSelection.provider.displayName))" }
+        var firstDetailParts = [firstMessage]
+        if !warnings.isEmpty {
+            firstDetailParts.append(warnings.joined(separator: "\n"))
+        }
+        if !previewLines.isEmpty {
+            var list = previewLines.joined(separator: "\n")
+            if count > previewLines.count {
+                list += "\n" + L("…and \(count - previewLines.count) more", "……以及其余 \(count - previewLines.count) 个会话")
+            }
+            firstDetailParts.append(list)
+        }
+
+        let firstAlert = NSAlert()
+        firstAlert.alertStyle = .warning
+        firstAlert.messageText = firstTitle
+        firstAlert.informativeText = firstDetailParts.joined(separator: "\n\n")
+        firstAlert.addButton(withTitle: L("Continue", "继续删除"))
+        firstAlert.addButton(withTitle: L("Cancel", "取消"))
+        firstAlert.buttons.first?.hasDestructiveAction = true
+
+        firstAlert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            Task { @MainActor in
+                let secondAlert = NSAlert()
+                secondAlert.alertStyle = .critical
+                secondAlert.messageText = secondTitle
+                secondAlert.informativeText = secondMessage
+                secondAlert.addButton(withTitle: L("Delete Permanently", "彻底删除"))
+                secondAlert.addButton(withTitle: L("Cancel", "取消"))
+                secondAlert.buttons.first?.hasDestructiveAction = true
+
+                secondAlert.beginSheetModal(for: window) { secondResponse in
+                    guard secondResponse == .alertFirstButtonReturn else { return }
+                    Task { @MainActor in
+                        onConfirmed()
+                    }
+                }
+            }
+        }
+    }
+
+    private func performConfirmedDeleteThreads(_ threadIDs: [UUID], coordinator: AgentServicesCoordinator?) {
+        guard let coordinator else { return }
+        for threadID in threadIDs {
+            agentWorkspace.clearUnsentInput(for: threadID)
+            agentWorkspace.clearTimelineScrollMemory(for: threadID)
+        }
+        Task { @MainActor [weak self, weak coordinator] in
+            guard let coordinator else { return }
+            var deletedCount = 0
+            for threadID in threadIDs {
+                do {
+                    _ = try await coordinator.orchestration.execute(.deleteThread(threadID: threadID))
+                    deletedCount += 1
+                    if self?.agentWorkspace.activeSideChatThread?.id == threadID {
+                        self?.agentWorkspace.closeSideChat()
+                    }
+                } catch {
+                    continue
+                }
+            }
+            if deletedCount > 0 {
+                self?.agentWorkspace.showStandaloneToast(
+                    deletedCount == 1
+                        ? L("Deleted thread and agent session", "已彻底删除会话及工具端会话")
+                        : L("Deleted \(deletedCount) threads and agent sessions", "已彻底删除 \(deletedCount) 个会话及工具端会话"),
+                    duration: 3.0
+                )
+            }
+        }
+    }
+
     private func scheduleIdleOrphanAttachmentCleanup(coordinator: AgentServicesCoordinator) {
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         coordinator.orphanAttachmentCleanupTask?.cancel()
@@ -4873,6 +5099,8 @@ extension AppStore {
                 referencedPaths: allReferenced,
                 graceInterval: 24 * 60 * 60
             )
+            guard !Task.isCancelled else { return }
+            _ = await coordinator.orchestration.cleanupIntermediateFilesForAllSettledThreads()
         }
     }
 

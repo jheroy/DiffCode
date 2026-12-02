@@ -780,11 +780,16 @@ protocol T3ProviderSession: Sendable {
     func respondToUserInput(requestID: String, answers: [String: [String]]) async throws
     func updateModelSelection(_ selection: ModelSelection) async throws
     func close() async
+    var isAlive: Bool { get async }
 }
 
 extension T3ProviderSession {
     func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {
         try await steer(prompt)
+    }
+
+    var isAlive: Bool {
+        get async { true }
     }
 }
 
@@ -862,6 +867,20 @@ protocol T3ProviderDriver: Sendable {
         runtimeMode: RuntimeMode,
         modelSelection: ModelSelection?
     ) async throws -> ProviderNativeRollbackOutcome
+
+    /// Deletes intermediate temporary files owned by the provider for a settled session while keeping conversation records intact.
+    func cleanupIntermediateFiles(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async
+
+    /// Permanently deletes the provider-side session (and any child sessions) when a thread is deleted.
+    func deleteSession(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async
 }
 
 extension T3ProviderDriver {
@@ -914,6 +933,18 @@ extension T3ProviderDriver {
     ) async throws -> ProviderNativeRollbackOutcome {
         .unsupported
     }
+
+    func cleanupIntermediateFiles(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async {}
+
+    func deleteSession(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async {}
 }
 
 // MARK: - Threads, Turns & Alma Conversation UX

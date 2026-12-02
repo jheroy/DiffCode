@@ -382,6 +382,122 @@ final class CodexDriver: T3ProviderDriver, @unchecked Sendable {
         return outcome
     }
 
+    func deleteSession(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async {
+        guard !AppEnvironment.isAppStore else { return }
+        var seen = Set<String>()
+        let allIDs = ([sessionID] + childSessionIDs).compactMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  !trimmed.contains("/"),
+                  !trimmed.contains("\\"),
+                  !trimmed.contains(".."),
+                  seen.insert(trimmed).inserted else {
+                return nil
+            }
+            return trimmed
+        }
+        guard !allIDs.isEmpty else { return }
+
+        let codexHome = resolvedCodexHome(config: config)
+        let executablePath: String? = {
+            if case .appServer(let path) = resolveExecutable(config: config) {
+                return path
+            }
+            return nil
+        }()
+        let environment = buildEnvironment(config: config)
+
+        await Task.detached(priority: .utility) {
+            if let executablePath {
+                for id in allIDs where UUID(uuidString: id) != nil {
+                    Self.runCodexForceDeleteCLI(executablePath: executablePath, sessionID: id, environment: environment)
+                }
+            }
+            Self.deleteSessionRolloutFiles(in: codexHome, sessionIDs: allIDs)
+        }.value
+    }
+
+    private static func runCodexForceDeleteCLI(
+        executablePath: String,
+        sessionID: String,
+        environment: [String: String]
+    ) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = ["delete", "--force", sessionID]
+        process.environment = environment
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return
+        }
+        let deadline = Date().addingTimeInterval(15)
+        while process.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            process.terminate()
+        }
+    }
+
+    /// Removes matching rollout files under `<CODEX_HOME>/sessions/YYYY/MM/DD/` and `<CODEX_HOME>/archived_sessions/`.
+    static func deleteSessionRolloutFiles(in codexHome: URL, sessionIDs: [String]) {
+        let fm = FileManager.default
+        let validIDs = sessionIDs.filter { id in
+            !id.isEmpty && !id.contains("/") && !id.contains("\\") && !id.contains("..")
+        }
+        guard !validIDs.isEmpty else { return }
+
+        func matchesAnySession(_ fileName: String) -> Bool {
+            for id in validIDs {
+                if fileName == "\(id).jsonl"
+                    || fileName == "\(id).jsonl.zst"
+                    || fileName.hasSuffix("-\(id).jsonl")
+                    || fileName.hasSuffix("-\(id).jsonl.zst") {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // 1. `<CODEX_HOME>/archived_sessions/*` (flat)
+        let archivedDir = codexHome.appendingPathComponent("archived_sessions", isDirectory: true)
+        if let items = try? fm.contentsOfDirectory(at: archivedDir, includingPropertiesForKeys: nil) {
+            for item in items where matchesAnySession(item.lastPathComponent) {
+                try? fm.removeItem(at: item)
+            }
+        }
+
+        // 2. `<CODEX_HOME>/sessions/` (either flat or YYYY/MM/DD nested — bounded depth <= 4)
+        let sessionsDir = codexHome.appendingPathComponent("sessions", isDirectory: true)
+        func walkBounded(_ dir: URL, remainingDepth: Int) {
+            guard remainingDepth >= 0,
+                  let entries = try? fm.contentsOfDirectory(
+                    at: dir,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                  ) else {
+                return
+            }
+            for entry in entries {
+                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir {
+                    walkBounded(entry, remainingDepth: remainingDepth - 1)
+                } else if matchesAnySession(entry.lastPathComponent) {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+        }
+        walkBounded(sessionsDir, remainingDepth: 4)
+    }
+
     func resolvedCodexHome(config: ProviderInstanceConfig) -> URL {
         if let envHome = ProviderInstanceConfig.expandTildePath(config.environmentOverrides["CODEX_HOME"]) {
             return URL(fileURLWithPath: envHome, isDirectory: true)

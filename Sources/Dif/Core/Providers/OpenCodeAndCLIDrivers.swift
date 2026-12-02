@@ -295,6 +295,24 @@ final class OpenCodeDriver: T3ProviderDriver, @unchecked Sendable {
         return outcome
     }
 
+    func deleteSession(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async {
+        guard !AppEnvironment.isAppStore, let endpoint = config.endpointURL else { return }
+        let password = Self.resolvedServerPassword(config: config, generateIfMissing: false) ?? ""
+        let conn = OpenCodeServerConnection(baseURL: endpoint, password: password, ownedProcess: nil)
+        defer { Task { await conn.close() } }
+        var seen = Set<String>()
+        for raw in ([sessionID] + childSessionIDs) {
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+            _ = try? await conn.delete(path: "/api/session/\(encoded)")
+        }
+    }
+
     private func connectOrSpawnServer(config: ProviderInstanceConfig, cwd: URL) async throws -> OpenCodeServerConnection {
         if let endpoint = config.endpointURL {
             let password = Self.resolvedServerPassword(config: config, generateIfMissing: false) ?? ""
@@ -1300,6 +1318,15 @@ fileprivate actor OpenCodeServerConnection {
         defer { releaseURLSession() }
         let body = try json?.encodedData()
         let req = makeRequest(method: "POST", path: path, queryItems: queryItems, body: body)
+        let (data, resp) = try await session.data(for: req)
+        try validateHTTP(resp, data: data)
+        return data
+    }
+
+    func delete(path: String, queryItems: [URLQueryItem] = []) async throws -> Data {
+        let session = try acquireURLSession()
+        defer { releaseURLSession() }
+        let req = makeRequest(method: "DELETE", path: path, queryItems: queryItems)
         let (data, resp) = try await session.data(for: req)
         try validateHTTP(resp, data: data)
         return data

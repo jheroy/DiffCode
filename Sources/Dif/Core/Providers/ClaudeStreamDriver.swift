@@ -367,6 +367,55 @@ final class ClaudeDriver: StructuredOutputSupportingDriver, @unchecked Sendable 
         return .deferredResumeAt(sessionID: sessionID, resumeAtMessageID: resumeAt)
     }
 
+    func deleteSession(
+        config: ProviderInstanceConfig,
+        sessionID: String,
+        childSessionIDs: [String]
+    ) async {
+        guard !AppEnvironment.isAppStore else { return }
+        let configDir = resolvedConfigDirectory(config: config)
+        let allIDs = [sessionID] + childSessionIDs
+        await Task.detached(priority: .utility) {
+            Self.deleteSessionFiles(in: configDir, sessionIDs: allIDs)
+        }.value
+    }
+
+    /// Deletes matching Claude Code `<sessionID>.jsonl` files and `<sessionID>/` directories under `<CLAUDE_CONFIG_DIR>/projects/*/`.
+    static func deleteSessionFiles(in configDirectory: URL, sessionIDs: [String]) {
+        let fm = FileManager.default
+        let validIDs = Set(sessionIDs.compactMap { raw -> String? in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), !trimmed.contains("..") else {
+                return nil
+            }
+            return trimmed
+        })
+        guard !validIDs.isEmpty else { return }
+
+        let projectsDir = configDirectory.appendingPathComponent("projects", isDirectory: true)
+        guard let projectFolders = try? fm.contentsOfDirectory(
+            at: projectsDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for folder in projectFolders {
+            let isDir = (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            for id in validIDs {
+                let jsonlURL = folder.appendingPathComponent("\(id).jsonl", isDirectory: false)
+                if fm.fileExists(atPath: jsonlURL.path) {
+                    try? fm.removeItem(at: jsonlURL)
+                }
+                let subDirURL = folder.appendingPathComponent(id, isDirectory: true)
+                if fm.fileExists(atPath: subDirURL.path) {
+                    try? fm.removeItem(at: subDirURL)
+                }
+            }
+        }
+    }
+
     func resolvedConfigDirectory(config: ProviderInstanceConfig) -> URL {
         if let envDir = ProviderInstanceConfig.expandTildePath(config.environmentOverrides["CLAUDE_CONFIG_DIR"]) {
             return URL(fileURLWithPath: envDir, isDirectory: true)
