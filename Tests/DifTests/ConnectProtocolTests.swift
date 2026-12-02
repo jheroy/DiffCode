@@ -3896,6 +3896,500 @@ final class ConnectProtocolTests: XCTestCase {
         session.emit(.messageDelta("Done"))
         session.finish()
     }
+
+    // MARK: - Security, Stability, Pipeline & Caching Regression Tests
+
+    func testSecurityDPoPCookieDowngradeAndInt64MinOverflow() async throws {
+        let auth = ConnectAuthService(environmentID: "env-sec-dpop", persistToDisk: false)
+        let key = P256.Signing.PrivateKey()
+        let issued = await auth.issuePairingCredential(label: "SecDevice", requiresConnectApproval: true)
+        let tokenURL = "http://127.0.0.1:3773/oauth/token"
+        let bodyData = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(issued.credential)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)&client_label=SecDevice&client_device_type=mobile".utf8
+        )
+        let proof1 = try makeES256DPoPProof(privateKey: key, method: "POST", url: tokenURL)
+        do {
+            _ = try await auth.handleOAuthToken(body: bodyData, headers: ["DPoP": proof1], requestURL: tokenURL)
+            XCTFail("Expected pending approval")
+        } catch let error as ConnectAuthError {
+            guard case .connectApprovalPending = error else {
+                return XCTFail("Expected connectApprovalPending, got \(error)")
+            }
+        }
+
+        let approved = await auth.approveConnectDevice(pairingLinkId: issued.id)
+        XCTAssertTrue(approved)
+
+        let proof2 = try makeES256DPoPProof(privateKey: key, method: "POST", url: tokenURL)
+        let tokenResp = try await auth.handleOAuthToken(body: bodyData, headers: ["DPoP": proof2], requestURL: tokenURL)
+        let exchanged = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: tokenResp.body)
+
+        // Attempting to replay a DPoP-bound access token via Cookie header must be rejected.
+        do {
+            _ = try await auth.authenticateHTTPRequest(
+                headers: ["cookie": "t3_session=\(exchanged.access_token)"],
+                method: "GET",
+                url: "http://127.0.0.1:3773/api/projects"
+            )
+            XCTFail("Expected DPoP token over Cookie downgrade to be rejected")
+        } catch let error as ConnectAuthError {
+            guard case .invalidCredential = error else {
+                return XCTFail("Expected invalidCredential, got \(error)")
+            }
+        }
+
+        // Int64.min iat must not crash with arithmetic overflow in abs(nowSeconds - payload.iat).
+        let overflowProof = try makeES256DPoPProof(
+            privateKey: key,
+            method: "GET",
+            url: "http://127.0.0.1:3773/api/projects",
+            iat: Int64.min
+        )
+        do {
+            _ = try ConnectDPoPVerifier.verify(
+                proof: overflowProof,
+                method: "GET",
+                url: "http://127.0.0.1:3773/api/projects"
+            )
+            XCTFail("Expected Int64.min iat to fail verification cleanly")
+        } catch let error as ConnectAuthError {
+            guard case let .invalidCredential(_, reason) = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+            XCTAssertEqual(reason, "time_window")
+        }
+    }
+
+    func testAuthStateHashedPersistenceLegacyMigrationPermissionsAndCorruptBackup() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-auth-persist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let auth = ConnectAuthService(environmentID: "env-persist", storageDirectory: dir, persistToDisk: true)
+        let issued = await auth.issuePairingCredential(label: "Browser", requiresConnectApproval: false)
+        let tokenURL = "http://127.0.0.1:3773/oauth/token"
+        let body = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(issued.credential)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)".utf8
+        )
+        let tokenResp = try await auth.handleOAuthToken(body: body, headers: [:], requestURL: tokenURL)
+        let tokenResult = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: tokenResp.body)
+
+        let stateFile = dir.appendingPathComponent("connect-auth-state.json")
+        let rawState = try String(contentsOf: stateFile, encoding: .utf8)
+        XCTAssertFalse(rawState.contains(tokenResult.access_token), "Plaintext session token must not be written to disk")
+        XCTAssertTrue(rawState.contains("tokenHash"), "Persisted session should store SHA-256 tokenHash")
+
+        let dirPerms = ((try FileManager.default.attributesOfItem(atPath: dir.path)[.posixPermissions]) as? NSNumber)?.intValue ?? 0
+        let filePerms = ((try FileManager.default.attributesOfItem(atPath: stateFile.path)[.posixPermissions]) as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(dirPerms & 0o777, 0o700)
+        XCTAssertEqual(filePerms & 0o777, 0o600)
+
+        // Reloading from disk must still authenticate the issued token via hash lookup.
+        let reloaded = ConnectAuthService(environmentID: "env-persist", storageDirectory: dir, persistToDisk: true)
+        let principal = try await reloaded.authenticateHTTPRequest(
+            headers: ["authorization": "Bearer \(tokenResult.access_token)"],
+            method: "GET",
+            url: "http://127.0.0.1:3773/api/projects"
+        )
+        XCTAssertEqual(principal.method, .bearerAccessToken)
+
+        // Legacy plaintext token JSON must seamlessly migrate and authenticate.
+        let legacyDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-auth-legacy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: legacyDir) }
+        try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        let legacyHostKeyB64 = Curve25519.Signing.PrivateKey().rawRepresentation.base64EncodedString()
+        let legacyToken = "legacy-plain-token-\(UUID().uuidString)"
+        let nowRef = Date().timeIntervalSinceReferenceDate
+        let futureRef = Date().addingTimeInterval(3600).timeIntervalSinceReferenceDate
+        let legacyJSON = """
+        {
+          "environmentID": "env-legacy",
+          "privateKeyBase64": "\(legacyHostKeyB64)",
+          "approvedDevices": [],
+          "sessions": [{
+            "sessionId": "sess-legacy",
+            "token": "\(legacyToken)",
+            "subject": "LegacyBrowser",
+            "method": "bearer-access-token",
+            "scopes": ["orchestration:read"],
+            "issuedAt": \(nowRef),
+            "expiresAt": \(futureRef)
+          }]
+        }
+        """
+        let legacyFile = legacyDir.appendingPathComponent("connect-auth-state.json")
+        try Data(legacyJSON.utf8).write(to: legacyFile)
+        let migrated = ConnectAuthService(environmentID: "env-legacy", storageDirectory: legacyDir, persistToDisk: true)
+        let legacyPrincipal = try await migrated.authenticateHTTPRequest(
+            headers: ["authorization": "Bearer \(legacyToken)"],
+            method: "GET",
+            url: "http://127.0.0.1:3773/api/projects"
+        )
+        XCTAssertEqual(legacyPrincipal.sessionId, "sess-legacy")
+        let migratedContent = try String(contentsOf: legacyFile, encoding: .utf8)
+        XCTAssertFalse(migratedContent.contains(legacyToken))
+        XCTAssertTrue(migratedContent.contains("tokenHash"))
+
+        // Corrupt state file must be backed up instead of silently wiped.
+        let corruptDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-auth-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: corruptDir) }
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        try Data("{corrupt-json".utf8).write(to: corruptDir.appendingPathComponent("connect-auth-state.json"))
+        _ = ConnectAuthService(environmentID: "env-corrupt", storageDirectory: corruptDir, persistToDisk: true)
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: corruptDir.path)) ?? []
+        XCTAssertTrue(files.contains(where: { $0.hasPrefix("connect-auth-state.corrupt-") }))
+    }
+
+    func testPairingApprovalThumbprintBindingAndRevocationDisconnectsWebSocket() async throws {
+        let auth = ConnectAuthService(environmentID: "env-pair-bind", persistToDisk: false)
+        let keyA = P256.Signing.PrivateKey()
+        let keyB = P256.Signing.PrivateKey()
+        let issued = await auth.issuePairingCredential(label: "Mobile", requiresConnectApproval: true)
+        let tokenURL = "http://127.0.0.1:3773/oauth/token"
+        let body = Data(
+            "grant_type=\(ConnectAuthConstants.tokenExchangeGrantType)&subject_token=\(issued.credential)&subject_token_type=\(ConnectAuthConstants.bootstrapTokenType)&requested_token_type=\(ConnectAuthConstants.accessTokenType)&client_label=Mobile&client_device_type=mobile".utf8
+        )
+
+        // Device A binds pending thumbprint.
+        let proofA1 = try makeES256DPoPProof(privateKey: keyA, method: "POST", url: tokenURL)
+        do {
+            _ = try await auth.handleOAuthToken(body: body, headers: ["DPoP": proofA1], requestURL: tokenURL)
+            XCTFail("Expected pending approval")
+        } catch let err as ConnectAuthError {
+            guard case .connectApprovalPending = err else { return XCTFail("Unexpected \(err)") }
+        }
+
+        // Device B attempts to overwrite pending thumbprint -> rejected.
+        let proofB1 = try makeES256DPoPProof(privateKey: keyB, method: "POST", url: tokenURL)
+        do {
+            _ = try await auth.handleOAuthToken(body: body, headers: ["DPoP": proofB1], requestURL: tokenURL)
+            XCTFail("Expected key_mismatch rejection for device B")
+        } catch let err as ConnectAuthError {
+            guard case let .invalidCredential(_, reason) = err, reason == "key_mismatch" else {
+                return XCTFail("Expected key_mismatch, got \(err)")
+            }
+        }
+
+        // Approve device A; device B still cannot preempt redemption.
+        let approved = await auth.approveConnectDevice(pairingLinkId: issued.id)
+        XCTAssertTrue(approved)
+        let proofB2 = try makeES256DPoPProof(privateKey: keyB, method: "POST", url: tokenURL)
+        do {
+            _ = try await auth.handleOAuthToken(body: body, headers: ["DPoP": proofB2], requestURL: tokenURL)
+            XCTFail("Expected device B preemption after approval to be rejected")
+        } catch let err as ConnectAuthError {
+            guard case let .invalidCredential(_, reason) = err, reason == "key_mismatch" else {
+                return XCTFail("Expected key_mismatch, got \(err)")
+            }
+        }
+
+        // Device A succeeds and connects over live WebSocket; revoking device disconnects WS immediately.
+        let proofA2 = try makeES256DPoPProof(privateKey: keyA, method: "POST", url: tokenURL)
+        let respA = try await auth.handleOAuthToken(body: body, headers: ["DPoP": proofA2], requestURL: tokenURL)
+        let tokenA = try JSONDecoder().decode(ConnectAccessTokenResult.self, from: respA.body)
+
+        let router = EffectRPCRouter(authService: auth, bridge: ConnectServiceBridge())
+        let server = ConnectHTTPServer(authService: auth, rpcRouter: router)
+        let port = try await server.start(port: 0)
+        defer { Task { await server.stop() } }
+
+        let ticketURL = "http://127.0.0.1:\(port)/api/auth/websocket-ticket"
+        let ticketProof = try makeES256DPoPProof(
+            privateKey: keyA,
+            method: "POST",
+            url: ticketURL,
+            accessToken: tokenA.access_token
+        )
+        let principalA = try await auth.authenticateHTTPRequest(
+            headers: ["authorization": "DPoP \(tokenA.access_token)", "dpop": ticketProof],
+            method: "POST",
+            url: ticketURL
+        )
+        let ticket = await auth.issueWebSocketTicket(for: principalA, use: .rpc)
+        let wsHTU = "http://127.0.0.1:\(port)/ws"
+        let wsProof = try makeES256DPoPProof(privateKey: keyA, method: "GET", url: wsHTU, accessToken: ticket.ticket)
+        let wsURL = URL(string: "ws://127.0.0.1:\(port)/ws?orchestrationProtocol=2&wsTicket=\(ticket.ticket)&dpop=\(wsProof)")!
+        let wsTask = URLSession.shared.webSocketTask(with: wsURL)
+        wsTask.resume()
+        let probeJSON = """
+        {"_tag":"Request","id":1,"tag":"server.probe","payload":{},"headers":[]}
+        """
+        try await wsTask.send(.string(probeJSON))
+        let firstMsg = try await wsTask.receive()
+        guard case .string(let text) = firstMsg, text.contains("serverTime") else {
+            return XCTFail("Expected server.probe response")
+        }
+
+        let thumbprint = try XCTUnwrap(principalA.proofKeyThumbprint)
+        let revoked = await auth.revokeConnectDevice(proofKeyThumbprint: thumbprint)
+        XCTAssertTrue(revoked)
+
+        // Subsequent receive must fail because server closed the revoked socket.
+        do {
+            _ = try await wsTask.receive()
+            XCTFail("Expected revoked WebSocket to close")
+        } catch {
+            // Expected close error.
+        }
+        await server.stop()
+    }
+
+    func testWorkspacePathAuthorizationDotGitBlockAndBoundedFileRead() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-cwd-auth-\(UUID().uuidString)", isDirectory: true)
+        let projectDir = root.appendingPathComponent("RegisteredProject", isDirectory: true)
+        let outsideDir = root.appendingPathComponent("OutsideSecret", isDirectory: true)
+        try FileManager.default.createDirectory(at: projectDir.appendingPathComponent(".git"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try Data("ref: refs/heads/main\n".utf8).write(to: projectDir.appendingPathComponent(".git/HEAD"))
+        try Data("secret".utf8).write(to: outsideDir.appendingPathComponent("secret.txt"))
+        let bigChunk = String(repeating: "你好世界1234", count: 140_000) // ~1.96 MB > 1 MB cap
+        try Data(bigChunk.utf8).write(to: projectDir.appendingPathComponent("large.txt"))
+
+        let auth = ConnectAuthService(environmentID: "env-cwd", persistToDisk: false)
+        let bridge = ConnectServiceBridge(
+            listProjects: {
+                [ConnectProjectSummary(id: UUID().uuidString.lowercased(), title: "Reg", workspaceRoot: projectDir.path)]
+            },
+            allowUnregisteredWorkspaceRoots: false
+        )
+        let router = EffectRPCRouter(authService: auth, bridge: bridge)
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-cwd",
+            subject: "client",
+            method: .bearerAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+
+        // Outside project path must be rejected.
+        let outsideExit = try await invokeUnaryRPC(
+            router,
+            id: 901,
+            tag: "projects.readFile",
+            payload: .object(["cwd": .string(outsideDir.path), "relativePath": .string("secret.txt")]),
+            principal: principal
+        )
+        guard case .failure = outsideExit else {
+            return XCTFail("Expected outside cwd to be rejected")
+        }
+
+        // .git internals inside registered project must be rejected.
+        let gitExit = try await invokeUnaryRPC(
+            router,
+            id: 902,
+            tag: "projects.readFile",
+            payload: .object(["cwd": .string(projectDir.path), "relativePath": .string(".git/HEAD")]),
+            principal: principal
+        )
+        guard case .failure = gitExit else {
+            return XCTFail("Expected .git/HEAD read to be blocked")
+        }
+
+        // Large file inside registered project is bounded and safely truncated without splitting UTF-8.
+        let largeExit = try await invokeUnaryRPC(
+            router,
+            id: 903,
+            tag: "projects.readFile",
+            payload: .object(["cwd": .string(projectDir.path), "relativePath": .string("large.txt")]),
+            principal: principal
+        )
+        guard case let .success(val) = largeExit else {
+            return XCTFail("Expected large file read to succeed with truncation, got \(largeExit)")
+        }
+        XCTAssertEqual(val["truncated"]?.boolValue, true)
+        let content = val["contents"]?.stringValue ?? ""
+        XCTAssertLessThanOrEqual(content.utf8.count, 1024 * 1024)
+        XCTAssertTrue(content.hasPrefix("你好世界"))
+    }
+
+    func testVCSInjectionDefenseSymlinkEscapeAndPRCacheHit() async throws {
+        let repo = try await createTempGitRepo(prefix: "dif-vcs-sec")
+        let outsideFile = FileManager.default.temporaryDirectory.appendingPathComponent("dif-outside-\(UUID().uuidString).txt")
+        try Data("outside-secret".utf8).write(to: outsideFile)
+        defer {
+            try? FileManager.default.removeItem(at: repo)
+            try? FileManager.default.removeItem(at: outsideFile)
+        }
+        try FileManager.default.createSymbolicLink(at: repo.appendingPathComponent("escape.txt"), withDestinationURL: outsideFile)
+
+        let vcs = ConnectVCSService()
+        // Reject flag injection in diff/ref APIs.
+        do {
+            _ = try await vcs.getDiffPreview(payload: .object([
+                "cwd": .string(repo.path),
+                "baseRef": .string("--output=/tmp/should-not-exist"),
+                "headRef": .string("HEAD"),
+            ]))
+            XCTFail("Expected '-' prefixed baseRef to be rejected")
+        } catch is ConnectVCSError {}
+
+        do {
+            _ = try await vcs.switchRef(payload: .object([
+                "cwd": .string(repo.path),
+                "refName": .string("-orphan"),
+            ]))
+            XCTFail("Expected '-' prefixed refName to be rejected")
+        } catch is ConnectVCSError {}
+
+        // Reject symlink escape in getDiffFileContents.
+        do {
+            _ = try await vcs.getDiffFileContents(payload: .object([
+                "cwd": .string(repo.path),
+                "path": .string("escape.txt"),
+            ]))
+            XCTFail("Expected symlink escape to be rejected")
+        } catch is ConnectVCSError {}
+
+        // UTF-8 safe prefix truncation.
+        let truncated = ConnectUTF8Safety.prefix("你好世界ABC", maxBytes: 7)
+        XCTAssertEqual(truncated.text, "你好")
+        XCTAssertTrue(truncated.truncated)
+
+        // Verify PR cache hit across consecutive status refreshes.
+        _ = try await vcs.refreshStatus(payload: .object(["cwd": .string(repo.path), "includeRemote": .bool(true)]))
+        _ = try await vcs.refreshStatus(payload: .object(["cwd": .string(repo.path), "includeRemote": .bool(true)]))
+        let stats = await vcs.prCacheStats()
+        XCTAssertGreaterThanOrEqual(stats.hits, 1)
+    }
+
+    func testHTTPParserHardeningWSFrameValidationAndSubprocessLargePipe() async throws {
+        // Duplicate Content-Length must be rejected.
+        let dupReq = Data("POST /api/test HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nabcd".utf8)
+        switch HTTPRequestParser.parseIncremental(dupReq) {
+        case let .invalid(status, _):
+            XCTAssertEqual(status, 400)
+        default:
+            XCTFail("Expected duplicate Content-Length to be rejected with 400")
+        }
+
+        // WebSocket codec rejects non-zero RSV bits and unmasked frames when required.
+        var badFrame = Data([0xC1, 0x80, 0x00, 0x00, 0x00, 0x00]) // RSV1 set
+        XCTAssertThrowsError(try WebSocketFrameCodec.decodeNextFrame(from: &badFrame, requireMasked: true))
+        var unmaskedFrame = Data([0x81, 0x02, 0x68, 0x69])
+        XCTAssertThrowsError(try WebSocketFrameCodec.decodeNextFrame(from: &unmaskedFrame, requireMasked: true))
+
+        // Large stdout + stderr (> 64KB each) must not deadlock.
+        let res = try await ConnectSubprocessRunner.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "head -c 131072 /dev/zero | tr '\\0' 'A'; head -c 131072 /dev/zero | tr '\\0' 'B' 1>&2"],
+            timeoutSeconds: 10
+        )
+        XCTAssertEqual(res.exitCode, 0)
+        XCTAssertFalse(res.timedOut)
+        XCTAssertEqual(res.stdout.count, 131_072)
+        XCTAssertEqual(res.stderr.count, 131_072)
+    }
+
+    func testComposerCodecCRLFAndTerminalAndAssetsAndRelayAndScheduledTasksConsistency() async throws {
+        // CRLF fenced code block must not shift context reference offsets.
+        let crlfText = "line1\r\nline2\r\n```\r\n[ignored](t3-context://v1/file/ign1)\r\n```\r\nPlease check [real](t3-context://v1/file/real123)\r\n"
+        let refs = T3ComposerContextCodec.collectReferences(in: crlfText)
+        XCTAssertEqual(refs.count, 1)
+        XCTAssertEqual(refs.first?.contextID, "real123")
+
+        // Terminal dangerous env keys blocked, normal key allowed.
+        XCTAssertFalse(ConnectTerminalManager.isAllowedCustomEnvKey("DYLD_INSERT_LIBRARIES"))
+        XCTAssertFalse(ConnectTerminalManager.isAllowedCustomEnvKey("ZDOTDIR"))
+        XCTAssertFalse(ConnectTerminalManager.isAllowedCustomEnvKey("BASH_ENV"))
+        XCTAssertFalse(ConnectTerminalManager.isAllowedCustomEnvKey("PROMPT_COMMAND"))
+        XCTAssertTrue(ConnectTerminalManager.isAllowedCustomEnvKey("MY_SAFE_VAR"))
+
+        // Inline data URL blocks SVG/HTML XSS.
+        XCTAssertThrowsError(try ConnectAttachmentStore.persistInlineDataURL(
+            "data:text/html;base64,\(Data("<script>alert(1)</script>".utf8).base64EncodedString())",
+            attachmentId: UUID().uuidString.lowercased(),
+            fileName: "xss.html",
+            declaredMimeType: nil
+        ))
+        XCTAssertThrowsError(try ConnectAttachmentStore.persistInlineDataURL(
+            "data:image/svg+xml;base64,\(Data("<svg onload=alert(1)/>".utf8).base64EncodedString())",
+            attachmentId: UUID().uuidString.lowercased(),
+            fileName: "xss.svg",
+            declaredMimeType: nil
+        ))
+
+        // Cloud relay URL & ntfy header sanitization.
+        XCTAssertNil(CloudRelayAndNotifyService.validateRelayURL("file:///etc/passwd"))
+        XCTAssertNil(CloudRelayAndNotifyService.validateRelayURL("http://evil.example.com"))
+        XCTAssertNotNil(CloudRelayAndNotifyService.validateRelayURL("https://relay.example.com/"))
+        XCTAssertNotNil(CloudRelayAndNotifyService.validateRelayURL("http://127.0.0.1:8787"))
+        XCTAssertEqual(CloudRelayAndNotifyService.sanitizeHTTPHeaderValue("Hello\r\nX-Injected: 1"), "Hello X-Injected: 1")
+
+        // Favicon resolver disk cache hit.
+        let favDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dif-fav-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: favDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: favDir) }
+        try Data("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>".utf8).write(to: favDir.appendingPathComponent("favicon.svg"))
+        ConnectProjectFaviconResolver.clearCache()
+        _ = ConnectProjectFaviconResolver.resolve(workspaceRoot: favDir.path)
+        _ = ConnectProjectFaviconResolver.resolve(workspaceRoot: favDir.path)
+        XCTAssertGreaterThanOrEqual(ConnectProjectFaviconResolver.cacheStats().hits, 1)
+
+        // scheduledTasks.list & scheduledTasks.upsert use wire schema consistent with subscribe.
+        let taskID = UUID()
+        let auth = ConnectAuthService(environmentID: "env-sched", persistToDisk: false)
+        let projectID = UUID().uuidString.lowercased()
+        let savedTask = ScheduledTaskRecord(
+            id: taskID,
+            name: "Daily Lint",
+            isEnabled: true,
+            kind: .interval,
+            intervalSeconds: 1800,
+            repoRootPath: favDir.path,
+            prompt: "Run swiftlint"
+        )
+        let router = EffectRPCRouter(
+            authService: auth,
+            bridge: ConnectServiceBridge(
+                listProjects: { [ConnectProjectSummary(id: projectID, title: "Fav", workspaceRoot: favDir.path)] },
+                listScheduledTasks: { [savedTask] },
+                upsertScheduledTask: { $0 }
+            )
+        )
+        let principal = ConnectAuthenticatedPrincipal(
+            sessionId: "sess-sched",
+            subject: "client",
+            method: .bearerAccessToken,
+            scopes: Set(ConnectAuthConstants.standardClientScopes),
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        let listExit = try await invokeUnaryRPC(router, id: 950, tag: "scheduledTasks.list", payload: .object([:]), principal: principal)
+        guard case let .success(listVal) = listExit,
+              let firstTask = listVal["tasks"]?.arrayValue?.first else {
+            return XCTFail("Expected scheduledTasks.list success")
+        }
+        XCTAssertEqual(firstTask["title"]?.stringValue, "Daily Lint")
+        XCTAssertEqual(firstTask["projectId"]?.stringValue, projectID)
+        XCTAssertEqual(firstTask["schedule"]?["type"]?.stringValue, "interval")
+        XCTAssertEqual(firstTask["schedule"]?["everyMs"]?.intValue, 1_800_000)
+
+        let upsertExit = try await invokeUnaryRPC(
+            router,
+            id: 951,
+            tag: "scheduledTasks.upsert",
+            payload: .object([
+                "id": .string(taskID.uuidString.lowercased()),
+                "title": .string("Wire Created"),
+                "prompt": .string("Check build"),
+                "enabled": .bool(true),
+                "projectId": .string(projectID),
+                "schedule": .object(["type": .string("fixed_time"), "timeOfDay": .string("08:30")]),
+            ]),
+            principal: principal
+        )
+        guard case let .success(upserted) = upsertExit else {
+            return XCTFail("Expected scheduledTasks.upsert success, got \(upsertExit)")
+        }
+        XCTAssertEqual(upserted["title"]?.stringValue, "Wire Created")
+        XCTAssertEqual(upserted["schedule"]?["type"]?.stringValue, "fixed_time")
+        XCTAssertEqual(upserted["schedule"]?["timeOfDay"]?.stringValue, "08:30")
+    }
 }
 
 private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {

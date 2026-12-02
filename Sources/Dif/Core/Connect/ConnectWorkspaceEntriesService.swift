@@ -59,12 +59,17 @@ actor ConnectWorkspaceEntriesService {
     }
 
     private static let cacheTTL: TimeInterval = 5.0
+    private static let maxCachedWorkspaces = 16
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "ico", "bmp", "heic", "heif",
     ]
     private static let maxReadFileBytes = 1024 * 1024
 
     private var indexCacheByCwd: [String: CachedIndex] = [:]
+
+    private static func containsGitInternalSegment(_ relativePath: String) -> Bool {
+        relativePath.split(separator: "/").contains { $0.lowercased() == ".git" }
+    }
 
     // MARK: - projects.searchEntries
 
@@ -198,7 +203,10 @@ actor ConnectWorkspaceEntriesService {
                 message: "Directory must stay inside the workspace."
             )
         }
-        if targetURL.pathComponents.contains(".git") {
+        let targetRelPath = targetURL.path == rootURL.path
+            ? ""
+            : String(targetURL.path.dropFirst((rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/").count))
+        if Self.containsGitInternalSegment(cleanRel) || Self.containsGitInternalSegment(targetRelPath) {
             throw ConnectProjectEntryError.listEntries(
                 cwd: rawCwd,
                 failure: "directory_list_failed",
@@ -303,6 +311,14 @@ actor ConnectWorkspaceEntriesService {
         }
 
         let relativeNormalized = String(resolvedURL.path.dropFirst(rootPrefix.count))
+        if Self.containsGitInternalSegment(relativeNormalized) || Self.containsGitInternalSegment(rawRelPath) {
+            throw ConnectProjectEntryError.readFile(
+                cwd: rawCwd,
+                relativePath: rawRelPath,
+                failure: "resolved_path_outside_root",
+                message: "Cannot read .git internals."
+            )
+        }
         let fm = FileManager.default
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: resolvedURL.path, isDirectory: &isDir) else {
@@ -331,7 +347,21 @@ actor ConnectWorkspaceEntriesService {
             )
         }
 
-        guard let data = try? Data(contentsOf: resolvedURL) else {
+        let fileAttrs = try? fm.attributesOfItem(atPath: resolvedURL.path)
+        let reportedSize = (fileAttrs?[.size] as? NSNumber)?.intValue
+        guard let handle = try? FileHandle(forReadingFrom: resolvedURL) else {
+            throw ConnectProjectEntryError.readFile(
+                cwd: rawCwd,
+                relativePath: rawRelPath,
+                failure: "operation_failed",
+                message: "Failed to read file '\(rawRelPath)'."
+            )
+        }
+        defer { try? handle.close() }
+        let readChunk: Data
+        do {
+            readChunk = try handle.read(upToCount: Self.maxReadFileBytes + 1) ?? Data()
+        } catch {
             throw ConnectProjectEntryError.readFile(
                 cwd: rawCwd,
                 relativePath: rawRelPath,
@@ -340,7 +370,7 @@ actor ConnectWorkspaceEntriesService {
             )
         }
 
-        let sample = data.prefix(8192)
+        let sample = readChunk.prefix(8192)
         if sample.contains(0) {
             throw ConnectProjectEntryError.readFile(
                 cwd: rawCwd,
@@ -350,13 +380,18 @@ actor ConnectWorkspaceEntriesService {
             )
         }
 
-        let truncated = data.count > Self.maxReadFileBytes
-        let boundedData = truncated ? data.prefix(Self.maxReadFileBytes) : data[...]
-        let contents = String(decoding: boundedData, as: UTF8.self)
+        let actualByteLength = max(reportedSize ?? readChunk.count, readChunk.count)
+        let truncated = readChunk.count > Self.maxReadFileBytes || actualByteLength > Self.maxReadFileBytes
+        let contents: String
+        if truncated {
+            contents = ConnectUTF8Safety.decodePrefixSafely(Data(readChunk.prefix(Self.maxReadFileBytes)))
+        } else {
+            contents = String(decoding: readChunk, as: UTF8.self)
+        }
         return .object([
             "relativePath": .string(relativeNormalized),
             "contents": .string(contents),
-            "byteLength": .int(data.count),
+            "byteLength": .int(actualByteLength),
             "truncated": .bool(truncated),
             "exists": .bool(true),
         ])
@@ -508,24 +543,29 @@ actor ConnectWorkspaceEntriesService {
         let directories = dirSet.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
         let entry = CachedIndex(files: files, directories: directories, cachedAt: now)
         indexCacheByCwd[key] = entry
+        if indexCacheByCwd.count > Self.maxCachedWorkspaces {
+            let overflow = indexCacheByCwd.count - Self.maxCachedWorkspaces
+            let oldestKeys = indexCacheByCwd
+                .sorted { $0.value.cachedAt < $1.value.cachedAt }
+                .prefix(overflow)
+                .map(\.key)
+            for oldKey in oldestKeys {
+                indexCacheByCwd.removeValue(forKey: oldKey)
+            }
+        }
         return entry
     }
 
-    /// Collects workspace-relative file paths using `git ls-files` with a `FileManager` fallback for non-Git folders.
+    /// Collects workspace-relative file paths reusing `Git.listFiles` with a `FileManager` fallback for non-Git folders.
     private nonisolated static func listWorkspaceFiles(in rootURL: URL, maxFiles: Int) async -> [String] {
-        if let data = try? await Git.run(
-            ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
-            in: rootURL
-        ) {
-            let paths = data
-                .split(separator: 0, omittingEmptySubsequences: true)
-                .map { String(decoding: $0, as: UTF8.self) }
+        if await Git.repositoryRoot(for: rootURL) != nil {
+            let gitFiles = await Git.listFiles(in: rootURL)
                 .filter { !$0.isEmpty }
                 .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
-            if paths.count > maxFiles {
-                return Array(paths.prefix(maxFiles))
+            if gitFiles.count > maxFiles {
+                return Array(gitFiles.prefix(maxFiles))
             }
-            return paths
+            return gitFiles
         }
         return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -585,65 +625,33 @@ actor ConnectWorkspaceEntriesService {
         if lowerPath.hasPrefix(lowerQuery) { return 20 + kindPenalty }
         if fileName.contains(lowerQuery) { return 30 + kindPenalty }
         if lowerPath.contains(lowerQuery) { return 40 + kindPenalty }
-        if isFuzzySubsequence(lowerQuery, in: lowerPath) { return 60 + kindPenalty }
-        return nil
-    }
-
-    private static func isFuzzySubsequence(_ needle: String, in haystack: String) -> Bool {
-        guard !needle.isEmpty else { return true }
-        var needleIndex = needle.startIndex
-        for ch in haystack {
-            if ch == needle[needleIndex] {
-                needleIndex = needle.index(after: needleIndex)
-                if needleIndex == needle.endIndex {
-                    return true
-                }
-            }
+        if Fuzzy.match(query: Array(lowerQuery.utf8), candidate: lowerPath, wantPositions: false) != nil {
+            return 60 + kindPenalty
         }
-        return false
+        return nil
     }
 
     private static func checkGitIgnored(paths: [String], in rootURL: URL) async -> Set<String> {
         guard !paths.isEmpty else { return [] }
         let stdinData = Data((paths.map { "./\($0)" }.joined(separator: "\0") + "\0").utf8)
-        let box = Process()
-        let gitExec = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"].first {
-            FileManager.default.isExecutableFile(atPath: $0)
-        } ?? "/usr/bin/git"
-        box.executableURL = URL(fileURLWithPath: gitExec)
-        box.arguments = ["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"]
-        box.currentDirectoryURL = rootURL
-        let inPipe = Pipe()
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        box.standardInput = inPipe
-        box.standardOutput = outPipe
-        box.standardError = errPipe
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                do {
-                    try box.run()
-                    inPipe.fileHandleForWriting.write(stdinData)
-                    try? inPipe.fileHandleForWriting.close()
-                    let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-                    box.waitUntilExit()
-                    guard box.terminationStatus == 0 || box.terminationStatus == 1 else {
-                        continuation.resume(returning: [])
-                        return
-                    }
-                    let text = String(decoding: out, as: UTF8.self)
-                    var ignored: Set<String> = []
-                    for item in text.split(separator: "\0", omittingEmptySubsequences: true) {
-                        var s = String(item)
-                        if s.hasPrefix("./") { s.removeFirst(2) }
-                        ignored.insert(s)
-                    }
-                    continuation.resume(returning: ignored)
-                } catch {
-                    continuation.resume(returning: [])
-                }
-            }
+        guard let result = try? await ConnectSubprocessRunner.run(
+            executable: Git.executable,
+            arguments: ["-c", "core.fsmonitor=false", "check-ignore", "-z", "--stdin"],
+            cwd: rootURL,
+            environment: ConnectVCSService.nonInteractiveGitEnv,
+            stdinData: stdinData,
+            timeoutSeconds: 5.0
+        ), !result.timedOut, result.exitCode == 0 || result.exitCode == 1 else {
+            return []
         }
+        let text = String(decoding: result.stdout, as: UTF8.self)
+        var ignored: Set<String> = []
+        for item in text.split(separator: "\0", omittingEmptySubsequences: true) {
+            var s = String(item)
+            if s.hasPrefix("./") { s.removeFirst(2) }
+            ignored.insert(s)
+        }
+        return ignored
     }
 
     private static func mimeType(forPathExtension ext: String) -> String? {

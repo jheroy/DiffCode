@@ -330,8 +330,12 @@ enum T3ComposerContextCodec {
         }
     }
 
+    private static let envelopeTagRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: #"<(?=/?(?:t3_context|context)\b)"#, options: [.caseInsensitive])
+    }()
+
     private static func escapeEnvelopeTags(_ text: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: #"<(?=/?(?:t3_context|context)\b)"#, options: [.caseInsensitive]) else {
+        guard let regex = envelopeTagRegex else {
             return text
         }
         return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length), withTemplate: "&lt;")
@@ -348,35 +352,41 @@ enum T3ComposerContextCodec {
     private static func fencedCodeNSRanges(in text: String) -> [NSRange] {
         guard text.contains("```") || text.contains("~~~") else { return [] }
         let nsText = text as NSString
+        let totalLength = nsText.length
         var ranges: [NSRange] = []
         var offset = 0
         var openChar: Character?
         var openCount = 0
         var openOffset = 0
 
-        text.enumerateLines { line, _ in
-            let lineLen = (line as NSString).length
-            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        while offset < totalLength {
+            let lineRange = nsText.lineRange(for: NSRange(location: offset, length: 0))
+            let rawLine = nsText.substring(with: lineRange)
+            let contentLine = rawLine.trimmingCharacters(in: .newlines)
+            let trimmed = contentLine.drop(while: { $0 == " " || $0 == "\t" })
             if openChar == nil {
                 if let first = trimmed.first, first == "`" || first == "~" {
                     let count = trimmed.prefix(while: { $0 == first }).count
                     if count >= 3 {
                         openChar = first
                         openCount = count
-                        openOffset = offset
+                        openOffset = lineRange.location
                     }
                 }
             } else if let active = openChar {
                 let closer = trimmed.prefix(while: { $0 == active })
                 let remainder = trimmed.dropFirst(closer.count).trimmingCharacters(in: .whitespaces)
                 if closer.count >= openCount && remainder.isEmpty {
-                    let endOffset = min(nsText.length, offset + lineLen)
+                    let endOffset = lineRange.location + lineRange.length
                     ranges.append(NSRange(location: openOffset, length: endOffset - openOffset))
                     openChar = nil
                     openCount = 0
                 }
             }
-            offset += lineLen + 1
+            offset = lineRange.location + lineRange.length
+        }
+        if openChar != nil && openOffset < totalLength {
+            ranges.append(NSRange(location: openOffset, length: totalLength - openOffset))
         }
         return ranges
     }

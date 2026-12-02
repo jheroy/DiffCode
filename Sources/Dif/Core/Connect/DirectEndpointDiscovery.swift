@@ -1,6 +1,307 @@
 import Darwin
 import Foundation
 
+// MARK: - Shared Connect Concurrency & Subprocess Primitives
+
+/// One-shot thread-safe claim guard preventing double continuation resumes.
+final class ConnectResumeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resumed = false
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if resumed { return false }
+        resumed = true
+        return true
+    }
+}
+
+/// Zero-polling cancellation waiter that suspends until the enclosing `Task` is cancelled.
+final class ConnectCancellationWaiter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var continuation: CheckedContinuation<Void, Never>?
+
+    func install(_ cont: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            cont.resume()
+            return
+        }
+        continuation = cont
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+        cont?.resume()
+    }
+}
+
+/// Deadlock-free subprocess execution that drains stdout & stderr concurrently,
+/// feeds optional stdin asynchronously, and supports timeout + Task cancellation.
+enum ConnectSubprocessRunner {
+    struct Result: Sendable {
+        var exitCode: Int32
+        var stdout: Data
+        var stderr: Data
+        var timedOut: Bool
+    }
+
+    private final class MutableDataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
+    private final class ProcessHandleBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var shouldTerminate = false
+        private var didTimeOut = false
+
+        var timedOut: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return didTimeOut
+        }
+
+        var cancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return shouldTerminate && !didTimeOut
+        }
+
+        func attach(_ proc: Process) {
+            lock.lock()
+            process = proc
+            let killNow = shouldTerminate
+            lock.unlock()
+            if killNow {
+                Self.terminateGracefully(proc)
+            }
+        }
+
+        func cancel(timedOut: Bool = false) {
+            lock.lock()
+            shouldTerminate = true
+            if timedOut { didTimeOut = true }
+            let proc = process
+            lock.unlock()
+            if let proc {
+                Self.terminateGracefully(proc)
+            }
+        }
+
+        private static func terminateGracefully(_ proc: Process) {
+            guard proc.isRunning else { return }
+            let pid = proc.processIdentifier
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                if proc.isRunning, pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    static func run(
+        executable: String,
+        arguments: [String],
+        cwd: URL? = nil,
+        environment: [String: String]? = nil,
+        stdinData: Data? = nil,
+        timeoutSeconds: TimeInterval? = nil,
+        maxOutputBytes: Int = 16 * 1024 * 1024
+    ) async throws -> Result {
+        let handleBox = ProcessHandleBox()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let process = Process()
+                    process.executableURL = URL(fileURLWithPath: executable)
+                    process.arguments = arguments
+                    if let cwd {
+                        process.currentDirectoryURL = cwd
+                    }
+                    if let environment {
+                        process.environment = AppEnvironment.childEnvironment.merging(environment) { _, extra in extra }
+                    } else {
+                        process.environment = AppEnvironment.childEnvironment
+                    }
+
+                    let outPipe = Pipe()
+                    let errPipe = Pipe()
+                    process.standardOutput = outPipe
+                    process.standardError = errPipe
+
+                    let inPipe: Pipe?
+                    if stdinData != nil {
+                        let pipe = Pipe()
+                        process.standardInput = pipe
+                        inPipe = pipe
+                    } else {
+                        process.standardInput = FileHandle.nullDevice
+                        inPipe = nil
+                    }
+
+                    do {
+                        try process.run()
+                    } catch {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    handleBox.attach(process)
+
+                    var timeoutItem: DispatchWorkItem?
+                    if let timeoutSeconds, timeoutSeconds > 0 {
+                        let item = DispatchWorkItem {
+                            handleBox.cancel(timedOut: true)
+                        }
+                        timeoutItem = item
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds, execute: item)
+                    }
+
+                    let outBox = MutableDataBox()
+                    let errBox = MutableDataBox()
+                    let ioGroup = DispatchGroup()
+
+                    // Feed stdin on its own thread so large inputs cannot deadlock against stdout/stderr pipes.
+                    if let inPipe, let stdinData {
+                        ioGroup.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            let writeHandle = inPipe.fileHandleForWriting
+                            var offset = 0
+                            let chunkSize = 16 * 1024
+                            while offset < stdinData.count {
+                                let end = min(stdinData.count, offset + chunkSize)
+                                do {
+                                    try writeHandle.write(contentsOf: stdinData[offset..<end])
+                                } catch {
+                                    break
+                                }
+                                offset = end
+                            }
+                            try? writeHandle.close()
+                            ioGroup.leave()
+                        }
+                    }
+
+                    // Drain stderr concurrently so a verbose process never stalls on the 64KB pipe buffer.
+                    ioGroup.enter()
+                    DispatchQueue.global(qos: .utility).async {
+                        errBox.data = Self.drainBounded(errPipe.fileHandleForReading, maxBytes: min(maxOutputBytes, 4 * 1024 * 1024))
+                        ioGroup.leave()
+                    }
+
+                    // Drain stdout on current worker thread.
+                    outBox.data = Self.drainBounded(outPipe.fileHandleForReading, maxBytes: maxOutputBytes)
+
+                    ioGroup.wait()
+                    process.waitUntilExit()
+                    timeoutItem?.cancel()
+
+                    if handleBox.cancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    continuation.resume(returning: Result(
+                        exitCode: process.terminationStatus,
+                        stdout: outBox.data,
+                        stderr: errBox.data,
+                        timedOut: handleBox.timedOut
+                    ))
+                }
+            }
+        } onCancel: {
+            handleBox.cancel(timedOut: false)
+        }
+    }
+
+    private static func drainBounded(_ handle: FileHandle, maxBytes: Int) -> Data {
+        var collected = Data()
+        while true {
+            let chunk: Data
+            do {
+                guard let next = try handle.read(upToCount: 32 * 1024), !next.isEmpty else {
+                    break
+                }
+                chunk = next
+            } catch {
+                break
+            }
+            if collected.count < maxBytes {
+                let remaining = maxBytes - collected.count
+                if chunk.count <= remaining {
+                    collected.append(chunk)
+                } else {
+                    collected.append(chunk.prefix(remaining))
+                }
+            }
+            // Keep draining until EOF even after reaching maxBytes so the child process never blocks on write.
+        }
+        try? handle.close()
+        return collected
+    }
+}
+
+/// UTF-8 safe prefix helper that never splits multi-byte Unicode scalars.
+enum ConnectUTF8Safety {
+    static func prefix(_ text: String, maxBytes: Int) -> (text: String, truncated: Bool) {
+        guard maxBytes > 0 else { return ("", !text.isEmpty) }
+        let utf8Count = text.utf8.count
+        guard utf8Count > maxBytes else { return (text, false) }
+        var bytes = 0
+        var endIndex = text.unicodeScalars.startIndex
+        for scalar in text.unicodeScalars {
+            let scalarBytes = scalar.utf8.count
+            if bytes + scalarBytes > maxBytes { break }
+            bytes += scalarBytes
+            endIndex = text.unicodeScalars.index(after: endIndex)
+        }
+        return (String(text.unicodeScalars[..<endIndex]), true)
+    }
+
+    /// Trims any incomplete trailing UTF-8 sequence from raw bytes read up to a fixed byte budget.
+    static func decodePrefixSafely(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        let bytes = [UInt8](data)
+        let trimCount = incompleteTrailingUTF8Length(in: bytes)
+        let validEnd = bytes.count - trimCount
+        guard validEnd > 0 else { return "" }
+        return String(decoding: bytes[0..<validEnd], as: UTF8.self)
+    }
+
+    static func incompleteTrailingUTF8Length(in bytes: [UInt8]) -> Int {
+        guard !bytes.isEmpty else { return 0 }
+        let checkLimit = min(bytes.count, 3)
+        for offset in 1...checkLimit {
+            let byte = bytes[bytes.count - offset]
+            if byte < 0x80 {
+                return 0
+            }
+            if byte >= 0xC2 {
+                let expectedLength: Int
+                if byte < 0xE0 {
+                    expectedLength = 2
+                } else if byte < 0xF0 {
+                    expectedLength = 3
+                } else if byte < 0xF5 {
+                    expectedLength = 4
+                } else {
+                    return 0
+                }
+                return offset < expectedLength ? offset : 0
+            }
+        }
+        return 0
+    }
+}
+
 // MARK: - DirectEndpointDiscovery
 
 enum DirectEndpointDiscovery {
@@ -221,50 +522,15 @@ enum DirectEndpointDiscovery {
     static func queryTailscaleStatus() async -> TailscaleInfo? {
         guard !AppEnvironment.isAppStore else { return nil }
         guard let executable = resolveTailscaleExecutable() else { return nil }
-        return await withCheckedContinuation { continuation in
-            final class ResumeBox: @unchecked Sendable {
-                private let lock = NSLock()
-                private var resumed = false
-                func claim() -> Bool {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    if resumed { return false }
-                    resumed = true
-                    return true
-                }
-            }
-            let box = ResumeBox()
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = ["status", "--json"]
-            process.environment = AppEnvironment.childEnvironment
-            let stdout = Pipe()
-            process.standardOutput = stdout
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { proc in
-                guard box.claim() else { return }
-                if proc.terminationStatus == 0 {
-                    let data = stdout.fileHandleForReading.readDataToEndOfFile()
-                    continuation.resume(returning: parseTailscaleStatusJSON(data))
-                } else {
-                    continuation.resume(returning: nil)
-                }
-            }
-            do {
-                try process.run()
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
-                    guard box.claim() else { return }
-                    if process.isRunning {
-                        process.terminate()
-                    }
-                    continuation.resume(returning: nil)
-                }
-            } catch {
-                if box.claim() {
-                    continuation.resume(returning: nil)
-                }
-            }
+        guard let result = try? await ConnectSubprocessRunner.run(
+            executable: executable,
+            arguments: ["status", "--json"],
+            timeoutSeconds: 2.5,
+            maxOutputBytes: 4 * 1024 * 1024
+        ), !result.timedOut, result.exitCode == 0 else {
+            return nil
         }
+        return parseTailscaleStatusJSON(result.stdout)
     }
 
     private static func resolveTailscaleExecutable() -> String? {

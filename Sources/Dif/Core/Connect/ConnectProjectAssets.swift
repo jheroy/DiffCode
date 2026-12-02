@@ -155,6 +155,55 @@ enum ConnectProjectFaviconResolver {
         pattern: #"([^\t\n\f\r "'<>/=]+)(?:[\t\n\f\r ]*=[\t\n\f\r ]*(?:"([^"]*)"|'([^']*)'|([^\t\n\f\r >]+)))?"#
     )
 
+    private static let maxFaviconFileBytes = 2 * 1024 * 1024
+    private static let maxDiskCacheEntries = 128
+    private static let maxCustomIconCacheEntries = 32
+    private static let negativeCacheTTL: TimeInterval = 10.0
+
+    private struct DiskCacheKey: Hashable, Sendable {
+        var canonicalRoot: String
+        var preferredPath: String
+    }
+
+    private struct DiskCacheEntry: Sendable {
+        var resolved: ResolvedProjectFavicon?
+        var sourceFilePath: String?
+        var sourceMtime: Date?
+        var sourceSize: UInt64?
+        var rootDirMtime: Date?
+        var t3ProjectFileMtime: Date?
+        var checkedAt: Date
+        var lastAccessAt: Date
+    }
+
+    private struct CustomIconCacheEntry: Sendable {
+        var data: Data
+        var resolved: ResolvedProjectFavicon
+        var lastAccessAt: Date
+    }
+
+    private struct FaviconCacheState: Sendable {
+        var diskEntries: [DiskCacheKey: DiskCacheEntry] = [:]
+        var customEntries: [CustomIconCacheEntry] = []
+        var hits: Int = 0
+        var misses: Int = 0
+    }
+
+    private static let cacheState = OSAllocatedUnfairLock<FaviconCacheState>(initialState: FaviconCacheState())
+
+    static func cacheStats() -> (hits: Int, misses: Int) {
+        cacheState.withLock { ($0.hits, $0.misses) }
+    }
+
+    static func clearCache() {
+        cacheState.withLock {
+            $0.diskEntries.removeAll()
+            $0.customEntries.removeAll()
+            $0.hits = 0
+            $0.misses = 0
+        }
+    }
+
     static func canonicalPath(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "/" }
@@ -164,22 +213,49 @@ enum ConnectProjectFaviconResolver {
             .path
     }
 
+    private static func fileStamp(atPath path: String) -> (mtime: Date?, size: UInt64?)? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        let mtime = attrs[.modificationDate] as? Date
+        let size = (attrs[.size] as? NSNumber)?.uint64Value
+        return (mtime, size)
+    }
+
     static func resolve(
         workspaceRoot: String,
         customIconData: Data? = nil,
         preferredFaviconPath: String? = nil
     ) -> ResolvedProjectFavicon? {
+        let now = Date()
         if let customIconData, !customIconData.isEmpty {
-            let revision = sha256Hex(customIconData)
+            if let cached = cacheState.withLock({ state -> ResolvedProjectFavicon? in
+                if let idx = state.customEntries.firstIndex(where: { $0.data.count == customIconData.count && $0.data == customIconData }) {
+                    state.customEntries[idx].lastAccessAt = now
+                    state.hits += 1
+                    return state.customEntries[idx].resolved
+                }
+                return nil
+            }) {
+                return cached
+            }
+            let revision = ConnectAttachmentStore.sha256Hex(for: customIconData)
             let sourcePath = ".diffcode-custom-icon-\(revision.prefix(12)).png"
             let fileName = "v1-\(revision)-project-icon.png"
-            return ResolvedProjectFavicon(
+            let resolved = ResolvedProjectFavicon(
                 data: customIconData,
                 mimeType: "image/png",
                 sourcePath: sourcePath,
                 fileName: fileName,
                 fileRevision: revision
             )
+            cacheState.withLock { state in
+                state.misses += 1
+                state.customEntries.append(CustomIconCacheEntry(data: customIconData, resolved: resolved, lastAccessAt: now))
+                if state.customEntries.count > maxCustomIconCacheEntries {
+                    state.customEntries.sort { $0.lastAccessAt > $1.lastAccessAt }
+                    state.customEntries.removeLast(state.customEntries.count - maxCustomIconCacheEntries)
+                }
+            }
+            return resolved
         }
 
         let trimmedRoot = workspaceRoot.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -193,31 +269,102 @@ enum ConnectProjectFaviconResolver {
             return nil
         }
 
-        if let preferred = preferredFaviconPath?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !preferred.isEmpty,
-           !preferred.hasPrefix(".diffcode-custom-icon-"),
-           let match = existingFavicon(in: rootURL, relativePath: preferred) {
-            return makeResolvedFavicon(fileURL: match.url, relativePath: match.relativePath)
-        }
+        let normalizedPreferred = preferredFaviconPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cacheKey = DiskCacheKey(canonicalRoot: rootURL.path, preferredPath: normalizedPreferred)
+        let t3ProjectPath = rootURL.appendingPathComponent(".t3/project.json").path
+        let currentT3Mtime = fileStamp(atPath: t3ProjectPath)?.mtime
 
-        if let t3IconPath = loadT3ProjectIconPath(in: rootURL),
-           let match = existingFavicon(in: rootURL, relativePath: t3IconPath) {
-            return makeResolvedFavicon(fileURL: match.url, relativePath: match.relativePath)
-        }
-
-        for candidate in wellKnownCandidates {
-            if let match = existingFavicon(in: rootURL, relativePath: candidate) {
-                return makeResolvedFavicon(fileURL: match.url, relativePath: match.relativePath)
+        let cachedEntry = cacheState.withLock { $0.diskEntries[cacheKey] }
+        if let entry = cachedEntry {
+            var isValid = false
+            if let sourceFilePath = entry.sourceFilePath, entry.resolved != nil {
+                if entry.t3ProjectFileMtime == currentT3Mtime,
+                   let stamp = fileStamp(atPath: sourceFilePath),
+                   stamp.mtime == entry.sourceMtime,
+                   stamp.size == entry.sourceSize {
+                    isValid = true
+                }
+            } else {
+                let currentRootMtime = fileStamp(atPath: rootURL.path)?.mtime
+                if entry.t3ProjectFileMtime == currentT3Mtime,
+                   entry.rootDirMtime == currentRootMtime,
+                   now.timeIntervalSince(entry.checkedAt) < negativeCacheTTL {
+                    isValid = true
+                }
+            }
+            if isValid {
+                cacheState.withLock { state in
+                    state.hits += 1
+                    state.diskEntries[cacheKey]?.lastAccessAt = now
+                }
+                return entry.resolved
             }
         }
 
-        for sourceFile in iconSourceFiles {
-            if let match = findIconFromSource(in: rootURL, sourceRelativePath: sourceFile) {
-                return makeResolvedFavicon(fileURL: match.url, relativePath: match.relativePath)
+        var matchedMatch: (url: URL, relativePath: String)?
+        if !normalizedPreferred.isEmpty,
+           !normalizedPreferred.hasPrefix(".diffcode-custom-icon-"),
+           let match = existingFavicon(in: rootURL, relativePath: normalizedPreferred) {
+            matchedMatch = match
+        } else if let t3IconPath = loadT3ProjectIconPath(in: rootURL),
+                  let match = existingFavicon(in: rootURL, relativePath: t3IconPath) {
+            matchedMatch = match
+        } else {
+            for candidate in wellKnownCandidates {
+                if let match = existingFavicon(in: rootURL, relativePath: candidate) {
+                    matchedMatch = match
+                    break
+                }
+            }
+            if matchedMatch == nil {
+                for sourceFile in iconSourceFiles {
+                    if let match = findIconFromSource(in: rootURL, sourceRelativePath: sourceFile) {
+                        matchedMatch = match
+                        break
+                    }
+                }
             }
         }
 
-        return nil
+        let resolved: ResolvedProjectFavicon?
+        let sourceFilePath: String?
+        let sourceStamp: (mtime: Date?, size: UInt64?)?
+        if let match = matchedMatch {
+            resolved = makeResolvedFavicon(fileURL: match.url, relativePath: match.relativePath)
+            sourceFilePath = match.url.path
+            sourceStamp = fileStamp(atPath: match.url.path)
+        } else {
+            resolved = nil
+            sourceFilePath = nil
+            sourceStamp = nil
+        }
+
+        let rootStamp = fileStamp(atPath: rootURL.path)
+        let newEntry = DiskCacheEntry(
+            resolved: resolved,
+            sourceFilePath: sourceFilePath,
+            sourceMtime: sourceStamp?.mtime,
+            sourceSize: sourceStamp?.size,
+            rootDirMtime: rootStamp?.mtime,
+            t3ProjectFileMtime: currentT3Mtime,
+            checkedAt: now,
+            lastAccessAt: now
+        )
+        cacheState.withLock { state in
+            state.misses += 1
+            state.diskEntries[cacheKey] = newEntry
+            if state.diskEntries.count > maxDiskCacheEntries {
+                let overflow = state.diskEntries.count - maxDiskCacheEntries
+                let oldest = state.diskEntries
+                    .sorted { $0.value.lastAccessAt < $1.value.lastAccessAt }
+                    .prefix(overflow)
+                    .map(\.key)
+                for key in oldest {
+                    state.diskEntries.removeValue(forKey: key)
+                }
+            }
+        }
+        return resolved
     }
 
     /// Computes bucketed expiration timestamp in milliseconds so URLs stay stable across short bursts.
@@ -325,7 +472,18 @@ enum ConnectProjectFaviconResolver {
     }
 
     private static func makeResolvedFavicon(fileURL: URL, relativePath: String) -> ResolvedProjectFavicon? {
-        guard let rawData = try? Data(contentsOf: fileURL), !rawData.isEmpty else { return nil }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value,
+           size <= 0 || size > Int64(maxFaviconFileBytes) {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
+        defer { try? handle.close() }
+        guard let rawData = try? handle.read(upToCount: maxFaviconFileBytes + 1),
+              !rawData.isEmpty,
+              rawData.count <= maxFaviconFileBytes else {
+            return nil
+        }
         let ext = fileURL.pathExtension.lowercased()
 
         let servedData: Data
@@ -343,7 +501,7 @@ enum ConnectProjectFaviconResolver {
             servedBaseName = sanitizeFileName(fileURL.lastPathComponent)
         }
 
-        let revision = sha256Hex(servedData)
+        let revision = ConnectAttachmentStore.sha256Hex(for: servedData)
         return ResolvedProjectFavicon(
             data: servedData,
             mimeType: mimeType,
@@ -381,10 +539,6 @@ enum ConnectProjectFaviconResolver {
         let cleaned = String(name.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
         return cleaned.isEmpty ? "icon.png" : cleaned
     }
-
-    private static func sha256Hex(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
 }
 
 // MARK: - Connect Chat Attachment Storage & Resolution
@@ -392,6 +546,8 @@ enum ConnectProjectFaviconResolver {
 enum ConnectAttachmentStoreError: Error, Equatable, Sendable {
     case invalidAttachmentID
     case sizeMismatch(actual: Int, expected: Int)
+    case payloadTooLarge(maxBytes: Int)
+    case unsupportedMimeType
     case conflict
     case invalidDataURL
     case writeFailed
@@ -403,14 +559,35 @@ enum ConnectAttachmentStore {
     static let maxImageBytes = 10 * 1024 * 1024
     static let maxFileBytes = 50 * 1024 * 1024
     static let uploadTTLMs: Int64 = 10 * 60 * 1000
+    static let orphanPendingMaxAgeSeconds: TimeInterval = 3600
     static let supportedImageMimeTypes: Set<String> = [
         "image/gif",
         "image/jpeg",
         "image/png",
         "image/webp",
     ]
-    private static let registeredPaths = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
-    private static let claimedAttachmentIDs = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+    private static let maxRegisteredPaths = 1024
+    private static let maxClaimedIDs = 2048
+    private static let maxSHA256CacheEntries = 512
+    private static let pendingCleanupInterval: TimeInterval = 15 * 60
+
+    private struct CachedFileDigest: Sendable {
+        var sha256: String
+        var size: UInt64
+        var mtime: Date?
+        var lastAccessAt: Date
+    }
+
+    private struct StoreState: Sendable {
+        var registeredPaths: [String: URL] = [:]
+        var registeredOrder: [String] = []
+        var claimedIDs: Set<String> = []
+        var claimedOrder: [String] = []
+        var sha256ByPath: [String: CachedFileDigest] = [:]
+        var lastPendingCleanupAt: Date = .distantPast
+    }
+
+    private static let storeState = OSAllocatedUnfairLock<StoreState>(initialState: StoreState())
 
     static func isPendingAttachmentID(_ raw: String) -> Bool {
         raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix(pendingPrefix)
@@ -419,7 +596,18 @@ enum ConnectAttachmentStore {
     static func markClaimed(attachmentID: String) {
         let normalized = attachmentID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard isValidAttachmentID(normalized) else { return }
-        claimedAttachmentIDs.withLock { _ = $0.insert(normalized) }
+        storeState.withLock { state in
+            if state.claimedIDs.insert(normalized).inserted {
+                state.claimedOrder.append(normalized)
+                if state.claimedOrder.count > maxClaimedIDs {
+                    let drop = state.claimedOrder.count - maxClaimedIDs
+                    for old in state.claimedOrder.prefix(drop) {
+                        state.claimedIDs.remove(old)
+                    }
+                    state.claimedOrder.removeFirst(drop)
+                }
+            }
+        }
     }
 
     static func registerPath(_ path: String?, forAttachmentID attachmentId: String) {
@@ -430,7 +618,21 @@ enum ConnectAttachmentStore {
             return
         }
         let url = URL(fileURLWithPath: path)
-        registeredPaths.withLock { $0[attachmentId.lowercased()] = url }
+        let key = attachmentId.lowercased()
+        storeState.withLock { state in
+            let isNew = state.registeredPaths[key] == nil
+            state.registeredPaths[key] = url
+            if isNew {
+                state.registeredOrder.append(key)
+                if state.registeredOrder.count > maxRegisteredPaths {
+                    let drop = state.registeredOrder.count - maxRegisteredPaths
+                    for old in state.registeredOrder.prefix(drop) {
+                        state.registeredPaths.removeValue(forKey: old)
+                    }
+                    state.registeredOrder.removeFirst(drop)
+                }
+            }
+        }
     }
 
     static func storageDirectory() -> URL {
@@ -516,27 +718,45 @@ enum ConnectAttachmentStore {
         guard isValidAttachmentID(attachmentId) else {
             throw ConnectAttachmentStoreError.invalidAttachmentID
         }
+        let maxAllowed = (attachmentType == "image") ? maxImageBytes : maxFileBytes
+        guard data.count <= maxAllowed else {
+            throw ConnectAttachmentStoreError.payloadTooLarge(maxBytes: maxAllowed)
+        }
+        let effectiveMime: String
+        if attachmentType == "image" {
+            guard let normalized = normalizedImageMimeType(mimeType) else {
+                throw ConnectAttachmentStoreError.unsupportedMimeType
+            }
+            effectiveMime = normalized
+        } else {
+            effectiveMime = mimeType
+        }
         if let expectedSizeBytes, data.count != expectedSizeBytes {
             throw ConnectAttachmentStoreError.sizeMismatch(actual: data.count, expected: expectedSizeBytes)
         }
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        schedulePeriodicPendingCleanupIfNeeded(in: directory)
 
-        if let existing = resolveExistingAttachmentURL(attachmentId: attachmentId, directory: directory),
-           let existingData = try? Data(contentsOf: existing) {
-            if existingData == data {
+        let incomingDigest = sha256Hex(for: data)
+        if let existing = resolveExistingAttachmentURL(attachmentId: attachmentId, directory: directory) {
+            if let existingAttrs = try? fm.attributesOfItem(atPath: existing.path),
+               let existingSize = (existingAttrs[.size] as? NSNumber)?.intValue,
+               existingSize == data.count,
+               cachedSHA256Hex(for: existing) == incomingDigest {
                 return existing
             }
             throw ConnectAttachmentStoreError.conflict
         }
 
-        let ext = fileExtension(forMimeType: mimeType, fileName: fileName, type: attachmentType)
+        let ext = fileExtension(forMimeType: effectiveMime, fileName: fileName, type: attachmentType)
         let targetURL = directory.appendingPathComponent("\(attachmentId).\(ext)")
         do {
             try data.write(to: targetURL, options: .atomic)
         } catch {
             throw ConnectAttachmentStoreError.writeFailed
         }
+        cacheSHA256(incomingDigest, for: targetURL)
         return targetURL
     }
 
@@ -552,15 +772,19 @@ enum ConnectAttachmentStore {
             throw ConnectAttachmentStoreError.invalidDataURL
         }
         let header = String(dataUrl[dataUrl.index(dataUrl.startIndex, offsetBy: 5)..<commaIdx])
-        let payloadPart = String(dataUrl[dataUrl.index(after: commaIdx)...])
+        let payloadStart = dataUrl.index(after: commaIdx)
+        let payloadByteCount = dataUrl.utf8.distance(from: payloadStart, to: dataUrl.endIndex)
+        let maxEncodedBytes = ((maxImageBytes * 4) / 3) + 4096
+        guard payloadByteCount > 0, payloadByteCount <= maxEncodedBytes else {
+            throw ConnectAttachmentStoreError.payloadTooLarge(maxBytes: maxImageBytes)
+        }
         let headerSegments = header.split(separator: ";").map(String.init)
-        guard headerSegments.contains(where: { $0.lowercased() == "base64" }),
-              let decoded = Data(base64Encoded: payloadPart, options: [.ignoreUnknownCharacters]),
-              !decoded.isEmpty else {
+        guard headerSegments.contains(where: { $0.lowercased() == "base64" }) else {
             throw ConnectAttachmentStoreError.invalidDataURL
         }
+
         let headerMime = headerSegments.first?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedMime: String = {
+        let rawMime: String = {
             if let declared = declaredMimeType?.trimmingCharacters(in: .whitespacesAndNewlines), !declared.isEmpty {
                 return declared
             }
@@ -569,16 +793,30 @@ enum ConnectAttachmentStore {
             }
             return "image/png"
         }()
+        // Enforce strict safe raster image MIME allowlist (blocks text/html, image/svg+xml, etc. same-origin XSS).
+        guard let safeImageMime = normalizedImageMimeType(rawMime) else {
+            throw ConnectAttachmentStoreError.unsupportedMimeType
+        }
+
+        let payloadPart = String(dataUrl[payloadStart...])
+        guard let decoded = Data(base64Encoded: payloadPart, options: [.ignoreUnknownCharacters]),
+              !decoded.isEmpty else {
+            throw ConnectAttachmentStoreError.invalidDataURL
+        }
+        guard decoded.count <= maxImageBytes else {
+            throw ConnectAttachmentStoreError.payloadTooLarge(maxBytes: maxImageBytes)
+        }
+
         let url = try persistUploadedBytes(
             decoded,
             attachmentId: attachmentId,
             attachmentType: "image",
             fileName: fileName,
-            mimeType: resolvedMime,
+            mimeType: safeImageMime,
             expectedSizeBytes: nil,
             directory: directory
         )
-        return (url, decoded.count, resolvedMime)
+        return (url, decoded.count, safeImageMime)
     }
 
     static func resolveExistingAttachmentURL(
@@ -587,7 +825,7 @@ enum ConnectAttachmentStore {
     ) -> URL? {
         guard isValidAttachmentID(attachmentId) else { return nil }
         let fm = FileManager.default
-        if let registered = registeredPaths.withLock({ $0[attachmentId.lowercased()] }),
+        if let registered = storeState.withLock({ $0.registeredPaths[attachmentId.lowercased()] }),
            fm.fileExists(atPath: registered.path) {
             return registered
         }
@@ -611,8 +849,9 @@ enum ConnectAttachmentStore {
         }
     }
 
-    /// Claims a pending or existing uploaded attachment into a durable, thread-owned UUID file so
-    /// subsequent `attachments.delete` cleanup for the pending upload never removes committed data.
+    /// Claims a pending or existing uploaded attachment into a durable, thread-owned UUID file using a zero-copy
+    /// hard link (falling back to copy only across filesystems) so subsequent `attachments.delete` cleanup for the
+    /// pending upload never removes committed data or duplicates disk blocks.
     static func claimAttachment(
         rawID: String,
         directory: URL = storageDirectory()
@@ -635,7 +874,12 @@ enum ConnectAttachmentStore {
                 if fm.fileExists(atPath: claimedURL.path) {
                     try fm.removeItem(at: claimedURL)
                 }
-                try fm.copyItem(at: sourceURL, to: claimedURL)
+                do {
+                    try fm.linkItem(at: sourceURL, to: claimedURL)
+                } catch {
+                    try fm.copyItem(at: sourceURL, to: claimedURL)
+                }
+                propagateCachedSHA256(from: sourceURL, to: claimedURL)
                 registerPath(claimedURL.path, forAttachmentID: claimedID)
                 markClaimed(attachmentID: claimedID)
                 return (claimedUUID, claimedURL)
@@ -662,7 +906,7 @@ enum ConnectAttachmentStore {
     static func deletePendingAttachment(attachmentId: String, directory: URL = storageDirectory()) {
         let normalized = attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard isPendingAttachmentID(normalized),
-              !claimedAttachmentIDs.withLock({ $0.contains(normalized) }) else {
+              !storeState.withLock({ $0.claimedIDs.contains(normalized) }) else {
             return
         }
         deleteAttachment(attachmentId: normalized, directory: directory)
@@ -670,11 +914,137 @@ enum ConnectAttachmentStore {
 
     static func deleteAttachment(attachmentId: String, directory: URL = storageDirectory()) {
         let normalized = attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        registeredPaths.withLock { _ = $0.removeValue(forKey: normalized) }
-        guard let url = resolveExistingAttachmentURL(attachmentId: attachmentId, directory: directory) else {
+        let url = resolveExistingAttachmentURL(attachmentId: attachmentId, directory: directory)
+        storeState.withLock { state in
+            state.registeredPaths.removeValue(forKey: normalized)
+            if let url {
+                state.sha256ByPath.removeValue(forKey: url.path)
+            }
+        }
+        if let url {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Removes orphaned unclaimed `pending-*` files older than `maxAge` seconds.
+    @discardableResult
+    static func cleanupExpiredPendingAttachments(
+        in directory: URL = storageDirectory(),
+        maxAge: TimeInterval = orphanPendingMaxAgeSeconds,
+        now: Date = Date()
+    ) -> Int {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        let claimedSnapshot = storeState.withLock { $0.claimedIDs }
+        var removedCount = 0
+        for url in entries {
+            let name = url.lastPathComponent
+            let lowerName = name.lowercased()
+            guard lowerName.hasPrefix(pendingPrefix) else { continue }
+            let stem = url.deletingPathExtension().lastPathComponent.lowercased()
+            if claimedSnapshot.contains(stem) || claimedSnapshot.contains(lowerName) {
+                continue
+            }
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  values.isRegularFile == true,
+                  let mtime = values.contentModificationDate,
+                  now.timeIntervalSince(mtime) >= maxAge else {
+                continue
+            }
+            if (try? fm.removeItem(at: url)) != nil {
+                removedCount += 1
+                storeState.withLock { state in
+                    state.registeredPaths.removeValue(forKey: stem)
+                    state.sha256ByPath.removeValue(forKey: url.path)
+                }
+            }
+        }
+        return removedCount
+    }
+
+    static func schedulePeriodicPendingCleanupIfNeeded(in directory: URL = storageDirectory()) {
+        let now = Date()
+        let shouldRun = storeState.withLock { state -> Bool in
+            guard now.timeIntervalSince(state.lastPendingCleanupAt) >= pendingCleanupInterval else {
+                return false
+            }
+            state.lastPendingCleanupAt = now
+            return true
+        }
+        guard shouldRun else { return }
+        DispatchQueue.global(qos: .utility).async {
+            _ = cleanupExpiredPendingAttachments(in: directory, now: now)
+        }
+    }
+
+    /// Returns cached SHA-256 hex digest for `url` validated by `(size, mtime)`, computing via 64KB streaming on miss.
+    static func cachedSHA256Hex(for url: URL) -> String? {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.uint64Value else {
+            return nil
+        }
+        let mtime = attrs[.modificationDate] as? Date
+        let now = Date()
+        if let hit = storeState.withLock({ state -> String? in
+            guard var cached = state.sha256ByPath[url.path],
+                  cached.size == size,
+                  cached.mtime == mtime else {
+                return nil
+            }
+            cached.lastAccessAt = now
+            state.sha256ByPath[url.path] = cached
+            return cached.sha256
+        }) {
+            return hit
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try? handle.read(upToCount: 64 * 1024), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        storeCachedDigest(digestHex, path: url.path, size: size, mtime: mtime, now: now)
+        return digestHex
+    }
+
+    private static func cacheSHA256(_ digest: String, for url: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = (attrs[.size] as? NSNumber)?.uint64Value else {
             return
         }
-        try? FileManager.default.removeItem(at: url)
+        storeCachedDigest(digest, path: url.path, size: size, mtime: attrs[.modificationDate] as? Date, now: Date())
+    }
+
+    private static func propagateCachedSHA256(from sourceURL: URL, to destURL: URL) {
+        let existing = storeState.withLock { $0.sha256ByPath[sourceURL.path]?.sha256 }
+        if let existing {
+            cacheSHA256(existing, for: destURL)
+        }
+    }
+
+    private static func storeCachedDigest(_ digest: String, path: String, size: UInt64, mtime: Date?, now: Date) {
+        storeState.withLock { state in
+            state.sha256ByPath[path] = CachedFileDigest(sha256: digest, size: size, mtime: mtime, lastAccessAt: now)
+            if state.sha256ByPath.count > maxSHA256CacheEntries {
+                let overflow = state.sha256ByPath.count - maxSHA256CacheEntries
+                let oldest = state.sha256ByPath
+                    .sorted { $0.value.lastAccessAt < $1.value.lastAccessAt }
+                    .prefix(overflow)
+                    .map(\.key)
+                for key in oldest {
+                    state.sha256ByPath.removeValue(forKey: key)
+                }
+            }
+        }
     }
 
     static func imageDimensions(at url: URL) -> (width: Int, height: Int)? {

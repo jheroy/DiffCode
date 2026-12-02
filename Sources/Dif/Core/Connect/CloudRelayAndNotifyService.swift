@@ -68,9 +68,16 @@ actor CloudRelayAndNotifyService {
     private var cloudflaredProcess: Process?
     private(set) var tunnelHostname: String?
     private var pendingActivityTasksByThread: [UUID: Task<Void, Never>] = [:]
+    private var activityGenerationByThread: [UUID: UInt64] = [:]
     private var lastPublishedSignatureByThread: [UUID: String] = [:]
     private var activePublishedThreadIDs: Set<UUID> = []
     private var legacyStaleCleanupDone: Bool = false
+
+    private static let httpRequestTimeoutSeconds: TimeInterval = 10
+    private static let maxTrackedSignatureEntries = 512
+    private static let tryCloudflareRegex: NSRegularExpression? = {
+        try? NSRegularExpression(pattern: "https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)")
+    }()
 
     static func defaultActivityStateURL() -> URL? {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
@@ -211,8 +218,26 @@ actor CloudRelayAndNotifyService {
         cloudMintPublicKey: String,
         endpointRuntime: JSONValue?
     ) async -> JSONValue {
-        let normalizedURL = Self.normalizeRelayIssuer(relayUrl)
-        let normalizedIssuer = Self.normalizeRelayIssuer(relayIssuer ?? normalizedURL)
+        guard let validatedURL = Self.validateRelayURL(relayUrl) else {
+            return .object([
+                "ok": .bool(false),
+                "error": .string("invalid_relay_url"),
+                "endpointRuntimeStatus": .object(["status": .string("disabled")]),
+            ])
+        }
+        let validatedIssuer: String
+        if let rawIssuer = relayIssuer?.trimmingCharacters(in: .whitespacesAndNewlines), !rawIssuer.isEmpty {
+            guard let checkedIssuer = Self.validateRelayURL(rawIssuer) else {
+                return .object([
+                    "ok": .bool(false),
+                    "error": .string("invalid_relay_issuer"),
+                    "endpointRuntimeStatus": .object(["status": .string("disabled")]),
+                ])
+            }
+            validatedIssuer = checkedIssuer
+        } else {
+            validatedIssuer = validatedURL
+        }
         let cleanCred = environmentCredential.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanUser = cloudUserId.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanMint = cloudMintPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -220,9 +245,9 @@ actor CloudRelayAndNotifyService {
 
         self.environmentCredential = cleanCred.isEmpty ? nil : cleanCred
         self.clerkUserID = cleanUser.isEmpty ? nil : cleanUser
-        self.relayConfig.isEnabled = !normalizedURL.isEmpty && !cleanCred.isEmpty
-        self.relayConfig.relayURL = normalizedURL.isEmpty ? nil : normalizedURL
-        self.relayConfig.relayIssuer = normalizedIssuer.isEmpty ? nil : normalizedIssuer
+        self.relayConfig.isEnabled = !validatedURL.isEmpty && !cleanCred.isEmpty
+        self.relayConfig.relayURL = validatedURL
+        self.relayConfig.relayIssuer = validatedIssuer
         self.relayConfig.cloudUserId = cleanUser.isEmpty ? nil : cleanUser
         self.relayConfig.environmentCredential = self.environmentCredential
         self.relayConfig.cloudMintPublicKey = cleanMint.isEmpty ? nil : cleanMint
@@ -243,6 +268,7 @@ actor CloudRelayAndNotifyService {
             task.cancel()
         }
         pendingActivityTasksByThread.removeAll()
+        activityGenerationByThread.removeAll()
         lastPublishedSignatureByThread.removeAll()
         activePublishedThreadIDs.removeAll()
         persistActivityState()
@@ -331,40 +357,31 @@ actor CloudRelayAndNotifyService {
         debounceSeconds: TimeInterval = 5.0
     ) {
         pendingActivityTasksByThread.removeValue(forKey: threadID)?.cancel()
+        let generation = (activityGenerationByThread[threadID] ?? 0) &+ 1
+        activityGenerationByThread[threadID] = generation
         let needsDebounce = (phase == nil || phase == .completed) && debounceSeconds > 0
-        if needsDebounce {
-            let delayNs = UInt64((debounceSeconds * 1_000_000_000).rounded())
-            pendingActivityTasksByThread[threadID] = Task { [weak self] in
+        let delayNs = needsDebounce ? UInt64((debounceSeconds * 1_000_000_000).rounded()) : 0
+        pendingActivityTasksByThread[threadID] = Task { [weak self] in
+            if delayNs > 0 {
                 try? await Task.sleep(nanoseconds: delayNs)
-                guard !Task.isCancelled, let self else { return }
-                await self.executeScheduledActivity(
-                    threadID: threadID,
-                    projectTitle: projectTitle,
-                    threadTitle: threadTitle,
-                    phase: phase,
-                    headline: headline,
-                    detail: detail,
-                    modelTitle: modelTitle
-                )
             }
-        } else {
-            Task { [weak self] in
-                guard let self else { return }
-                await self.executeScheduledActivity(
-                    threadID: threadID,
-                    projectTitle: projectTitle,
-                    threadTitle: threadTitle,
-                    phase: phase,
-                    headline: headline,
-                    detail: detail,
-                    modelTitle: modelTitle
-                )
-            }
+            guard !Task.isCancelled, let self else { return }
+            await self.executeScheduledActivity(
+                threadID: threadID,
+                generation: generation,
+                projectTitle: projectTitle,
+                threadTitle: threadTitle,
+                phase: phase,
+                headline: headline,
+                detail: detail,
+                modelTitle: modelTitle
+            )
         }
     }
 
     private func executeScheduledActivity(
         threadID: UUID,
+        generation: UInt64,
         projectTitle: String,
         threadTitle: String,
         phase: RelayAwarenessPhase?,
@@ -372,7 +389,7 @@ actor CloudRelayAndNotifyService {
         detail: String?,
         modelTitle: String
     ) async {
-        pendingActivityTasksByThread.removeValue(forKey: threadID)
+        guard activityGenerationByThread[threadID] == generation, !Task.isCancelled else { return }
         if let phase {
             try? await publishAgentActivity(
                 threadID: threadID,
@@ -381,12 +398,16 @@ actor CloudRelayAndNotifyService {
                 phase: phase,
                 headline: headline,
                 detail: detail,
-                modelTitle: modelTitle
+                modelTitle: modelTitle,
+                expectedGeneration: generation
             )
         } else {
             // Explicit clears (settle / archive / cancel / delete) must still reach Relay even if
             // the app restarted since the initial `.running` alert was published.
-            try? await clearAgentActivity(threadID: threadID, force: true)
+            try? await clearAgentActivity(threadID: threadID, force: true, expectedGeneration: generation)
+        }
+        if activityGenerationByThread[threadID] == generation {
+            pendingActivityTasksByThread.removeValue(forKey: threadID)
         }
     }
 
@@ -450,7 +471,8 @@ actor CloudRelayAndNotifyService {
         headline: String,
         detail: String? = nil,
         modelTitle: String = "Agent",
-        now: Date = Date()
+        now: Date = Date(),
+        expectedGeneration: UInt64? = nil
     ) async throws {
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
@@ -458,11 +480,13 @@ actor CloudRelayAndNotifyService {
               !rawRelayURL.isEmpty else {
             throw CloudRelayError.relayNotConfigured
         }
+        guard let normalizedRelayURL = Self.validateRelayURL(rawRelayURL) else {
+            throw CloudRelayError.invalidEndpointURL
+        }
         guard let environmentCredential, !environmentCredential.isEmpty else {
             throw CloudRelayError.missingEnvironmentCredential
         }
 
-        let normalizedRelayURL = Self.normalizeRelayIssuer(rawRelayURL)
         let envID = relayConfig.environmentID ?? authService.environmentID
         let threadIDString = threadID.uuidString.lowercased()
         let sanitizedDetail: String? = (phase == .failed)
@@ -494,6 +518,9 @@ actor CloudRelayAndNotifyService {
             state: state,
             now: now
         )
+        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+            return
+        }
 
         guard let postURL = URL(string: "\(normalizedRelayURL)/v1/environments/\(envID)/threads/\(threadIDString)/agent-activity") else {
             throw CloudRelayError.invalidEndpointURL
@@ -501,8 +528,9 @@ actor CloudRelayAndNotifyService {
 
         var request = URLRequest(url: postURL)
         request.httpMethod = "POST"
+        request.timeoutInterval = Self.httpRequestTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(environmentCredential)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(Self.sanitizeHTTPHeaderValue(environmentCredential))", forHTTPHeaderField: "Authorization")
 
         struct PublishBody: Codable {
             var state: RelayActivityPayload?
@@ -514,6 +542,10 @@ actor CloudRelayAndNotifyService {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
+        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+            return
+        }
+        pruneTrackedSignaturesIfNeeded()
         lastPublishedSignatureByThread[threadID] = signature
         if activePublishedThreadIDs.insert(threadID).inserted {
             persistActivityState()
@@ -521,12 +553,20 @@ actor CloudRelayAndNotifyService {
     }
 
     /// Sends a tombstone (`state: null`) to Relay to clear any active Live Activity or card for `threadID`.
-    func clearAgentActivity(threadID: UUID, force: Bool = false, now: Date = Date()) async throws {
+    func clearAgentActivity(
+        threadID: UUID,
+        force: Bool = false,
+        now: Date = Date(),
+        expectedGeneration: UInt64? = nil
+    ) async throws {
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
               let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawRelayURL.isEmpty else {
             throw CloudRelayError.relayNotConfigured
+        }
+        guard let normalizedRelayURL = Self.validateRelayURL(rawRelayURL) else {
+            throw CloudRelayError.invalidEndpointURL
         }
         guard let environmentCredential, !environmentCredential.isEmpty else {
             throw CloudRelayError.missingEnvironmentCredential
@@ -535,7 +575,6 @@ actor CloudRelayAndNotifyService {
             return
         }
 
-        let normalizedRelayURL = Self.normalizeRelayIssuer(rawRelayURL)
         let envID = relayConfig.environmentID ?? authService.environmentID
         let threadIDString = threadID.uuidString.lowercased()
         let jwt = try await buildSignedActivityJWT(
@@ -545,13 +584,17 @@ actor CloudRelayAndNotifyService {
             state: nil,
             now: now
         )
+        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+            return
+        }
         guard let postURL = URL(string: "\(normalizedRelayURL)/v1/environments/\(envID)/threads/\(threadIDString)/agent-activity") else {
             throw CloudRelayError.invalidEndpointURL
         }
         var request = URLRequest(url: postURL)
         request.httpMethod = "POST"
+        request.timeoutInterval = Self.httpRequestTimeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(environmentCredential)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(Self.sanitizeHTTPHeaderValue(environmentCredential))", forHTTPHeaderField: "Authorization")
 
         struct ClearBody: Encodable {
             var state: RelayActivityPayload?
@@ -568,9 +611,26 @@ actor CloudRelayAndNotifyService {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
+        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+            return
+        }
         lastPublishedSignatureByThread.removeValue(forKey: threadID)
         if activePublishedThreadIDs.remove(threadID) != nil {
             persistActivityState()
+        }
+    }
+
+    private func pruneTrackedSignaturesIfNeeded() {
+        if lastPublishedSignatureByThread.count > Self.maxTrackedSignatureEntries {
+            for id in Array(lastPublishedSignatureByThread.keys) where !activePublishedThreadIDs.contains(id) {
+                lastPublishedSignatureByThread.removeValue(forKey: id)
+            }
+        }
+        if activityGenerationByThread.count > Self.maxTrackedSignatureEntries {
+            for id in Array(activityGenerationByThread.keys)
+            where !activePublishedThreadIDs.contains(id) && pendingActivityTasksByThread[id] == nil {
+                activityGenerationByThread.removeValue(forKey: id)
+            }
         }
     }
 
@@ -648,6 +708,59 @@ actor CloudRelayAndNotifyService {
         return trimmed
     }
 
+    /// Validates a Relay URL: requires `https://` with a non-empty host (or `http://` strictly for loopback),
+    /// with no embedded credentials, query, fragment, or control characters.
+    nonisolated static func validateRelayURL(_ raw: String) -> String? {
+        let normalized = normalizeRelayIssuer(raw)
+        guard !normalized.isEmpty,
+              normalized.count <= 2048,
+              !normalized.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+              let components = URLComponents(string: normalized),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil,
+              components.query == nil,
+              components.fragment == nil else {
+            return nil
+        }
+        if scheme == "https" {
+            return normalized
+        }
+        if scheme == "http" && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
+            return normalized
+        }
+        return nil
+    }
+
+    /// Strips CR/LF and ASCII control characters from HTTP header values to prevent header injection.
+    nonisolated static func sanitizeHTTPHeaderValue(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            if scalar == "\r" || scalar == "\n" {
+                if !out.hasSuffix(" ") {
+                    out.append(" ")
+                }
+            } else if scalar.value < 0x20 || scalar.value == 0x7F {
+                continue
+            } else {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out.trimmingCharacters(in: .whitespaces)
+    }
+
+    private nonisolated static func validateDirectNotifyURL(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host,
+              !host.isEmpty else {
+            throw CloudRelayError.invalidEndpointURL
+        }
+    }
+
     // MARK: - Managed cloudflared Tunnel Subprocess Lifecycle
 
     /// Starts a managed `cloudflared` tunnel pointing at `localPort` (disabled in App Store sandbox).
@@ -669,6 +782,7 @@ actor CloudRelayAndNotifyService {
             process.arguments = ["tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(localPort)"]
         }
         process.environment = AppEnvironment.childEnvironment
+        process.standardInput = FileHandle.nullDevice
 
         let stderrPipe = Pipe()
         process.standardOutput = FileHandle.nullDevice
@@ -676,20 +790,16 @@ actor CloudRelayAndNotifyService {
         self.cloudflaredProcess = process
 
         try process.run()
+        // Close parent's write end so background reader receives EOF as soon as cloudflared exits.
+        try? stderrPipe.fileHandleForWriting.close()
 
-        // Capture initial trycloudflare.com URL if running quick tunnel (bounded wait).
-        let capturedHostname = await withTaskGroup(of: String?.self) { group in
-            group.addTask {
-                await Self.readTunnelHostname(from: stderrPipe.fileHandleForReading)
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            return first
-        }
+        let readHandle = stderrPipe.fileHandleForReading
+        let wantsQuickHostname = (tunnelToken == nil || tunnelToken?.isEmpty == true)
+        let capturedHostname = await Self.captureHostnameAndDrainStderr(
+            from: readHandle,
+            waitForHostname: wantsQuickHostname,
+            timeoutSeconds: 4.0
+        )
         self.tunnelHostname = capturedHostname
         return capturedHostname
     }
@@ -702,35 +812,64 @@ actor CloudRelayAndNotifyService {
             process.terminate()
             let pid = process.processIdentifier
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
-                if process.isRunning {
+                if process.isRunning, pid > 0 {
                     kill(pid, SIGKILL)
                 }
             }
         }
     }
 
-    private static func readTunnelHostname(from handle: FileHandle) async -> String? {
-        await withCheckedContinuation { continuation in
+    /// Reads stderr on a dedicated background thread until EOF so `cloudflared` can never stall on a full 64KB pipe,
+    /// while resuming the caller immediately once a `trycloudflare.com` hostname is found or `timeoutSeconds` elapses.
+    private static func captureHostnameAndDrainStderr(
+        from handle: FileHandle,
+        waitForHostname: Bool,
+        timeoutSeconds: TimeInterval
+    ) async -> String? {
+        guard waitForHostname else {
+            DispatchQueue.global(qos: .utility).async {
+                while let chunk = try? handle.read(upToCount: 16 * 1024), !chunk.isEmpty {}
+                try? handle.close()
+            }
+            return nil
+        }
+
+        return await withCheckedContinuation { continuation in
+            let box = ConnectResumeBox()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                if box.claim() {
+                    continuation.resume(returning: nil)
+                }
+            }
             DispatchQueue.global(qos: .utility).async {
                 var accumulated = ""
-                for _ in 0..<24 {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { break }
-                    if let text = String(data: chunk, encoding: .utf8) {
+                var matched = false
+                while let chunk = try? handle.read(upToCount: 16 * 1024), !chunk.isEmpty {
+                    if !matched, let text = String(data: chunk, encoding: .utf8) {
                         accumulated += text
-                        if let match = extractTryCloudflareHost(from: accumulated) {
-                            continuation.resume(returning: match)
-                            return
+                        if accumulated.utf8.count > 16 * 1024 {
+                            accumulated = String(accumulated.suffix(8 * 1024))
+                        }
+                        if let host = extractTryCloudflareHost(from: accumulated) {
+                            matched = true
+                            accumulated = ""
+                            if box.claim() {
+                                continuation.resume(returning: host)
+                            }
                         }
                     }
+                    // Continue draining stderr until EOF so the child process never blocks on a full pipe.
                 }
-                continuation.resume(returning: nil)
+                try? handle.close()
+                if box.claim() {
+                    continuation.resume(returning: nil)
+                }
             }
         }
     }
 
     static func extractTryCloudflareHost(from text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: "https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)") else {
+        guard let regex = tryCloudflareRegex else {
             return nil
         }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -845,6 +984,7 @@ actor CloudRelayAndNotifyService {
         guard let url = components.url else {
             throw CloudRelayError.invalidEndpointURL
         }
+        try validateDirectNotifyURL(url)
 
         var payload: [String: String] = [
             "title": title,
@@ -859,9 +999,10 @@ actor CloudRelayAndNotifyService {
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = httpRequestTimeoutSeconds
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         if let auth = config.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !auth.isEmpty {
-            request.setValue("Bearer \(auth)", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(sanitizeHTTPHeaderValue(auth))", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         return request
@@ -885,11 +1026,16 @@ actor CloudRelayAndNotifyService {
         guard let url = URL(string: rawBase) else {
             throw CloudRelayError.invalidEndpointURL
         }
+        try validateDirectNotifyURL(url)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = httpRequestTimeoutSeconds
         request.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        request.setValue(event.title, forHTTPHeaderField: "Title")
+        let cleanTitle = sanitizeHTTPHeaderValue(event.title)
+        if !cleanTitle.isEmpty {
+            request.setValue(cleanTitle, forHTTPHeaderField: "Title")
+        }
         let priority: String
         switch event.kind {
         case .approvalRequested, .userInputRequested: priority = "4"
@@ -897,11 +1043,11 @@ actor CloudRelayAndNotifyService {
         case .completed: priority = "3"
         }
         request.setValue(priority, forHTTPHeaderField: "Priority")
-        if let deepLink = event.deepLink, !deepLink.isEmpty {
+        if let deepLink = event.deepLink.map(sanitizeHTTPHeaderValue), !deepLink.isEmpty {
             request.setValue(deepLink, forHTTPHeaderField: "Click")
         }
         if let auth = config.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !auth.isEmpty {
-            request.setValue("Bearer \(auth)", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(sanitizeHTTPHeaderValue(auth))", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = Data(truncatePreview(body, limit: maxPreviewLength).utf8)
         return request
@@ -918,6 +1064,7 @@ actor CloudRelayAndNotifyService {
         guard let url = URL(string: target) else {
             throw CloudRelayError.invalidEndpointURL
         }
+        try validateDirectNotifyURL(url)
         var payload: [String: String] = [
             "token": config.authToken ?? "",
             "user": config.topicOrKey ?? "",
@@ -929,6 +1076,7 @@ actor CloudRelayAndNotifyService {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = httpRequestTimeoutSeconds
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         return request
@@ -943,6 +1091,7 @@ actor CloudRelayAndNotifyService {
         guard !rawURL.isEmpty, let url = URL(string: rawURL) else {
             throw CloudRelayError.invalidEndpointURL
         }
+        try validateDirectNotifyURL(url)
         var payload: [String: Any] = [
             "event": event.kind.rawValue,
             "title": event.title,
@@ -957,9 +1106,10 @@ actor CloudRelayAndNotifyService {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        request.timeoutInterval = httpRequestTimeoutSeconds
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         if let auth = config.authToken?.trimmingCharacters(in: .whitespacesAndNewlines), !auth.isEmpty {
-            request.setValue("Bearer \(auth)", forHTTPHeaderField: "Authorization")
+            request.setValue("Bearer \(sanitizeHTTPHeaderValue(auth))", forHTTPHeaderField: "Authorization")
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         return request

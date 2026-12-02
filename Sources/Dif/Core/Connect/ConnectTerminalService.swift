@@ -89,28 +89,7 @@ struct UTF8StreamDecoder: Sendable {
     }
 
     private func incompleteTrailingUTF8Length(in bytes: [UInt8]) -> Int {
-        guard !bytes.isEmpty else { return 0 }
-        let checkLimit = min(bytes.count, 3)
-        for offset in 1...checkLimit {
-            let byte = bytes[bytes.count - offset]
-            if byte < 0x80 {
-                return 0
-            }
-            if byte >= 0xC2 {
-                let expectedLength: Int
-                if byte < 0xE0 {
-                    expectedLength = 2
-                } else if byte < 0xF0 {
-                    expectedLength = 3
-                } else if byte < 0xF5 {
-                    expectedLength = 4
-                } else {
-                    return 0
-                }
-                return offset < expectedLength ? offset : 0
-            }
-        }
-        return 0
+        ConnectUTF8Safety.incompleteTrailingUTF8Length(in: bytes)
     }
 }
 
@@ -128,6 +107,75 @@ enum ConnectTerminalHistory {
             start += 1
         }
         return String(decoding: utf8[start...], as: UTF8.self)
+    }
+}
+
+/// Amortized O(1) bounded terminal output chunk ring that avoids O(N) full-buffer string copies on the main thread.
+struct ConnectTerminalHistoryBuffer: Sendable {
+    let maxBytes: Int
+    private var chunks: [(text: String, byteCount: Int)] = []
+    private var headIndex: Int = 0
+    private(set) var totalBytes: Int = 0
+
+    init(maxBytes: Int = ConnectTerminalHistory.defaultMaxBufferBytes) {
+        self.maxBytes = max(1, maxBytes)
+    }
+
+    mutating func append(_ chunk: String) {
+        guard !chunk.isEmpty else { return }
+        let chunkBytes = chunk.utf8.count
+        if chunkBytes >= maxBytes {
+            let trimmed = ConnectTerminalHistory.retainedTail(chunk, maxBytes: maxBytes)
+            chunks = [(trimmed, trimmed.utf8.count)]
+            headIndex = 0
+            totalBytes = trimmed.utf8.count
+            return
+        }
+        chunks.append((chunk, chunkBytes))
+        totalBytes += chunkBytes
+        while totalBytes > maxBytes, headIndex < chunks.count - 1 {
+            totalBytes -= chunks[headIndex].byteCount
+            headIndex += 1
+        }
+        if headIndex >= 64, headIndex * 2 >= chunks.count {
+            chunks.removeFirst(headIndex)
+            headIndex = 0
+        }
+    }
+
+    mutating func clear() {
+        chunks.removeAll(keepingCapacity: false)
+        headIndex = 0
+        totalBytes = 0
+    }
+
+    func snapshot(maxBytes requestedMaxBytes: Int? = nil) -> String {
+        let activeCount = chunks.count - headIndex
+        guard activeCount > 0 else { return "" }
+        let limit = requestedMaxBytes.map { max(0, $0) } ?? maxBytes
+        guard limit > 0 else { return "" }
+
+        var startIndex = chunks.count
+        var accumulated = 0
+        while startIndex > headIndex {
+            let candidate = startIndex - 1
+            let nextTotal = accumulated + chunks[candidate].byteCount
+            startIndex = candidate
+            accumulated = nextTotal
+            if accumulated >= limit {
+                break
+            }
+        }
+
+        var joined = ""
+        joined.reserveCapacity(min(accumulated, limit + 4096))
+        for idx in startIndex..<chunks.count {
+            joined.append(chunks[idx].text)
+        }
+        if accumulated > limit {
+            return ConnectTerminalHistory.retainedTail(joined, maxBytes: limit)
+        }
+        return joined
     }
 }
 
@@ -161,10 +209,12 @@ struct ConnectTerminalMetadataSubscription: Sendable {
 /// Manages headless PTY terminal sessions exposed over Connect RPC (t3code terminal contract).
 @MainActor
 final class ConnectTerminalManager {
+    static let defaultMaxActiveSessions = 16
     private static let defaultCols = 80
     private static let defaultRows = 24
     private static let maxCols = 1000
     private static let maxRows = 500
+    private static let maxClosedSessionKeys = 256
     private static let pollIntervalSeconds: TimeInterval = 1.5
 
     final class Session {
@@ -182,7 +232,7 @@ final class ConnectTerminalManager {
         var errorMessage: String?
         var updatedAt: Date = Date()
         var sequence: Int = 0
-        var history: String = ""
+        var historyBuffer = ConnectTerminalHistoryBuffer()
         var utf8Decoder = UTF8StreamDecoder()
         var pty: PTYProcess?
         var exitSource: DispatchSourceProcess?
@@ -211,20 +261,15 @@ final class ConnectTerminalManager {
         }
 
         func appendHistory(_ chunk: String) {
-            guard !chunk.isEmpty else { return }
-            history.append(chunk)
-            if history.utf8.count > ConnectTerminalHistory.defaultMaxBufferBytes {
-                history = ConnectTerminalHistory.retainedTail(
-                    history,
-                    maxBytes: ConnectTerminalHistory.defaultMaxBufferBytes
-                )
-            }
+            historyBuffer.append(chunk)
+        }
+
+        func clearHistory() {
+            historyBuffer.clear()
         }
 
         func snapshotJSON(maxHistoryBytes: Int? = nil) -> JSONValue {
-            let effectiveHistory = maxHistoryBytes.map {
-                ConnectTerminalHistory.retainedTail(history, maxBytes: $0)
-            } ?? history
+            let effectiveHistory = historyBuffer.snapshot(maxBytes: maxHistoryBytes)
             var obj: [String: JSONValue] = [
                 "threadId": .string(key.threadId),
                 "terminalId": .string(key.terminalId),
@@ -271,13 +316,17 @@ final class ConnectTerminalManager {
     }
 
     private let managerId = UUID().uuidString.lowercased()
+    private let maxSessions: Int
     private var sessions: [ConnectTerminalSessionKey: Session] = [:]
     private var closedSessionKeys: Set<ConnectTerminalSessionKey> = []
+    private var closedSessionKeyOrder: [ConnectTerminalSessionKey] = []
     private var metadataSubscribers: [UUID: AsyncStream<JSONValue>.Continuation] = [:]
     private var sessionSubscribers: [ConnectTerminalSessionKey: [SessionSubscriber]] = [:]
     private var pollTimer: Timer?
 
-    init() {}
+    init(maxSessions: Int = ConnectTerminalManager.defaultMaxActiveSessions) {
+        self.maxSessions = max(1, maxSessions)
+    }
 
     // MARK: - Public RPC API
 
@@ -305,7 +354,7 @@ final class ConnectTerminalManager {
 
     func subscribeMetadata() -> ConnectTerminalMetadataSubscription {
         let id = UUID()
-        let (stream, continuation) = AsyncStream<JSONValue>.makeStream()
+        let (stream, continuation) = AsyncStream<JSONValue>.makeStream(bufferingPolicy: .bufferingNewest(256))
         metadataSubscribers[id] = continuation
         updatePollTimer()
 
@@ -348,7 +397,7 @@ final class ConnectTerminalManager {
     ) throws -> ConnectTerminalAttachResult {
         let key = ConnectTerminalSessionKey(threadId: threadId, terminalId: terminalId)
         if resume, sessions[key] == nil, closedSessionKeys.contains(key) {
-            let (stream, continuation) = AsyncStream<JSONValue>.makeStream()
+            let (stream, continuation) = AsyncStream<JSONValue>.makeStream(bufferingPolicy: .bufferingNewest(256))
             continuation.finish()
             let closedEvent = JSONValue.object([
                 "type": .string("closed"),
@@ -364,7 +413,7 @@ final class ConnectTerminalManager {
         }
 
         let streamID = UUID()
-        let (stream, continuation) = AsyncStream<JSONValue>.makeStream()
+        let (stream, continuation) = AsyncStream<JSONValue>.makeStream(bufferingPolicy: .bufferingNewest(256))
         sessionSubscribers[key, default: []].append(SessionSubscriber(streamID: streamID, continuation: continuation))
 
         do {
@@ -439,7 +488,7 @@ final class ConnectTerminalManager {
         }
 
         let streamID = UUID()
-        let (stream, continuation) = AsyncStream<JSONValue>.makeStream()
+        let (stream, continuation) = AsyncStream<JSONValue>.makeStream(bufferingPolicy: .bufferingNewest(256))
         sessionSubscribers[key, default: []].append(SessionSubscriber(streamID: streamID, continuation: continuation))
         updatePollTimer()
 
@@ -526,7 +575,7 @@ final class ConnectTerminalManager {
         guard let session = sessions[key] else {
             throw ConnectTerminalError.sessionLookup(threadId: threadId, terminalId: terminalId)
         }
-        session.history = ""
+        session.clearHistory()
         _ = session.utf8Decoder.flush()
         let seq = session.nextSequence()
         let event = JSONValue.object([
@@ -612,7 +661,7 @@ final class ConnectTerminalManager {
             existing.worktreePath = worktreePath ?? existing.worktreePath
             existing.cols = targetCols
             existing.rows = targetRows
-            existing.history = ""
+            existing.clearHistory()
             _ = existing.utf8Decoder.flush()
             existing.exitCode = nil
             existing.exitSignal = nil
@@ -632,6 +681,17 @@ final class ConnectTerminalManager {
             broadcastMetadataUpsert(session: existing)
             updatePollTimer()
             return existing
+        }
+
+        if sessions.count >= maxSessions {
+            evictIdleExitedSessionIfPossible()
+            if sessions.count >= maxSessions {
+                throw ConnectTerminalError.spawnFailed(
+                    threadId: threadId,
+                    terminalId: terminalId,
+                    message: "Maximum active terminal sessions (\(maxSessions)) reached."
+                )
+            }
         }
 
         let session = Session(
@@ -675,7 +735,7 @@ final class ConnectTerminalManager {
             }
         }
         if let customEnv {
-            for (k, v) in customEnv where Self.isValidEnvKey(k) && v.count <= 8192 {
+            for (k, v) in customEnv where Self.isAllowedCustomEnvKey(k) && v.count <= 8192 && !v.utf8.contains(0) {
                 mergedEnv[k] = v
             }
         }
@@ -746,7 +806,11 @@ final class ConnectTerminalManager {
         session.exitSource?.cancel()
         session.exitSource = nil
         var status: Int32 = 0
-        let reaped = waitpid(pid, &status, WNOHANG) == pid
+        let waitResult = waitpid(pid, &status, WNOHANG)
+        let reaped = (waitResult == pid)
+        if waitResult == 0 {
+            Self.reapProcessAsync(pid: pid, sendKillOnTimeout: false)
+        }
         session.pty?.close()
         session.pty = nil
 
@@ -802,11 +866,78 @@ final class ConnectTerminalManager {
         guard let pty = session.pty else { return }
         session.pty = nil
         let pid = pty.pid
-        kill(pid, SIGHUP)
+        if pid > 0 {
+            // Kill the entire PTY process group first (forkpty sets the child as session/pgrp leader), then the pid itself.
+            _ = kill(-pid, SIGHUP)
+            _ = kill(pid, SIGHUP)
+        }
         pty.close()
+        if pid > 0 {
+            Self.reapProcessAsync(pid: pid, sendKillOnTimeout: true)
+        }
+    }
+
+    /// Reaps `pid` on a background utility thread without ever blocking forever:
+    /// polls `waitpid(..., WNOHANG)`, escalating `SIGTERM` -> `SIGKILL` to the whole process group when requested.
+    private nonisolated static func reapProcessAsync(pid: pid_t, sendKillOnTimeout: Bool) {
+        guard pid > 0 else { return }
         DispatchQueue.global(qos: .utility).async {
             var status: Int32 = 0
-            waitpid(pid, &status, 0)
+            let deadlineTerm = Date().addingTimeInterval(0.6)
+            let deadlineKill = Date().addingTimeInterval(1.3)
+            let deadlineGiveUp = Date().addingTimeInterval(2.5)
+            var sentTerm = false
+            var sentKill = false
+
+            while true {
+                let result = waitpid(pid, &status, WNOHANG)
+                if result == pid {
+                    return
+                }
+                if result < 0 {
+                    if errno == EINTR { continue }
+                    // ECHILD or already reaped.
+                    return
+                }
+                let now = Date()
+                if sendKillOnTimeout {
+                    if !sentTerm && now >= deadlineTerm {
+                        sentTerm = true
+                        _ = kill(-pid, SIGTERM)
+                        _ = kill(pid, SIGTERM)
+                    } else if !sentKill && now >= deadlineKill {
+                        sentKill = true
+                        _ = kill(-pid, SIGKILL)
+                        _ = kill(pid, SIGKILL)
+                    }
+                }
+                if now >= deadlineGiveUp {
+                    return
+                }
+                usleep(40_000) // 40ms bounded poll
+            }
+        }
+    }
+
+    private func evictIdleExitedSessionIfPossible() {
+        let candidate = sessions.values
+            .filter { $0.status != .running && (sessionSubscribers[$0.key]?.isEmpty ?? true) }
+            .min { $0.updatedAt < $1.updatedAt }
+        if let candidate {
+            closeSession(candidate)
+        }
+    }
+
+    private func recordClosedSessionKey(_ key: ConnectTerminalSessionKey) {
+        if closedSessionKeys.insert(key).inserted {
+            closedSessionKeyOrder.append(key)
+            if closedSessionKeyOrder.count > Self.maxClosedSessionKeys {
+                let overflow = closedSessionKeyOrder.count - Self.maxClosedSessionKeys
+                for oldKey in closedSessionKeyOrder.prefix(overflow) {
+                    closedSessionKeys.remove(oldKey)
+                }
+                closedSessionKeyOrder.removeFirst(overflow)
+            }
         }
     }
 
@@ -818,7 +949,7 @@ final class ConnectTerminalManager {
         session.status = .exited
         let seq = session.nextSequence()
         sessions.removeValue(forKey: key)
-        closedSessionKeys.insert(key)
+        recordClosedSessionKey(key)
 
         let closedEvent = JSONValue.object([
             "type": .string("closed"),
@@ -994,7 +1125,59 @@ final class ConnectTerminalManager {
         max(1, min(maxRows, value))
     }
 
-    private static func isValidEnvKey(_ key: String) -> Bool {
+    private nonisolated static let blockedEnvPrefixes: [String] = [
+        "DYLD_",
+        "LD_",
+        "BASH_FUNC_",
+    ]
+
+    private nonisolated static let blockedEnvKeys: Set<String> = [
+        "ZDOTDIR",
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "SHELL",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "IFS",
+        "PS4",
+        "CDPATH",
+        "GLOBIGNORE",
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "NODE_OPTIONS",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "RUBYOPT",
+        "RUBYLIB",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PERL5DB",
+        "GIT_SSH_COMMAND",
+        "GIT_SSH",
+        "GIT_EXEC_PATH",
+        "GIT_EDITOR",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "VISUAL",
+        "EDITOR",
+        "FPATH",
+        "MANPATH",
+        "TMPDIR",
+    ]
+
+    nonisolated static func isAllowedCustomEnvKey(_ key: String) -> Bool {
+        guard isValidEnvKey(key) else { return false }
+        let upper = key.uppercased()
+        if blockedEnvKeys.contains(upper) { return false }
+        if blockedEnvPrefixes.contains(where: { upper.hasPrefix($0) }) { return false }
+        return true
+    }
+
+    private nonisolated static func isValidEnvKey(_ key: String) -> Bool {
         guard !key.isEmpty, key.count <= 128 else { return false }
         let scalars = key.unicodeScalars
         guard let first = scalars.first,

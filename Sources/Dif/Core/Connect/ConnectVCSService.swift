@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 // MARK: - VCS & Git RPC Errors (matching t3code packages/contracts/src/git.ts & review.ts)
@@ -49,10 +48,16 @@ actor ConnectVCSService {
     static let nonInteractiveGitEnv: [String: String] = [
         "GCM_INTERACTIVE": "never",
         "GIT_ASKPASS": "",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_PAGER": "cat",
         "GIT_TERMINAL_PROMPT": "0",
         "SSH_ASKPASS": "",
         "SSH_ASKPASS_REQUIRE": "never",
     ]
+    static let prCacheTTL: TimeInterval = 120.0
+    private static let maxPRCacheEntries = 64
+    private static let fallbackPollIntervalNs: UInt64 = 30_000_000_000
+    private static let watcherDebounceNs: UInt64 = 350_000_000
 
     struct StatusSubscription: Sendable {
         let initialSnapshot: JSONValue
@@ -78,9 +83,19 @@ actor ConnectVCSService {
         var lastStatusJSON: JSONValue?
     }
 
+    private struct CachedPRLookup: Sendable {
+        var value: JSONValue
+        var fetchedAt: Date
+    }
+
     private var statusObserversByCwd: [String: [UUID: StatusObserver]] = [:]
     private var branchObserversByCwd: [String: [UUID: BranchObserver]] = [:]
     private var pollTasksByCwd: [String: Task<Void, Never>] = [:]
+    private var watchersByCwd: [String: FileWatcher] = [:]
+    private var watcherDebounceTasksByCwd: [String: Task<Void, Never>] = [:]
+    private var prCacheByKey: [String: CachedPRLookup] = [:]
+    private var prCacheHits: Int = 0
+    private var prCacheMisses: Int = 0
     private let generateCommitMessageHook: (@Sendable (_ cwd: URL, _ diff: String, _ summary: String) async -> String?)?
     private let onRepoMutated: (@Sendable (_ cwd: String) async -> Void)?
 
@@ -92,7 +107,53 @@ actor ConnectVCSService {
         self.onRepoMutated = onRepoMutated
     }
 
+    func prCacheStats() -> (hits: Int, misses: Int) {
+        (prCacheHits, prCacheMisses)
+    }
+
+    func stopAllWatchers() {
+        for task in pollTasksByCwd.values { task.cancel() }
+        pollTasksByCwd.removeAll()
+        for task in watcherDebounceTasksByCwd.values { task.cancel() }
+        watcherDebounceTasksByCwd.removeAll()
+        for watcher in watchersByCwd.values { watcher.stop() }
+        watchersByCwd.removeAll()
+    }
+
     // MARK: - Path & Repo Helpers
+
+    nonisolated static func isSafeGitRef(_ ref: String, allowRevOperators: Bool = false) -> Bool {
+        let trimmed = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.count <= 256,
+              !trimmed.hasPrefix("-"),
+              !trimmed.contains(".."),
+              !trimmed.contains("@{"),
+              !trimmed.contains(":") else {
+            return false
+        }
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value == 0x7F { return false }
+            if scalar == "\\" || scalar == "*" || scalar == "?" || scalar == "[" { return false }
+            if !allowRevOperators && (scalar == "~" || scalar == "^") { return false }
+        }
+        return true
+    }
+
+    nonisolated static func isSafeRelativeRepoPath(_ path: String) -> Bool {
+        guard !path.isEmpty,
+              !path.hasPrefix("/"),
+              !path.utf8.contains(0) else {
+            return false
+        }
+        let segments = path.split(separator: "/", omittingEmptySubsequences: false)
+        for seg in segments {
+            if seg == ".." || seg.lowercased() == ".git" {
+                return false
+            }
+        }
+        return true
+    }
 
     nonisolated static func canonicalCwd(_ rawCwd: String) -> String {
         let trimmed = rawCwd.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -110,19 +171,8 @@ actor ConnectVCSService {
     }
 
     nonisolated static func currentBranchName(in dir: URL) async -> String? {
-        guard isExistingDirectory(dir.path),
-              let out = try? await Git.runString(
-                ["symbolic-ref", "--quiet", "HEAD"],
-                in: dir,
-                okStatuses: [0, 1, 128],
-                environment: nonInteractiveGitEnv
-              ) else {
-            return nil
-        }
-        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("refs/heads/") else { return nil }
-        let name = String(trimmed.dropFirst("refs/heads/".count))
-        return name.isEmpty ? nil : name
+        guard isExistingDirectory(dir.path) else { return nil }
+        return await Git.currentBranch(in: dir)
     }
 
     private static func resolveRepoInfo(in dir: URL) async -> (repoRoot: URL, gitCommonDir: URL, worktreeRoot: URL)? {
@@ -154,13 +204,7 @@ actor ConnectVCSService {
     }
 
     private static func listRemotes(in dir: URL) async -> [String] {
-        guard let out = try? await Git.runString(["remote"], in: dir, okStatuses: [0, 128], environment: nonInteractiveGitEnv) else {
-            return []
-        }
-        return out
-            .split(separator: "\n", omittingEmptySubsequences: true)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        await Git.remotes(in: dir)
     }
 
     private static func resolveDefaultBranch(in dir: URL, remotes: [String]) async -> String? {
@@ -540,13 +584,14 @@ actor ConnectVCSService {
             ]),
         ]
 
-        if let provider = Self.detectSourceControlProvider(in: worktreeRoot) {
+        if let provider = Self.detectSourceControlProvider(gitCommonDir: repoInfo.gitCommonDir) {
             localObj["sourceControlProvider"] = provider
         }
 
-        if includeBranchChanges, let currentBranch, let baseRef = defaultBranch, currentBranch != baseRef {
+        if includeBranchChanges, let currentBranch, let baseRef = defaultBranch, currentBranch != baseRef,
+           Self.isSafeGitRef(baseRef) {
             if let numstat = try? await Git.runString(
-                ["diff", "--numstat", "\(baseRef)...HEAD"],
+                ["diff", "--numstat", "\(baseRef)...HEAD", "--"],
                 in: worktreeRoot,
                 okStatuses: [0, 128],
                 environment: Self.nonInteractiveGitEnv
@@ -571,7 +616,11 @@ actor ConnectVCSService {
         return .object(localObj)
     }
 
-    func computeRemoteStatus(cwd: String, refreshUpstream: Bool = false) async -> JSONValue {
+    func computeRemoteStatus(
+        cwd: String,
+        refreshUpstream: Bool = false,
+        forceRefreshPR: Bool = false
+    ) async -> JSONValue {
         let canonical = Self.canonicalCwd(cwd)
         let dir = URL(fileURLWithPath: canonical, isDirectory: true)
         guard let repoInfo = await Self.resolveRepoInfo(in: dir) else {
@@ -582,10 +631,10 @@ actor ConnectVCSService {
         let remotes = await Self.listRemotes(in: worktreeRoot)
         let defaultBranch = await Self.resolveDefaultBranch(in: worktreeRoot, remotes: remotes)
 
-        if refreshUpstream, !remotes.isEmpty, let currentBranch {
+        if refreshUpstream, !remotes.isEmpty, let currentBranch, Self.isSafeGitRef(currentBranch) {
             let primaryRemote = remotes.contains("origin") ? "origin" : (remotes.first ?? "origin")
             _ = try? await Git.run(
-                ["fetch", "--quiet", "--no-tags", primaryRemote, currentBranch],
+                ["fetch", "--quiet", "--no-tags", "--", primaryRemote, currentBranch],
                 in: worktreeRoot,
                 okStatuses: [0, 1, 128],
                 environment: Self.nonInteractiveGitEnv
@@ -604,10 +653,10 @@ actor ConnectVCSService {
             environment: Self.nonInteractiveGitEnv
         ) {
             let upstream = upstreamOut.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !upstream.isEmpty && !upstream.hasPrefix("fatal:") {
+            if !upstream.isEmpty && !upstream.hasPrefix("fatal:") && Self.isSafeGitRef(upstream) {
                 hasUpstream = true
                 if let abOut = try? await Git.runString(
-                    ["rev-list", "--left-right", "--count", "HEAD...\(upstream)"],
+                    ["rev-list", "--left-right", "--count", "HEAD...\(upstream)", "--"],
                     in: worktreeRoot,
                     okStatuses: [0, 128],
                     environment: Self.nonInteractiveGitEnv
@@ -621,9 +670,9 @@ actor ConnectVCSService {
             }
         }
 
-        if let currentBranch, let defaultBranch, currentBranch != defaultBranch {
+        if let currentBranch, let defaultBranch, currentBranch != defaultBranch, Self.isSafeGitRef(defaultBranch) {
             if let defOut = try? await Git.runString(
-                ["rev-list", "--count", "\(defaultBranch)..HEAD"],
+                ["rev-list", "--count", "\(defaultBranch)..HEAD", "--"],
                 in: worktreeRoot,
                 okStatuses: [0, 128],
                 environment: Self.nonInteractiveGitEnv
@@ -632,7 +681,11 @@ actor ConnectVCSService {
             }
         }
 
-        let prJSON = await Self.lookupOpenPRForCurrentBranch(in: worktreeRoot, branch: currentBranch)
+        let prJSON = await lookupCachedOpenPR(
+            in: worktreeRoot,
+            branch: currentBranch,
+            forceRefresh: forceRefreshPR
+        )
 
         return .object([
             "hasUpstream": .bool(hasUpstream),
@@ -643,9 +696,41 @@ actor ConnectVCSService {
         ])
     }
 
-    private static func detectSourceControlProvider(in worktreeRoot: URL) -> JSONValue? {
+    private func lookupCachedOpenPR(
+        in worktreeRoot: URL,
+        branch: String?,
+        forceRefresh: Bool
+    ) async -> JSONValue {
+        guard let branch, !branch.isEmpty, Self.isSafeGitRef(branch) else {
+            return .null
+        }
+        let cacheKey = "\(worktreeRoot.path)|\(branch)"
+        let now = Date()
+        if !forceRefresh,
+           let cached = prCacheByKey[cacheKey],
+           now.timeIntervalSince(cached.fetchedAt) < Self.prCacheTTL {
+            prCacheHits += 1
+            return cached.value
+        }
+        prCacheMisses += 1
+        let fetched = await Self.lookupOpenPRForCurrentBranch(in: worktreeRoot, branch: branch)
+        prCacheByKey[cacheKey] = CachedPRLookup(value: fetched, fetchedAt: Date())
+        if prCacheByKey.count > Self.maxPRCacheEntries {
+            let overflow = prCacheByKey.count - Self.maxPRCacheEntries
+            let oldest = prCacheByKey
+                .sorted { $0.value.fetchedAt < $1.value.fetchedAt }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldest {
+                prCacheByKey.removeValue(forKey: key)
+            }
+        }
+        return fetched
+    }
+
+    static func detectSourceControlProvider(gitCommonDir: URL) -> JSONValue? {
         guard let urlOut = try? String(
-            contentsOf: worktreeRoot.appendingPathComponent(".git/config"),
+            contentsOf: gitCommonDir.appendingPathComponent("config"),
             encoding: .utf8
         ), urlOut.lowercased().contains("github.com") else {
             return nil
@@ -657,7 +742,7 @@ actor ConnectVCSService {
     }
 
     private static func lookupOpenPRForCurrentBranch(in worktreeRoot: URL, branch: String?) async -> JSONValue {
-        guard let branch, !branch.isEmpty, let ghPath = resolveExecutable("gh") else {
+        guard let branch, !branch.isEmpty, isSafeGitRef(branch), let ghPath = resolveExecutable("gh") else {
             return .null
         }
         guard let out = try? await runProcessString(
@@ -715,8 +800,7 @@ actor ConnectVCSService {
         ) else {
             return nil
         }
-        let digest = SHA256.hash(data: Data(out.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return ConnectAttachmentStore.sha256Hex(for: Data(out.utf8))
     }
 
     // MARK: - Streaming Subscriptions (subscribeVcsStatus & subscribeVcsBranch)
@@ -725,7 +809,7 @@ actor ConnectVCSService {
         let canonical = Self.canonicalCwd(rawCwd)
         let local = await computeLocalStatus(cwd: canonical, includeBranchChanges: true)
         let remote: JSONValue = includeRemote
-            ? await computeRemoteStatus(cwd: canonical, refreshUpstream: false)
+            ? await computeRemoteStatus(cwd: canonical, refreshUpstream: false, forceRefreshPR: false)
             : .null
         let initialSnapshot: JSONValue = .object([
             "_tag": .string("snapshot"),
@@ -734,17 +818,14 @@ actor ConnectVCSService {
         ])
 
         let observerID = UUID()
-        var capturedContinuation: AsyncStream<JSONValue>.Continuation!
-        let stream = AsyncStream<JSONValue> { continuation in
-            capturedContinuation = continuation
-        }
+        let (stream, capturedContinuation) = AsyncStream<JSONValue>.makeStream(bufferingPolicy: .bufferingNewest(64))
         statusObserversByCwd[canonical, default: [:]][observerID] = StatusObserver(
             includeRemote: includeRemote,
             continuation: capturedContinuation,
             lastLocalJSON: local,
             lastRemoteJSON: includeRemote ? remote : nil
         )
-        ensurePollTask(for: canonical)
+        await ensureWatcherAndPollTask(for: canonical)
 
         return StatusSubscription(
             initialSnapshot: initialSnapshot,
@@ -760,15 +841,12 @@ actor ConnectVCSService {
         let initial = await computeBranchStatus(cwd: canonical)
 
         let observerID = UUID()
-        var capturedContinuation: AsyncStream<JSONValue>.Continuation!
-        let stream = AsyncStream<JSONValue> { continuation in
-            capturedContinuation = continuation
-        }
+        let (stream, capturedContinuation) = AsyncStream<JSONValue>.makeStream(bufferingPolicy: .bufferingNewest(64))
         branchObserversByCwd[canonical, default: [:]][observerID] = BranchObserver(
             continuation: capturedContinuation,
             lastStatusJSON: initial
         )
-        ensurePollTask(for: canonical)
+        await ensureWatcherAndPollTask(for: canonical)
 
         return BranchSubscription(
             initialStatus: initial,
@@ -811,14 +889,50 @@ actor ConnectVCSService {
         stopPollTaskIfIdle(for: cwd)
     }
 
-    private func ensurePollTask(for cwd: String) {
-        guard pollTasksByCwd[cwd] == nil else { return }
-        pollTasksByCwd[cwd] = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
-                if Task.isCancelled { break }
-                await self?.broadcastUpdate(for: cwd, refreshRemote: false)
+    private func ensureWatcherAndPollTask(for cwd: String) async {
+        if watchersByCwd[cwd] == nil {
+            let dir = URL(fileURLWithPath: cwd, isDirectory: true)
+            if let repoInfo = await Self.resolveRepoInfo(in: dir) {
+                let watcher = FileWatcher(
+                    root: repoInfo.worktreeRoot,
+                    extraGitRoots: [repoInfo.gitCommonDir]
+                ) { [weak self] _, _ in
+                    Task {
+                        await self?.scheduleDebouncedWatcherUpdate(for: cwd)
+                    }
+                }
+                // Re-check observers still exist after async `resolveRepoInfo`.
+                let stillObserved = !(statusObserversByCwd[cwd]?.isEmpty ?? true)
+                    || !(branchObserversByCwd[cwd]?.isEmpty ?? true)
+                if stillObserved {
+                    watchersByCwd[cwd] = watcher
+                } else {
+                    watcher.stop()
+                }
             }
+        }
+
+        if pollTasksByCwd[cwd] == nil {
+            // Low-frequency fallback timer (30s) handles external/remote transitions without 2.5s git+gh storms.
+            pollTasksByCwd[cwd] = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: Self.fallbackPollIntervalNs)
+                    if Task.isCancelled { break }
+                    await self?.broadcastUpdate(for: cwd, refreshRemote: false)
+                }
+            }
+        }
+    }
+
+    private func scheduleDebouncedWatcherUpdate(for cwd: String) {
+        let hasObservers = !(statusObserversByCwd[cwd]?.isEmpty ?? true)
+            || !(branchObserversByCwd[cwd]?.isEmpty ?? true)
+        guard hasObservers else { return }
+        watcherDebounceTasksByCwd[cwd]?.cancel()
+        watcherDebounceTasksByCwd[cwd] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.watcherDebounceNs)
+            guard !Task.isCancelled, let self else { return }
+            await self.broadcastUpdate(for: cwd, refreshRemote: false)
         }
     }
 
@@ -827,6 +941,45 @@ actor ConnectVCSService {
         let hasBranch = !(branchObserversByCwd[cwd]?.isEmpty ?? true)
         if !hasStatus && !hasBranch {
             pollTasksByCwd.removeValue(forKey: cwd)?.cancel()
+            watcherDebounceTasksByCwd.removeValue(forKey: cwd)?.cancel()
+            watchersByCwd.removeValue(forKey: cwd)?.stop()
+        }
+    }
+
+    private func deliverComputedUpdate(
+        for cwd: String,
+        local: JSONValue?,
+        remote: JSONValue?,
+        branchStatus: JSONValue?
+    ) {
+        if let branchStatus, var observers = branchObserversByCwd[cwd] {
+            for (id, var obs) in observers where obs.lastStatusJSON != branchStatus {
+                obs.lastStatusJSON = branchStatus
+                obs.continuation.yield(branchStatus)
+                observers[id] = obs
+            }
+            branchObserversByCwd[cwd] = observers
+        }
+
+        if let local, var observers = statusObserversByCwd[cwd] {
+            for (id, var obs) in observers {
+                if obs.lastLocalJSON != local {
+                    obs.lastLocalJSON = local
+                    obs.continuation.yield(.object([
+                        "_tag": .string("localUpdated"),
+                        "local": local,
+                    ]))
+                }
+                if obs.includeRemote, let remoteVal = remote, obs.lastRemoteJSON != remoteVal {
+                    obs.lastRemoteJSON = remoteVal
+                    obs.continuation.yield(.object([
+                        "_tag": .string("remoteUpdated"),
+                        "remote": remoteVal,
+                    ]))
+                }
+                observers[id] = obs
+            }
+            statusObserversByCwd[cwd] = observers
         }
     }
 
@@ -839,46 +992,28 @@ actor ConnectVCSService {
         let hasBranch = !(branchObserversByCwd[cwd]?.isEmpty ?? true)
         guard hasStatus || hasBranch else { return }
 
-        if hasBranch {
-            let branchStatus = await computeBranchStatus(cwd: cwd)
-            if var observers = branchObserversByCwd[cwd] {
-                for (id, var obs) in observers where obs.lastStatusJSON != branchStatus {
-                    obs.lastStatusJSON = branchStatus
-                    obs.continuation.yield(branchStatus)
-                    observers[id] = obs
-                }
-                branchObserversByCwd[cwd] = observers
-            }
-        }
+        var branchStatus: JSONValue?
+        var local: JSONValue?
+        var remote: JSONValue?
 
         if hasStatus {
-            let local = await computeLocalStatus(cwd: cwd, includeBranchChanges: true)
+            let computedLocal = await computeLocalStatus(cwd: cwd, includeBranchChanges: true)
+            local = computedLocal
+            if hasBranch {
+                branchStatus = .object([
+                    "refName": computedLocal["refName"] ?? .null,
+                    "isRepo": computedLocal["isRepo"] ?? .bool(false),
+                ])
+            }
             let wantsRemote = statusObserversByCwd[cwd]?.values.contains(where: \.includeRemote) ?? false
-            var remote: JSONValue? = nil
             if wantsRemote {
-                remote = await computeRemoteStatus(cwd: cwd, refreshUpstream: refreshRemote)
+                remote = await computeRemoteStatus(cwd: cwd, refreshUpstream: refreshRemote, forceRefreshPR: refreshRemote)
             }
-            if var observers = statusObserversByCwd[cwd] {
-                for (id, var obs) in observers {
-                    if obs.lastLocalJSON != local {
-                        obs.lastLocalJSON = local
-                        obs.continuation.yield(.object([
-                            "_tag": .string("localUpdated"),
-                            "local": local,
-                        ]))
-                    }
-                    if obs.includeRemote, let remoteVal = remote, obs.lastRemoteJSON != remoteVal {
-                        obs.lastRemoteJSON = remoteVal
-                        obs.continuation.yield(.object([
-                            "_tag": .string("remoteUpdated"),
-                            "remote": remoteVal,
-                        ]))
-                    }
-                    observers[id] = obs
-                }
-                statusObserversByCwd[cwd] = observers
-            }
+        } else if hasBranch {
+            branchStatus = await computeBranchStatus(cwd: cwd)
         }
+
+        deliverComputedUpdate(for: cwd, local: local, remote: remote, branchStatus: branchStatus)
     }
 
     // MARK: - vcs.refreshStatus & vcs.refreshBranch
@@ -890,10 +1025,16 @@ actor ConnectVCSService {
             throw ConnectVCSError.gitCommand(operation: "vcs.refreshStatus", command: "git status", cwd: "", detail: "Missing cwd.")
         }
         let localOnly = obj["localOnly"]?.boolValue ?? false
+        let forceRefreshPR = obj["forceRefresh"]?.boolValue ?? false
         let canonical = Self.canonicalCwd(rawCwd)
         let local = await computeLocalStatus(cwd: canonical, includeBranchChanges: true)
-        let remote = await computeRemoteStatus(cwd: canonical, refreshUpstream: !localOnly)
-        await broadcastUpdate(for: canonical, refreshRemote: !localOnly)
+        let remote = await computeRemoteStatus(cwd: canonical, refreshUpstream: !localOnly, forceRefreshPR: forceRefreshPR)
+        let branchStatus: JSONValue = .object([
+            "refName": local["refName"] ?? .null,
+            "isRepo": local["isRepo"] ?? .bool(false),
+        ])
+        // Deliver the already-computed snapshot directly without running local/remote git+gh commands a second time.
+        deliverComputedUpdate(for: canonical, local: local, remote: remote, branchStatus: branchStatus)
 
         var result = Self.mergeLocalAndRemoteStatus(local: local, remote: remote).objectValue ?? [:]
         if let digest = await Self.refsDigest(in: URL(fileURLWithPath: canonical, isDirectory: true)) {
@@ -961,15 +1102,14 @@ actor ConnectVCSService {
         guard let rawCwd = obj["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCwd.isEmpty,
               let refName = obj["refName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !refName.isEmpty,
-              !refName.hasPrefix("-") else {
+              Self.isSafeGitRef(refName) else {
             throw ConnectVCSError.gitCommand(operation: "vcs.switchRef", command: "git checkout", cwd: "", detail: "Invalid cwd or refName.")
         }
         let canonical = Self.canonicalCwd(rawCwd)
         let dir = URL(fileURLWithPath: canonical, isDirectory: true)
         do {
             let localExists = (try? await Git.run(
-                ["show-ref", "--verify", "--quiet", "refs/heads/\(refName)"],
+                ["show-ref", "--verify", "--quiet", "--", "refs/heads/\(refName)"],
                 in: dir,
                 environment: Self.nonInteractiveGitEnv
             )) != nil
@@ -980,8 +1120,11 @@ actor ConnectVCSService {
                 let remotes = await Self.listRemotes(in: dir)
                 if let matchedRemote = remotes.sorted(by: { $0.count > $1.count }).first(where: { refName.hasPrefix("\($0)/") }) {
                     let localName = String(refName.dropFirst(matchedRemote.count + 1))
+                    guard Self.isSafeGitRef(localName) else {
+                        throw ConnectVCSError.gitCommand(operation: "vcs.switchRef", command: "git checkout", cwd: canonical, detail: "Invalid derived local branch name.")
+                    }
                     let targetExists = (try? await Git.run(
-                        ["show-ref", "--verify", "--quiet", "refs/heads/\(localName)"],
+                        ["show-ref", "--verify", "--quiet", "--", "refs/heads/\(localName)"],
                         in: dir,
                         environment: Self.nonInteractiveGitEnv
                     )) != nil
@@ -1009,8 +1152,7 @@ actor ConnectVCSService {
         guard let rawCwd = obj["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCwd.isEmpty,
               let refName = obj["refName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !refName.isEmpty,
-              !refName.hasPrefix("-") else {
+              Self.isSafeGitRef(refName) else {
             throw ConnectVCSError.gitCommand(operation: "vcs.createRef", command: "git branch", cwd: "", detail: "Invalid cwd or refName.")
         }
         let canonical = Self.canonicalCwd(rawCwd)
@@ -1033,7 +1175,7 @@ actor ConnectVCSService {
         guard let rawCwd = obj["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCwd.isEmpty,
               let refName = obj["refName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !refName.isEmpty else {
+              Self.isSafeGitRef(refName, allowRevOperators: true) else {
             throw ConnectVCSError.gitCommand(operation: "vcs.createWorktree", command: "git worktree add", cwd: "", detail: "Invalid cwd or refName.")
         }
         let canonical = Self.canonicalCwd(rawCwd)
@@ -1042,6 +1184,12 @@ actor ConnectVCSService {
 
         let newRefName = obj["newRefName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let baseRefName = obj["baseRefName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if let newRefName, !Self.isSafeGitRef(newRefName) {
+            throw ConnectVCSError.gitCommand(operation: "vcs.createWorktree", command: "git worktree add", cwd: canonical, detail: "Invalid newRefName.")
+        }
+        if let baseRefName, !Self.isSafeGitRef(baseRefName, allowRevOperators: true) {
+            throw ConnectVCSError.gitCommand(operation: "vcs.createWorktree", command: "git worktree add", cwd: canonical, detail: "Invalid baseRefName.")
+        }
         let targetBranch = newRefName ?? refName
         let createBranch = (newRefName != nil)
         let targetBase = baseRefName ?? refName
@@ -1093,15 +1241,31 @@ actor ConnectVCSService {
         guard let rawCwd = obj["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawCwd.isEmpty,
               let path = obj["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !path.isEmpty else {
+              !path.isEmpty,
+              !path.hasPrefix("-") else {
             throw ConnectVCSError.gitCommand(operation: "vcs.removeWorktree", command: "git worktree remove", cwd: "", detail: "Invalid cwd or path.")
         }
         let canonical = Self.canonicalCwd(rawCwd)
         let dir = URL(fileURLWithPath: canonical, isDirectory: true)
         let repoRoot = await Git.mainWorktreeRoot(for: dir) ?? dir
+        let canonicalMain = Self.canonicalCwd(repoRoot.path)
+        let canonicalTarget = Self.canonicalCwd(path)
+        let registeredWorktrees = await Git.worktrees(in: repoRoot)
+        let isLinkedWorktreeOfRepo = registeredWorktrees.contains { wt in
+            let wtCanon = Self.canonicalCwd(wt.path)
+            return wtCanon == canonicalTarget && wtCanon != canonicalMain
+        }
+        guard isLinkedWorktreeOfRepo else {
+            throw ConnectVCSError.gitCommand(
+                operation: "vcs.removeWorktree",
+                command: "git worktree remove",
+                cwd: canonical,
+                detail: "Target path is not a linked worktree of this repository."
+            )
+        }
         let force = obj["force"]?.boolValue ?? false
         do {
-            try await Git.removeWorktree(in: repoRoot, at: URL(fileURLWithPath: path), force: force)
+            try await Git.removeWorktree(in: repoRoot, at: URL(fileURLWithPath: canonicalTarget), force: force)
         } catch {
             throw Self.mapGitError(error, operation: "vcs.removeWorktree", command: "git worktree remove", cwd: canonical)
         }
@@ -1328,7 +1492,7 @@ actor ConnectVCSService {
                 await emit(progressEvent(["kind": .string("action_failed"), "phase": .string("pr"), "message": .string(msg)]))
                 throw ConnectVCSError.gitManager(operation: "runStackedAction", cwd: canonical, detail: msg)
             }
-            if let existing = await Self.lookupOpenPRForCurrentBranch(in: worktreeRoot, branch: branch).objectValue,
+            if let existing = await lookupCachedOpenPR(in: worktreeRoot, branch: branch, forceRefresh: true).objectValue,
                let url = existing["url"]?.stringValue {
                 var pObj: [String: JSONValue] = [
                     "status": .string("opened_existing"),
@@ -1346,7 +1510,7 @@ actor ConnectVCSService {
                         args: ["pr", "create", "--fill"],
                         cwd: worktreeRoot
                     )
-                    if let created = await Self.lookupOpenPRForCurrentBranch(in: worktreeRoot, branch: branch).objectValue,
+                    if let created = await lookupCachedOpenPR(in: worktreeRoot, branch: branch, forceRefresh: true).objectValue,
                        let url = created["url"]?.stringValue {
                         var pObj: [String: JSONValue] = [
                             "status": .string("created"),
@@ -1457,17 +1621,20 @@ actor ConnectVCSService {
         let worktreeRoot = repoInfo.worktreeRoot
         let remotes = await Self.listRemotes(in: worktreeRoot)
         let explicitBase = obj["baseRef"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if let explicitBase, !Self.isSafeGitRef(explicitBase, allowRevOperators: true) {
+            throw ConnectVCSError.reviewDetection(operation: "review.getBranchCommits", cwd: canonical, detail: "Invalid baseRef.")
+        }
         let baseRef: String?
         if let explicitBase {
             baseRef = explicitBase
         } else {
             baseRef = await Self.resolveDefaultBranch(in: worktreeRoot, remotes: remotes)
         }
-        guard let baseRef, !baseRef.hasPrefix("-") else {
+        guard let baseRef, Self.isSafeGitRef(baseRef, allowRevOperators: true) else {
             return .object(["commits": .array([]), "truncated": .bool(false)])
         }
         let logOut = (try? await Git.runString(
-            ["log", "--format=%H%x09%s%x09%cI", "-n", "101", "\(baseRef)..HEAD"],
+            ["log", "--format=%H%x09%s%x09%cI", "-n", "101", "\(baseRef)..HEAD", "--"],
             in: worktreeRoot,
             okStatuses: [0, 128],
             environment: Self.nonInteractiveGitEnv
@@ -1509,6 +1676,9 @@ actor ConnectVCSService {
         let currentBranch = await Self.currentBranchName(in: worktreeRoot)
         let remotes = await Self.listRemotes(in: worktreeRoot)
         let explicitBase = obj["baseRef"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if let explicitBase, !Self.isSafeGitRef(explicitBase, allowRevOperators: true) {
+            throw ConnectVCSError.reviewDetection(operation: "review.getDiffPreview", cwd: canonical, detail: "Invalid baseRef.")
+        }
         let baseRef: String?
         if let explicitBase {
             baseRef = explicitBase
@@ -1517,9 +1687,15 @@ actor ConnectVCSService {
         }
         let requestedKind = obj["sourceKind"]?.stringValue
         let commitSha = obj["commitSha"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if let commitSha, !Self.isSafeGitRef(commitSha, allowRevOperators: false) {
+            throw ConnectVCSError.reviewDetection(operation: "review.getDiffPreview", cwd: canonical, detail: "Invalid commitSha.")
+        }
         let ignoreWhitespace = obj["ignoreWhitespace"]?.boolValue ?? false
         let metadataOnly = obj["metadataOnly"]?.boolValue ?? false
         let singleFilePath = obj["file"]?["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if let singleFilePath, !Self.isSafeRelativeRepoPath(singleFilePath) {
+            throw ConnectVCSError.reviewDetection(operation: "review.getDiffPreview", cwd: canonical, detail: "Invalid file path.")
+        }
 
         var sources: [JSONValue] = []
         let diffFlags = ["-c", "diff.suppressBlankEmpty=false", "diff", "--find-renames", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/"]
@@ -1535,22 +1711,22 @@ actor ConnectVCSService {
             mergeBase: String?,
             diffArgs: [String]
         ) async -> JSONValue {
-            var numstatArgs = ["diff", "--numstat", "-z", "--find-renames"] + diffArgs
-            if let singleFilePath { numstatArgs += ["--", singleFilePath] }
+            var numstatArgs = ["diff", "--numstat", "-z", "--find-renames"] + diffArgs + ["--"]
+            if let singleFilePath { numstatArgs.append(singleFilePath) }
             let numstatOut = (try? await Git.runString(numstatArgs, in: worktreeRoot, okStatuses: [0, 128], environment: Self.nonInteractiveGitEnv)) ?? ""
             let files = Self.parseNumstatZ(numstatOut)
 
             var rawDiff = ""
             if !metadataOnly {
-                var patchArgs = diffFlags + diffArgs
-                if let singleFilePath { patchArgs += ["--", singleFilePath] }
+                var patchArgs = diffFlags + diffArgs + ["--"]
+                if let singleFilePath { patchArgs.append(singleFilePath) }
                 rawDiff = (try? await Git.runString(patchArgs, in: worktreeRoot, okStatuses: [0, 128], environment: Self.nonInteractiveGitEnv)) ?? ""
             }
             let maxBytes = 120_000
-            let truncated = rawDiff.utf8.count > maxBytes
-            let boundedDiff = truncated ? String(decoding: Data(rawDiff.utf8.prefix(maxBytes)), as: UTF8.self) + "\n\n[truncated]" : rawDiff
+            let (prefixText, truncated) = ConnectUTF8Safety.prefix(rawDiff, maxBytes: maxBytes)
+            let boundedDiff = truncated ? prefixText + "\n\n[truncated]" : rawDiff
             let hashInput = boundedDiff.isEmpty ? numstatOut : boundedDiff
-            let diffHash = SHA256.hash(data: Data(hashInput.utf8)).map { String(format: "%02x", $0) }.joined()
+            let diffHash = ConnectAttachmentStore.sha256Hex(for: Data(hashInput.utf8))
 
             var sObj: [String: JSONValue] = [
                 "id": .string(id),
@@ -1570,7 +1746,7 @@ actor ConnectVCSService {
         }
 
         if let commitSha {
-            let subject = (try? await Git.runString(["show", "-s", "--format=%s", commitSha], in: worktreeRoot, environment: Self.nonInteractiveGitEnv))?
+            let subject = (try? await Git.runString(["show", "-s", "--format=%s", commitSha, "--"], in: worktreeRoot, environment: Self.nonInteractiveGitEnv))?
                 .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
             sources.append(await buildSource(
                 id: "commit:\(commitSha)",
@@ -1597,10 +1773,9 @@ actor ConnectVCSService {
                     ))
                 }
             }
-            if (requestedKind == nil || requestedKind == "branch-range"), let baseRef, currentBranch != baseRef {
-                let mergeBase = (try? await Git.runString(["merge-base", baseRef, "HEAD"], in: worktreeRoot, okStatuses: [0, 1], environment: Self.nonInteractiveGitEnv))?
-                    .trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-                if let mergeBase {
+            if (requestedKind == nil || requestedKind == "branch-range"), let baseRef, currentBranch != baseRef, Self.isSafeGitRef(baseRef, allowRevOperators: true) {
+                if let mergeBase = await Git.mergeBase(baseRef, "HEAD", in: worktreeRoot),
+                   Self.isSafeGitRef(mergeBase) {
                     sources.append(await buildSource(
                         id: "branch-range:\(baseRef)",
                         kind: "branch-range",
@@ -1634,42 +1809,64 @@ actor ConnectVCSService {
         guard let repoInfo = await Self.resolveRepoInfo(in: dir) else {
             return .object(["oldContents": .string(""), "newContents": .string("")])
         }
-        let worktreeRoot = repoInfo.worktreeRoot
+        let worktreeRoot = repoInfo.worktreeRoot.standardizedFileURL.resolvingSymlinksInPath()
         let sourceKind = obj["sourceKind"]?.stringValue ?? "working-tree"
         let changeType = obj["changeType"]?.stringValue ?? "change"
         let baseRef = obj["baseRef"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "HEAD"
         let headRef = obj["headRef"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "HEAD"
+        guard Self.isSafeGitRef(baseRef, allowRevOperators: true),
+              Self.isSafeGitRef(headRef, allowRevOperators: true) else {
+            throw ConnectVCSError.reviewDetection(operation: "review.getDiffFileContents", cwd: canonical, detail: "Invalid baseRef or headRef.")
+        }
+        if changeType != "new", !oldPath.isEmpty, !Self.isSafeRelativeRepoPath(oldPath) {
+            throw ConnectVCSError.reviewDetection(operation: "review.getDiffFileContents", cwd: canonical, detail: "Invalid oldPath.")
+        }
+        if changeType != "deleted", !newPath.isEmpty, !Self.isSafeRelativeRepoPath(newPath) {
+            throw ConnectVCSError.reviewDetection(operation: "review.getDiffFileContents", cwd: canonical, detail: "Invalid newPath.")
+        }
 
+        let maxFileBytes = 1024 * 1024
         let oldContents: String
-        if changeType == "new" {
+        if changeType == "new" || oldPath.isEmpty {
             oldContents = ""
+        } else if let blobData = await Git.blob(rev: baseRef, path: oldPath, in: worktreeRoot) {
+            oldContents = blobData.count > maxFileBytes
+                ? ConnectUTF8Safety.decodePrefixSafely(Data(blobData.prefix(maxFileBytes)))
+                : String(decoding: blobData, as: UTF8.self)
         } else {
-            oldContents = (try? await Git.runString(
-                ["show", "\(baseRef):\(oldPath)"],
-                in: worktreeRoot,
-                okStatuses: [0, 128],
-                environment: Self.nonInteractiveGitEnv
-            )) ?? ""
+            oldContents = ""
         }
 
         let newContents: String
-        if changeType == "deleted" {
+        if changeType == "deleted" || newPath.isEmpty {
             newContents = ""
         } else if sourceKind == "working-tree" {
-            let targetURL = worktreeRoot.appendingPathComponent(newPath).standardizedFileURL
-            if targetURL.path.hasPrefix(worktreeRoot.path + "/"),
-               let data = try? Data(contentsOf: targetURL) {
-                newContents = String(decoding: data.prefix(1024 * 1024), as: UTF8.self)
+            let rootPrefix = worktreeRoot.path.hasSuffix("/") ? worktreeRoot.path : worktreeRoot.path + "/"
+            let targetURL = worktreeRoot.appendingPathComponent(newPath).standardizedFileURL.resolvingSymlinksInPath()
+            if targetURL.path.hasPrefix(rootPrefix) {
+                let relResolved = String(targetURL.path.dropFirst(rootPrefix.count))
+                if Self.isSafeRelativeRepoPath(relResolved),
+                   let handle = try? FileHandle(forReadingFrom: targetURL) {
+                    defer { try? handle.close() }
+                    if let chunk = try? handle.read(upToCount: maxFileBytes + 1) {
+                        newContents = chunk.count > maxFileBytes
+                            ? ConnectUTF8Safety.decodePrefixSafely(Data(chunk.prefix(maxFileBytes)))
+                            : String(decoding: chunk, as: UTF8.self)
+                    } else {
+                        newContents = ""
+                    }
+                } else {
+                    newContents = ""
+                }
             } else {
                 newContents = ""
             }
+        } else if let blobData = await Git.blob(rev: headRef, path: newPath, in: worktreeRoot) {
+            newContents = blobData.count > maxFileBytes
+                ? ConnectUTF8Safety.decodePrefixSafely(Data(blobData.prefix(maxFileBytes)))
+                : String(decoding: blobData, as: UTF8.self)
         } else {
-            newContents = (try? await Git.runString(
-                ["show", "\(headRef):\(newPath)"],
-                in: worktreeRoot,
-                okStatuses: [0, 128],
-                environment: Self.nonInteractiveGitEnv
-            )) ?? ""
+            newContents = ""
         }
 
         return .object([
@@ -1763,38 +1960,28 @@ actor ConnectVCSService {
     }
 
     private static func runProcessString(executable: String, args: [String], cwd: URL) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: executable)
-                process.arguments = args
-                process.currentDirectoryURL = cwd
-                process.standardInput = FileHandle.nullDevice
-                let stdout = Pipe()
-                let stderr = Pipe()
-                process.standardOutput = stdout
-                process.standardError = stderr
-                do {
-                    try process.run()
-                } catch {
-                    continuation.resume(throwing: error)
-                    return
-                }
-                let outData = stdout.fileHandleForReading.readDataToEndOfFile()
-                let errData = stderr.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                if process.terminationStatus == 0 {
-                    continuation.resume(returning: String(decoding: outData, as: UTF8.self))
-                } else {
-                    let errStr = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.resume(throwing: NSError(
-                        domain: "ConnectVCSService",
-                        code: Int(process.terminationStatus),
-                        userInfo: [NSLocalizedDescriptionKey: errStr.isEmpty ? "Command failed (\(process.terminationStatus))" : errStr]
-                    ))
-                }
-            }
+        let result = try await ConnectSubprocessRunner.run(
+            executable: executable,
+            arguments: args,
+            cwd: cwd,
+            timeoutSeconds: 15.0
+        )
+        if result.timedOut {
+            throw NSError(
+                domain: "ConnectVCSService",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Command timed out"]
+            )
         }
+        if result.exitCode == 0 {
+            return String(decoding: result.stdout, as: UTF8.self)
+        }
+        let errStr = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        throw NSError(
+            domain: "ConnectVCSService",
+            code: Int(result.exitCode),
+            userInfo: [NSLocalizedDescriptionKey: errStr.isEmpty ? "Command failed (\(result.exitCode))" : errStr]
+        )
     }
 }
 

@@ -1,5 +1,7 @@
 import CryptoKit
+import Darwin
 import Foundation
+import Security
 
 // MARK: - Auth & Error Types
 
@@ -515,7 +517,12 @@ enum ConnectDPoPVerifier {
         }
 
         let nowSeconds = Int64(now.timeIntervalSince1970.rounded(.down))
-        if abs(nowSeconds - payload.iat) > maxSkewSeconds {
+        let skew = max(0, maxSkewSeconds)
+        let (minAllowed, minOverflow) = nowSeconds.subtractingReportingOverflow(skew)
+        let (maxAllowed, maxOverflow) = nowSeconds.addingReportingOverflow(skew)
+        let lowerBound = minOverflow ? Int64.min : minAllowed
+        let upperBound = maxOverflow ? Int64.max : maxAllowed
+        if payload.iat < lowerBound || payload.iat > upperBound {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "time_window")
         }
 
@@ -530,7 +537,19 @@ enum ConnectDPoPVerifier {
 
 // MARK: - ConnectAuthService
 
+struct ConnectRevocationEvent: Sendable {
+    var proofKeyThumbprint: String
+    var revokedSessionIDs: Set<String>
+}
+
 actor ConnectAuthService {
+    private static let keychainService = "com.nanshanbei.DiffCode.connect-host-key"
+    private static let minPurgeInterval: TimeInterval = 30.0
+    private static let maxConsumedDPoPJTIs = 4_096
+    private static let maxPairingCredentials = 64
+    private static let maxWebSocketTickets = 256
+    private static let maxRecentlyRotatedTokens = 256
+
     private struct StoredPairingCredential: Sendable {
         var id: String
         var code: String
@@ -541,6 +560,7 @@ actor ConnectAuthService {
         var requiresConnectApproval: Bool
         var isCloudConnect: Bool
         var pendingProofKeyThumbprint: String?
+        var approvedProofKeyThumbprint: String?
         var pendingDeviceName: String?
         var pendingPlatform: String?
         var pendingVerificationCode: String?
@@ -549,7 +569,7 @@ actor ConnectAuthService {
 
     private struct StoredSession: Codable, Sendable {
         var sessionId: String
-        var token: String
+        var tokenHash: String
         var subject: String
         var method: ConnectSessionMethod
         var scopes: [String]
@@ -558,6 +578,72 @@ actor ConnectAuthService {
         var expiresAt: Date
         var renewalWindowExpiresAt: Date?
         var lastConnectedAt: Date?
+
+        private enum CodingKeys: String, CodingKey {
+            case sessionId, tokenHash, token, subject, method, scopes, proofKeyThumbprint
+            case issuedAt, expiresAt, renewalWindowExpiresAt, lastConnectedAt
+        }
+
+        init(
+            sessionId: String,
+            tokenHash: String,
+            subject: String,
+            method: ConnectSessionMethod,
+            scopes: [String],
+            proofKeyThumbprint: String?,
+            issuedAt: Date,
+            expiresAt: Date,
+            renewalWindowExpiresAt: Date?,
+            lastConnectedAt: Date?
+        ) {
+            self.sessionId = sessionId
+            self.tokenHash = tokenHash
+            self.subject = subject
+            self.method = method
+            self.scopes = scopes
+            self.proofKeyThumbprint = proofKeyThumbprint
+            self.issuedAt = issuedAt
+            self.expiresAt = expiresAt
+            self.renewalWindowExpiresAt = renewalWindowExpiresAt
+            self.lastConnectedAt = lastConnectedAt
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.sessionId = try c.decode(String.self, forKey: .sessionId)
+            if let hash = try c.decodeIfPresent(String.self, forKey: .tokenHash), !hash.isEmpty {
+                self.tokenHash = hash
+            } else if let legacyPlain = try c.decodeIfPresent(String.self, forKey: .token), !legacyPlain.isEmpty {
+                self.tokenHash = ConnectAuthService.hashToken(legacyPlain)
+            } else {
+                throw DecodingError.keyNotFound(
+                    CodingKeys.tokenHash,
+                    DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing tokenHash/token")
+                )
+            }
+            self.subject = try c.decode(String.self, forKey: .subject)
+            self.method = try c.decode(ConnectSessionMethod.self, forKey: .method)
+            self.scopes = try c.decode([String].self, forKey: .scopes)
+            self.proofKeyThumbprint = try c.decodeIfPresent(String.self, forKey: .proofKeyThumbprint)
+            self.issuedAt = try c.decode(Date.self, forKey: .issuedAt)
+            self.expiresAt = try c.decode(Date.self, forKey: .expiresAt)
+            self.renewalWindowExpiresAt = try c.decodeIfPresent(Date.self, forKey: .renewalWindowExpiresAt)
+            self.lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(sessionId, forKey: .sessionId)
+            try c.encode(tokenHash, forKey: .tokenHash)
+            try c.encode(subject, forKey: .subject)
+            try c.encode(method, forKey: .method)
+            try c.encode(scopes, forKey: .scopes)
+            try c.encodeIfPresent(proofKeyThumbprint, forKey: .proofKeyThumbprint)
+            try c.encode(issuedAt, forKey: .issuedAt)
+            try c.encode(expiresAt, forKey: .expiresAt)
+            try c.encodeIfPresent(renewalWindowExpiresAt, forKey: .renewalWindowExpiresAt)
+            try c.encodeIfPresent(lastConnectedAt, forKey: .lastConnectedAt)
+        }
     }
 
     private struct StoredWebSocketTicket: Sendable {
@@ -571,12 +657,14 @@ actor ConnectAuthService {
     private struct RecentlyRotatedToken: Sendable {
         var sessionId: String
         var proofKeyThumbprint: String
+        var replacementRawToken: String
         var graceExpiresAt: Date
     }
 
     private struct PersistedKeyState: Codable, Sendable {
         var environmentID: String
-        var privateKeyBase64: String
+        var privateKeyBase64: String?
+        var privateKeyStoredInKeychain: Bool?
         var approvedDevices: [ConnectedClientDevice]
         var sessions: [StoredSession]?
     }
@@ -584,56 +672,156 @@ actor ConnectAuthService {
     let environmentID: String
     private let hostSigningKey: Curve25519.Signing.PrivateKey
     private let stateFileURL: URL?
+    private let hostKeyFileURL: URL?
+    private let useKeychainForHostKey: Bool
+    private var keyStoredInKeychain: Bool
+    private let canPersistState: Bool
 
     private var pairingCredentials: [String: StoredPairingCredential] = [:] // keyed by code
-    private var sessionsByToken: [String: StoredSession] = [:]
-    private var recentlyRotatedTokens: [String: RecentlyRotatedToken] = [:] // keyed by prior token
+    private var sessionsByTokenHash: [String: StoredSession] = [:]
+    private var recentlyRotatedTokens: [String: RecentlyRotatedToken] = [:] // keyed by hash of prior token
     private var webSocketTickets: [String: StoredWebSocketTicket] = [:]
     private var approvedDevicesByThumbprint: [String: ConnectedClientDevice] = [:]
     private var consumedDPoPJTIs: [String: Date] = [:]
+    private var lastPurgeAt: Date = .distantPast
+    private var revocationObservers: [UUID: @Sendable (ConnectRevocationEvent) async -> Void] = [:]
 
     init(
         environmentID: String? = nil,
         storageDirectory: URL? = nil,
         persistToDisk: Bool = true
     ) {
+        let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         if persistToDisk {
             let dir = storageDirectory ?? Self.defaultStorageDirectory()
             let fileURL = dir.appendingPathComponent("connect-auth-state.json")
+            let keyFileURL = dir.appendingPathComponent("connect-host-key")
+            let keychainEligible = (storageDirectory == nil) && !isRunningTests
             self.stateFileURL = fileURL
-            if let data = try? Data(contentsOf: fileURL),
-               let persisted = try? JSONDecoder().decode(PersistedKeyState.self, from: data),
-               let keyData = Data(base64Encoded: persisted.privateKeyBase64),
-               let loadedKey = try? Curve25519.Signing.PrivateKey(rawRepresentation: keyData) {
-                self.environmentID = environmentID ?? persisted.environmentID
-                self.hostSigningKey = loadedKey
-                for device in persisted.approvedDevices {
-                    self.approvedDevicesByThumbprint[device.proofKeyThumbprint] = device
-                }
-                let now = Date()
-                for var session in persisted.sessions ?? [] {
-                    let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
-                    if keepUntil > now {
-                        session.scopes = Self.upgradingStandardScopesIfNeeded(session.scopes)
-                        self.sessionsByToken[session.token] = session
+            self.hostKeyFileURL = keyFileURL
+            self.useKeychainForHostKey = keychainEligible
+
+            Self.ensurePrivateDirectory(dir)
+            let fm = FileManager.default
+            let stateExists = fm.fileExists(atPath: fileURL.path)
+
+            if stateExists {
+                if let rawData = try? Data(contentsOf: fileURL) {
+                    if let persisted = try? JSONDecoder().decode(PersistedKeyState.self, from: rawData),
+                       let loadedKeyResult = Self.loadExistingHostKey(
+                           persisted: persisted,
+                           keyFileURL: keyFileURL,
+                           keychainEligible: keychainEligible
+                       ) {
+                        let resolvedEnvID = environmentID ?? persisted.environmentID
+                        self.environmentID = resolvedEnvID
+                        self.hostSigningKey = loadedKeyResult.key
+                        self.canPersistState = true
+                        for device in persisted.approvedDevices {
+                            self.approvedDevicesByThumbprint[device.proofKeyThumbprint] = device
+                        }
+                        let now = Date()
+                        for var session in persisted.sessions ?? [] {
+                            let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
+                            if keepUntil > now {
+                                session.scopes = Self.upgradingStandardScopesIfNeeded(session.scopes)
+                                self.sessionsByTokenHash[session.tokenHash] = session
+                            }
+                        }
+
+                        var inKeychain = loadedKeyResult.fromKeychain
+                        var needsRewrite = loadedKeyResult.needsMigration
+                            || (persisted.privateKeyBase64 != nil)
+                            || Self.containsLegacyPlaintextSessionTokens(rawData)
+
+                        if !inKeychain && keychainEligible {
+                            if Self.saveKeyToKeychain(loadedKeyResult.key.rawRepresentation, account: resolvedEnvID) {
+                                inKeychain = true
+                                try? fm.removeItem(at: keyFileURL)
+                                needsRewrite = true
+                            }
+                        }
+                        if !inKeychain {
+                            Self.writePrivateFile(loadedKeyResult.key.rawRepresentation, to: keyFileURL)
+                        }
+                        self.keyStoredInKeychain = inKeychain
+                        Self.enforcePrivateFilePermissions(fileURL)
+                        if needsRewrite {
+                            let activeSessions = self.sessionsByTokenHash.values.filter { s in
+                                max(s.expiresAt, s.renewalWindowExpiresAt ?? s.expiresAt) > now
+                            }
+                            let migrated = PersistedKeyState(
+                                environmentID: resolvedEnvID,
+                                privateKeyBase64: nil,
+                                privateKeyStoredInKeychain: inKeychain,
+                                approvedDevices: Array(self.approvedDevicesByThumbprint.values),
+                                sessions: Array(activeSessions)
+                            )
+                            if let encoded = try? JSONEncoder().encode(migrated) {
+                                Self.writePrivateFile(encoded, to: fileURL)
+                            }
+                        }
+                    } else {
+                        // Existing state file is unreadable/corrupted: preserve a private backup instead of silently wiping identity.
+                        Self.backupCorruptStateFile(fileURL, rawData: rawData)
+                        ConnectDiagLog.error("Connect auth state at \(fileURL.path) was corrupted; backed up before reinitializing host identity.")
+                        let freshEnvID = environmentID ?? UUID().uuidString.lowercased()
+                        let freshKey = Curve25519.Signing.PrivateKey()
+                        self.environmentID = freshEnvID
+                        self.hostSigningKey = freshKey
+                        self.canPersistState = true
+                        let storedInKC = keychainEligible && Self.saveKeyToKeychain(freshKey.rawRepresentation, account: freshEnvID)
+                        self.keyStoredInKeychain = storedInKC
+                        if !storedInKC {
+                            Self.writePrivateFile(freshKey.rawRepresentation, to: keyFileURL)
+                        }
+                        let initial = PersistedKeyState(
+                            environmentID: freshEnvID,
+                            privateKeyBase64: nil,
+                            privateKeyStoredInKeychain: storedInKC,
+                            approvedDevices: [],
+                            sessions: []
+                        )
+                        if let encoded = try? JSONEncoder().encode(initial) {
+                            Self.writePrivateFile(encoded, to: fileURL)
+                        }
                     }
+                } else {
+                    // File exists but could not be read (transient I/O or permission error): do not overwrite it.
+                    ConnectDiagLog.error("Connect auth state at \(fileURL.path) could not be read; refusing to overwrite existing identity.")
+                    self.environmentID = environmentID ?? UUID().uuidString.lowercased()
+                    self.hostSigningKey = Curve25519.Signing.PrivateKey()
+                    self.keyStoredInKeychain = false
+                    self.canPersistState = false
                 }
             } else {
-                self.environmentID = environmentID ?? UUID().uuidString.lowercased()
-                self.hostSigningKey = Curve25519.Signing.PrivateKey()
+                let freshEnvID = environmentID ?? UUID().uuidString.lowercased()
+                let freshKey = Curve25519.Signing.PrivateKey()
+                self.environmentID = freshEnvID
+                self.hostSigningKey = freshKey
+                self.canPersistState = true
+                let storedInKC = keychainEligible && Self.saveKeyToKeychain(freshKey.rawRepresentation, account: freshEnvID)
+                self.keyStoredInKeychain = storedInKC
+                if !storedInKC {
+                    Self.writePrivateFile(freshKey.rawRepresentation, to: keyFileURL)
+                }
                 let initial = PersistedKeyState(
-                    environmentID: self.environmentID,
-                    privateKeyBase64: self.hostSigningKey.rawRepresentation.base64EncodedString(),
+                    environmentID: freshEnvID,
+                    privateKeyBase64: nil,
+                    privateKeyStoredInKeychain: storedInKC,
                     approvedDevices: [],
                     sessions: []
                 )
-                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 if let encoded = try? JSONEncoder().encode(initial) {
-                    try? encoded.write(to: fileURL, options: .atomic)
+                    Self.writePrivateFile(encoded, to: fileURL)
                 }
             }
         } else {
             self.stateFileURL = nil
+            self.hostKeyFileURL = nil
+            self.useKeychainForHostKey = false
+            self.keyStoredInKeychain = false
+            self.canPersistState = false
             self.environmentID = environmentID ?? UUID().uuidString.lowercased()
             self.hostSigningKey = Curve25519.Signing.PrivateKey()
         }
@@ -645,22 +833,182 @@ actor ConnectAuthService {
         return appSupport.appendingPathComponent("DiffCode/Connect", isDirectory: true)
     }
 
+    private static func ensurePrivateDirectory(_ dir: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: 0o700)]
+        )
+        try? fm.setAttributes([.posixPermissions: NSNumber(value: 0o700)], ofItemAtPath: dir.path)
+    }
+
+    private static func enforcePrivateFilePermissions(_ url: URL) {
+        try? FileManager.default.setAttributes([.posixPermissions: NSNumber(value: 0o600)], ofItemAtPath: url.path)
+    }
+
+    @discardableResult
+    private static func writePrivateFile(_ data: Data, to url: URL) -> Bool {
+        let dir = url.deletingLastPathComponent()
+        ensurePrivateDirectory(dir)
+        let tmpURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString.lowercased())")
+        let fd = Darwin.open(tmpURL.path, O_WRONLY | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { return false }
+        var writeSucceeded = true
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var remaining = rawBuf.count
+            var offset = 0
+            while remaining > 0 {
+                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
+                if written <= 0 {
+                    if errno == EINTR { continue }
+                    writeSucceeded = false
+                    break
+                }
+                offset += written
+                remaining -= written
+            }
+        }
+        _ = Darwin.fchmod(fd, S_IRUSR | S_IWUSR)
+        _ = Darwin.close(fd)
+        guard writeSucceeded else {
+            try? FileManager.default.removeItem(at: tmpURL)
+            return false
+        }
+        if Darwin.rename(tmpURL.path, url.path) != 0 {
+            try? FileManager.default.removeItem(at: tmpURL)
+            return false
+        }
+        enforcePrivateFilePermissions(url)
+        return true
+    }
+
+    private static func backupCorruptStateFile(_ fileURL: URL, rawData: Data) {
+        let ts = Int64(Date().timeIntervalSince1970)
+        let dir = fileURL.deletingLastPathComponent()
+        var backupURL = dir.appendingPathComponent("connect-auth-state.corrupt-\(ts).json")
+        if FileManager.default.fileExists(atPath: backupURL.path) {
+            backupURL = dir.appendingPathComponent("connect-auth-state.corrupt-\(ts)-\(UUID().uuidString.prefix(8).lowercased()).json")
+        }
+        writePrivateFile(rawData, to: backupURL)
+    }
+
+    private static func containsLegacyPlaintextSessionTokens(_ rawData: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+              let sessions = root["sessions"] as? [[String: Any]] else {
+            return false
+        }
+        return sessions.contains { $0["token"] != nil }
+    }
+
+    private static func loadExistingHostKey(
+        persisted: PersistedKeyState,
+        keyFileURL: URL,
+        keychainEligible: Bool
+    ) -> (key: Curve25519.Signing.PrivateKey, fromKeychain: Bool, needsMigration: Bool)? {
+        if persisted.privateKeyStoredInKeychain == true, keychainEligible,
+           let kcData = loadKeyFromKeychain(account: persisted.environmentID),
+           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: kcData) {
+            return (key, true, false)
+        }
+        if let fileKeyData = try? Data(contentsOf: keyFileURL),
+           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: fileKeyData) {
+            enforcePrivateFilePermissions(keyFileURL)
+            return (key, false, false)
+        }
+        if let b64 = persisted.privateKeyBase64,
+           let keyData = Data(base64Encoded: b64),
+           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: keyData) {
+            return (key, false, true)
+        }
+        if keychainEligible,
+           let kcData = loadKeyFromKeychain(account: persisted.environmentID),
+           let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: kcData) {
+            return (key, true, true)
+        }
+        return nil
+    }
+
+    private static func loadKeyFromKeychain(account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data, data.count == 32 else {
+            return nil
+        }
+        return data
+    }
+
+    private static func saveKeyToKeychain(_ keyData: Data, account: String) -> Bool {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: keyData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return true
+        }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = keyData
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
     private func persistState(now: Date = Date()) {
-        guard let stateFileURL else { return }
-        let activeSessions = sessionsByToken.values.filter { session in
+        guard canPersistState, let stateFileURL else { return }
+        if !keyStoredInKeychain, let hostKeyFileURL {
+            if useKeychainForHostKey, Self.saveKeyToKeychain(hostSigningKey.rawRepresentation, account: environmentID) {
+                keyStoredInKeychain = true
+                try? FileManager.default.removeItem(at: hostKeyFileURL)
+            } else if !FileManager.default.fileExists(atPath: hostKeyFileURL.path) {
+                Self.writePrivateFile(hostSigningKey.rawRepresentation, to: hostKeyFileURL)
+            }
+        }
+        let activeSessions = sessionsByTokenHash.values.filter { session in
             let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
             return keepUntil > now
         }
         let snapshot = PersistedKeyState(
             environmentID: environmentID,
-            privateKeyBase64: hostSigningKey.rawRepresentation.base64EncodedString(),
+            privateKeyBase64: nil,
+            privateKeyStoredInKeychain: keyStoredInKeychain,
             approvedDevices: Array(approvedDevicesByThumbprint.values),
             sessions: Array(activeSessions)
         )
-        try? FileManager.default.createDirectory(at: stateFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(snapshot) {
-            try? data.write(to: stateFileURL, options: .atomic)
+            Self.writePrivateFile(data, to: stateFileURL)
         }
+    }
+
+    nonisolated static func hashToken(_ rawToken: String) -> String {
+        ConnectAttachmentStore.sha256Hex(for: Data(rawToken.utf8))
+    }
+
+    func addRevocationObserver(_ handler: @escaping @Sendable (ConnectRevocationEvent) async -> Void) -> UUID {
+        let id = UUID()
+        revocationObservers[id] = handler
+        return id
+    }
+
+    func removeRevocationObserver(id: UUID) {
+        revocationObservers.removeValue(forKey: id)
     }
 
     // MARK: - Host Key & Ed25519 JWT Signing (for Relay / CloudLink)
@@ -696,8 +1044,7 @@ actor ConnectAuthService {
     /// Generates a 12-character code from `23456789ABCDEFGHJKLMNPQRSTUVWXYZ` using cryptographically secure bytes.
     static func generatePairingCode() -> String {
         let alphabet = ConnectAuthConstants.pairingCodeAlphabet
-        var bytes = [UInt8](repeating: 0, count: ConnectAuthConstants.pairingCodeLength)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let bytes = secureRandomBytes(count: ConnectAuthConstants.pairingCodeLength)
         return String(bytes.map { alphabet[Int($0) % alphabet.count] })
     }
 
@@ -744,7 +1091,17 @@ actor ConnectAuthService {
         isCloudConnect: Bool = false,
         now: Date = Date()
     ) -> ConnectPairingCredentialResult {
-        purgeExpired(now: now)
+        purgeExpiredIfNeeded(now: now, force: pairingCredentials.count >= Self.maxPairingCredentials)
+        if pairingCredentials.count >= Self.maxPairingCredentials {
+            let overflow = pairingCredentials.count - Self.maxPairingCredentials + 1
+            let oldestKeys = pairingCredentials
+                .sorted { $0.value.createdAt < $1.value.createdAt }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                pairingCredentials.removeValue(forKey: key)
+            }
+        }
         let code = Self.generatePairingCode()
         let id = UUID().uuidString.lowercased()
         let expiresAt = now.addingTimeInterval(ttl)
@@ -802,9 +1159,18 @@ actor ConnectAuthService {
 
     // MARK: - Device Approval & Management
 
-    func approveConnectDevice(pairingLinkId: String, now: Date = Date()) -> Bool {
+    func approveConnectDevice(
+        pairingLinkId: String,
+        expectedThumbprint: String? = nil,
+        now: Date = Date()
+    ) -> Bool {
         guard let (code, link) = pairingCredentials.first(where: { $0.value.id == pairingLinkId || $0.key == pairingLinkId }),
+              !link.consumed,
+              link.expiresAt > now,
               let thumbprint = link.pendingProofKeyThumbprint else {
+            return false
+        }
+        if let expectedThumbprint, expectedThumbprint != thumbprint {
             return false
         }
         let verificationCode = link.pendingVerificationCode ?? Self.connectDeviceVerificationCode(proofKeyThumbprint: thumbprint)
@@ -819,23 +1185,39 @@ actor ConnectAuthService {
             lastSeenAt: now
         )
         approvedDevicesByThumbprint[thumbprint] = device
+        pairingCredentials[code]?.approvedProofKeyThumbprint = thumbprint
         pairingCredentials[code]?.requiresConnectApproval = false
-        persistState()
+        persistState(now: now)
         return true
     }
 
-    func revokeConnectDevice(proofKeyThumbprint: String) -> Bool {
+    func revokeConnectDevice(proofKeyThumbprint: String) async -> Bool {
         let removedDevice = approvedDevicesByThumbprint.removeValue(forKey: proofKeyThumbprint) != nil
-        var removedSessions = false
-        for (token, session) in sessionsByToken where session.proofKeyThumbprint == proofKeyThumbprint {
-            sessionsByToken.removeValue(forKey: token)
-            removedSessions = true
+        var removedSessionIDs: Set<String> = []
+        for (tokenHash, session) in sessionsByTokenHash where session.proofKeyThumbprint == proofKeyThumbprint {
+            sessionsByTokenHash.removeValue(forKey: tokenHash)
+            removedSessionIDs.insert(session.sessionId)
         }
-        for (oldToken, rotated) in recentlyRotatedTokens where rotated.proofKeyThumbprint == proofKeyThumbprint {
-            recentlyRotatedTokens.removeValue(forKey: oldToken)
+        for (oldTokenHash, rotated) in recentlyRotatedTokens where rotated.proofKeyThumbprint == proofKeyThumbprint || removedSessionIDs.contains(rotated.sessionId) {
+            recentlyRotatedTokens.removeValue(forKey: oldTokenHash)
         }
+        for (ticket, stored) in webSocketTickets where stored.proofKeyThumbprint == proofKeyThumbprint || removedSessionIDs.contains(stored.sessionId) {
+            webSocketTickets.removeValue(forKey: ticket)
+        }
+        for (code, link) in pairingCredentials where link.pendingProofKeyThumbprint == proofKeyThumbprint || link.approvedProofKeyThumbprint == proofKeyThumbprint {
+            pairingCredentials.removeValue(forKey: code)
+        }
+        let removedSessions = !removedSessionIDs.isEmpty
         if removedDevice || removedSessions {
             persistState()
+            let event = ConnectRevocationEvent(
+                proofKeyThumbprint: proofKeyThumbprint,
+                revokedSessionIDs: removedSessionIDs
+            )
+            let observers = Array(revocationObservers.values)
+            for observer in observers {
+                await observer(event)
+            }
         }
         return removedDevice || removedSessions
     }
@@ -914,7 +1296,7 @@ actor ConnectAuthService {
         isHTTPS: Bool = false,
         now: Date = Date()
     ) throws -> ConnectHTTPResponsePayload {
-        purgeExpired(now: now)
+        purgeExpiredIfNeeded(now: now)
         guard let req = try? JSONDecoder().decode(ConnectBrowserSessionRequest.self, from: body) else {
             throw ConnectAuthError.invalidRequest(reason: "invalid_request")
         }
@@ -922,18 +1304,19 @@ actor ConnectAuthService {
         guard var link = pairingCredentials[code], !link.consumed, link.expiresAt > now else {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
         }
-        if link.requiresConnectApproval || link.isCloudConnect {
+        if link.requiresConnectApproval || link.isCloudConnect || link.pendingProofKeyThumbprint != nil || link.approvedProofKeyThumbprint != nil {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "invalid_proof")
         }
         link.consumed = true
         pairingCredentials[code] = link
 
         let token = Self.randomTokenHex(byteCount: 32)
+        let tokenHash = Self.hashToken(token)
         let sessionId = UUID().uuidString.lowercased()
         let expiresAt = now.addingTimeInterval(ConnectAuthConstants.slidingSessionWindow)
         let session = StoredSession(
             sessionId: sessionId,
-            token: token,
+            tokenHash: tokenHash,
             subject: "one-time-token",
             method: .browserSessionCookie,
             scopes: link.scopes,
@@ -943,7 +1326,7 @@ actor ConnectAuthService {
             renewalWindowExpiresAt: nil,
             lastConnectedAt: now
         )
-        sessionsByToken[token] = session
+        sessionsByTokenHash[tokenHash] = session
         persistState(now: now)
 
         let result = ConnectBrowserSessionResult(
@@ -978,7 +1361,7 @@ actor ConnectAuthService {
         requestURL: String,
         now: Date = Date()
     ) throws -> ConnectHTTPResponsePayload {
-        purgeExpired(now: now)
+        purgeExpiredIfNeeded(now: now)
         let form = try ConnectTokenExchangeRequest.decodeFormURLEncoded(body)
         guard form.grant_type == ConnectAuthConstants.tokenExchangeGrantType,
               form.requested_token_type == ConnectAuthConstants.accessTokenType else {
@@ -1017,7 +1400,7 @@ actor ConnectAuthService {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
         }
 
-        var verifiedThumbprint: String?
+        var verifiedProof: ConnectDPoPVerifiedProof?
         if let dpopProof {
             // Note: bootstrap exchange leaves DPoP JTI unconsumed until device approval if pending.
             let proof = try ConnectDPoPVerifier.verify(
@@ -1027,7 +1410,19 @@ actor ConnectAuthService {
                 now: now
             )
             try checkAndRecordReplay(thumbprint: proof.thumbprint, jti: proof.jti, now: now, consume: false)
-            verifiedThumbprint = proof.thumbprint
+            verifiedProof = proof
+        }
+        let verifiedThumbprint = verifiedProof?.thumbprint
+
+        // If this pairing link is already bound to a device thumbprint (pending or approved),
+        // prevent another key from overwriting `pendingProofKeyThumbprint` or preempting redemption.
+        if let boundThumbprint = link.approvedProofKeyThumbprint ?? link.pendingProofKeyThumbprint {
+            guard let thumbprint = verifiedThumbprint else {
+                throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "invalid_proof")
+            }
+            guard thumbprint == boundThumbprint else {
+                throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "key_mismatch")
+            }
         }
 
         // Device approval check for T3 Connect or approval-gated pairing links.
@@ -1037,12 +1432,14 @@ actor ConnectAuthService {
                 throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "invalid_proof")
             }
             if approvedDevicesByThumbprint[thumbprint] == nil {
-                let verificationCode = Self.connectDeviceVerificationCode(proofKeyThumbprint: thumbprint)
-                link.pendingProofKeyThumbprint = thumbprint
-                link.pendingVerificationCode = verificationCode
-                link.pendingDeviceName = form.client_label ?? link.label ?? "T3 Mobile"
-                link.pendingPlatform = form.client_device_type ?? form.client_os ?? "mobile"
-                pairingCredentials[code] = link
+                let verificationCode = link.pendingVerificationCode ?? Self.connectDeviceVerificationCode(proofKeyThumbprint: thumbprint)
+                if link.pendingProofKeyThumbprint == nil {
+                    link.pendingProofKeyThumbprint = thumbprint
+                    link.pendingVerificationCode = verificationCode
+                    link.pendingDeviceName = form.client_label ?? link.label ?? "T3 Mobile"
+                    link.pendingPlatform = form.client_device_type ?? form.client_os ?? "mobile"
+                    pairingCredentials[code] = link
+                }
                 throw ConnectAuthError.connectApprovalPending(
                     traceId: UUID().uuidString.lowercased(),
                     verificationCode: verificationCode
@@ -1051,14 +1448,7 @@ actor ConnectAuthService {
         }
 
         // Consume the one-time credential and record DPoP replay marker if present.
-        if let dpopProof, let thumbprint = verifiedThumbprint {
-            let proof = try ConnectDPoPVerifier.verify(
-                proof: dpopProof,
-                method: "POST",
-                url: requestURL,
-                now: now,
-                expectedThumbprint: thumbprint
-            )
+        if let proof = verifiedProof {
             try checkAndRecordReplay(thumbprint: proof.thumbprint, jti: proof.jti, now: now, consume: true)
         }
 
@@ -1081,11 +1471,12 @@ actor ConnectAuthService {
 
         let isDPoP = verifiedThumbprint != nil
         let token = Self.randomTokenHex(byteCount: 32)
+        let tokenHash = Self.hashToken(token)
         let expiresAt = now.addingTimeInterval(ConnectAuthConstants.accessTokenTTL)
         let renewalWindow = isDPoP ? now.addingTimeInterval(ConnectAuthConstants.slidingSessionWindow) : nil
         let session = StoredSession(
             sessionId: UUID().uuidString.lowercased(),
-            token: token,
+            tokenHash: tokenHash,
             subject: link.isCloudConnect ? "cloud-connect" : "one-time-token",
             method: isDPoP ? .dpopAccessToken : .bearerAccessToken,
             scopes: grantedScopes,
@@ -1095,7 +1486,7 @@ actor ConnectAuthService {
             renewalWindowExpiresAt: renewalWindow,
             lastConnectedAt: now
         )
-        sessionsByToken[token] = session
+        sessionsByTokenHash[tokenHash] = session
 
         if let thumbprint = verifiedThumbprint, approvedDevicesByThumbprint[thumbprint] == nil {
             approvedDevicesByThumbprint[thumbprint] = ConnectedClientDevice(
@@ -1111,7 +1502,7 @@ actor ConnectAuthService {
         }
         persistState(now: now)
 
-        return try makeAccessTokenHTTPResponse(session: session, now: now)
+        return try makeAccessTokenHTTPResponse(session: session, rawAccessToken: token, now: now)
     }
 
     private func renewDPoPAccessToken(
@@ -1123,21 +1514,22 @@ actor ConnectAuthService {
         if form.scope != nil {
             throw ConnectAuthError.invalidRequest(reason: "invalid_scope")
         }
-        let existingSession = sessionsByToken[form.subject_token]
-        let graceSession: StoredSession? = {
+        let subjectHash = Self.hashToken(form.subject_token)
+        let existingSession = sessionsByTokenHash[subjectHash]
+        let graceMatch: (session: StoredSession, replacementRawToken: String)? = {
             guard existingSession == nil,
-                  let rotated = recentlyRotatedTokens[form.subject_token],
-                  rotated.graceExpiresAt > now else {
+                  let rotated = recentlyRotatedTokens[subjectHash],
+                  rotated.graceExpiresAt > now,
+                  let active = sessionsByTokenHash.values.first(where: {
+                      $0.sessionId == rotated.sessionId &&
+                      $0.proofKeyThumbprint == rotated.proofKeyThumbprint &&
+                      ($0.renewalWindowExpiresAt ?? .distantPast) > now
+                  }) else {
                 return nil
             }
-            return sessionsByToken.values.first(where: {
-                $0.sessionId == rotated.sessionId &&
-                $0.proofKeyThumbprint == rotated.proofKeyThumbprint &&
-                ($0.renewalWindowExpiresAt ?? .distantPast) > now
-            })
+            return (active, rotated.replacementRawToken)
         }()
-        let isGraceHit = (existingSession == nil && graceSession != nil)
-        guard let targetSession = existingSession ?? graceSession,
+        guard let targetSession = existingSession ?? graceMatch?.session,
               let thumbprint = targetSession.proofKeyThumbprint,
               let renewalEnd = targetSession.renewalWindowExpiresAt,
               renewalEnd > now else {
@@ -1154,27 +1546,38 @@ actor ConnectAuthService {
         try checkAndRecordReplay(thumbprint: proof.thumbprint, jti: proof.jti, now: now, consume: true)
 
         let responseSession: StoredSession
-        if isGraceHit {
-            var active = targetSession
+        let responseRawToken: String
+        if let graceMatch {
+            var active = graceMatch.session
             active.lastConnectedAt = now
-            sessionsByToken[active.token] = active
+            sessionsByTokenHash[active.tokenHash] = active
             responseSession = active
+            responseRawToken = graceMatch.replacementRawToken
         } else {
             // Rotate access token, slide the 30-day renewal window forward, and keep a short grace window
             // so concurrent or retried renewal requests still holding the prior token remain idempotent.
-            sessionsByToken.removeValue(forKey: form.subject_token)
-            recentlyRotatedTokens[form.subject_token] = RecentlyRotatedToken(
+            sessionsByTokenHash.removeValue(forKey: subjectHash)
+            let newToken = Self.randomTokenHex(byteCount: 32)
+            let newTokenHash = Self.hashToken(newToken)
+            if recentlyRotatedTokens.count >= Self.maxRecentlyRotatedTokens {
+                purgeExpiredIfNeeded(now: now, force: true)
+                if recentlyRotatedTokens.count >= Self.maxRecentlyRotatedTokens,
+                   let oldest = recentlyRotatedTokens.min(by: { $0.value.graceExpiresAt < $1.value.graceExpiresAt })?.key {
+                    recentlyRotatedTokens.removeValue(forKey: oldest)
+                }
+            }
+            recentlyRotatedTokens[subjectHash] = RecentlyRotatedToken(
                 sessionId: targetSession.sessionId,
                 proofKeyThumbprint: thumbprint,
+                replacementRawToken: newToken,
                 graceExpiresAt: now.addingTimeInterval(ConnectAuthConstants.tokenRotationGraceWindow)
             )
-            let newToken = Self.randomTokenHex(byteCount: 32)
             let newExpiresAt = now.addingTimeInterval(ConnectAuthConstants.accessTokenTTL)
             let newRenewalEnd = now.addingTimeInterval(ConnectAuthConstants.slidingSessionWindow)
             let renewedScopes = Self.upgradingStandardScopesIfNeeded(targetSession.scopes)
             let renewedSession = StoredSession(
                 sessionId: targetSession.sessionId,
-                token: newToken,
+                tokenHash: newTokenHash,
                 subject: targetSession.subject,
                 method: .dpopAccessToken,
                 scopes: renewedScopes,
@@ -1184,21 +1587,26 @@ actor ConnectAuthService {
                 renewalWindowExpiresAt: newRenewalEnd,
                 lastConnectedAt: now
             )
-            sessionsByToken[newToken] = renewedSession
+            sessionsByTokenHash[newTokenHash] = renewedSession
             responseSession = renewedSession
+            responseRawToken = newToken
         }
         if var device = approvedDevicesByThumbprint[thumbprint] {
             device.lastSeenAt = now
             approvedDevicesByThumbprint[thumbprint] = device
         }
         persistState(now: now)
-        return try makeAccessTokenHTTPResponse(session: responseSession, now: now)
+        return try makeAccessTokenHTTPResponse(session: responseSession, rawAccessToken: responseRawToken, now: now)
     }
 
-    private func makeAccessTokenHTTPResponse(session: StoredSession, now: Date) throws -> ConnectHTTPResponsePayload {
+    private func makeAccessTokenHTTPResponse(
+        session: StoredSession,
+        rawAccessToken: String,
+        now: Date
+    ) throws -> ConnectHTTPResponsePayload {
         let expiresIn = max(0, Int(session.expiresAt.timeIntervalSince(now)))
         let result = ConnectAccessTokenResult(
-            access_token: session.token,
+            access_token: rawAccessToken,
             issued_token_type: ConnectAuthConstants.accessTokenType,
             token_type: session.proofKeyThumbprint != nil ? "DPoP" : "Bearer",
             expires_in: expiresIn,
@@ -1222,7 +1630,17 @@ actor ConnectAuthService {
         use: ConnectWebSocketTicketUse? = nil,
         now: Date = Date()
     ) -> ConnectWebSocketTicketResult {
-        purgeExpired(now: now)
+        purgeExpiredIfNeeded(now: now, force: webSocketTickets.count >= Self.maxWebSocketTickets)
+        if webSocketTickets.count >= Self.maxWebSocketTickets {
+            let overflow = webSocketTickets.count - Self.maxWebSocketTickets + 1
+            let oldestKeys = webSocketTickets
+                .sorted { $0.value.expiresAt < $1.value.expiresAt }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                webSocketTickets.removeValue(forKey: key)
+            }
+        }
         let ticket = Self.randomTokenHex(byteCount: 24)
         let expiresAt = now.addingTimeInterval(ConnectAuthConstants.webSocketTicketTTL)
         let boundThumbprint: String?
@@ -1252,13 +1670,15 @@ actor ConnectAuthService {
         url: String,
         now: Date = Date()
     ) throws -> ConnectAuthenticatedPrincipal {
-        purgeExpired(now: now)
+        purgeExpiredIfNeeded(now: now)
         if let authHeader = Self.headerValue("authorization", in: headers) {
             if authHeader.lowercased().hasPrefix("dpop ") {
                 let token = String(authHeader.dropFirst(5)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tokenHash = Self.hashToken(token)
                 guard !token.isEmpty,
-                      var session = sessionsByToken[token],
+                      var session = sessionsByTokenHash[tokenHash],
                       session.expiresAt > now,
+                      session.method == .dpopAccessToken,
                       let thumbprint = session.proofKeyThumbprint else {
                     throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
                 }
@@ -1273,28 +1693,36 @@ actor ConnectAuthService {
                 )
                 try checkAndRecordReplay(thumbprint: proof.thumbprint, jti: proof.jti, now: now, consume: true)
                 session.lastConnectedAt = now
-                sessionsByToken[token] = session
+                sessionsByTokenHash[tokenHash] = session
                 return Self.principal(from: session)
             } else if authHeader.lowercased().hasPrefix("bearer ") {
                 let token = String(authHeader.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tokenHash = Self.hashToken(token)
                 guard !token.isEmpty,
-                      var session = sessionsByToken[token],
+                      var session = sessionsByTokenHash[tokenHash],
                       session.expiresAt > now,
+                      session.method == .bearerAccessToken,
                       session.proofKeyThumbprint == nil else {
                     throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
                 }
                 session.lastConnectedAt = now
-                sessionsByToken[token] = session
+                sessionsByTokenHash[tokenHash] = session
                 return Self.principal(from: session)
             }
         }
 
         if let cookieHeader = Self.headerValue("cookie", in: headers),
            let cookieToken = Self.extractCookie(named: ConnectAuthConstants.sessionCookieName, from: cookieHeader),
-           var session = sessionsByToken[cookieToken],
-           session.expiresAt > now {
+           !cookieToken.isEmpty {
+            let tokenHash = Self.hashToken(cookieToken)
+            guard var session = sessionsByTokenHash[tokenHash],
+                  session.expiresAt > now,
+                  session.method == .browserSessionCookie,
+                  session.proofKeyThumbprint == nil else {
+                throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
+            }
             session.lastConnectedAt = now
-            sessionsByToken[cookieToken] = session
+            sessionsByTokenHash[tokenHash] = session
             return Self.principal(from: session)
         }
 
@@ -1311,7 +1739,7 @@ actor ConnectAuthService {
         use: ConnectWebSocketTicketUse = .rpc,
         now: Date = Date()
     ) throws -> ConnectAuthenticatedPrincipal {
-        purgeExpired(now: now)
+        purgeExpiredIfNeeded(now: now)
         if let ticket = wsTicket?.trimmingCharacters(in: .whitespacesAndNewlines), !ticket.isEmpty {
             guard let storedTicket = webSocketTickets[ticket], storedTicket.expiresAt > now else {
                 throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
@@ -1319,7 +1747,7 @@ actor ConnectAuthService {
             if let ticketUse = storedTicket.use, ticketUse != use {
                 throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
             }
-            guard var session = sessionsByToken.values.first(where: { $0.sessionId == storedTicket.sessionId }),
+            guard var session = sessionsByTokenHash.values.first(where: { $0.sessionId == storedTicket.sessionId }),
                   session.expiresAt > now else {
                 throw ConnectAuthError.invalidCredential(reason: "invalid_credential")
             }
@@ -1346,7 +1774,7 @@ actor ConnectAuthService {
             }
 
             session.lastConnectedAt = now
-            sessionsByToken[session.token] = session
+            sessionsByTokenHash[session.tokenHash] = session
             return Self.principal(from: session)
         }
 
@@ -1369,21 +1797,55 @@ actor ConnectAuthService {
 
     private func checkAndRecordReplay(thumbprint: String, jti: String, now: Date, consume: Bool) throws {
         let key = "\(thumbprint):\(jti)"
+        let replayTTL = Double(ConnectAuthConstants.dpopMaxClockSkewSeconds * 2)
         if let seenAt = consumedDPoPJTIs[key],
-           now.timeIntervalSince(seenAt) <= Double(ConnectAuthConstants.dpopMaxClockSkewSeconds * 2) {
+           now.timeIntervalSince(seenAt) <= replayTTL {
             throw ConnectAuthError.invalidCredential(reason: "invalid_credential", dpopFailureReason: "replay")
         }
         if consume {
+            if consumedDPoPJTIs.count >= Self.maxConsumedDPoPJTIs {
+                purgeExpiredIfNeeded(now: now, force: true)
+                if consumedDPoPJTIs.count >= Self.maxConsumedDPoPJTIs {
+                    let dropCount = max(1, Self.maxConsumedDPoPJTIs / 4)
+                    let oldest = consumedDPoPJTIs
+                        .sorted { $0.value < $1.value }
+                        .prefix(dropCount)
+                        .map(\.key)
+                    for k in oldest {
+                        consumedDPoPJTIs.removeValue(forKey: k)
+                    }
+                }
+            }
             consumedDPoPJTIs[key] = now
         }
     }
 
-    private func purgeExpired(now: Date) {
+    private func purgeExpiredIfNeeded(now: Date, force: Bool = false) {
+        if !force,
+           abs(now.timeIntervalSince(lastPurgeAt)) < Self.minPurgeInterval,
+           consumedDPoPJTIs.count < Self.maxConsumedDPoPJTIs {
+            return
+        }
+        lastPurgeAt = now
+
         let replayTTL = Double(ConnectAuthConstants.dpopMaxClockSkewSeconds * 2)
-        consumedDPoPJTIs = consumedDPoPJTIs.filter { now.timeIntervalSince($0.value) <= replayTTL }
-        recentlyRotatedTokens = recentlyRotatedTokens.filter { $0.value.graceExpiresAt > now }
-        webSocketTickets = webSocketTickets.filter { $0.value.expiresAt > now }
-        pairingCredentials = pairingCredentials.filter { !$0.value.consumed && $0.value.expiresAt > now }
+        let expiredJTIs = consumedDPoPJTIs.compactMap { now.timeIntervalSince($0.value) > replayTTL ? $0.key : nil }
+        for k in expiredJTIs { consumedDPoPJTIs.removeValue(forKey: k) }
+
+        let expiredRotated = recentlyRotatedTokens.compactMap { $0.value.graceExpiresAt <= now ? $0.key : nil }
+        for k in expiredRotated { recentlyRotatedTokens.removeValue(forKey: k) }
+
+        let expiredTickets = webSocketTickets.compactMap { $0.value.expiresAt <= now ? $0.key : nil }
+        for k in expiredTickets { webSocketTickets.removeValue(forKey: k) }
+
+        let expiredPairings = pairingCredentials.compactMap { ($0.value.consumed || $0.value.expiresAt <= now) ? $0.key : nil }
+        for k in expiredPairings { pairingCredentials.removeValue(forKey: k) }
+
+        let expiredSessions = sessionsByTokenHash.compactMap { key, session -> String? in
+            let keepUntil = max(session.expiresAt, session.renewalWindowExpiresAt ?? session.expiresAt)
+            return keepUntil <= now ? key : nil
+        }
+        for k in expiredSessions { sessionsByTokenHash.removeValue(forKey: k) }
     }
 
     private static func principal(from session: StoredSession) -> ConnectAuthenticatedPrincipal {
@@ -1399,6 +1861,7 @@ actor ConnectAuthService {
 
     static func headerValue(_ name: String, in headers: [String: String]) -> String? {
         let lower = name.lowercased()
+        if let exact = headers[lower] { return exact }
         for (key, value) in headers where key.lowercased() == lower {
             return value
         }
@@ -1416,15 +1879,33 @@ actor ConnectAuthService {
         return nil
     }
 
+    private final class LockedCookieDateFormatter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let formatter: DateFormatter
+
+        init() {
+            let fmt = DateFormatter()
+            fmt.locale = Locale(identifier: "en_US_POSIX")
+            fmt.timeZone = TimeZone(secondsFromGMT: 0)
+            fmt.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+            self.formatter = fmt
+        }
+
+        func string(from date: Date) -> String {
+            lock.lock()
+            defer { lock.unlock() }
+            return formatter.string(from: date)
+        }
+    }
+
+    private static let cookieDateFormatter = LockedCookieDateFormatter()
+
     static func buildSessionCookieHeader(token: String, expiresAt: Date, secure: Bool) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let expiresFormatted = cookieDateFormatter.string(from: expiresAt)
         var parts = [
             "\(ConnectAuthConstants.sessionCookieName)=\(token)",
             "Path=/",
-            "Expires=\(formatter.string(from: expiresAt))",
+            "Expires=\(expiresFormatted)",
             "HttpOnly",
             "SameSite=Lax",
         ]
@@ -1434,9 +1915,22 @@ actor ConnectAuthService {
         return parts.joined(separator: "; ")
     }
 
+    private static func secureRandomBytes(count: Int) -> [UInt8] {
+        guard count > 0 else { return [] }
+        var bytes = [UInt8](repeating: 0, count: count)
+        let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        if status == errSecSuccess {
+            return bytes
+        }
+        var rng = SystemRandomNumberGenerator()
+        for idx in 0..<count {
+            bytes[idx] = UInt8.random(in: 0...255, using: &rng)
+        }
+        return bytes
+    }
+
     static func randomTokenHex(byteCount: Int) -> String {
-        var bytes = [UInt8](repeating: 0, count: byteCount)
-        _ = SecRandomCopyBytes(kSecRandomDefault, byteCount, &bytes)
+        let bytes = secureRandomBytes(count: byteCount)
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
