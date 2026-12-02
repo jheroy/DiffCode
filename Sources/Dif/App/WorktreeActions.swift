@@ -1,6 +1,19 @@
 import AppKit
 import Foundation
 
+@MainActor
+private enum WorktreeMergeInspectionGate {
+    static var activeProjectIDs: Set<UUID> = []
+}
+
+private struct WorktreeMergeContext {
+    let project: Project
+    let parentURL: URL
+    let parentProject: Project?
+    let sourceBranch: String
+    let targetBranch: String
+}
+
 /// Creating and removing linked Git work trees from the sidebar.
 extension AppStore {
     /// Opens the New Worktree dialog targeting `project`'s main repository.
@@ -179,6 +192,636 @@ extension AppStore {
         return projects.first(where: { Self.canonicalPath($0.url) == targetKey })
     }
 
+    /// Inspects a linked work tree and guides the user through merging its committed history back into
+    /// its original (base) branch, showing the target branch and the commits to be merged.
+    /// If the work tree has no remaining uncommitted changes after the merge, prompts to delete the work tree and branch.
+    func mergeWorktreeIntoBaseBranch(_ project: Project) {
+        guard project.worktreeOf != nil, !project.needsAccess, !gitMissing else { return }
+        if let operation = project.status.operation {
+            showToast(L("Finish or abort the \(operation.command) in this work tree first",
+                        "请先完成或中止当前工作树中正在进行的 \(operation.command)"))
+            return
+        }
+        if let running = project.activity {
+            showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+            return
+        }
+        let parentProject = project.worktreeOf.flatMap { self.project($0) }
+        if let parentProject {
+            if parentProject.needsAccess {
+                showToast(L("Grant folder access to “\(parentProject.name)” first",
+                            "请先为「\(parentProject.name)」授权文件夹访问权限"))
+                return
+            }
+            if let running = parentProject.activity {
+                showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+                return
+            }
+        }
+        guard viewer.saveEdits() else { return }
+        guard WorktreeMergeInspectionGate.activeProjectIDs.insert(project.id).inserted else { return }
+
+        Task { @MainActor [weak self] in
+            defer { WorktreeMergeInspectionGate.activeProjectIDs.remove(project.id) }
+            guard let self else { return }
+            guard let parentURL = await self.resolveParentWorktreeURL(for: project, parentProject: parentProject) else {
+                self.showToast(L("Could not locate the main repository for this work tree",
+                                 "无法找到该工作树对应的主仓库"))
+                return
+            }
+
+            let inspection: WorktreeMergeInspection
+            do {
+                inspection = try await Worktree.inspectMerge(worktreeURL: project.url, repoRoot: parentURL)
+            } catch {
+                self.showFailure(
+                    L("Could not inspect work tree “\(project.name)” before merging",
+                      "合并前无法检查工作树“\(project.name)”的状态"),
+                    error
+                )
+                return
+            }
+
+            if let sourceOp = inspection.sourceOperation {
+                self.showToast(L("Finish or abort the \(sourceOp.command) in this work tree first",
+                                 "请先完成或中止当前工作树中正在进行的 \(sourceOp.command)"))
+                return
+            }
+            guard let sourceBranch = inspection.sourceBranch else {
+                self.showToast(L("No branch is checked out in this work tree (detached HEAD)",
+                                 "当前工作树不在任何分支上（游离 HEAD），无法合并"))
+                return
+            }
+            guard let targetBranch = inspection.targetBranch else {
+                self.showToast(L("Could not find an original branch to merge into",
+                                 "找不到可合并的目标原分支"))
+                return
+            }
+            if let operation = inspection.targetOperation {
+                self.showToast(L("Finish or abort the \(operation.command) in “\(targetBranch)” first",
+                                 "请先完成或中止「\(targetBranch)」中正在进行的 \(operation.command)"))
+                return
+            }
+
+            let targetProject = self.projectForWorktreeURL(inspection.targetWorktreeURL)
+            if let targetProject {
+                if targetProject.needsAccess {
+                    self.showToast(L("Grant folder access to “\(targetProject.name)” first",
+                                     "请先为「\(targetProject.name)」授权文件夹访问权限"))
+                    return
+                }
+                if let running = targetProject.activity {
+                    self.showToast(L("Wait for “\(running)” to finish", "请等“\(running)”完成"))
+                    return
+                }
+            }
+
+            let context = WorktreeMergeContext(
+                project: project,
+                parentURL: parentURL,
+                parentProject: parentProject,
+                sourceBranch: sourceBranch,
+                targetBranch: targetBranch
+            )
+
+            // Nothing new to merge: if the work tree is completely clean, offer to clean up right away.
+            if inspection.commitsToMerge == 0 {
+                if !inspection.hasUncommittedChanges {
+                    self.promptDeleteWorktreeAfterMerge(
+                        context,
+                        outcome: .upToDate,
+                        headMove: nil,
+                        targetProject: targetProject
+                    )
+                } else {
+                    self.showToast(self.upToDateDirtyToastMessage(
+                        sourceBranch: sourceBranch,
+                        targetBranch: targetBranch,
+                        remainingChanges: inspection.uncommittedChangeCount
+                    ))
+                }
+                return
+            }
+
+            self.presentMergeWorktreeConfirmation(context, inspection: inspection)
+        }
+    }
+
+    private func presentMergeWorktreeConfirmation(
+        _ context: WorktreeMergeContext,
+        inspection: WorktreeMergeInspection
+    ) {
+        let count = inspection.commitsToMerge
+        let commitPhraseEn = count == 1 ? "1 commit" : "\(count) commits"
+        let hasCommitPreview = !inspection.commits.isEmpty
+        let listSuffixEn = hasCommitPreview ? " The following commits will be merged:" : ""
+        let listSuffixZh = hasCommitPreview ? "以下提交将被合并：" : ""
+
+        let message: String
+        switch inspection.targetSource {
+        case .recorded:
+            message = L(
+                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into original branch \"\(context.targetBranch)\".\(listSuffixEn)",
+                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到原分支「\(context.targetBranch)」。\(listSuffixZh)"
+            )
+        case .mainWorktree:
+            message = L(
+                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into branch \"\(context.targetBranch)\" (currently checked out in the main repository).\(listSuffixEn)",
+                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到主仓库当前分支「\(context.targetBranch)」。\(listSuffixZh)"
+            )
+        case .defaultBranch:
+            message = L(
+                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into default branch \"\(context.targetBranch)\".\(listSuffixEn)",
+                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到默认分支「\(context.targetBranch)」。\(listSuffixZh)"
+            )
+        case .fallback, .none:
+            message = L(
+                "Merge \(commitPhraseEn) from \"\(context.sourceBranch)\" into branch \"\(context.targetBranch)\".\(listSuffixEn)",
+                "将分支「\(context.sourceBranch)」上的 \(count) 个提交合并到分支「\(context.targetBranch)」。\(listSuffixZh)"
+            )
+        }
+
+        var request = DialogRequest(
+            style: .info,
+            symbol: "arrow.triangle.merge",
+            title: L("Merge “\(context.sourceBranch)” into “\(context.targetBranch)”?",
+                     "将「\(context.sourceBranch)」合并到「\(context.targetBranch)」？"),
+            message: message,
+            confirmTitle: L("Merge", "合并")
+        )
+
+        var warnings: [String] = []
+        if inspection.targetSource == .fallback {
+            warnings.append(L(
+                "No original branch was recorded for this work tree. DiffCode selected the most recently active branch \"\(context.targetBranch)\" — please double-check the merge target.",
+                "该工作树未记录原分支，当前自动选择了最近活跃的分支「\(context.targetBranch)」，请确认合并目标无误。"
+            ))
+        }
+        if inspection.hasUncommittedChanges {
+            let dirtyCount = inspection.uncommittedChangeCount
+            warnings.append(L(
+                dirtyCount == 1
+                    ? "This work tree still has 1 uncommitted change. Only committed changes listed below will be merged; the uncommitted change will remain in this work tree."
+                    : "This work tree still has \(dirtyCount) uncommitted changes. Only committed changes listed below will be merged; uncommitted changes will remain in this work tree.",
+                "当前工作树仍有 \(dirtyCount) 项未提交改动。本次只会合并下方列出的已提交内容，未提交改动会保留在当前工作树中。"
+            ))
+        }
+        request.warnings = warnings
+
+        let previewLimit = 6
+        if !inspection.commits.isEmpty {
+            request.items = inspection.commits.prefix(previewLimit).map { commit in
+                DialogRequest.Item(
+                    title: commit.subject,
+                    detail: commit.shortHash,
+                    symbol: "smallcircle.filled.circle"
+                )
+            }
+            request.hiddenCount = max(0, count - request.items.count)
+        }
+
+        request.onConfirm = { [weak self] in
+            self?.performMergeWorktreeIntoBaseBranch(
+                context,
+                preferredActivityTargetURL: inspection.targetWorktreeURL,
+                autostash: false
+            )
+        }
+        ask(request)
+    }
+
+    private func performMergeWorktreeIntoBaseBranch(
+        _ context: WorktreeMergeContext,
+        preferredActivityTargetURL: URL? = nil,
+        autostash: Bool
+    ) {
+        // Prefer the observed target work tree (e.g. a sibling work tree) for spinner/activity locking;
+        // the underlying merge still re-resolves the live target work tree right before running Git.
+        let activityOwner = projectForWorktreeURL(preferredActivityTargetURL) ?? context.parentProject ?? context.project
+        runActivity(
+            L("Merging \(context.sourceBranch) into \(context.targetBranch)…",
+              "正在将「\(context.sourceBranch)」合并到「\(context.targetBranch)」…"),
+            in: activityOwner
+        ) { [weak self] in
+            do {
+                let result = try await Worktree.mergeIntoBaseBranch(
+                    worktreeURL: context.project.url,
+                    repoRoot: context.parentURL,
+                    sourceBranch: context.sourceBranch,
+                    targetBranch: context.targetBranch,
+                    autostash: autostash
+                )
+                guard let self else { return }
+                let liveTargetProject = self.projectForWorktreeURL(result.targetWorktreeURL)
+                self.refreshProjectsAfterWorktreeMerge(
+                    worktreeProject: context.project,
+                    targetProject: liveTargetProject,
+                    parentProject: context.parentProject
+                )
+
+                if result.isWorktreeClean {
+                    self.promptDeleteWorktreeAfterMerge(
+                        context,
+                        outcome: result.outcome,
+                        headMove: result.headMove,
+                        targetProject: liveTargetProject
+                    )
+                } else {
+                    self.announceWorktreeMergeWithRemainingChanges(
+                        result,
+                        targetProject: liveTargetProject
+                    )
+                }
+            } catch {
+                guard let self else { return }
+                let failedTargetURL: URL?
+                if case Worktree.MergeError.checkedOutMergeFailed(let targetDir, _) = error {
+                    failedTargetURL = targetDir
+                } else {
+                    failedTargetURL = nil
+                }
+                let liveTargetProject = self.projectForWorktreeURL(failedTargetURL)
+                self.refreshProjectsAfterWorktreeMerge(
+                    worktreeProject: context.project,
+                    targetProject: liveTargetProject,
+                    parentProject: context.parentProject
+                )
+                await self.reportWorktreeMergeFailure(
+                    error,
+                    context: context,
+                    autostash: autostash
+                )
+            }
+        }
+    }
+
+    private func refreshProjectsAfterWorktreeMerge(
+        worktreeProject: Project,
+        targetProject: Project?,
+        parentProject: Project?
+    ) {
+        var refreshed = Set<UUID>()
+        for candidate in [targetProject, parentProject, worktreeProject] {
+            guard let candidate,
+                  refreshed.insert(candidate.id).inserted,
+                  projects.contains(where: { $0.id == candidate.id }) else { continue }
+            afterBranchesChanged(candidate)
+        }
+    }
+
+    private func upToDateDirtyToastMessage(
+        sourceBranch: String,
+        targetBranch: String,
+        remainingChanges: Int
+    ) -> String {
+        L(
+            remainingChanges == 1
+                ? "“\(targetBranch)” already has all commits from “\(sourceBranch)” (1 uncommitted change remains in work tree)"
+                : "“\(targetBranch)” already has all commits from “\(sourceBranch)” (\(remainingChanges) uncommitted changes remain in work tree)",
+            "「\(targetBranch)」已包含「\(sourceBranch)」的全部提交（工作树仍有 \(remainingChanges) 项未提交改动，已保留）"
+        )
+    }
+
+    private func announceWorktreeMergeWithRemainingChanges(
+        _ result: WorktreeMergeResult,
+        targetProject: Project?
+    ) {
+        let summary: String
+        if let count = result.remainingUncommittedChanges {
+            switch result.outcome {
+            case .upToDate:
+                summary = upToDateDirtyToastMessage(
+                    sourceBranch: result.sourceBranch,
+                    targetBranch: result.targetBranch,
+                    remainingChanges: count
+                )
+            case .fastForward:
+                summary = L(
+                    count == 1
+                        ? "Merged “\(result.sourceBranch)” into “\(result.targetBranch)” · fast-forward (1 uncommitted change remains)"
+                        : "Merged “\(result.sourceBranch)” into “\(result.targetBranch)” · fast-forward (\(count) uncommitted changes remain)",
+                    "已将「\(result.sourceBranch)」合并到「\(result.targetBranch)」· 快进（工作树仍有 \(count) 项未提交改动，已保留）"
+                )
+            case .merged:
+                summary = L(
+                    count == 1
+                        ? "Merged “\(result.sourceBranch)” into “\(result.targetBranch)” (1 uncommitted change remains)"
+                        : "Merged “\(result.sourceBranch)” into “\(result.targetBranch)” (\(count) uncommitted changes remain)",
+                    "已将「\(result.sourceBranch)」合并到「\(result.targetBranch)」（工作树仍有 \(count) 项未提交改动，已保留）"
+                )
+            }
+        } else {
+            // Post-merge status check could not be completed: report merge success without prompting deletion.
+            switch result.outcome {
+            case .upToDate:
+                summary = L(
+                    "“\(result.targetBranch)” already has all commits from “\(result.sourceBranch)”",
+                    "「\(result.targetBranch)」已包含「\(result.sourceBranch)」的全部提交"
+                )
+            case .fastForward:
+                summary = L(
+                    "Merged “\(result.sourceBranch)” into “\(result.targetBranch)” · fast-forward",
+                    "已将「\(result.sourceBranch)」合并到「\(result.targetBranch)」· 快进"
+                )
+            case .merged:
+                summary = L(
+                    "Merged “\(result.sourceBranch)” into “\(result.targetBranch)”",
+                    "已将「\(result.sourceBranch)」合并到「\(result.targetBranch)」"
+                )
+            }
+        }
+        if let move = result.headMove, move.before != move.after, let targetProject {
+            showToast(summary, action: ToastAction(title: L("Undo", "撤销")) { [weak self] in
+                self?.undo(move, in: targetProject)
+            })
+        } else {
+            showToast(summary)
+        }
+    }
+
+    private func promptDeleteWorktreeAfterMerge(
+        _ context: WorktreeMergeContext,
+        outcome: Git.MergeOutcome,
+        headMove: HeadMove?,
+        targetProject: Project?
+    ) {
+        let title: String
+        let message: String
+        switch outcome {
+        case .upToDate:
+            title = L("Already merged into “\(context.targetBranch)”", "已全部合并到「\(context.targetBranch)」")
+            message = L(
+                "\"\(context.targetBranch)\" already includes all commits from \"\(context.sourceBranch)\", and this work tree has no remaining changes. Delete the work tree and branch now?\n\n\(context.project.url.path)",
+                "「\(context.targetBranch)」已包含分支「\(context.sourceBranch)」的全部提交，且当前工作区内没有任何改动。是否现在删除该工作树和分支？\n\n\(context.project.url.path)"
+            )
+        case .fastForward:
+            title = L("Merged into “\(context.targetBranch)”", "已合并到「\(context.targetBranch)」")
+            message = L(
+                "Committed changes from \"\(context.sourceBranch)\" were fast-forward merged into \"\(context.targetBranch)\", and this work tree has no remaining changes. Delete the work tree and branch now?\n\n\(context.project.url.path)",
+                "分支「\(context.sourceBranch)」的提交已快进合并到「\(context.targetBranch)」，且当前工作区内没有任何改动。是否现在删除该工作树和分支？\n\n\(context.project.url.path)"
+            )
+        case .merged:
+            title = L("Merged into “\(context.targetBranch)”", "已合并到「\(context.targetBranch)」")
+            message = L(
+                "Committed changes from \"\(context.sourceBranch)\" have been merged into \"\(context.targetBranch)\", and this work tree has no remaining changes. Delete the work tree and branch now?\n\n\(context.project.url.path)",
+                "分支「\(context.sourceBranch)」的提交已合并到「\(context.targetBranch)」，且当前工作区内没有任何改动。是否现在删除该工作树和分支？\n\n\(context.project.url.path)"
+            )
+        }
+
+        var request = DialogRequest(
+            style: .info,
+            symbol: "checkmark.circle",
+            title: title,
+            message: message,
+            confirmTitle: L("Delete", "删除"),
+            cancelTitle: L("Keep", "保留")
+        )
+        request.option = .init(
+            title: L("Also delete branch \"\(context.sourceBranch)\"", "同时删除分支「\(context.sourceBranch)」"),
+            isOn: true,
+            required: false
+        )
+        request.onAnswer = { [weak self] answer in
+            let branchToDelete = answer.option ? context.sourceBranch : nil
+            self?.handlePostMergeDeleteWorktree(context, deleteBranch: branchToDelete)
+        }
+        request.onCancel = { [weak self] in
+            guard let self, outcome != .upToDate else { return }
+            let toastText = outcome == .fastForward
+                ? L("Merged “\(context.sourceBranch)” into “\(context.targetBranch)” · fast-forward",
+                    "已将「\(context.sourceBranch)」合并到「\(context.targetBranch)」· 快进")
+                : L("Merged “\(context.sourceBranch)” into “\(context.targetBranch)”",
+                    "已将「\(context.sourceBranch)」合并到「\(context.targetBranch)」")
+            if let move = headMove, move.before != move.after, let targetProject {
+                self.showToast(toastText, action: ToastAction(title: L("Undo", "撤销")) { [weak self] in
+                    self?.undo(move, in: targetProject)
+                })
+            } else {
+                self.showToast(toastText)
+            }
+        }
+        ask(request)
+    }
+
+    private func handlePostMergeDeleteWorktree(
+        _ context: WorktreeMergeContext,
+        deleteBranch: String?
+    ) {
+        guard context.project.worktreeOf != nil,
+              Self.canonicalPath(context.parentURL) != Self.canonicalPath(context.project.url) else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let inspection = await Worktree.inspectRemoval(
+                worktreeURL: context.project.url,
+                repoRoot: context.parentURL,
+                branchName: deleteBranch ?? context.sourceBranch
+            )
+
+            let mergedIntoTarget: Bool
+            if let branch = deleteBranch {
+                mergedIntoTarget = await Worktree.isBranchMerged(branch, into: context.targetBranch, in: context.parentURL)
+            } else {
+                mergedIntoTarget = false
+            }
+
+            // `git branch -d` checks reachability from the main repo's HEAD. When we merged into a base branch
+            // that is not currently checked out in the main repo, `mergedIntoTarget` already proves safety.
+            let mainBranch = await Worktree.currentBranch(in: context.parentURL)
+            let forceBranchForMergedTarget = (deleteBranch != nil && mergedIntoTarget && context.targetBranch != mainBranch)
+
+            // Guard against new uncommitted changes appearing while the prompt was on screen.
+            if inspection.hasUncommittedChanges {
+                let changes = (try? await Git.status(in: context.project.url, gitDirectory: context.project.gitDirectory))?.changes
+                    ?? context.project.changes
+                self.presentForceDeleteWorktreeConfirmation(
+                    context.project,
+                    parentURL: context.parentURL,
+                    parentProject: context.parentProject,
+                    inspection: inspection,
+                    deleteBranch: deleteBranch,
+                    changes: changes,
+                    forceBranchOverride: forceBranchForMergedTarget
+                )
+                return
+            }
+
+            if deleteBranch != nil, inspection.hasUnmergedCommits, !mergedIntoTarget {
+                self.presentForceDeleteWorktreeConfirmation(
+                    context.project,
+                    parentURL: context.parentURL,
+                    parentProject: context.parentProject,
+                    inspection: inspection,
+                    deleteBranch: deleteBranch,
+                    changes: []
+                )
+                return
+            }
+
+            self.performDeleteWorktree(
+                context.project,
+                parentURL: context.parentURL,
+                parentProject: context.parentProject,
+                forceWorktree: false,
+                deleteBranch: deleteBranch,
+                forceBranch: forceBranchForMergedTarget
+            )
+        }
+    }
+
+    private func reportWorktreeMergeFailure(
+        _ error: Error,
+        context: WorktreeMergeContext,
+        autostash: Bool
+    ) async {
+        // Handle structured pre-merge / worktree-less errors first so an unrelated in-progress operation
+        // in the target directory is never mistaken for a conflict caused by this merge.
+        if let mergeError = error as? Worktree.MergeError {
+            switch mergeError {
+            case .targetNotCheckedOutWithConflicts(let targetBranch, _):
+                showFailure(
+                    L("Merge into “\(targetBranch)” stopped at conflicts", "合并到「\(targetBranch)」时遇到冲突"),
+                    mergeError
+                )
+                return
+            case .targetOperationInProgress(let targetBranch, _):
+                showFailure(
+                    L("“\(targetBranch)” has an operation in progress", "「\(targetBranch)」有正在进行的操作"),
+                    mergeError
+                )
+                return
+            case .sourceOperationInProgress, .detachedHead, .noTargetBranch, .sameBranch,
+                 .targetBranchChanged, .mergeTreeUnsupported:
+                showFailure(
+                    L("Could not merge “\(context.sourceBranch)” into “\(context.targetBranch)”",
+                      "无法将「\(context.sourceBranch)」合并到「\(context.targetBranch)」"),
+                    mergeError
+                )
+                return
+            case .checkedOutMergeFailed(let targetDir, let underlying):
+                await reportCheckedOutWorktreeMergeFailure(
+                    underlying,
+                    targetDir: targetDir,
+                    context: context,
+                    autostash: autostash
+                )
+                return
+            }
+        }
+
+        showFailure(
+            L("Could not merge “\(context.sourceBranch)” into “\(context.targetBranch)”",
+              "无法将「\(context.sourceBranch)」合并到「\(context.targetBranch)」"),
+            error
+        )
+    }
+
+    private func reportCheckedOutWorktreeMergeFailure(
+        _ error: Error,
+        targetDir: URL,
+        context: WorktreeMergeContext,
+        autostash: Bool
+    ) async {
+        let message = (error as? Git.Failure)?.message ?? ""
+        let targetProject = projectForWorktreeURL(targetDir)
+        let ongoingOperation = Git.resolveLocalGitDirectories(in: targetDir).flatMap { Git.operation(in: $0.gitDir) }
+        let clashes = (try? await Git.runString(["diff", "--name-only", "--diff-filter=U"], in: targetDir))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        if ongoingOperation != nil, !clashes.isEmpty {
+            let title = L("The merge into “\(context.targetBranch)” stopped at conflicts",
+                          "合并到「\(context.targetBranch)」在冲突处停下了")
+            let note = L("Then commit to finish the merge, or Abort above the list to go back.",
+                         "然后提交即可完成合并；或点列表上方的“中止”回到开始之前。")
+            if let targetProject {
+                select(targetProject)
+                handleConflictsDetected(in: targetProject, title: title, note: note)
+            } else {
+                showFailure(title, error, note: note)
+            }
+            return
+        }
+
+        // `git merge --autostash` can finish the merge cleanly (clearing MERGE_HEAD) and then hit conflicts
+        // while re-applying the stashed local changes.
+        if autostash, ongoingOperation == nil, !clashes.isEmpty {
+            let title = L(
+                "Merged into “\(context.targetBranch)”, but restoring stashed changes hit conflicts",
+                "已合并到「\(context.targetBranch)」，但恢复暂存的本地改动时出现冲突"
+            )
+            let note = L(
+                "The merge commit succeeded. Resolve the conflicts in your local changes in “\(context.targetBranch)”.",
+                "合并本身已完成，请在「\(context.targetBranch)」中解决恢复本地改动时产生的冲突。"
+            )
+            if let targetProject {
+                select(targetProject)
+                handleConflictsDetected(in: targetProject, title: title, note: note)
+            } else {
+                showFailure(title, error, note: note)
+            }
+            return
+        }
+
+        if !autostash, Git.refusedForLocalChanges(message) {
+            var request = DialogRequest(
+                style: .caution,
+                symbol: "tray.and.arrow.down",
+                title: L("Local changes in “\(context.targetBranch)” are in the way",
+                         "「\(context.targetBranch)」中的本地改动挡住了合并"),
+                message: L(
+                    "Put them aside, merge \"\(context.sourceBranch)\" into \"\(context.targetBranch)\", then put them back? Where they clash, the files show up as conflicts to resolve.",
+                    "先把「\(context.targetBranch)」中的本地改动暂存起来，执行合并后再恢复？有冲突的文件会显示为冲突，待你解决。"
+                ),
+                confirmTitle: L("Stash and Go On", "暂存后继续")
+            )
+            request.output = message
+            request.onConfirm = { [weak self] in
+                self?.performMergeWorktreeIntoBaseBranch(
+                    context,
+                    preferredActivityTargetURL: targetDir,
+                    autostash: true
+                )
+            }
+            ask(request)
+            return
+        }
+
+        if Git.refusedForLocalChanges(message) {
+            showFailure(
+                L("Local changes in “\(context.targetBranch)” are in the way",
+                  "「\(context.targetBranch)」中的本地改动挡住了合并"),
+                error,
+                note: L("Commit them, or put them aside with Git ▸ Stash Changes…, then try again.",
+                        "请先提交它们，或用 Git ▸ Stash 改动… 暂存起来，再重试。")
+            )
+            return
+        }
+
+        showFailure(
+            L("Could not merge “\(context.sourceBranch)” into “\(context.targetBranch)”",
+              "无法将「\(context.sourceBranch)」合并到「\(context.targetBranch)」"),
+            error
+        )
+    }
+
+    private func resolveParentWorktreeURL(for project: Project, parentProject: Project?) async -> URL? {
+        let resolved: URL?
+        if let parentURL = parentProject?.url {
+            resolved = parentURL
+        } else {
+            resolved = await Git.mainWorktreeRoot(for: project.url)
+        }
+        guard let parentURL = resolved, Self.canonicalPath(parentURL) != Self.canonicalPath(project.url) else {
+            return nil
+        }
+        return parentURL
+    }
+
+    private func projectForWorktreeURL(_ url: URL?) -> Project? {
+        guard let url else { return nil }
+        let key = Self.canonicalPath(url)
+        return projects.first { Self.canonicalPath($0.url) == key }
+    }
+
     /// Asks for confirmation before removing a linked work tree from Git and deleting its folder from disk.
     /// Offers an optional checkbox to also delete its local branch, and shows a second destructive confirmation
     /// whenever uncommitted changes or unmerged commits on the branch to be deleted are detected.
@@ -188,13 +831,7 @@ extension AppStore {
         let parentProject = project.worktreeOf.flatMap { self.project($0) }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let resolvedParentURL: URL?
-            if let parentURL = parentProject?.url {
-                resolvedParentURL = parentURL
-            } else {
-                resolvedParentURL = await Git.mainWorktreeRoot(for: project.url)
-            }
-            guard let parentURL = resolvedParentURL, Self.canonicalPath(parentURL) != Self.canonicalPath(project.url) else {
+            guard let parentURL = await self.resolveParentWorktreeURL(for: project, parentProject: parentProject) else {
                 self.showToast(L("Cannot delete the main repository as a work tree", "不能将主仓库作为工作树删除"))
                 return
             }
@@ -306,7 +943,8 @@ extension AppStore {
         parentProject: Project?,
         inspection: WorktreeRemovalInspection,
         deleteBranch: String?,
-        changes: [FileChange]
+        changes: [FileChange],
+        forceBranchOverride: Bool = false
     ) {
         let hasDirty = inspection.hasUncommittedChanges
         let hasUnmerged = deleteBranch != nil && inspection.hasUnmergedCommits
@@ -373,7 +1011,7 @@ extension AppStore {
                 parentProject: parentProject,
                 forceWorktree: hasDirty,
                 deleteBranch: deleteBranch,
-                forceBranch: hasUnmerged
+                forceBranch: hasUnmerged || forceBranchOverride
             )
         }
         ask(request)

@@ -19,7 +19,61 @@ struct WorktreeRemovalInspection: Equatable, Sendable {
     }
 }
 
-/// High-level work tree removal inspection and execution helpers built on `Git.run`.
+/// How a work tree's target base ("original") branch was determined.
+enum WorktreeBaseBranchSource: Equatable, Sendable {
+    /// Recorded in Git's local branch config when the work tree was created.
+    case recorded
+    /// Inferred from the branch currently checked out in the main repository.
+    case mainWorktree
+    /// Inferred from the repository's default branch (`origin/HEAD`, `main`, or `master`).
+    case defaultBranch
+    /// Fallback to the most recently updated other local branch.
+    case fallback
+}
+
+/// Summary inspected before merging a linked work tree's committed branch history back into its original branch.
+struct WorktreeMergeInspection: Equatable, Sendable {
+    /// Local branch currently checked out in the work tree, or `nil` when detached HEAD.
+    var sourceBranch: String?
+    /// Resolved target ("original") local branch to merge into, or `nil` when unavailable.
+    var targetBranch: String?
+    /// How `targetBranch` was resolved.
+    var targetSource: WorktreeBaseBranchSource?
+    /// Working tree directory where `targetBranch` is currently checked out (main repo or another work tree),
+    /// or `nil` when `targetBranch` is not checked out anywhere.
+    var targetWorktreeURL: URL?
+    /// Number of commits reachable from `sourceBranch` that are not yet in `targetBranch`.
+    var commitsToMerge: Int
+    /// Preview of commits to be merged (`targetBranch..sourceBranch`, newest first).
+    var commits: [Commit]
+    /// Staged, unstaged, and untracked entries inside the source work tree directory.
+    var uncommittedChangeCount: Int
+    /// Ongoing Git operation in the source work tree, if any.
+    var sourceOperation: RepoOperation?
+    /// Ongoing Git operation in `targetWorktreeURL`, if any.
+    var targetOperation: RepoOperation?
+
+    var hasUncommittedChanges: Bool { uncommittedChangeCount > 0 }
+}
+
+/// Result of merging a linked work tree's branch back into its original branch.
+struct WorktreeMergeResult: Equatable, Sendable {
+    var sourceBranch: String
+    var targetBranch: String
+    var outcome: Git.MergeOutcome
+    /// Working tree where `git merge` ran when `targetBranch` was checked out; `nil` for worktree-less ref updates.
+    var targetWorktreeURL: URL?
+    /// Head movement for Undo support when `git merge` ran in a checked-out work tree.
+    var headMove: HeadMove?
+    /// Uncommitted entries left in the source work tree immediately after the merge completed,
+    /// or `nil` if the post-merge status check could not be completed.
+    var remainingUncommittedChanges: Int?
+
+    /// True only when the post-merge status check succeeded and found zero uncommitted changes.
+    var isWorktreeClean: Bool { remainingUncommittedChanges == 0 }
+}
+
+/// High-level work tree removal, merge inspection, and execution helpers built on `Git.run`.
 enum Worktree {
     /// Structured error distinguishing work tree removal failure from post-removal branch deletion failure.
     struct RemovalError: Error, LocalizedError, Sendable {
@@ -37,6 +91,452 @@ enum Worktree {
         }
 
         var errorDescription: String? { underlying.localizedDescription }
+    }
+
+    /// Structured errors for merging a work tree branch back into its original branch.
+    enum MergeError: Error, LocalizedError, Sendable {
+        case detachedHead
+        case noTargetBranch
+        case sameBranch(String)
+        case sourceOperationInProgress(RepoOperation)
+        case targetOperationInProgress(targetBranch: String, operation: RepoOperation)
+        case targetBranchChanged(expected: String, actual: String?)
+        case targetNotCheckedOutWithConflicts(targetBranch: String, conflictedPaths: [String])
+        case mergeTreeUnsupported(targetBranch: String)
+        case checkedOutMergeFailed(targetWorktreeURL: URL, underlying: Error)
+
+        var errorDescription: String? {
+            switch self {
+            case .detachedHead:
+                return L("No branch is checked out in this work tree (detached HEAD).",
+                         "当前工作树不在任何分支上（游离 HEAD）。")
+            case .noTargetBranch:
+                return L("Could not find an original branch to merge into.",
+                         "找不到可合并的目标原分支。")
+            case .sameBranch(let branch):
+                return L("Cannot merge branch \"\(branch)\" into itself.",
+                         "无法将分支「\(branch)」合并到自身。")
+            case .sourceOperationInProgress(let operation):
+                return L("Finish or abort the \(operation.command) in this work tree first.",
+                         "请先完成或中止当前工作树中正在进行的 \(operation.command)。")
+            case .targetOperationInProgress(let targetBranch, let operation):
+                return L("Finish or abort the \(operation.command) in “\(targetBranch)” first.",
+                         "请先完成或中止「\(targetBranch)」中正在进行的 \(operation.command)。")
+            case .targetBranchChanged(let expected, let actual):
+                if let actual {
+                    return L(
+                        "The target work tree switched from \"\(expected)\" to \"\(actual)\" before the merge started. Please try again.",
+                        "合并开始前，目标工作区已从「\(expected)」切换到了「\(actual)」。请重新操作。"
+                    )
+                }
+                return L(
+                    "The target work tree is no longer on \"\(expected)\". Please try again.",
+                    "合并开始前，目标工作区已不再位于分支「\(expected)」。请重新操作。"
+                )
+            case .targetNotCheckedOutWithConflicts(let targetBranch, let conflictedPaths):
+                let base = L(
+                    "Branch \"\(targetBranch)\" is not checked out and the merge has conflicts. Switch to \"\(targetBranch)\" first, then merge to resolve conflicts.",
+                    "原分支「\(targetBranch)」当前未检出，且合并存在冲突。请先切换到「\(targetBranch)」后再合并以解决冲突。"
+                )
+                guard !conflictedPaths.isEmpty else { return base }
+                let preview = conflictedPaths.prefix(8).joined(separator: "\n")
+                let more = conflictedPaths.count > 8
+                    ? "\n" + L("…and \(conflictedPaths.count - 8) more", "…以及另外 \(conflictedPaths.count - 8) 个")
+                    : ""
+                return "\(base)\n\n\(preview)\(more)"
+            case .mergeTreeUnsupported(let targetBranch):
+                return L(
+                    "This version of Git cannot merge into an unchecked-out branch without switching to it. Switch to \"\(targetBranch)\" first, then merge again.",
+                    "当前 Git 版本不支持在不检出分支的情况下直接合并。请先切换到「\(targetBranch)」后再合并。"
+                )
+            case .checkedOutMergeFailed(_, let underlying):
+                return underlying.localizedDescription
+            }
+        }
+    }
+
+    /// Local Git config key under `branch.<name>` that records which branch a work tree branched off from.
+    /// Living under `branch.<name>.*` means Git automatically migrates it on `git branch -m` and cleans it on `git branch -d`.
+    static func baseBranchConfigKey(for branch: String) -> String {
+        "branch.\(branch).difBaseBranch"
+    }
+
+    /// Reads the original base branch recorded for `branch` in local Git config, if present and valid.
+    static func recordedBaseBranch(for branch: String, in repoRoot: URL) async -> String? {
+        guard let normalizedBranch = normalizedBranchName(branch),
+              let out = try? await Git.runString(["config", "--local", "--get", baseBranchConfigKey(for: normalizedBranch)], in: repoRoot),
+              let base = normalizedBranchName(out),
+              base != normalizedBranch else {
+            return nil
+        }
+        return base
+    }
+
+    /// Persists `baseBranch` as the original branch of `branch` in local Git config.
+    /// Silently ignores invalid inputs or config errors so work tree creation is never disrupted.
+    static func recordBaseBranch(_ baseBranch: String, for branch: String, in repoRoot: URL) async {
+        guard let normalizedBranch = normalizedBranchName(branch),
+              let normalizedBase = normalizedBranchName(baseBranch),
+              normalizedBase != normalizedBranch else {
+            return
+        }
+        _ = try? await Git.run(["config", "--local", baseBranchConfigKey(for: normalizedBranch), normalizedBase], in: repoRoot)
+    }
+
+    /// Resolves which local branch a work tree branch should merge back into.
+    /// Order: recorded base branch -> main work tree's current branch -> repository default branch -> first other local branch.
+    static func resolveBaseBranch(
+        for branch: String,
+        in repoRoot: URL
+    ) async -> (branch: String, source: WorktreeBaseBranchSource)? {
+        guard let normalizedBranch = normalizedBranchName(branch) else { return nil }
+        // Only enumerate local branches (`refs/heads`) to avoid dereferencing tags or scanning thousands of remotes.
+        let localBranches = await localBranchNames(in: repoRoot)
+        let candidates = Set(localBranches.filter { $0 != normalizedBranch })
+        guard !candidates.isEmpty else { return nil }
+
+        if let recorded = await recordedBaseBranch(for: normalizedBranch, in: repoRoot),
+           candidates.contains(recorded) {
+            return (recorded, .recorded)
+        }
+
+        if let mainBranch = await currentBranch(in: repoRoot),
+           candidates.contains(mainBranch) {
+            return (mainBranch, .mainWorktree)
+        }
+
+        if let originHead = try? await Git.runString(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], in: repoRoot)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           originHead.hasPrefix("refs/remotes/origin/") {
+            let localDefault = String(originHead.dropFirst("refs/remotes/origin/".count))
+            if candidates.contains(localDefault) {
+                return (localDefault, .defaultBranch)
+            }
+        }
+
+        for commonDefault in ["main", "master"] where candidates.contains(commonDefault) {
+            return (commonDefault, .defaultBranch)
+        }
+
+        if let firstOther = localBranches.first(where: { $0 != normalizedBranch }) {
+            return (firstOther, .fallback)
+        }
+        return nil
+    }
+
+    /// Checks whether every commit on `branch` is already reachable from `targetBranch`.
+    static func isBranchMerged(_ branch: String, into targetBranch: String, in repoRoot: URL) async -> Bool {
+        guard let source = normalizedBranchName(branch),
+              let target = normalizedBranchName(targetBranch) else {
+            return false
+        }
+        return await Git.isAncestor("refs/heads/\(source)", of: "refs/heads/\(target)", in: repoRoot)
+    }
+
+    /// Inspects a linked work tree before merging its committed branch history into its original branch.
+    /// Throws if Git cannot reliably read uncommitted status or commit count so callers never mistake an I/O failure for a clean/up-to-date state.
+    static func inspectMerge(
+        worktreeURL: URL,
+        repoRoot: URL,
+        explicitTargetBranch: String? = nil,
+        commitPreviewLimit: Int = 10
+    ) async throws -> WorktreeMergeInspection {
+        let sourceOperation: RepoOperation?
+        if let dirs = Git.resolveLocalGitDirectories(in: worktreeURL) {
+            sourceOperation = Git.operation(in: dirs.gitDir)
+        } else {
+            sourceOperation = nil
+        }
+
+        async let sourceBranchTask = currentBranch(in: worktreeURL)
+        async let uncommittedTask = strictCountUncommittedChanges(in: worktreeURL)
+        let sourceBranch = await sourceBranchTask
+        let uncommittedCount = try await uncommittedTask
+
+        guard let sourceBranch else {
+            return WorktreeMergeInspection(
+                sourceBranch: nil,
+                targetBranch: nil,
+                targetSource: nil,
+                targetWorktreeURL: nil,
+                commitsToMerge: 0,
+                commits: [],
+                uncommittedChangeCount: uncommittedCount,
+                sourceOperation: sourceOperation,
+                targetOperation: nil
+            )
+        }
+
+        let resolvedTarget: (branch: String, source: WorktreeBaseBranchSource)?
+        if let explicit = normalizedBranchName(explicitTargetBranch),
+           explicit != sourceBranch,
+           await localBranchExists(explicit, in: repoRoot) {
+            resolvedTarget = (explicit, .recorded)
+        } else if explicitTargetBranch != nil {
+            resolvedTarget = nil
+        } else {
+            resolvedTarget = await resolveBaseBranch(for: sourceBranch, in: repoRoot)
+        }
+
+        guard let target = resolvedTarget else {
+            return WorktreeMergeInspection(
+                sourceBranch: sourceBranch,
+                targetBranch: nil,
+                targetSource: nil,
+                targetWorktreeURL: nil,
+                commitsToMerge: 0,
+                commits: [],
+                uncommittedChangeCount: uncommittedCount,
+                sourceOperation: sourceOperation,
+                targetOperation: nil
+            )
+        }
+
+        let fullSourceRef = "refs/heads/\(sourceBranch)"
+        let fullTargetRef = "refs/heads/\(target.branch)"
+        let range = "\(fullTargetRef)..\(fullSourceRef)"
+
+        async let worktreesTask = Git.worktrees(in: repoRoot)
+        async let countTask = strictCommitCount(range: range, in: repoRoot)
+        async let commitsTask = Git.commits(range, in: repoRoot, limit: commitPreviewLimit)
+        let worktrees = await worktreesTask
+        let commitsToMerge = try await countTask
+        let commits = await commitsTask
+
+        let targetWorktreeURL = worktrees.first(where: { !$0.isPrunable && $0.branch == fullTargetRef })
+            .map { URL(fileURLWithPath: $0.path, isDirectory: true).standardizedFileURL }
+
+        let targetOperation: RepoOperation?
+        if let targetWorktreeURL,
+           let dirs = Git.resolveLocalGitDirectories(in: targetWorktreeURL) {
+            targetOperation = Git.operation(in: dirs.gitDir)
+        } else {
+            targetOperation = nil
+        }
+
+        return WorktreeMergeInspection(
+            sourceBranch: sourceBranch,
+            targetBranch: target.branch,
+            targetSource: target.source,
+            targetWorktreeURL: targetWorktreeURL,
+            commitsToMerge: commitsToMerge,
+            commits: commits,
+            uncommittedChangeCount: uncommittedCount,
+            sourceOperation: sourceOperation,
+            targetOperation: targetOperation
+        )
+    }
+
+    /// Merges committed history from `sourceBranch` into `targetBranch`.
+    /// Always re-resolves where `targetBranch` is currently checked out right before merging so a branch switch
+    /// in another window or terminal can never merge into the wrong branch.
+    /// - When `targetBranch` is checked out in the main repo or another work tree, verifies its live HEAD branch
+    ///   and runs `Git.merge` directly there so conflicts and autostash work natively in that working tree.
+    /// - When `targetBranch` is not checked out anywhere, fast-forwards via `update-ref` or creates a clean merge commit
+    ///   via `git merge-tree --write-tree` + `commit-tree` without touching any working tree's checked-out branch.
+    static func mergeIntoBaseBranch(
+        worktreeURL: URL,
+        repoRoot: URL,
+        sourceBranch: String,
+        targetBranch: String,
+        autostash: Bool = false
+    ) async throws -> WorktreeMergeResult {
+        guard let source = normalizedBranchName(sourceBranch) else { throw MergeError.detachedHead }
+        guard let target = normalizedBranchName(targetBranch) else { throw MergeError.noTargetBranch }
+        guard source != target else { throw MergeError.sameBranch(source) }
+
+        if let sourceDirs = Git.resolveLocalGitDirectories(in: worktreeURL),
+           let ongoing = Git.operation(in: sourceDirs.gitDir) {
+            throw MergeError.sourceOperationInProgress(ongoing)
+        }
+
+        let fullSourceRef = "refs/heads/\(source)"
+        let fullTargetRef = "refs/heads/\(target)"
+
+        // Always re-query live work trees strictly right before merging so neither a stale snapshot
+        // nor a transient `worktree list` error can ever misclassify a checked-out branch as unchecked-out.
+        let rawWorktrees = try await Git.runString(["worktree", "list", "--porcelain"], in: repoRoot)
+        let worktrees = Git.parseWorktrees(rawWorktrees)
+        guard !worktrees.isEmpty else {
+            throw Git.Failure(
+                status: 1,
+                message: L("Could not read Git work tree list before merging.", "合并前无法读取 Git 工作树列表。")
+            )
+        }
+        let liveTargetWorktree = worktrees.first(where: { !$0.isPrunable && $0.branch == fullTargetRef })
+            .map { URL(fileURLWithPath: $0.path, isDirectory: true).standardizedFileURL }
+
+        if let targetDir = liveTargetWorktree {
+            // Double-check the target working tree is still on `target` immediately before running `git merge`.
+            let liveBranch = await currentBranch(in: targetDir)
+            guard liveBranch == target else {
+                throw MergeError.targetBranchChanged(expected: target, actual: liveBranch)
+            }
+            if let dirs = Git.resolveLocalGitDirectories(in: targetDir),
+               let ongoing = Git.operation(in: dirs.gitDir) {
+                throw MergeError.targetOperationInProgress(targetBranch: target, operation: ongoing)
+            }
+            let outcome: Git.MergeOutcome
+            let move: HeadMove
+            do {
+                (outcome, move) = try await Git.merge(fullSourceRef, autostash: autostash, in: targetDir)
+            } catch {
+                throw MergeError.checkedOutMergeFailed(targetWorktreeURL: targetDir, underlying: error)
+            }
+            let remaining = try? await strictCountUncommittedChanges(in: worktreeURL)
+            return WorktreeMergeResult(
+                sourceBranch: source,
+                targetBranch: target,
+                outcome: outcome,
+                targetWorktreeURL: targetDir,
+                headMove: move,
+                remainingUncommittedChanges: remaining
+            )
+        }
+
+        // Target branch is not checked out in any work tree: merge purely at the ref/object layer.
+        let targetOID = try await Git.runString(["rev-parse", "--verify", fullTargetRef], in: repoRoot)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let sourceOID = try await Git.runString(["rev-parse", "--verify", fullSourceRef], in: repoRoot)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let outcome: Git.MergeOutcome
+        if await Git.isAncestor(sourceOID, of: targetOID, in: repoRoot) {
+            outcome = .upToDate
+        } else if await Git.isAncestor(targetOID, of: sourceOID, in: repoRoot) {
+            _ = try await Git.run(
+                ["update-ref", "-m", "merge \(source): Fast-forward", fullTargetRef, sourceOID, targetOID],
+                in: repoRoot
+            )
+            outcome = .fastForward
+        } else {
+            let mergeTreeOutput: String
+            do {
+                // Keep informational CONFLICT messages (omit `--no-messages`) so `Git.run` always preserves
+                // stdout even when stderr emits warnings (such as rename detection notices).
+                mergeTreeOutput = try await Git.runString(
+                    ["merge-tree", "--write-tree", "--name-only", fullTargetRef, fullSourceRef],
+                    in: repoRoot
+                )
+            } catch let failure as Git.Failure {
+                // `git merge-tree --write-tree` exits with status 1 specifically for merge conflicts;
+                // other non-zero statuses (128/129) indicate command errors such as unsupported flags or unrelated histories.
+                if failure.status == 1 {
+                    let paths = parseMergeTreeConflictPaths(failure.message)
+                    throw MergeError.targetNotCheckedOutWithConflicts(targetBranch: target, conflictedPaths: paths)
+                }
+                let lower = failure.message.lowercased()
+                if lower.contains("write-tree") && (lower.contains("unknown option") || lower.contains("usage:")) {
+                    throw MergeError.mergeTreeUnsupported(targetBranch: target)
+                }
+                throw failure
+            }
+            let treeOID = mergeTreeOutput
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map(String.init)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !treeOID.isEmpty else {
+                throw Git.Failure(status: 1, message: L("git merge-tree did not return a tree object.", "git merge-tree 未返回有效的树对象。"))
+            }
+            let commitMessage = "Merge branch '\(source)' into \(target)"
+            var commitTreeArgs = ["commit-tree", treeOID, "-p", targetOID, "-p", sourceOID]
+            if await shouldSignCommits(in: repoRoot) {
+                commitTreeArgs.append("-S")
+            }
+            commitTreeArgs += ["-m", commitMessage]
+            let newCommitOID = try await Git.runString(commitTreeArgs, in: repoRoot)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = try await Git.run(
+                ["update-ref", "-m", "merge \(source): Merge made by the 'ort' strategy.", fullTargetRef, newCommitOID, targetOID],
+                in: repoRoot
+            )
+            outcome = .merged
+        }
+
+        let remaining = try? await strictCountUncommittedChanges(in: worktreeURL)
+        return WorktreeMergeResult(
+            sourceBranch: source,
+            targetBranch: target,
+            outcome: outcome,
+            targetWorktreeURL: nil,
+            headMove: nil,
+            remainingUncommittedChanges: remaining
+        )
+    }
+
+    /// Parses conflict file paths from `git merge-tree --write-tree --name-only` stdout (exit status 1),
+    /// stripping the leading 40/64-character hex tree OID on line 1 and stopping before the blank-line-separated
+    /// informational `Auto-merging` / `CONFLICT` section or trailing stderr warnings.
+    static func parseMergeTreeConflictPaths(_ output: String) -> [String] {
+        let rawLines = output.components(separatedBy: .newlines)
+        var paths: [String] = []
+        var sawHeader = false
+
+        for rawLine in rawLines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sawHeader {
+                if trimmed.isEmpty { continue }
+                sawHeader = true
+                if isHexObjectID(trimmed) { continue }
+            }
+            // Empty line separates the conflicted file list from the informational messages section.
+            if trimmed.isEmpty { break }
+            if trimmed.hasPrefix("Auto-merging ")
+                || trimmed.hasPrefix("CONFLICT ")
+                || trimmed.hasPrefix("CONFLICT(")
+                || trimmed.hasPrefix("warning:")
+                || trimmed.hasPrefix("hint:") {
+                break
+            }
+            paths.append(trimmed)
+        }
+        return paths
+    }
+
+    /// Resolves a local branch name from an optional `baseRef` passed to `Git.addWorktree`,
+    /// used to remember which original branch a newly created work tree branched off from.
+    static func resolveLocalBaseBranchForRecording(baseRef: String?, in repoDir: URL) async -> String? {
+        let trimmed = baseRef?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty || trimmed == "HEAD" {
+            return await currentBranch(in: repoDir)
+        }
+        if let normalized = normalizedBranchName(trimmed),
+           await localBranchExists(normalized, in: repoDir) {
+            return normalized
+        }
+
+        // Only treat `baseRef` as a remote-tracking branch if `refs/remotes/<remoteShort>` actually exists,
+        // avoiding false positives on slash-containing tags such as `releases/main`.
+        let remoteShort: String
+        if trimmed.hasPrefix("refs/remotes/") {
+            remoteShort = String(trimmed.dropFirst("refs/remotes/".count))
+        } else {
+            remoteShort = trimmed
+        }
+        guard !remoteShort.isEmpty,
+              !remoteShort.hasPrefix("-"),
+              await refExists("refs/remotes/\(remoteShort)", in: repoDir) else {
+            return nil
+        }
+
+        let remotes = ((try? await Git.runString(["remote"], in: repoDir)) ?? "")
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let candidateLocal: String
+        if let split = Git.splitRemoteBranch(remoteShort, remotes: remotes) {
+            candidateLocal = split.branch
+        } else {
+            candidateLocal = Git.localBranchName(forRemote: remoteShort)
+        }
+
+        if candidateLocal != remoteShort,
+           let normalized = normalizedBranchName(candidateLocal),
+           await localBranchExists(normalized, in: repoDir) {
+            return normalized
+        }
+        return nil
     }
 
     /// Inspects a linked work tree for uncommitted changes and unmerged commits on its local branch.
@@ -131,11 +631,73 @@ enum Worktree {
     }
 
     private static func countUncommittedChanges(in worktreeURL: URL) async -> Int {
-        guard FileManager.default.fileExists(atPath: worktreeURL.path),
-              let data = try? await Git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], in: worktreeURL) else {
-            return 0
+        (try? await strictCountUncommittedChanges(in: worktreeURL)) ?? 0
+    }
+
+    private static func strictCountUncommittedChanges(in worktreeURL: URL) async throws -> Int {
+        guard FileManager.default.fileExists(atPath: worktreeURL.path) else {
+            throw Git.Failure(
+                status: 1,
+                message: L("Work tree directory does not exist: \(worktreeURL.path)",
+                           "工作树目录不存在：\(worktreeURL.path)")
+            )
         }
+        let data = try await Git.run(["status", "--porcelain=v1", "-z", "--untracked-files=all"], in: worktreeURL)
         return countPorcelainV1ZChanges(data)
+    }
+
+    private static func strictCommitCount(range: String, in repoRoot: URL) async throws -> Int {
+        let out = try await Git.runString(["rev-list", "--count", range, "--"], in: repoRoot)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let count = Int(out) else {
+            throw Git.Failure(
+                status: 1,
+                message: L("Unexpected commit count output from Git: \(out)",
+                           "Git 返回了无法解析的提交数量：\(out)")
+            )
+        }
+        return count
+    }
+
+    private static func localBranchNames(in repoRoot: URL) async -> [String] {
+        guard let out = try? await Git.runString(
+            ["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads"],
+            in: repoRoot
+        ) else {
+            return []
+        }
+        return out
+            .split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    private static func localBranchExists(_ branch: String, in repoRoot: URL) async -> Bool {
+        await refExists("refs/heads/\(branch)", in: repoRoot)
+    }
+
+    private static func refExists(_ fullRef: String, in repoRoot: URL) async -> Bool {
+        guard let resolved = try? await Git.runString(["rev-parse", "--verify", "--quiet", fullRef], in: repoRoot)
+            .trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !resolved.isEmpty
+    }
+
+    private static func shouldSignCommits(in repoRoot: URL) async -> Bool {
+        let value = (try? await Git.runString(["config", "--type=bool", "--get", "commit.gpgsign"], in: repoRoot))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return value == "true"
+    }
+
+    private static func isHexObjectID(_ string: String) -> Bool {
+        (string.count == 40 || string.count == 64)
+            && string.unicodeScalars.allSatisfy { scalar in
+                (scalar >= "0" && scalar <= "9")
+                    || (scalar >= "a" && scalar <= "f")
+                    || (scalar >= "A" && scalar <= "F")
+            }
     }
 
     private static func resolveWorktreeBranch(explicit: String?, worktreeURL: URL) async -> String? {
@@ -211,6 +773,13 @@ extension Git {
         baseRef: String? = nil
     ) async throws {
         let trimmedBranch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let recordedBase: String?
+        if createBranch {
+            recordedBase = await DifKit.Worktree.resolveLocalBaseBranchForRecording(baseRef: baseRef, in: repoDir)
+        } else {
+            recordedBase = nil
+        }
+
         var args = ["worktree", "add"]
         if createBranch {
             args += ["-b", trimmedBranch, path.path]
@@ -221,6 +790,10 @@ extension Git {
             args += [path.path, trimmedBranch]
         }
         _ = try await run(args, in: repoDir)
+
+        if let recordedBase, recordedBase != trimmedBranch {
+            await DifKit.Worktree.recordBaseBranch(recordedBase, for: trimmedBranch, in: repoDir)
+        }
     }
 
     /// Moves an existing linked work tree directory on disk and updates Git's administrative gitdir link.

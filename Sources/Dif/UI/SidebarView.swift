@@ -1041,6 +1041,9 @@ private struct ProjectRow: View {
                 Divider()
             }
             if project.worktreeOf != nil, !project.needsAccess, !store.gitMissing {
+                Button(L("Merge into Original Branch…", "合并提交到原分支…")) {
+                    store.mergeWorktreeIntoBaseBranch(project)
+                }
                 Button(L("Delete Worktree…", "删除工作树（移除磁盘目录）…"), role: .destructive) {
                     store.confirmDeleteWorktree(project)
                 }

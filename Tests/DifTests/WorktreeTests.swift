@@ -480,4 +480,307 @@ final class WorktreeTests: XCTestCase {
 
         await fulfillment(of: [expectation], timeout: 5.0)
     }
+
+    func testAddWorktreeRecordsBaseBranchAndPreservesAcrossRename() async throws {
+        try git(repo, "checkout", "-q", "-b", "release/v1")
+        try Data("v1\n".utf8).write(to: repo.appendingPathComponent("v1.txt"))
+        try git(repo, "add", "v1.txt")
+        try git(repo, "commit", "-q", "-m", "v1 base")
+        try git(repo, "checkout", "-q", "main")
+
+        // Explicit baseRef records `release/v1` even though main repo is on `main`.
+        let wtFromRelease = Git.defaultWorktreeURL(for: repo, branch: "feat/from-release")
+        try await Git.addWorktree(
+            in: repo,
+            at: wtFromRelease,
+            branch: "feat/from-release",
+            createBranch: true,
+            baseRef: "release/v1"
+        )
+        let recorded = await Worktree.recordedBaseBranch(for: "feat/from-release", in: repo)
+        XCTAssertEqual(recorded, "release/v1")
+        let resolved = await Worktree.resolveBaseBranch(for: "feat/from-release", in: repo)
+        XCTAssertEqual(resolved?.branch, "release/v1")
+        XCTAssertEqual(resolved?.source, .recorded)
+
+        // Renaming the branch preserves `branch.<name>.difBaseBranch` automatically via Git.
+        try await Git.renameBranch("feat/from-release", to: "feat/renamed", in: repo)
+        let afterRename = await Worktree.resolveBaseBranch(for: "feat/renamed", in: repo)
+        XCTAssertEqual(afterRename?.branch, "release/v1")
+        XCTAssertEqual(afterRename?.source, .recorded)
+
+        // Worktree created outside DiffCode (no recorded config) falls back to the main repo's current branch.
+        let externalWT = Git.defaultWorktreeURL(for: repo, branch: "external-wt")
+        try git(repo, "worktree", "add", "-q", "-b", "external-wt", externalWT.path, "main")
+        let fallback = await Worktree.resolveBaseBranch(for: "external-wt", in: repo)
+        XCTAssertEqual(fallback?.branch, "main")
+        XCTAssertEqual(fallback?.source, .mainWorktree)
+    }
+
+    func testMergeWorktreeFastForwardCleanAndDelete() async throws {
+        let wt = Git.defaultWorktreeURL(for: repo, branch: "feat/clean-merge")
+        try await Git.addWorktree(in: repo, at: wt, branch: "feat/clean-merge", createBranch: true)
+
+        try Data("new feature\n".utf8).write(to: wt.appendingPathComponent("feature.txt"))
+        try git(wt, "add", "feature.txt")
+        try git(wt, "commit", "-q", "-m", "Add feature")
+
+        let inspection = try await Worktree.inspectMerge(worktreeURL: wt, repoRoot: repo)
+        XCTAssertEqual(inspection.sourceBranch, "feat/clean-merge")
+        XCTAssertEqual(inspection.targetBranch, "main")
+        XCTAssertEqual(inspection.targetSource, .recorded)
+        XCTAssertEqual(inspection.commitsToMerge, 1)
+        XCTAssertEqual(inspection.commits.map(\.subject), ["Add feature"])
+        XCTAssertFalse(inspection.hasUncommittedChanges)
+        XCTAssertEqual(inspection.targetWorktreeURL.map { canonical($0.path) }, canonical(repo.path))
+
+        let result = try await Worktree.mergeIntoBaseBranch(
+            worktreeURL: wt,
+            repoRoot: repo,
+            sourceBranch: "feat/clean-merge",
+            targetBranch: "main"
+        )
+        XCTAssertEqual(result.outcome, .fastForward)
+        XCTAssertTrue(result.isWorktreeClean)
+        XCTAssertEqual(result.remainingUncommittedChanges, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo.appendingPathComponent("feature.txt").path))
+
+        let isMerged = await Worktree.isBranchMerged("feat/clean-merge", into: "main", in: repo)
+        XCTAssertTrue(isMerged)
+
+        try await Worktree.remove(
+            worktreeURL: wt,
+            repoRoot: repo,
+            forceWorktree: false,
+            deleteBranch: "feat/clean-merge",
+            forceBranch: false
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: wt.path))
+    }
+
+    func testMergeWorktreeKeepsUncommittedChangesAndReportsDirty() async throws {
+        let wt = Git.defaultWorktreeURL(for: repo, branch: "feat/dirty-merge")
+        try await Git.addWorktree(in: repo, at: wt, branch: "feat/dirty-merge", createBranch: true)
+
+        try Data("committed\n".utf8).write(to: wt.appendingPathComponent("committed.txt"))
+        try git(wt, "add", "committed.txt")
+        try git(wt, "commit", "-q", "-m", "Committed change")
+        // Leave an uncommitted untracked file in the work tree.
+        try Data("wip\n".utf8).write(to: wt.appendingPathComponent("wip.txt"))
+
+        let result = try await Worktree.mergeIntoBaseBranch(
+            worktreeURL: wt,
+            repoRoot: repo,
+            sourceBranch: "feat/dirty-merge",
+            targetBranch: "main"
+        )
+        XCTAssertEqual(result.outcome, .fastForward)
+        XCTAssertFalse(result.isWorktreeClean)
+        XCTAssertEqual(result.remainingUncommittedChanges, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo.appendingPathComponent("committed.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("wip.txt").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: wt.appendingPathComponent("wip.txt").path))
+    }
+
+    func testMergeWorktreeIntoUncheckedOutBaseBranchFastForwardThreeWayAndConflict() async throws {
+        try git(repo, "checkout", "-q", "-b", "dev")
+        try Data("dev base\n".utf8).write(to: repo.appendingPathComponent("dev.txt"))
+        try git(repo, "add", "dev.txt")
+        try git(repo, "commit", "-q", "-m", "Dev base")
+
+        // Create worktree off `dev`, then move main repo to `main` so `dev` is not checked out anywhere.
+        let wt = Git.defaultWorktreeURL(for: repo, branch: "feat/on-dev")
+        try await Git.addWorktree(in: repo, at: wt, branch: "feat/on-dev", createBranch: true, baseRef: "dev")
+        try git(repo, "checkout", "-q", "main")
+
+        // 1. Fast-forward into unchecked-out `dev`.
+        try Data("ff\n".utf8).write(to: wt.appendingPathComponent("ff.txt"))
+        try git(wt, "add", "ff.txt")
+        try git(wt, "commit", "-q", "-m", "FF commit on dev")
+
+        let ffInspect = try await Worktree.inspectMerge(worktreeURL: wt, repoRoot: repo)
+        XCTAssertEqual(ffInspect.targetBranch, "dev")
+        XCTAssertNil(ffInspect.targetWorktreeURL)
+        XCTAssertEqual(ffInspect.commits.map(\.subject), ["FF commit on dev"])
+
+        let ffResult = try await Worktree.mergeIntoBaseBranch(
+            worktreeURL: wt,
+            repoRoot: repo,
+            sourceBranch: "feat/on-dev",
+            targetBranch: "dev"
+        )
+        XCTAssertEqual(ffResult.outcome, .fastForward)
+        XCTAssertTrue(ffResult.isWorktreeClean)
+        let mainBranchAfterFF = await Worktree.currentBranch(in: repo)
+        XCTAssertEqual(mainBranchAfterFF, "main")
+
+        // 2. Diverge `dev` and `feat/on-dev` on different files -> clean 3-way merge without checkout.
+        try git(repo, "checkout", "-q", "dev")
+        try Data("from dev\n".utf8).write(to: repo.appendingPathComponent("dev-side.txt"))
+        try git(repo, "add", "dev-side.txt")
+        try git(repo, "commit", "-q", "-m", "Dev side commit")
+        try git(repo, "checkout", "-q", "main")
+
+        try Data("from feat\n".utf8).write(to: wt.appendingPathComponent("feat-side.txt"))
+        try git(wt, "add", "feat-side.txt")
+        try git(wt, "commit", "-q", "-m", "Feat side commit")
+
+        let threeWayResult = try await Worktree.mergeIntoBaseBranch(
+            worktreeURL: wt,
+            repoRoot: repo,
+            sourceBranch: "feat/on-dev",
+            targetBranch: "dev"
+        )
+        XCTAssertEqual(threeWayResult.outcome, .merged)
+        XCTAssertTrue(threeWayResult.isWorktreeClean)
+        let mergedIntoDev = await Worktree.isBranchMerged("feat/on-dev", into: "dev", in: repo)
+        XCTAssertTrue(mergedIntoDev)
+        let mainBranchAfter3Way = await Worktree.currentBranch(in: repo)
+        XCTAssertEqual(mainBranchAfter3Way, "main")
+
+        // 3. Conflicting edit on unchecked-out `dev` surfaces structured conflict error with clean paths (no tree OID).
+        try git(repo, "checkout", "-q", "dev")
+        try Data("dev conflict line\n".utf8).write(to: repo.appendingPathComponent("README.md"))
+        try git(repo, "add", "README.md")
+        try git(repo, "commit", "-q", "-m", "Dev edits README")
+        try git(repo, "checkout", "-q", "main")
+
+        try Data("feat conflict line\n".utf8).write(to: wt.appendingPathComponent("README.md"))
+        try git(wt, "add", "README.md")
+        try git(wt, "commit", "-q", "-m", "Feat edits README")
+
+        do {
+            _ = try await Worktree.mergeIntoBaseBranch(
+                worktreeURL: wt,
+                repoRoot: repo,
+                sourceBranch: "feat/on-dev",
+                targetBranch: "dev"
+            )
+            XCTFail("Expected conflict error when merging into unchecked-out diverged branch")
+        } catch let error as Worktree.MergeError {
+            if case .targetNotCheckedOutWithConflicts(let branch, let paths) = error {
+                XCTAssertEqual(branch, "dev")
+                XCTAssertEqual(paths, ["README.md"])
+            } else {
+                XCTFail("Unexpected MergeError: \(error)")
+            }
+        }
+    }
+
+    func testMergeWorktreeHandlesTargetBranchSwitchBetweenInspectAndExecute() async throws {
+        try git(repo, "checkout", "-q", "-b", "dev")
+        try Data("dev\n".utf8).write(to: repo.appendingPathComponent("dev.txt"))
+        try git(repo, "add", "dev.txt")
+        try git(repo, "commit", "-q", "-m", "Dev commit")
+
+        let wt = Git.defaultWorktreeURL(for: repo, branch: "feat/toctou")
+        try await Git.addWorktree(in: repo, at: wt, branch: "feat/toctou", createBranch: true, baseRef: "dev")
+
+        try Data("work\n".utf8).write(to: wt.appendingPathComponent("work.txt"))
+        try git(wt, "add", "work.txt")
+        try git(wt, "commit", "-q", "-m", "Worktree commit")
+
+        // Inspect while main repo is on `dev`.
+        let inspect = try await Worktree.inspectMerge(worktreeURL: wt, repoRoot: repo)
+        XCTAssertEqual(inspect.targetBranch, "dev")
+        XCTAssertEqual(inspect.targetWorktreeURL.map { canonical($0.path) }, canonical(repo.path))
+
+        // Before the user confirms, main repo switches away from `dev` to `main`.
+        try git(repo, "checkout", "-q", "main")
+
+        // Merging must NOT merge into `main`; it must re-resolve live work trees and update `dev` cleanly.
+        let result = try await Worktree.mergeIntoBaseBranch(
+            worktreeURL: wt,
+            repoRoot: repo,
+            sourceBranch: "feat/toctou",
+            targetBranch: "dev"
+        )
+        XCTAssertEqual(result.outcome, .fastForward)
+        XCTAssertNil(result.targetWorktreeURL)
+        XCTAssertEqual(await Worktree.currentBranch(in: repo), "main")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: repo.appendingPathComponent("work.txt").path))
+        let mergedIntoDev = await Worktree.isBranchMerged("feat/toctou", into: "dev", in: repo)
+        let mergedIntoMain = await Worktree.isBranchMerged("feat/toctou", into: "main", in: repo)
+        XCTAssertTrue(mergedIntoDev)
+        XCTAssertFalse(mergedIntoMain)
+    }
+
+    func testResolveLocalBaseBranchForRecordingHandlesHeadRemoteAndSlashTags() async throws {
+        // Explicit "HEAD" records current branch.
+        let headResolved = await Worktree.resolveLocalBaseBranchForRecording(baseRef: "HEAD", in: repo)
+        XCTAssertEqual(headResolved, "main")
+
+        // Slash-containing tag `releases/main` must NOT be mistaken for a remote-tracking branch.
+        try git(repo, "tag", "releases/main")
+        let tagResolved = await Worktree.resolveLocalBaseBranchForRecording(baseRef: "releases/main", in: repo)
+        XCTAssertNil(tagResolved)
+
+        // Real remote-tracking branch `origin/main` resolves to local `main`.
+        let bare = base.appendingPathComponent("remote.git")
+        try git(base, "init", "--bare", "-q", bare.path)
+        try git(repo, "remote", "add", "origin", bare.path)
+        try git(repo, "push", "-q", "-u", "origin", "main")
+        let remoteResolved = await Worktree.resolveLocalBaseBranchForRecording(baseRef: "origin/main", in: repo)
+        XCTAssertEqual(remoteResolved, "main")
+    }
+
+    func testMergeTreeNonConflictFailureDoesNotMasqueradeAsConflictAndParsesTreeOID() async throws {
+        XCTAssertEqual(
+            Worktree.parseMergeTreeConflictPaths(
+                """
+                0123456789abcdef0123456789abcdef01234567
+                README.md
+                src/app.swift
+
+                Auto-merging README.md
+                CONFLICT (content): Merge conflict in README.md
+                warning: inexact rename detection was skipped
+                """
+            ),
+            ["README.md", "src/app.swift"]
+        )
+
+        // Create an orphan branch with unrelated history so `git merge-tree --write-tree` exits 128, not 1.
+        let orphanWT = Git.defaultWorktreeURL(for: repo, branch: "orphan-feat")
+        try git(repo, "worktree", "add", "-q", "--orphan", "-b", "orphan-feat", orphanWT.path)
+        try Data("orphan\n".utf8).write(to: orphanWT.appendingPathComponent("orphan.txt"))
+        try git(orphanWT, "add", "orphan.txt")
+        try git(orphanWT, "commit", "-q", "-m", "Orphan root")
+
+        // Move main repo off `main` so `main` is unchecked-out and hits the `merge-tree` path.
+        try git(repo, "checkout", "-q", "-b", "other")
+
+        do {
+            _ = try await Worktree.mergeIntoBaseBranch(
+                worktreeURL: orphanWT,
+                repoRoot: repo,
+                sourceBranch: "orphan-feat",
+                targetBranch: "main"
+            )
+            XCTFail("Expected unrelated histories failure")
+        } catch let failure as Git.Failure {
+            XCTAssertNotEqual(failure.status, 1)
+        } catch {
+            XCTFail("Expected raw Git.Failure for unrelated histories, got \(error)")
+        }
+    }
+
+    func testInspectMergeThrowsWhenWorktreeDirectoryMissingAndValidatesExplicitTarget() async throws {
+        let missingURL = base.appendingPathComponent("does-not-exist")
+        do {
+            _ = try await Worktree.inspectMerge(worktreeURL: missingURL, repoRoot: repo)
+            XCTFail("Expected inspectMerge to throw when work tree directory is missing")
+        } catch {
+            // Expected: must never silently report 0 uncommitted changes / 0 commits.
+        }
+
+        let wt = Git.defaultWorktreeURL(for: repo, branch: "feat/explicit-check")
+        try await Git.addWorktree(in: repo, at: wt, branch: "feat/explicit-check", createBranch: true)
+        let badTarget = try await Worktree.inspectMerge(
+            worktreeURL: wt,
+            repoRoot: repo,
+            explicitTargetBranch: "non-existent-branch"
+        )
+        XCTAssertNil(badTarget.targetBranch)
+    }
 }
