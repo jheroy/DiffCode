@@ -1367,11 +1367,24 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         nonisolated(unsafe) var liveScrollEndObserver: NSObjectProtocol?
         nonisolated(unsafe) var docFrameObserver: NSObjectProtocol?
         nonisolated(unsafe) var restoreTask: Task<Void, Never>?
-        nonisolated(unsafe) var recordDebounceTask: Task<Void, Never>?
+        nonisolated(unsafe) var recordDebounceTimer: Timer?
+
+        private final class TimerCleanupBox: @unchecked Sendable {
+            let timer: Timer
+            init(_ timer: Timer) { self.timer = timer }
+            func invalidate() { timer.invalidate() }
+        }
 
         deinit {
             restoreTask?.cancel()
-            recordDebounceTask?.cancel()
+            if let timer = recordDebounceTimer {
+                let box = TimerCleanupBox(timer)
+                if Thread.isMainThread {
+                    box.invalidate()
+                } else {
+                    DispatchQueue.main.async { box.invalidate() }
+                }
+            }
             if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs) }
             if let obs = liveScrollStartObserver { NotificationCenter.default.removeObserver(obs) }
             if let obs = liveScrollEndObserver { NotificationCenter.default.removeObserver(obs) }
@@ -1381,8 +1394,8 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
         func detachObservers() {
             restoreTask?.cancel()
             restoreTask = nil
-            recordDebounceTask?.cancel()
-            recordDebounceTask = nil
+            recordDebounceTimer?.invalidate()
+            recordDebounceTimer = nil
             if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs); boundsObserver = nil }
             if let obs = liveScrollStartObserver { NotificationCenter.default.removeObserver(obs); liveScrollStartObserver = nil }
             if let obs = liveScrollEndObserver { NotificationCenter.default.removeObserver(obs); liveScrollEndObserver = nil }
@@ -1461,7 +1474,7 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
                 object: clipView,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     self?.handleBoundsChanged()
                 }
             }
@@ -1470,7 +1483,7 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
                 object: newScrollView,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     self?.handleUserScrollStart()
                 }
             }
@@ -1479,7 +1492,7 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
                 object: newScrollView,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor in
+                MainActor.assumeIsolated {
                     self?.flushRecordNow()
                 }
             }
@@ -1490,7 +1503,7 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
                     object: docView,
                     queue: .main
                 ) { [weak self] _ in
-                    Task { @MainActor in
+                    MainActor.assumeIsolated {
                         self?.reapplyPendingRestoreIfNeeded()
                     }
                 }
@@ -1520,17 +1533,24 @@ private struct MarkdownPreviewScrollBridge: NSViewRepresentable {
 
         func handleBoundsChanged() {
             guard !isRestoring, !documentKey.isEmpty else { return }
-            recordDebounceTask?.cancel()
-            recordDebounceTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
-                self?.flushRecordNow()
+            let deadline = Date(timeIntervalSinceNow: 0.14)
+            if let existing = recordDebounceTimer, existing.isValid {
+                existing.fireDate = deadline
+                return
             }
+            recordDebounceTimer?.invalidate()
+            let timer = Timer(fire: deadline, interval: 0, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.flushRecordNow()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            recordDebounceTimer = timer
         }
 
         func flushRecordNow() {
-            recordDebounceTask?.cancel()
-            recordDebounceTask = nil
+            recordDebounceTimer?.invalidate()
+            recordDebounceTimer = nil
             guard !isRestoring, !documentKey.isEmpty, let state = captureCurrentState() else { return }
             viewer?.recordMarkdownPreviewScroll(state, forKey: documentKey)
         }

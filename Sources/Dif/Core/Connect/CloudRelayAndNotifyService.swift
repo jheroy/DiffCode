@@ -10,6 +10,34 @@ enum RelayAwarenessPhase: String, Codable, Sendable {
     case completed
     case failed
     case stale
+
+    var isActiveAwarenessPhase: Bool {
+        switch self {
+        case .starting, .running, .waitingForApproval, .waitingForInput:
+            return true
+        case .completed, .failed, .stale:
+            return false
+        }
+    }
+
+    var defaultHeadline: String {
+        switch self {
+        case .starting:
+            return "Starting"
+        case .running:
+            return "Running turn"
+        case .waitingForApproval:
+            return "Approval needed"
+        case .waitingForInput:
+            return "Input needed"
+        case .completed:
+            return "Turn completed"
+        case .failed:
+            return "Turn failed"
+        case .stale:
+            return "Waiting"
+        }
+    }
 }
 
 struct RelayActivityPayload: Codable, Equatable, Sendable {
@@ -54,9 +82,24 @@ actor CloudRelayAndNotifyService {
         var legacyStaleCleanupDone: Bool = false
     }
 
+    private struct ActiveHeartbeatSnapshot: Sendable {
+        var projectTitle: String
+        var threadTitle: String
+        var phase: RelayAwarenessPhase
+        var headline: String
+        var detail: String?
+        var modelTitle: String
+        var generation: UInt64
+        var lastSentAt: Date
+        var nextAttemptAt: Date
+    }
+
     private let authService: ConnectAuthService
     private let urlSession: URLSession
     private let activityStateURL: URL?
+    private let heartbeatIntervalSeconds: TimeInterval
+    private let heartbeatRetryDelaySeconds: TimeInterval
+    private let retryDelaysNanoseconds: [UInt64]
 
     private var relayConfig: RelayConfiguration
     private var environmentCredential: String?
@@ -71,10 +114,23 @@ actor CloudRelayAndNotifyService {
     private var activityGenerationByThread: [UUID: UInt64] = [:]
     private var lastPublishedSignatureByThread: [UUID: String] = [:]
     private var activePublishedThreadIDs: Set<UUID> = []
+    private var activeHeartbeatSnapshots: [UUID: ActiveHeartbeatSnapshot] = [:]
+    private var heartbeatTask: Task<Void, Never>?
     private var legacyStaleCleanupDone: Bool = false
 
     private static let httpRequestTimeoutSeconds: TimeInterval = 10
     private static let maxTrackedSignatureEntries = 512
+    /// Refresh active Live Activities well inside Relay/iOS's 10-minute `stale-date` window.
+    static let defaultHeartbeatIntervalSeconds: TimeInterval = 4 * 60
+    static let defaultHeartbeatRetryDelaySeconds: TimeInterval = 30
+    static let defaultRetryDelaysNanoseconds: [UInt64] = [
+        1_000_000_000,
+        2_000_000_000,
+        4_000_000_000,
+        8_000_000_000,
+        16_000_000_000,
+        60_000_000_000,
+    ]
     private static let tryCloudflareRegex: NSRegularExpression? = {
         try? NSRegularExpression(pattern: "https://([a-zA-Z0-9-]+\\.trycloudflare\\.com)")
     }()
@@ -96,7 +152,10 @@ actor CloudRelayAndNotifyService {
         relayConfig: RelayConfiguration = RelayConfiguration(),
         environmentCredential: String? = nil,
         urlSession: URLSession = .shared,
-        activityStateURL: URL? = CloudRelayAndNotifyService.defaultActivityStateURL()
+        activityStateURL: URL? = CloudRelayAndNotifyService.defaultActivityStateURL(),
+        heartbeatIntervalSeconds: TimeInterval = CloudRelayAndNotifyService.defaultHeartbeatIntervalSeconds,
+        heartbeatRetryDelaySeconds: TimeInterval = CloudRelayAndNotifyService.defaultHeartbeatRetryDelaySeconds,
+        retryDelaysNanoseconds: [UInt64] = CloudRelayAndNotifyService.defaultRetryDelaysNanoseconds
     ) {
         self.authService = authService
         let resolvedCred = (environmentCredential ?? relayConfig.environmentCredential)?
@@ -108,6 +167,9 @@ actor CloudRelayAndNotifyService {
         self.environmentCredential = cleanCred
         self.urlSession = urlSession
         self.activityStateURL = activityStateURL
+        self.heartbeatIntervalSeconds = max(0.02, heartbeatIntervalSeconds)
+        self.heartbeatRetryDelaySeconds = max(0.02, min(heartbeatIntervalSeconds, heartbeatRetryDelaySeconds))
+        self.retryDelaysNanoseconds = retryDelaysNanoseconds
         if let activityStateURL,
            let data = try? Data(contentsOf: activityStateURL),
            let state = try? JSONDecoder().decode(PersistedActivityState.self, from: data) {
@@ -145,6 +207,9 @@ actor CloudRelayAndNotifyService {
             next.environmentCredential = self.environmentCredential
         }
         self.relayConfig = next
+        if !next.isEnabled || !next.publishAgentActivity || self.environmentCredential == nil {
+            stopAllActivityTasks(clearPersistedState: false)
+        }
     }
 
     func currentRelayConfiguration() -> RelayConfiguration {
@@ -198,6 +263,9 @@ actor CloudRelayAndNotifyService {
         relayConfig.publishAgentActivity = publishAgentActivity
         if let holdWebhooksWhileOffline {
             relayConfig.holdWebhooksWhileOffline = holdWebhooksWhileOffline
+        }
+        if !relayConfig.publishAgentActivity {
+            stopAllActivityTasks(clearPersistedState: false)
         }
         await onRelayConfigChanged?(relayConfig)
         return currentLinkState()
@@ -263,15 +331,28 @@ actor CloudRelayAndNotifyService {
         ])
     }
 
-    func unlinkCloudRelay() async -> JSONValue {
+    func shutdownActivityTasks() {
+        stopAllActivityTasks(clearPersistedState: false)
+    }
+
+    private func stopAllActivityTasks(clearPersistedState: Bool) {
         for task in pendingActivityTasksByThread.values {
             task.cancel()
         }
         pendingActivityTasksByThread.removeAll()
-        activityGenerationByThread.removeAll()
-        lastPublishedSignatureByThread.removeAll()
-        activePublishedThreadIDs.removeAll()
-        persistActivityState()
+        heartbeatTask?.cancel()
+        heartbeatTask = nil
+        activeHeartbeatSnapshots.removeAll()
+        if clearPersistedState {
+            activityGenerationByThread.removeAll()
+            lastPublishedSignatureByThread.removeAll()
+            activePublishedThreadIDs.removeAll()
+            persistActivityState()
+        }
+    }
+
+    func unlinkCloudRelay() async -> JSONValue {
+        stopAllActivityTasks(clearPersistedState: true)
         self.environmentCredential = nil
         self.relayConfig.isEnabled = false
         self.relayConfig.environmentCredential = nil
@@ -357,6 +438,9 @@ actor CloudRelayAndNotifyService {
         debounceSeconds: TimeInterval = 5.0
     ) {
         pendingActivityTasksByThread.removeValue(forKey: threadID)?.cancel()
+        if phase == nil || phase?.isActiveAwarenessPhase == false {
+            stopHeartbeat(for: threadID)
+        }
         let generation = (activityGenerationByThread[threadID] ?? 0) &+ 1
         activityGenerationByThread[threadID] = generation
         let needsDebounce = (phase == nil || phase == .completed) && debounceSeconds > 0
@@ -389,22 +473,37 @@ actor CloudRelayAndNotifyService {
         detail: String?,
         modelTitle: String
     ) async {
-        guard activityGenerationByThread[threadID] == generation, !Task.isCancelled else { return }
-        if let phase {
-            try? await publishAgentActivity(
-                threadID: threadID,
-                projectTitle: projectTitle,
-                threadTitle: threadTitle,
-                phase: phase,
-                headline: headline,
-                detail: detail,
-                modelTitle: modelTitle,
-                expectedGeneration: generation
-            )
-        } else {
-            // Explicit clears (settle / archive / cancel / delete) must still reach Relay even if
-            // the app restarted since the initial `.running` alert was published.
-            try? await clearAgentActivity(threadID: threadID, force: true, expectedGeneration: generation)
+        var attempt = 0
+        while activityGenerationByThread[threadID] == generation, !Task.isCancelled {
+            do {
+                if let phase {
+                    try await publishAgentActivity(
+                        threadID: threadID,
+                        projectTitle: projectTitle,
+                        threadTitle: threadTitle,
+                        phase: phase,
+                        headline: headline,
+                        detail: detail,
+                        modelTitle: modelTitle,
+                        expectedGeneration: generation
+                    )
+                } else {
+                    // Explicit clears (settle / archive / cancel / delete) must still reach Relay even if
+                    // the app restarted since the initial `.running` alert was published.
+                    try await clearAgentActivity(threadID: threadID, force: true, expectedGeneration: generation)
+                }
+                break
+            } catch {
+                guard Self.isRetryableActivityError(error),
+                      !retryDelaysNanoseconds.isEmpty,
+                      !Task.isCancelled,
+                      activityGenerationByThread[threadID] == generation else {
+                    break
+                }
+                let delayNs = retryDelaysNanoseconds[min(attempt, retryDelaysNanoseconds.count - 1)]
+                attempt += 1
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
         }
         if activityGenerationByThread[threadID] == generation {
             pendingActivityTasksByThread.removeValue(forKey: threadID)
@@ -412,7 +511,8 @@ actor CloudRelayAndNotifyService {
     }
 
     /// Reconciles Relay activity state after startup or relink by clearing any persisted or recent
-    /// non-running threads whose `.running` status may have been stranded across restarts.
+    /// non-running threads whose `.running` status may have been stranded across restarts,
+    /// and refreshing active heartbeats (e.g. after system wake).
     func reconcileAgentActivities(threads: [AgentThreadRecord], now: Date = Date()) async {
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
@@ -430,9 +530,33 @@ actor CloudRelayAndNotifyService {
             return (thread.isRunning || isWaiting) ? thread.id : nil
         })
 
+        let staleHeartbeatIDs = Set(activeHeartbeatSnapshots.keys).subtracting(liveThreadIDs)
+        for staleHeartbeatID in staleHeartbeatIDs {
+            stopHeartbeat(for: staleHeartbeatID)
+        }
+
         let staleTrackedIDs = activePublishedThreadIDs.subtracting(liveThreadIDs)
         for staleID in staleTrackedIDs {
             try? await clearAgentActivity(threadID: staleID, force: true, now: now)
+        }
+
+        for liveID in liveThreadIDs {
+            guard pendingActivityTasksByThread[liveID] == nil,
+                  let snapshot = activeHeartbeatSnapshots[liveID] else {
+                continue
+            }
+            try? await publishAgentActivity(
+                threadID: liveID,
+                projectTitle: snapshot.projectTitle,
+                threadTitle: snapshot.threadTitle,
+                phase: snapshot.phase,
+                headline: snapshot.headline,
+                detail: snapshot.detail,
+                modelTitle: snapshot.modelTitle,
+                now: now,
+                expectedGeneration: snapshot.generation,
+                forceRepublish: true
+            )
         }
 
         if !legacyStaleCleanupDone {
@@ -472,7 +596,8 @@ actor CloudRelayAndNotifyService {
         detail: String? = nil,
         modelTitle: String = "Agent",
         now: Date = Date(),
-        expectedGeneration: UInt64? = nil
+        expectedGeneration: UInt64? = nil,
+        forceRepublish: Bool = false
     ) async throws {
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
@@ -489,25 +614,29 @@ actor CloudRelayAndNotifyService {
 
         let envID = relayConfig.environmentID ?? authService.environmentID
         let threadIDString = threadID.uuidString.lowercased()
+        let sanitizedProjectTitle = Self.nonEmptyTrimmed(projectTitle, fallback: "DiffCode")
+        let sanitizedThreadTitle = Self.nonEmptyTrimmed(threadTitle, fallback: "Thread")
+        let sanitizedModelTitle = Self.nonEmptyTrimmed(modelTitle, fallback: "Agent")
+        let sanitizedHeadline = Self.nonEmptyTrimmed(headline, fallback: phase.defaultHeadline)
         let sanitizedDetail: String? = (phase == .failed)
             ? "The agent run failed."
-            : detail.map { Self.truncatePreview($0, limit: 160) }
+            : Self.optionalSanitizedDetail(detail, limit: 160)
 
         let state = RelayActivityPayload(
             environmentId: envID,
             threadId: threadIDString,
-            projectTitle: projectTitle,
-            threadTitle: threadTitle,
+            projectTitle: sanitizedProjectTitle,
+            threadTitle: sanitizedThreadTitle,
             phase: phase.rawValue,
-            headline: headline,
+            headline: sanitizedHeadline,
             detail: sanitizedDetail,
-            modelTitle: modelTitle,
+            modelTitle: sanitizedModelTitle,
             updatedAt: ConnectAuthService.isoString(now),
             deepLink: Self.buildAwarenessDeepLink(environmentID: envID, threadID: threadIDString)
         )
 
-        let signature = "\(phase.rawValue)|\(headline)|\(sanitizedDetail ?? "")|\(threadTitle)"
-        if lastPublishedSignatureByThread[threadID] == signature {
+        let signature = "\(phase.rawValue)|\(sanitizedProjectTitle)|\(sanitizedThreadTitle)|\(sanitizedModelTitle)|\(sanitizedHeadline)|\(sanitizedDetail ?? "")"
+        if !forceRepublish, lastPublishedSignatureByThread[threadID] == signature {
             return
         }
 
@@ -518,7 +647,7 @@ actor CloudRelayAndNotifyService {
             state: state,
             now: now
         )
-        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+        if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
         }
 
@@ -542,13 +671,31 @@ actor CloudRelayAndNotifyService {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
-        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+        if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
         }
         pruneTrackedSignaturesIfNeeded()
         lastPublishedSignatureByThread[threadID] = signature
         if activePublishedThreadIDs.insert(threadID).inserted {
             persistActivityState()
+        }
+        if phase.isActiveAwarenessPhase {
+            let sentAt = Date()
+            let trackedGeneration = expectedGeneration ?? activityGenerationByThread[threadID] ?? 0
+            activeHeartbeatSnapshots[threadID] = ActiveHeartbeatSnapshot(
+                projectTitle: sanitizedProjectTitle,
+                threadTitle: sanitizedThreadTitle,
+                phase: phase,
+                headline: sanitizedHeadline,
+                detail: sanitizedDetail,
+                modelTitle: sanitizedModelTitle,
+                generation: trackedGeneration,
+                lastSentAt: sentAt,
+                nextAttemptAt: sentAt.addingTimeInterval(heartbeatIntervalSeconds)
+            )
+            ensureHeartbeatLoopRunning()
+        } else {
+            stopHeartbeat(for: threadID)
         }
     }
 
@@ -559,6 +706,7 @@ actor CloudRelayAndNotifyService {
         now: Date = Date(),
         expectedGeneration: UInt64? = nil
     ) async throws {
+        stopHeartbeat(for: threadID)
         guard relayConfig.isEnabled,
               relayConfig.publishAgentActivity,
               let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -584,7 +732,7 @@ actor CloudRelayAndNotifyService {
             state: nil,
             now: now
         )
-        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+        if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
         }
         guard let postURL = URL(string: "\(normalizedRelayURL)/v1/environments/\(envID)/threads/\(threadIDString)/agent-activity") else {
@@ -611,13 +759,132 @@ actor CloudRelayAndNotifyService {
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw CloudRelayError.httpFailure(status: http.statusCode)
         }
-        if let expectedGeneration, activityGenerationByThread[threadID] != expectedGeneration {
+        if let expectedGeneration, (activityGenerationByThread[threadID] ?? 0) != expectedGeneration {
             return
         }
         lastPublishedSignatureByThread.removeValue(forKey: threadID)
         if activePublishedThreadIDs.remove(threadID) != nil {
             persistActivityState()
         }
+    }
+
+    private func stopHeartbeat(for threadID: UUID) {
+        activeHeartbeatSnapshots.removeValue(forKey: threadID)
+        if activeHeartbeatSnapshots.isEmpty {
+            heartbeatTask?.cancel()
+            heartbeatTask = nil
+        }
+    }
+
+    private func ensureHeartbeatLoopRunning() {
+        guard heartbeatTask == nil, !activeHeartbeatSnapshots.isEmpty else { return }
+        heartbeatTask = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                guard let delayNs = await self.nextHeartbeatSleepNanoseconds() else {
+                    break
+                }
+                if delayNs > 0 {
+                    try? await Task.sleep(nanoseconds: delayNs)
+                }
+                guard !Task.isCancelled else { break }
+                await self.runDueHeartbeats()
+            }
+        }
+    }
+
+    private func nextHeartbeatSleepNanoseconds() -> UInt64? {
+        guard let earliestDue = activeHeartbeatSnapshots.values.map(\.nextAttemptAt).min() else {
+            heartbeatTask = nil
+            return nil
+        }
+        let seconds = max(0, earliestDue.timeIntervalSinceNow)
+        return UInt64((seconds * 1_000_000_000).rounded(.up))
+    }
+
+    private func runDueHeartbeats() async {
+        guard relayConfig.isEnabled,
+              relayConfig.publishAgentActivity,
+              let rawRelayURL = relayConfig.relayURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawRelayURL.isEmpty,
+              let environmentCredential,
+              !environmentCredential.isEmpty else {
+            stopAllActivityTasks(clearPersistedState: false)
+            return
+        }
+
+        let dueEntries = activeHeartbeatSnapshots.filter { _, snapshot in
+            snapshot.nextAttemptAt <= Date()
+        }
+        for (threadID, snapshot) in dueEntries {
+            guard !Task.isCancelled else { return }
+            guard pendingActivityTasksByThread[threadID] == nil,
+                  activeHeartbeatSnapshots[threadID]?.generation == snapshot.generation else {
+                continue
+            }
+            if let currentGen = activityGenerationByThread[threadID], currentGen != snapshot.generation {
+                stopHeartbeat(for: threadID)
+                continue
+            }
+            do {
+                try await publishAgentActivity(
+                    threadID: threadID,
+                    projectTitle: snapshot.projectTitle,
+                    threadTitle: snapshot.threadTitle,
+                    phase: snapshot.phase,
+                    headline: snapshot.headline,
+                    detail: snapshot.detail,
+                    modelTitle: snapshot.modelTitle,
+                    now: Date(),
+                    expectedGeneration: snapshot.generation,
+                    forceRepublish: true
+                )
+            } catch {
+                guard activeHeartbeatSnapshots[threadID]?.generation == snapshot.generation else {
+                    continue
+                }
+                if Self.isRetryableActivityError(error) {
+                    activeHeartbeatSnapshots[threadID]?.nextAttemptAt = Date().addingTimeInterval(heartbeatRetryDelaySeconds)
+                } else {
+                    stopHeartbeat(for: threadID)
+                }
+            }
+        }
+        if activeHeartbeatSnapshots.isEmpty {
+            heartbeatTask = nil
+        }
+    }
+
+    private nonisolated static func nonEmptyTrimmed(_ raw: String, fallback: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    private nonisolated static func optionalSanitizedDetail(_ raw: String?, limit: Int) -> String? {
+        guard let raw else { return nil }
+        let truncated = truncatePreview(raw, limit: limit)
+        return truncated.isEmpty ? nil : truncated
+    }
+
+    nonisolated static func isRetryableActivityError(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        if let relayError = error as? CloudRelayError {
+            switch relayError {
+            case .httpFailure(let status):
+                return status == 408 || status == 429 || (500...599).contains(status)
+            case .disabledInAppStore,
+                 .relayNotConfigured,
+                 .missingEnvironmentCredential,
+                 .missingCloudflaredBinary,
+                 .invalidEndpointURL:
+                return false
+            }
+        }
+        if let urlError = error as? URLError {
+            return urlError.code != .cancelled
+        }
+        return false
     }
 
     private func pruneTrackedSignaturesIfNeeded() {

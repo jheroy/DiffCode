@@ -456,6 +456,7 @@ enum MarkdownDocumentParser {
             let text: String
             let at: CFAbsoluteTime
             let generation: UInt64
+            let checkedDisk: Bool
         }
 
         private struct FileExistsEntry {
@@ -467,14 +468,14 @@ enum MarkdownDocumentParser {
         private let generationLock = NSLock()
         private var _generation: UInt64 = 1
         private let inlineLinkCache = BoundedLRUCache<String, RewrittenEntry>(
-            maxEntries: 2048,
-            maxBytes: 4 * 1024 * 1024
+            maxEntries: 4096,
+            maxBytes: 6 * 1024 * 1024
         )
         private let fileExistsCache = BoundedLRUCache<String, FileExistsEntry>(
             maxEntries: 4096,
             maxBytes: 512 * 1024
         )
-        private let ttl: CFAbsoluteTime = 30.0
+        private let ttl: CFAbsoluteTime = 300.0
 
         private var currentGeneration: UInt64 {
             generationLock.lock()
@@ -501,11 +502,13 @@ enum MarkdownDocumentParser {
 
             if let hit = inlineLinkCache.get(cacheKey),
                hit.generation == gen,
-               (now - hit.at) < ttl {
+               (!hit.checkedDisk || (now - hit.at) < ttl) {
                 return hit.text
             }
 
+            var checkedDisk = false
             let rewritten = MarkdownDocumentParser.rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
+                checkedDisk = true
                 if let cached = fileExistsCache.get(path),
                    cached.generation == gen,
                    (now - cached.at) < ttl {
@@ -521,7 +524,7 @@ enum MarkdownDocumentParser {
             }
 
             inlineLinkCache.set(
-                RewrittenEntry(text: rewritten, at: now, generation: gen),
+                RewrittenEntry(text: rewritten, at: now, generation: gen, checkedDisk: checkedDisk),
                 for: cacheKey,
                 cost: max(128, cacheKey.utf8.count + rewritten.utf8.count)
             )
@@ -540,12 +543,14 @@ enum MarkdownDocumentParser {
 
             if let hit = inlineLinkCache.get(cacheKey),
                hit.generation == gen,
-               (now - hit.at) < ttl {
+               (!hit.checkedDisk || (now - hit.at) < ttl) {
                 return (hit.text, false)
             }
 
             var hadCacheMiss = false
+            var checkedDisk = false
             let bestEffort = MarkdownDocumentParser.rewriteRepoPathLinks(in: text, repoRootPath: repoRootPath) { path in
+                checkedDisk = true
                 if let cached = fileExistsCache.get(path),
                    cached.generation == gen,
                    (now - cached.at) < ttl {
@@ -557,7 +562,7 @@ enum MarkdownDocumentParser {
 
             if !hadCacheMiss {
                 inlineLinkCache.set(
-                    RewrittenEntry(text: bestEffort, at: now, generation: gen),
+                    RewrittenEntry(text: bestEffort, at: now, generation: gen, checkedDisk: checkedDisk),
                     for: cacheKey,
                     cost: max(128, cacheKey.utf8.count + bestEffort.utf8.count)
                 )
@@ -645,10 +650,35 @@ enum MarkdownDocumentParser {
         return urlCursor
     }
 
+    /// Zero-allocation UTF-8 scan checking whether `text` contains `<br` (case-insensitive) before walking characters.
+    private static func containsLikelyHTMLBreak(_ text: String) -> Bool {
+        let utf8 = text.utf8
+        var idx = utf8.startIndex
+        while idx < utf8.endIndex {
+            if utf8[idx] == 0x3C { // '<'
+                let i1 = utf8.index(after: idx)
+                if i1 < utf8.endIndex {
+                    let b1 = utf8[i1]
+                    if b1 == 0x62 || b1 == 0x42 { // 'b' or 'B'
+                        let i2 = utf8.index(after: i1)
+                        if i2 < utf8.endIndex {
+                            let b2 = utf8[i2]
+                            if b2 == 0x72 || b2 == 0x52 { // 'r' or 'R'
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+            idx = utf8.index(after: idx)
+        }
+        return false
+    }
+
     /// Converts unescaped `<br>` / `<br/>` / `<br />` HTML line breaks into `\n` outside inline code spans
     /// and Markdown link URLs so GFM table cells and prose wrap onto separate lines instead of showing `<br>`.
     static func normalizeInlineHTMLBreaks(in text: String) -> String {
-        guard text.contains("<") else { return text }
+        guard containsLikelyHTMLBreak(text) else { return text }
         var output = ""
         output.reserveCapacity(text.count)
         var index = text.startIndex
@@ -3601,6 +3631,8 @@ struct AlmaMarkdownView: View, Equatable {
     @Environment(\.almaMarkdownExternalAnchorBox) private var externalAnchorBox
     @Environment(\.almaSelectionPillHost) private var selectionPillHost
     @Environment(\.almaMarkdownTypography) private var envTypography
+    @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
+    @Environment(\.colorScheme) private var colorScheme
 
     nonisolated static func == (lhs: AlmaMarkdownView, rhs: AlmaMarkdownView) -> Bool {
         lhs.markdown == rhs.markdown
@@ -3639,6 +3671,9 @@ struct AlmaMarkdownView: View, Equatable {
             item: MarkdownListItem,
             ordered: Bool,
             ordinal: Int,
+            listDepth: Int,
+            leadingIndent: CGFloat,
+            widthReduction: CGFloat,
             topSpacing: CGFloat
         )
     }
@@ -3650,6 +3685,7 @@ struct AlmaMarkdownView: View, Equatable {
             let markdown: String
             let blockSpacingHalfPt: Int
             let listSpacingHalfPt: Int
+            let nestedIndentHalfPt: Int
         }
         private let cache = BoundedLRUCache<Key, [LazyDisplayRow]>(
             maxEntries: 64,
@@ -3658,10 +3694,12 @@ struct AlmaMarkdownView: View, Equatable {
         )
 
         func rows(for markdown: String, blocks: [MarkdownBlock], blockSpacing: CGFloat, listItemSpacing: CGFloat) -> [LazyDisplayRow] {
+            let nestedStep = UI.s(20)
             let key = Key(
                 markdown: markdown,
                 blockSpacingHalfPt: Int((blockSpacing * 2).rounded()),
-                listSpacingHalfPt: Int((listItemSpacing * 2).rounded())
+                listSpacingHalfPt: Int((listItemSpacing * 2).rounded()),
+                nestedIndentHalfPt: Int((nestedStep * 2).rounded())
             )
             if let hit = cache.get(key) {
                 return hit
@@ -3669,7 +3707,8 @@ struct AlmaMarkdownView: View, Equatable {
             let built = AlmaMarkdownView.flattenedLazyRows(
                 from: blocks,
                 blockSpacing: blockSpacing,
-                listItemSpacing: listItemSpacing
+                listItemSpacing: listItemSpacing,
+                nestedIndentStep: nestedStep
             )
             cache.set(built, for: key, cost: max(256, markdown.utf8.count + built.count * 128))
             return built
@@ -3694,22 +3733,78 @@ struct AlmaMarkdownView: View, Equatable {
     private static func flattenedLazyRows(
         from blocks: [MarkdownBlock],
         blockSpacing: CGFloat,
-        listItemSpacing: CGFloat
+        listItemSpacing: CGFloat,
+        nestedIndentStep: CGFloat
     ) -> [LazyDisplayRow] {
         var rows: [LazyDisplayRow] = []
-        rows.reserveCapacity(blocks.count)
+        rows.reserveCapacity(blocks.count * 2)
+
+        func appendList(
+            ordered: Bool,
+            startIndex: Int,
+            items: [MarkdownListItem],
+            depth: Int,
+            leadingIndent: CGFloat,
+            widthReduction: CGFloat,
+            firstTopSpacing: CGFloat
+        ) {
+            for (itemOffset, item) in items.enumerated() {
+                let top: CGFloat = itemOffset == 0 ? firstTopSpacing : listItemSpacing
+                // Extract trailing nested `.list` children into top-level lazy rows so deep multi-level
+                // lists (e.g. 9+ sub-bullets under one parent) mount 1 NSTextView per row instead of 10 at once.
+                var retainedChildren: [MarkdownBlock] = []
+                var trailingLists: [(ordered: Bool, startIndex: Int, items: [MarkdownListItem])] = []
+                var hitNonListAfterTail = false
+                for child in item.children.reversed() {
+                    if !hitNonListAfterTail, case let .list(childOrdered, childStart, childItems) = child {
+                        trailingLists.append((childOrdered, childStart, childItems))
+                    } else {
+                        hitNonListAfterTail = true
+                        retainedChildren.append(child)
+                    }
+                }
+                retainedChildren.reverse()
+                trailingLists.reverse()
+
+                let strippedItem = trailingLists.isEmpty
+                    ? item
+                    : MarkdownListItem(text: item.text, isTask: item.isTask, isChecked: item.isChecked, children: retainedChildren)
+                rows.append(.listItem(
+                    item: strippedItem,
+                    ordered: ordered,
+                    ordinal: startIndex + itemOffset,
+                    listDepth: depth,
+                    leadingIndent: leadingIndent,
+                    widthReduction: widthReduction,
+                    topSpacing: top
+                ))
+
+                for nested in trailingLists {
+                    appendList(
+                        ordered: nested.ordered,
+                        startIndex: nested.startIndex,
+                        items: nested.items,
+                        depth: depth + 1,
+                        leadingIndent: leadingIndent + nestedIndentStep + 2,
+                        widthReduction: widthReduction + nestedIndentStep,
+                        firstTopSpacing: listItemSpacing
+                    )
+                }
+            }
+        }
+
         for (blockIndex, block) in blocks.enumerated() {
             let blockTop: CGFloat = blockIndex == 0 ? 0 : blockSpacing
-            if case let .list(ordered, startIndex, items) = block, items.count > 4 {
-                for (itemOffset, item) in items.enumerated() {
-                    let top: CGFloat = itemOffset == 0 ? blockTop : listItemSpacing
-                    rows.append(.listItem(
-                        item: item,
-                        ordered: ordered,
-                        ordinal: startIndex + itemOffset,
-                        topSpacing: top
-                    ))
-                }
+            if case let .list(ordered, startIndex, items) = block {
+                appendList(
+                    ordered: ordered,
+                    startIndex: startIndex,
+                    items: items,
+                    depth: 1,
+                    leadingIndent: 2,
+                    widthReduction: 0,
+                    firstTopSpacing: blockTop
+                )
             } else {
                 rows.append(.block(block, topSpacing: blockTop))
             }
@@ -3765,22 +3860,37 @@ struct AlmaMarkdownView: View, Equatable {
                             .equatable()
                             .padding(.top, topSpacing)
                             .modifier(OptionalRowAnchorModifier(index: rowIndex, registry: rowAnchorRegistry))
-                        case let .listItem(item, ordered, ordinal, topSpacing):
+                        case let .listItem(item, ordered, ordinal, listDepth, leadingIndent, widthReduction, topSpacing):
                             MarkdownListItemView(
                                 item: item,
                                 ordered: ordered,
                                 ordinal: ordinal,
-                                listDepth: 1,
+                                listDepth: listDepth,
                                 inBlockquote: false,
                                 repoRootPath: repoRootPath,
                                 fontSize: resolvedFontSize,
                                 typography: typography
                             )
-                            .padding(.leading, 2)
+                            .environment(
+                                \.almaMarkdownMaxWidth,
+                                widthReduction > 0 ? envMaxWidth.map { max(100, $0 - widthReduction) } : envMaxWidth
+                            )
+                            .padding(.leading, leadingIndent)
                             .padding(.top, topSpacing)
                             .modifier(OptionalRowAnchorModifier(index: rowIndex, registry: rowAnchorRegistry))
                         }
                     }
+                }
+                .task(id: "\(markdown.hashValue)-\(Int((envMaxWidth ?? 0).rounded()))-\(colorScheme == .dark ? 1 : 0)") {
+                    guard let knownWidth = envMaxWidth, knownWidth > 40 else { return }
+                    await Self.prewarmLazyRowsIncrementally(
+                        lazyRows,
+                        repoRootPath: repoRootPath,
+                        fontSize: resolvedFontSize,
+                        typography: typography,
+                        colorScheme: colorScheme,
+                        maxWidth: knownWidth
+                    )
                 }
             } else {
                 // Single unified ForEach keeps identical block IDs as tail blocks finalize into committed blocks,
@@ -3846,6 +3956,158 @@ struct AlmaMarkdownView: View, Equatable {
         selectionCoordinator.onExternalSelectionChanged = onExternalSelectionChanged
         selectionCoordinator.onViewerAskSelection = onViewerAskSelection
         selectionCoordinator.onViewerQuoteSelection = onViewerQuoteSelection
+    }
+
+    /// Time-sliced idle pre-layout (< 2ms per slice) warming `NSAttributedString`, paragraph heights, and flat table
+    /// layouts into LRU caches right after opening a document/turn so fast scrolling hits 100% pre-measured caches.
+    @MainActor
+    private static func prewarmLazyRowsIncrementally(
+        _ rows: [LazyDisplayRow],
+        repoRootPath: String?,
+        fontSize: CGFloat,
+        typography: MarkdownTypographyStyle,
+        colorScheme: ColorScheme,
+        maxWidth: CGFloat
+    ) async {
+        guard rows.count > 8 else { return }
+        // Yield initial frame so first-paint never waits on off-screen pre-layout.
+        try? await Task.sleep(for: .milliseconds(16))
+        guard !Task.isCancelled else { return }
+
+        let bulletReserve = UI.s(15) + 7
+        var sliceStart = CFAbsoluteTimeGetCurrent()
+
+        func warmInline(
+            _ rawText: String,
+            size: CGFloat,
+            weight: Font.Weight,
+            color: Color,
+            isHeading: Bool,
+            role: MarkdownTextRole,
+            width: CGFloat
+        ) {
+            guard !rawText.isEmpty else { return }
+            let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: rawText)
+            let linked = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: normalized, repoRootPath: repoRootPath).text
+            let sig = AlmaSelectableMarkdownText.Coordinator.RenderSignature(
+                linkedMarkdown: linked,
+                rawFallbackText: rawText,
+                fontSize: size,
+                weight: CodeFontWeight.from(weight),
+                color: color,
+                colorScheme: colorScheme,
+                alignmentRaw: 0,
+                isHeading: isHeading,
+                role: role,
+                typographyKey: typography.inlineSignatureKey(for: role, isHeading: isHeading)
+            )
+            if MarkdownAttributedMeasurer.cachedSize(signature: sig, maxWidth: width, maxMeasuredWidth: nil) != nil {
+                return
+            }
+            let attr: NSAttributedString
+            if let hit = MarkdownAttributedRenderCache.shared.get(sig) {
+                attr = hit
+            } else {
+                let built = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+                    linkedMarkdown: linked,
+                    rawFallbackText: rawText,
+                    fontSize: size,
+                    weight: weight,
+                    color: color,
+                    textAlignment: .leading,
+                    isHeading: isHeading,
+                    role: role,
+                    typography: typography,
+                    colorScheme: colorScheme
+                )
+                MarkdownAttributedRenderCache.shared.set(built, for: sig)
+                attr = built
+            }
+            _ = MarkdownAttributedMeasurer.measureDetail(
+                attr,
+                signature: sig,
+                maxWidth: width,
+                fallbackFontSize: size,
+                fallbackWeight: weight,
+                fallbackRole: role,
+                fallbackTypography: typography
+            )
+        }
+
+        for row in rows {
+            if Task.isCancelled { return }
+            switch row {
+            case let .block(block, _):
+                switch block {
+                case let .heading(level, text):
+                    let delta: CGFloat = switch level {
+                    case 1: 6; case 2: 4; case 3: 2.5; case 4: 1; default: 0
+                    }
+                    warmInline(
+                        text,
+                        size: fontSize + delta,
+                        weight: level <= 2 ? .bold : .semibold,
+                        color: level >= 5 ? .difText2 : .difText,
+                        isHeading: true,
+                        role: .heading(level: level),
+                        width: maxWidth
+                    )
+                case let .paragraph(text):
+                    warmInline(text, size: fontSize, weight: .regular, color: .difText, isHeading: false, role: .body, width: maxWidth)
+                case let .table(headers, alignments, tableRows):
+                    let headerSlotSize = typography.resolvedSlotStyle(for: .tableHeader).fontSize.map { CGFloat($0) }
+                    let bodySlotSize = typography.resolvedSlotStyle(for: .tableBody).fontSize.map { CGFloat($0) }
+                    let colWidths = MarkdownTableColumnLayout.resolveColumnWidths(
+                        headers: headers,
+                        rows: tableRows,
+                        availableWidth: maxWidth,
+                        fontSize: fontSize,
+                        uiScaleFactor: typography.uiScaleFactor,
+                        headerFontSize: headerSlotSize,
+                        bodyFontSize: bodySlotSize
+                    ) ?? MarkdownTableColumnLayout.resolveScrollableColumnWidths(
+                        headers: headers,
+                        rows: tableRows,
+                        minTotalWidth: maxWidth,
+                        fontSize: fontSize,
+                        uiScaleFactor: typography.uiScaleFactor,
+                        headerFontSize: headerSlotSize,
+                        bodyFontSize: bodySlotSize
+                    )
+                    _ = MarkdownTablePreparedLayoutCache.shared.layout(
+                        headers: headers,
+                        alignments: alignments,
+                        rows: tableRows,
+                        columnWidths: colWidths,
+                        fontSize: fontSize,
+                        colorScheme: colorScheme,
+                        typography: typography,
+                        repoRootPath: repoRootPath,
+                        linkGeneration: 0
+                    )
+                default:
+                    break
+                }
+            case let .listItem(item, _, _, listDepth, _, widthReduction, _):
+                let itemMaxWidth = max(100, (widthReduction > 0 ? max(100, maxWidth - widthReduction) : maxWidth) - bulletReserve)
+                warmInline(
+                    item.text,
+                    size: fontSize,
+                    weight: .regular,
+                    color: item.isTask && item.isChecked ? .difText2 : .difText,
+                    isHeading: false,
+                    role: .list(depth: listDepth, isTask: item.isTask),
+                    width: itemMaxWidth
+                )
+            }
+
+            if CFAbsoluteTimeGetCurrent() - sliceStart >= 0.002 {
+                await Task.yield()
+                try? await Task.sleep(for: .milliseconds(6))
+                if Task.isCancelled { return }
+                sliceStart = CFAbsoluteTimeGetCurrent()
+            }
+        }
     }
 }
 
@@ -4096,12 +4358,14 @@ struct MarkdownTableView: View {
     let fontSize: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
     @Environment(\.almaMarkdownMaxWidth) private var envMaxWidth
     @Environment(\.almaMarkdownTypography) private var envTypography
     @Environment(\.almaMarkdownSelectionCoordinator) private var selectionCoordinator
     @State private var copiedMode: String? = nil
     @State private var tableViewportWidth: CGFloat = 0
+    @State private var asyncLinkResolveGeneration: Int = 0
 
     private var activeTypography: MarkdownTypographyStyle {
         envTypography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
@@ -4233,30 +4497,76 @@ struct MarkdownTableView: View {
                 )
                 Group {
                     if let resolvedColumnWidths {
-                        MarkdownTableGridContent(
+                        MarkdownNativeTableRepresentable(
                             headers: headers,
                             alignments: alignments,
                             rows: rows,
                             repoRootPath: repoRootPath,
                             fontSize: fontSize,
-                            columnWidths: resolvedColumnWidths
+                            columnWidths: resolvedColumnWidths,
+                            typography: activeTypography,
+                            linkGeneration: asyncLinkResolveGeneration,
+                            allowsHorizontalScroll: false,
+                            selectionCoordinator: selectionCoordinator,
+                            onOpenURL: { url in openURL(url) }
                         )
                         .frame(width: effectiveTableWidth, alignment: .leading)
                     } else {
+                        let scrollableWidths = MarkdownTableColumnLayout.resolveScrollableColumnWidths(
+                            headers: headers,
+                            rows: rows,
+                            minTotalWidth: max(0, effectiveTableWidth),
+                            fontSize: fontSize,
+                            uiScaleFactor: scaleFactor,
+                            headerFontSize: headerSlotSize,
+                            bodyFontSize: bodySlotSize
+                        )
+                        let totalScrollWidth = max(effectiveTableWidth, scrollableWidths.reduce(0, +))
                         ScrollView(.horizontal, showsIndicators: true) {
-                            MarkdownTableGridContent(
+                            MarkdownNativeTableRepresentable(
                                 headers: headers,
                                 alignments: alignments,
                                 rows: rows,
                                 repoRootPath: repoRootPath,
-                                fontSize: fontSize
+                                fontSize: fontSize,
+                                columnWidths: scrollableWidths,
+                                typography: activeTypography,
+                                linkGeneration: asyncLinkResolveGeneration,
+                                allowsHorizontalScroll: true,
+                                selectionCoordinator: selectionCoordinator,
+                                onOpenURL: { url in openURL(url) }
                             )
-                            .frame(minWidth: max(0, effectiveTableWidth), alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: max(1, totalScrollWidth), alignment: .leading)
                         }
                     }
                 }
                 .frame(maxWidth: envMaxWidth ?? .infinity, alignment: .leading)
+                .task(id: repoRootPath) {
+                    guard let root = repoRootPath, !root.isEmpty else { return }
+                    var misses: [String] = []
+                    for cell in headers {
+                        let norm = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: cell)
+                        if MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: norm, repoRootPath: root).needsAsyncResolve {
+                            misses.append(norm)
+                        }
+                    }
+                    for row in rows {
+                        for cell in row {
+                            let norm = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: cell)
+                            if MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: norm, repoRootPath: root).needsAsyncResolve {
+                                misses.append(norm)
+                            }
+                        }
+                    }
+                    guard !misses.isEmpty else { return }
+                    await Task.detached(priority: .utility) {
+                        for m in misses {
+                            _ = MarkdownDocumentParser.rewriteRepoPathLinksCached(in: m, repoRootPath: root)
+                        }
+                    }.value
+                    guard !Task.isCancelled else { return }
+                    asyncLinkResolveGeneration &+= 1
+                }
             }
         }
         .almaGlassPanel(.table, cornerRadius: 10)
@@ -4535,6 +4845,44 @@ enum MarkdownTableColumnLayout {
         }
     }
 
+    static func resolveScrollableColumnWidths(
+        headers: [String],
+        rows: [[String]],
+        minTotalWidth: CGFloat,
+        fontSize: CGFloat,
+        uiScaleFactor: CGFloat? = nil,
+        headerFontSize: CGFloat? = nil,
+        bodyFontSize: CGFloat? = nil
+    ) -> [CGFloat] {
+        let colCount = max(1, max(headers.count, rows.map(\.count).max() ?? 0))
+        let scale = uiScaleFactor ?? 1.0
+        let scaledHeaderFont = (headerFontSize ?? (fontSize * 0.92)) * scale
+        let scaledBodyFont = (bodyFontSize ?? (fontSize * 0.9)) * scale
+        var widths: [CGFloat] = []
+        widths.reserveCapacity(colCount)
+        for col in 0..<colCount {
+            var maxCell = col < headers.count ? estimatedCellWidth(headers[col], fontSize: scaledHeaderFont) : 0
+            for row in rows where col < row.count {
+                maxCell = max(maxCell, estimatedCellWidth(row[col], fontSize: scaledBodyFont))
+            }
+            widths.append(min(560, max(76, ceil(maxCell + 24))))
+        }
+        let naturalTotal = widths.reduce(0, +)
+        if naturalTotal < minTotalWidth, naturalTotal > 0 {
+            let ratio = minTotalWidth / naturalTotal
+            var used: CGFloat = 0
+            return widths.enumerated().map { idx, w in
+                if idx == colCount - 1 {
+                    return max(76, minTotalWidth - used)
+                }
+                let scaled = floor(w * ratio)
+                used += scaled
+                return scaled
+            }
+        }
+        return widths
+    }
+
     private static func estimatedCellWidth(_ rawMarkdown: String, fontSize: CGFloat) -> CGFloat {
         // Strip markdown link destinations `[label](url)` and inline backticks so long file URLs don't skew width estimates.
         var visible = rawMarkdown
@@ -4564,6 +4912,703 @@ enum MarkdownTableColumnLayout {
             units += isWide ? 1.05 : 0.62
         }
         return ceil(units * fontSize)
+    }
+}
+
+/// Flat single-NSView Markdown table renderer inspired by `markdown-preview`:
+/// eliminates dozens/hundreds of SwiftUI `Grid` + `.textSelection(.enabled)` subviews per table,
+/// measures cell heights once into an LRU cache, and draws only rows intersecting `dirtyRect`.
+@MainActor
+private final class MarkdownTablePreparedLayoutCache {
+    static let shared = MarkdownTablePreparedLayoutCache()
+
+    struct Key: Hashable {
+        let headers: [String]
+        let alignments: [MarkdownTableAlignment]
+        let rows: [[String]]
+        let columnWidthsHalfPt: [Int]
+        let fontSizeCentis: Int
+        let colorScheme: ColorScheme
+        let headerTypographyKey: MarkdownTypographyStyle.InlineTypographyKey
+        let bodyTypographyKey: MarkdownTypographyStyle.InlineTypographyKey
+        let chipInsetCentis: Int
+        let repoRootPath: String
+        let linkGeneration: Int
+    }
+
+    struct CellEntry {
+        let attributed: NSAttributedString
+        let hasLinks: Bool
+    }
+
+    struct RowBand {
+        let rect: CGRect
+        let cells: [CellEntry]
+    }
+
+    final class Layout {
+        let colOffsets: [CGFloat]
+        let colWidths: [CGFloat]
+        let headerBand: RowBand
+        let dividerAfterHeaderY: CGFloat
+        let dataBands: [RowBand]
+        let totalSize: CGSize
+        let chipVerticalInset: CGFloat
+        let estimatedCostBytes: Int
+
+        init(
+            colOffsets: [CGFloat],
+            colWidths: [CGFloat],
+            headerBand: RowBand,
+            dividerAfterHeaderY: CGFloat,
+            dataBands: [RowBand],
+            totalSize: CGSize,
+            chipVerticalInset: CGFloat,
+            estimatedCostBytes: Int
+        ) {
+            self.colOffsets = colOffsets
+            self.colWidths = colWidths
+            self.headerBand = headerBand
+            self.dividerAfterHeaderY = dividerAfterHeaderY
+            self.dataBands = dataBands
+            self.totalSize = totalSize
+            self.chipVerticalInset = chipVerticalInset
+            self.estimatedCostBytes = estimatedCostBytes
+        }
+    }
+
+    private let cache = BoundedLRUCache<Key, Layout>(
+        maxEntries: 128,
+        maxBytes: 4 * 1024 * 1024,
+        clearOnMainActor: true,
+        appearanceSensitive: true
+    )
+
+    func layout(
+        headers: [String],
+        alignments: [MarkdownTableAlignment],
+        rows: [[String]],
+        columnWidths: [CGFloat],
+        fontSize: CGFloat,
+        colorScheme: ColorScheme,
+        typography: MarkdownTypographyStyle,
+        repoRootPath: String?,
+        linkGeneration: Int
+    ) -> Layout {
+        let colCount = max(1, columnWidths.count)
+        let widths = columnWidths.isEmpty ? [CGFloat(120)] : columnWidths
+        let key = Key(
+            headers: headers,
+            alignments: alignments,
+            rows: rows,
+            columnWidthsHalfPt: widths.map { Int(($0 * 2).rounded()) },
+            fontSizeCentis: Int((fontSize * 100).rounded()),
+            colorScheme: colorScheme,
+            headerTypographyKey: typography.inlineSignatureKey(for: .tableHeader, isHeading: false),
+            bodyTypographyKey: typography.inlineSignatureKey(for: .tableBody, isHeading: false),
+            chipInsetCentis: Int((typography.chipVerticalInset * 100).rounded()),
+            repoRootPath: repoRootPath ?? "",
+            linkGeneration: linkGeneration
+        )
+        if let hit = cache.get(key) {
+            return hit
+        }
+
+        var colOffsets: [CGFloat] = []
+        colOffsets.reserveCapacity(colCount)
+        var runningX: CGFloat = 0
+        for w in widths {
+            colOffsets.append(runningX)
+            runningX += w
+        }
+        let totalWidth = max(1, runningX)
+
+        func swiftAlignment(for col: Int) -> TextAlignment {
+            let align = col < alignments.count ? alignments[col] : .leading
+            switch align {
+            case .leading: return .leading
+            case .center: return .center
+            case .trailing: return .trailing
+            }
+        }
+
+        func buildCell(raw: String, col: Int, isHeader: Bool) -> (CellEntry, CGFloat) {
+            let normalized = MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: raw)
+            let linked = MarkdownDocumentParser.rewriteRepoPathLinksNonBlocking(in: normalized, repoRootPath: repoRootPath).text
+            let cellFontSize = fontSize * (isHeader ? 0.92 : 0.90)
+            let cellWeight: Font.Weight = isHeader ? .semibold : .regular
+            let role: MarkdownTextRole = isHeader ? .tableHeader : .tableBody
+            let textAlign = swiftAlignment(for: col)
+            let alignmentRaw: Int = switch textAlign {
+            case .leading: 0
+            case .center: 1
+            case .trailing: 2
+            }
+            let sig = AlmaSelectableMarkdownText.Coordinator.RenderSignature(
+                linkedMarkdown: linked,
+                rawFallbackText: raw,
+                fontSize: cellFontSize,
+                weight: CodeFontWeight.from(cellWeight),
+                color: .difText,
+                colorScheme: colorScheme,
+                alignmentRaw: alignmentRaw,
+                isHeading: false,
+                role: role,
+                typographyKey: isHeader ? key.headerTypographyKey : key.bodyTypographyKey
+            )
+            let attr: NSAttributedString
+            if let cachedAttr = MarkdownAttributedRenderCache.shared.get(sig) {
+                attr = cachedAttr
+            } else {
+                let built = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+                    linkedMarkdown: linked,
+                    rawFallbackText: raw,
+                    fontSize: cellFontSize,
+                    weight: cellWeight,
+                    color: .difText,
+                    textAlignment: textAlign,
+                    isHeading: false,
+                    role: role,
+                    typography: typography,
+                    colorScheme: colorScheme
+                )
+                MarkdownAttributedRenderCache.shared.set(built, for: sig)
+                attr = built
+            }
+            let textMaxWidth = max(1, widths[col] - 20)
+            let measured = MarkdownAttributedMeasurer.measureDetail(
+                attr,
+                signature: sig,
+                maxWidth: textMaxWidth,
+                fallbackFontSize: cellFontSize,
+                fallbackWeight: cellWeight,
+                fallbackRole: role,
+                fallbackTypography: typography
+            )
+            var hasLinks = false
+            if attr.length > 0, linked.contains("](") || linked.contains("http") || linked.contains("diffcode://") || linked.contains("file://") {
+                attr.enumerateAttribute(.link, in: NSRange(location: 0, length: attr.length), options: []) { val, _, stop in
+                    if val != nil {
+                        hasLinks = true
+                        stop.pointee = true
+                    }
+                }
+            }
+            return (CellEntry(attributed: attr, hasLinks: hasLinks), measured.size.height)
+        }
+
+        var costBytes = 256
+        var headerCells: [CellEntry] = []
+        headerCells.reserveCapacity(colCount)
+        var maxHeaderTextH: CGFloat = 14
+        for col in 0..<colCount {
+            let text = col < headers.count ? headers[col] : ""
+            let (entry, h) = buildCell(raw: text, col: col, isHeader: true)
+            headerCells.append(entry)
+            maxHeaderTextH = max(maxHeaderTextH, h)
+            costBytes += entry.attributed.length * 4 + 64
+        }
+        let headerHeight = ceil(maxHeaderTextH + 14)
+        let headerBand = RowBand(
+            rect: CGRect(x: 0, y: 0, width: totalWidth, height: headerHeight),
+            cells: headerCells
+        )
+        var cursorY = headerHeight
+        let dividerAfterHeaderY = cursorY
+        cursorY += 1.0
+
+        var dataBands: [RowBand] = []
+        dataBands.reserveCapacity(rows.count)
+        for (rowIndex, row) in rows.enumerated() {
+            var rowCells: [CellEntry] = []
+            rowCells.reserveCapacity(colCount)
+            var maxRowTextH: CGFloat = 14
+            for col in 0..<colCount {
+                let text = col < row.count ? row[col] : ""
+                let (entry, h) = buildCell(raw: text, col: col, isHeader: false)
+                rowCells.append(entry)
+                maxRowTextH = max(maxRowTextH, h)
+                costBytes += entry.attributed.length * 4 + 64
+            }
+            let rowHeight = ceil(maxRowTextH + 12)
+            dataBands.append(RowBand(
+                rect: CGRect(x: 0, y: cursorY, width: totalWidth, height: rowHeight),
+                cells: rowCells
+            ))
+            cursorY += rowHeight
+            if rowIndex + 1 < rows.count {
+                cursorY += 0.75
+            }
+        }
+
+        let built = Layout(
+            colOffsets: colOffsets,
+            colWidths: widths,
+            headerBand: headerBand,
+            dividerAfterHeaderY: dividerAfterHeaderY,
+            dataBands: dataBands,
+            totalSize: CGSize(width: totalWidth, height: max(1, ceil(cursorY))),
+            chipVerticalInset: typography.chipVerticalInset,
+            estimatedCostBytes: costBytes
+        )
+        cache.set(built, for: key, cost: costBytes)
+        return built
+    }
+}
+
+private struct MarkdownNativeTableRepresentable: NSViewRepresentable {
+    let headers: [String]
+    let alignments: [MarkdownTableAlignment]
+    let rows: [[String]]
+    let repoRootPath: String?
+    let fontSize: CGFloat
+    let columnWidths: [CGFloat]
+    let typography: MarkdownTypographyStyle
+    let linkGeneration: Int
+    let allowsHorizontalScroll: Bool
+    let selectionCoordinator: AlmaMarkdownSelectionCoordinator?
+    let onOpenURL: (URL) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    @MainActor
+    final class CellSelectionDelegate: NSObject, NSTextViewDelegate {
+        var onOpenURL: ((URL) -> Void)?
+
+        func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
+            if let url = link as? URL {
+                onOpenURL?(url)
+                return true
+            }
+            if let str = link as? String, let url = URL(string: str) {
+                onOpenURL?(url)
+                return true
+            }
+            return false
+        }
+
+        func textViewDidChangeSelection(_ notification: Notification) {
+            guard let tv = notification.object as? AlmaSelectableMarkdownText.SelectableTextView else { return }
+            tv.publishSelectionIfNeeded()
+        }
+    }
+
+    @MainActor
+    final class TableCanvasNSView: NSView {
+        var preparedLayout: MarkdownTablePreparedLayoutCache.Layout? {
+            didSet {
+                if preparedLayout !== oldValue {
+                    teardownActiveCellTextView()
+                    if let inset = preparedLayout?.chipVerticalInset {
+                        drawLayoutManager.verticalChipInset = inset
+                    }
+                    invalidateIntrinsicContentSize()
+                    needsDisplay = true
+                }
+            }
+        }
+        var isDark: Bool = false {
+            didSet {
+                if isDark != oldValue { needsDisplay = true }
+            }
+        }
+        var allowsHorizontalScroll: Bool = false
+        weak var selectionCoordinator: AlmaMarkdownSelectionCoordinator? {
+            didSet {
+                activeCellTextView?.selectionCoordinator = selectionCoordinator
+            }
+        }
+        var onOpenURL: ((URL) -> Void)? {
+            didSet {
+                cellDelegate.onOpenURL = onOpenURL
+                activeCellTextView?.onOpenURL = onOpenURL
+            }
+        }
+
+        private let drawStorage = NSTextStorage()
+        private let drawLayoutManager = MarkdownBackgroundLayoutManager()
+        private let drawContainer: NSTextContainer
+        private let backingLinkStyleHost: NSTextView
+        private let cellDelegate = CellSelectionDelegate()
+        private var activeCellTextView: AlmaSelectableMarkdownText.SelectableTextView?
+        private var activeCellCoord: (isHeader: Bool, rowIndex: Int, colIndex: Int)?
+        private var trackingAreaRef: NSTrackingArea?
+        private var showingPointingHand = false
+
+        override var isFlipped: Bool { true }
+        override var isOpaque: Bool { false }
+
+        override init(frame frameRect: NSRect) {
+            let tc = NSTextContainer(size: NSSize(width: 200, height: CGFloat.greatestFiniteMagnitude))
+            tc.lineFragmentPadding = 0
+            tc.widthTracksTextView = false
+            self.drawContainer = tc
+            drawStorage.addLayoutManager(drawLayoutManager)
+            drawLayoutManager.addTextContainer(tc)
+            let linkHost = NSTextView(frame: .zero, textContainer: tc)
+            linkHost.drawsBackground = false
+            linkHost.isEditable = false
+            linkHost.linkTextAttributes = [
+                .foregroundColor: Palette.accent,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .cursor: NSCursor.pointingHand,
+            ]
+            self.backingLinkStyleHost = linkHost
+            super.init(frame: frameRect)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override var intrinsicContentSize: NSSize {
+            preparedLayout?.totalSize ?? NSSize(width: NSView.noIntrinsicMetric, height: 28)
+        }
+
+        func teardownActiveCellTextView() {
+            if let tv = activeCellTextView {
+                tv.removeFromSuperview()
+                AlmaSelectableMarkdownText.Pool.releaseInline(tv)
+                activeCellTextView = nil
+            }
+            if activeCellCoord != nil {
+                activeCellCoord = nil
+                needsDisplay = true
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = trackingAreaRef {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingAreaRef = area
+        }
+
+        override func scrollWheel(with event: NSEvent) {
+            if !allowsHorizontalScroll || abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
+                nextResponder?.scrollWheel(with: event)
+            } else {
+                super.scrollWheel(with: event)
+            }
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            let pt = convert(event.locationInWindow, from: nil)
+            let hitLink = resolveLink(at: pt) != nil
+            if hitLink != showingPointingHand {
+                showingPointingHand = hitLink
+                if hitLink {
+                    NSCursor.pointingHand.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
+            }
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            if showingPointingHand {
+                showingPointingHand = false
+                NSCursor.arrow.set()
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            let pt = convert(event.locationInWindow, from: nil)
+            if event.clickCount == 1, let url = resolveLink(at: pt) {
+                onOpenURL?(url)
+                return
+            }
+            if let hit = resolveCellHit(at: pt), hit.cell.attributed.length > 0 {
+                mountSelectableCellEditor(hit)
+                activeCellTextView?.mouseDown(with: event)
+                return
+            }
+            teardownActiveCellTextView()
+            super.mouseDown(with: event)
+        }
+
+        private struct CellHit {
+            let isHeader: Bool
+            let rowIndex: Int
+            let colIndex: Int
+            let band: MarkdownTablePreparedLayoutCache.RowBand
+            let vPad: CGFloat
+            let cell: MarkdownTablePreparedLayoutCache.CellEntry
+            let textFrame: NSRect
+        }
+
+        private func resolveCellHit(at pt: NSPoint) -> CellHit? {
+            guard let layout = preparedLayout, bounds.contains(pt) else { return nil }
+            let hitRow: (isHeader: Bool, rowIdx: Int, band: MarkdownTablePreparedLayoutCache.RowBand, vPad: CGFloat)? = {
+                if layout.headerBand.rect.contains(pt) {
+                    return (true, -1, layout.headerBand, 7)
+                }
+                var lo = 0
+                var hi = layout.dataBands.count - 1
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    let r = layout.dataBands[mid].rect
+                    if pt.y < r.minY {
+                        hi = mid - 1
+                    } else if pt.y > r.maxY {
+                        lo = mid + 1
+                    } else {
+                        return (false, mid, layout.dataBands[mid], 6)
+                    }
+                }
+                return nil
+            }()
+            guard let (isHeader, rowIdx, band, vPad) = hitRow else { return nil }
+            var hitCol: Int?
+            for col in 0..<layout.colWidths.count {
+                let x0 = layout.colOffsets[col]
+                if pt.x >= x0 && pt.x <= x0 + layout.colWidths[col] {
+                    hitCol = col
+                    break
+                }
+            }
+            guard let col = hitCol, col < band.cells.count else { return nil }
+            let textWidth = max(1, layout.colWidths[col] - 20)
+            let textFrame = NSRect(
+                x: layout.colOffsets[col] + 10,
+                y: band.rect.minY + vPad,
+                width: textWidth,
+                height: max(1, band.rect.height - vPad * 2)
+            )
+            return CellHit(
+                isHeader: isHeader,
+                rowIndex: rowIdx,
+                colIndex: col,
+                band: band,
+                vPad: vPad,
+                cell: band.cells[col],
+                textFrame: textFrame
+            )
+        }
+
+        private func mountSelectableCellEditor(_ hit: CellHit) {
+            let coord = (isHeader: hit.isHeader, rowIndex: hit.rowIndex, colIndex: hit.colIndex)
+            if let existing = activeCellTextView, let prev = activeCellCoord,
+               prev.isHeader == coord.isHeader, prev.rowIndex == coord.rowIndex, prev.colIndex == coord.colIndex {
+                existing.frame = hit.textFrame
+                return
+            }
+            teardownActiveCellTextView()
+            let tv = AlmaSelectableMarkdownText.Pool.acquireInline()
+            tv.delegate = cellDelegate
+            tv.selectionCoordinator = selectionCoordinator
+            tv.onOpenURL = onOpenURL
+            tv.markdownLayoutManager.verticalChipInset = preparedLayout?.chipVerticalInset ?? 0
+            tv.frame = hit.textFrame
+            tv.textContainer?.containerSize = NSSize(width: hit.textFrame.width, height: .greatestFiniteMagnitude)
+            tv.isUpdatingFromSwiftUI = true
+            tv.textStorage?.setAttributedString(hit.cell.attributed)
+            tv.isUpdatingFromSwiftUI = false
+            tv.markdownLayoutManager.ensureLayout(for: tv.textContainer!)
+            addSubview(tv)
+            activeCellTextView = tv
+            activeCellCoord = coord
+            needsDisplay = true
+        }
+
+        private func resolveLink(at pt: NSPoint) -> URL? {
+            guard let hit = resolveCellHit(at: pt), hit.cell.hasLinks, hit.cell.attributed.length > 0 else { return nil }
+            drawStorage.setAttributedString(hit.cell.attributed)
+            drawContainer.containerSize = NSSize(width: hit.textFrame.width, height: .greatestFiniteMagnitude)
+            drawLayoutManager.ensureLayout(for: drawContainer)
+            guard drawLayoutManager.numberOfGlyphs > 0 else { return nil }
+
+            let localPt = NSPoint(x: pt.x - hit.textFrame.minX, y: pt.y - hit.textFrame.minY)
+            var fraction: CGFloat = 0
+            let glyphIdx = drawLayoutManager.glyphIndex(for: localPt, in: drawContainer, fractionOfDistanceThroughGlyph: &fraction)
+            guard glyphIdx < drawLayoutManager.numberOfGlyphs else { return nil }
+            let glyphRect = drawLayoutManager.boundingRect(forGlyphRange: NSRange(location: glyphIdx, length: 1), in: drawContainer)
+            guard glyphRect.insetBy(dx: -2, dy: -2).contains(localPt) else { return nil }
+            let charIdx = drawLayoutManager.characterIndexForGlyph(at: glyphIdx)
+            guard charIdx < hit.cell.attributed.length,
+                  let rawLink = hit.cell.attributed.attribute(.link, at: charIdx, effectiveRange: nil) else {
+                return nil
+            }
+            if let url = rawLink as? URL { return url }
+            if let str = rawLink as? String { return URL(string: str) }
+            return nil
+        }
+
+        private func drawRowBand(
+            _ band: MarkdownTablePreparedLayoutCache.RowBand,
+            isHeader: Bool,
+            rowIndex: Int,
+            verticalPad: CGFloat,
+            colOffsets: [CGFloat],
+            colWidths: [CGFloat],
+            dirtyRect: NSRect
+        ) {
+            for col in 0..<min(band.cells.count, colWidths.count) {
+                if let active = activeCellCoord,
+                   active.isHeader == isHeader,
+                   active.rowIndex == rowIndex,
+                   active.colIndex == col {
+                    continue
+                }
+                let cellRect = NSRect(
+                    x: colOffsets[col],
+                    y: band.rect.minY,
+                    width: colWidths[col],
+                    height: band.rect.height
+                )
+                guard cellRect.intersects(dirtyRect) else { continue }
+                let attr = band.cells[col].attributed
+                guard attr.length > 0 else { continue }
+                let textWidth = max(1, colWidths[col] - 20)
+                drawStorage.setAttributedString(attr)
+                drawContainer.containerSize = NSSize(width: textWidth, height: .greatestFiniteMagnitude)
+                let glyphRange = drawLayoutManager.glyphRange(for: drawContainer)
+                guard glyphRange.length > 0 else { continue }
+                let origin = NSPoint(x: colOffsets[col] + 10, y: band.rect.minY + verticalPad)
+                drawLayoutManager.drawBackground(forGlyphRange: glyphRange, at: origin)
+                drawLayoutManager.drawGlyphs(forGlyphRange: glyphRange, at: origin)
+            }
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let layout = preparedLayout else { return }
+            let headerFill = Palette.textPrimary.withAlphaComponent(0.06)
+            let stripeFill = Palette.textPrimary.withAlphaComponent(0.032)
+            let hairlineColor = Palette.hairline
+            let rowDividerColor = Palette.hairline.withAlphaComponent(0.7)
+
+            if layout.headerBand.rect.intersects(dirtyRect) {
+                headerFill.setFill()
+                layout.headerBand.rect.intersection(dirtyRect).fill()
+                drawRowBand(
+                    layout.headerBand,
+                    isHeader: true,
+                    rowIndex: -1,
+                    verticalPad: 7,
+                    colOffsets: layout.colOffsets,
+                    colWidths: layout.colWidths,
+                    dirtyRect: dirtyRect
+                )
+            }
+
+            let headerDivider = NSRect(x: 0, y: layout.dividerAfterHeaderY, width: layout.totalSize.width, height: 1.0)
+            if headerDivider.intersects(dirtyRect) {
+                hairlineColor.setFill()
+                headerDivider.intersection(dirtyRect).fill()
+            }
+
+            guard !layout.dataBands.isEmpty else { return }
+
+            // Binary-search first data row whose maxY >= dirtyRect.minY.
+            var lo = 0
+            var hi = layout.dataBands.count - 1
+            var startRow = layout.dataBands.count
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                if layout.dataBands[mid].rect.maxY >= dirtyRect.minY - 1 {
+                    startRow = mid
+                    hi = mid - 1
+                } else {
+                    lo = mid + 1
+                }
+            }
+            guard startRow < layout.dataBands.count else { return }
+
+            for rowIndex in startRow..<layout.dataBands.count {
+                let band = layout.dataBands[rowIndex]
+                if band.rect.minY > dirtyRect.maxY + 1 {
+                    break
+                }
+                if !rowIndex.isMultiple(of: 2), band.rect.intersects(dirtyRect) {
+                    stripeFill.setFill()
+                    band.rect.intersection(dirtyRect).fill()
+                }
+                if band.rect.intersects(dirtyRect) {
+                    drawRowBand(
+                        band,
+                        isHeader: false,
+                        rowIndex: rowIndex,
+                        verticalPad: 6,
+                        colOffsets: layout.colOffsets,
+                        colWidths: layout.colWidths,
+                        dirtyRect: dirtyRect
+                    )
+                }
+                if rowIndex + 1 < layout.dataBands.count {
+                    let sep = NSRect(x: 0, y: band.rect.maxY, width: layout.totalSize.width, height: 0.75)
+                    if sep.intersects(dirtyRect) {
+                        rowDividerColor.setFill()
+                        sep.intersection(dirtyRect).fill()
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private enum Pool {
+        static var views: [TableCanvasNSView] = []
+        static func acquire() -> TableCanvasNSView {
+            if let reused = views.popLast() {
+                return reused
+            }
+            return TableCanvasNSView(frame: .zero)
+        }
+        static func release(_ view: TableCanvasNSView) {
+            view.teardownActiveCellTextView()
+            view.preparedLayout = nil
+            view.selectionCoordinator = nil
+            view.onOpenURL = nil
+            if views.count < 24 {
+                views.append(view)
+            }
+        }
+    }
+
+    private var resolvedLayout: MarkdownTablePreparedLayoutCache.Layout {
+        MarkdownTablePreparedLayoutCache.shared.layout(
+            headers: headers,
+            alignments: alignments,
+            rows: rows,
+            columnWidths: columnWidths,
+            fontSize: fontSize,
+            colorScheme: colorScheme,
+            typography: typography,
+            repoRootPath: repoRootPath,
+            linkGeneration: linkGeneration
+        )
+    }
+
+    func makeNSView(context: Context) -> TableCanvasNSView {
+        let view = Pool.acquire()
+        view.isDark = (colorScheme == .dark)
+        view.allowsHorizontalScroll = allowsHorizontalScroll
+        view.selectionCoordinator = selectionCoordinator
+        view.onOpenURL = onOpenURL
+        view.preparedLayout = resolvedLayout
+        return view
+    }
+
+    func updateNSView(_ nsView: TableCanvasNSView, context: Context) {
+        nsView.isDark = (colorScheme == .dark)
+        nsView.allowsHorizontalScroll = allowsHorizontalScroll
+        nsView.selectionCoordinator = selectionCoordinator
+        nsView.onOpenURL = onOpenURL
+        nsView.preparedLayout = resolvedLayout
+    }
+
+    static func dismantleNSView(_ nsView: TableCanvasNSView, coordinator: ()) {
+        Pool.release(nsView)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: TableCanvasNSView, context: Context) -> CGSize? {
+        resolvedLayout.totalSize
     }
 }
 
@@ -7805,25 +8850,100 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         }
     }
 
+    @MainActor
+    fileprivate enum Pool {
+        private static var inlineViews: [SelectableTextView] = []
+        private static var prestyledViews: [SelectableTextView] = []
+
+        static func acquireInline() -> SelectableTextView {
+            if let tv = inlineViews.popLast() {
+                return tv
+            }
+            let tv = SelectableTextView()
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.clipsToBounds = true
+            tv.drawsBackground = false
+            tv.isRichText = true
+            tv.importsGraphics = false
+            tv.displaysLinkToolTips = true
+            tv.textContainerInset = .zero
+            tv.textContainer?.lineFragmentPadding = 0
+            tv.textContainer?.widthTracksTextView = true
+            tv.isVerticallyResizable = false
+            tv.isHorizontallyResizable = false
+            tv.linkTextAttributes = [
+                .foregroundColor: Palette.accent,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .cursor: NSCursor.pointingHand,
+            ]
+            return tv
+        }
+
+        static func releaseInline(_ tv: SelectableTextView) {
+            resetCommonState(tv)
+            if inlineViews.count < 96 {
+                inlineViews.append(tv)
+            }
+        }
+
+        static func acquirePrestyled() -> SelectableTextView {
+            if let tv = prestyledViews.popLast() {
+                return tv
+            }
+            let tv = SelectableTextView()
+            tv.isEditable = false
+            tv.isSelectable = true
+            tv.clipsToBounds = true
+            tv.drawsBackground = false
+            tv.isRichText = true
+            tv.importsGraphics = false
+            tv.displaysLinkToolTips = true
+            tv.textContainer?.lineFragmentPadding = 0
+            tv.textContainer?.widthTracksTextView = false
+            tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            tv.isVerticallyResizable = false
+            tv.isHorizontallyResizable = false
+            return tv
+        }
+
+        static func releasePrestyled(_ tv: SelectableTextView) {
+            resetCommonState(tv)
+            tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+            if prestyledViews.count < 32 {
+                prestyledViews.append(tv)
+            }
+        }
+
+        private static func resetCommonState(_ tv: SelectableTextView) {
+            tv.selectionCoordinator?.clearIfActive(tv)
+            tv.selectionCoordinator = nil
+            tv.delegate = nil
+            tv.onOpenURL = nil
+            tv.isDraggingSelection = false
+            tv.isUpdatingFromSwiftUI = true
+            tv.applyUnifiedSelectionAppearance(false)
+            tv.setSelectedRange(NSRange(location: 0, length: 0))
+            tv.prestyledLineBackgrounds = []
+            if (tv.textStorage?.length ?? 0) > 4096 {
+                tv.textStorage?.setAttributedString(NSAttributedString())
+            }
+            tv.lastAppliedSignature = nil
+            tv.lastAppliedEnvMaxWidth = nil
+            tv.lastAppliedPrestyledKey = nil
+            tv.cachedPrestyledNaturalSize = nil
+            tv.lastLaidOutWidth = nil
+            tv.isUpdatingFromSwiftUI = false
+        }
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> SelectableTextView {
-        let tv = SelectableTextView()
+        let tv = Pool.acquireInline()
         tv.delegate = context.coordinator
         tv.selectionCoordinator = selectionCoordinator
         tv.onOpenURL = onOpenURL
-        tv.isEditable = false
-        tv.isSelectable = true
-        tv.clipsToBounds = true
-        tv.drawsBackground = false
-        tv.isRichText = true
-        tv.importsGraphics = false
-        tv.displaysLinkToolTips = true
-        tv.textContainerInset = .zero
-        tv.textContainer?.lineFragmentPadding = 0
-        tv.textContainer?.widthTracksTextView = true
-        tv.isVerticallyResizable = false
-        tv.isHorizontallyResizable = false
         tv.linkTextAttributes = [
             .foregroundColor: Palette.accent,
             .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -7831,10 +8951,6 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
         ]
         let (sig, resolvedTypography) = context.coordinator.makeSignature(for: self, colorScheme: colorScheme)
         tv.markdownLayoutManager.verticalChipInset = resolvedTypography.chipVerticalInset
-        let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
-        tv.textStorage?.setAttributedString(attr)
-        tv.lastAppliedSignature = sig
-        tv.lastAppliedEnvMaxWidth = envMaxWidth
         if let targetWidth = envMaxWidth.flatMap({ $0 > 1 ? $0 : nil }),
            let textContainer = tv.textContainer {
             textContainer.containerSize = NSSize(
@@ -7842,6 +8958,13 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 height: .greatestFiniteMagnitude
             )
         }
+        let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
+        tv.isUpdatingFromSwiftUI = true
+        tv.textStorage?.setAttributedString(attr)
+        tv.isUpdatingFromSwiftUI = false
+        tv.lastAppliedSignature = sig
+        tv.lastAppliedEnvMaxWidth = envMaxWidth
+        tv.lastLaidOutWidth = nil
         return tv
     }
 
@@ -7905,10 +9028,7 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: SelectableTextView, coordinator: Coordinator) {
-        nsView.selectionCoordinator?.clearIfActive(nsView)
-        nsView.selectionCoordinator = nil
-        nsView.delegate = nil
-        nsView.onOpenURL = nil
+        Pool.releaseInline(nsView)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SelectableTextView, context: Context) -> CGSize? {
@@ -7919,18 +9039,41 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 let minHeight = max(1, ceil(resolvedTypography.scaledPointSize(fontSize) + resolvedTypography.lineSpacing))
                 return CGSize(width: 1, height: minHeight)
             }
+            let targetMaxWidth: CGFloat? = if !w.isFinite {
+                envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+            } else {
+                envMaxWidth.flatMap { $0 > 1 ? min(w, $0) : nil } ?? w
+            }
+            if let hit = MarkdownAttributedMeasurer.cachedSize(signature: sig, maxWidth: targetMaxWidth, maxMeasuredWidth: nil) {
+                return hit
+            }
             let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
-            if !w.isFinite {
-                return MarkdownAttributedMeasurer.measure(
-                    attr,
+            if nsView.lastAppliedSignature == sig,
+               let textContainer = nsView.textContainer {
+                return MarkdownAttributedMeasurer.measureInPlaceOnView(
+                    nsView: nsView,
+                    textContainer: textContainer,
                     signature: sig,
-                    maxWidth: envMaxWidth.flatMap { $0 > 1 ? $0 : nil }
+                    maxWidth: targetMaxWidth,
+                    maxMeasuredWidth: nil
                 )
             }
-            let capped = envMaxWidth.flatMap { $0 > 1 ? min(w, $0) : nil } ?? w
-            return MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: capped)
+            return MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: targetMaxWidth)
+        }
+        if let hit = MarkdownAttributedMeasurer.cachedSize(signature: sig, maxWidth: nil, maxMeasuredWidth: envMaxWidth) {
+            return hit
         }
         let attr = context.coordinator.attributedString(for: self, signature: sig, typography: resolvedTypography)
+        if nsView.lastAppliedSignature == sig,
+           let textContainer = nsView.textContainer {
+            return MarkdownAttributedMeasurer.measureInPlaceOnView(
+                nsView: nsView,
+                textContainer: textContainer,
+                signature: sig,
+                maxWidth: nil,
+                maxMeasuredWidth: envMaxWidth
+            )
+        }
         return MarkdownAttributedMeasurer.measure(attr, signature: sig, maxWidth: nil, maxMeasuredWidth: envMaxWidth)
     }
 }
@@ -7945,17 +9088,28 @@ enum MarkdownAttributedMeasurer {
         let maxMeasuredHalfPt: Int
     }
 
+    private struct FirstLineBaselineKey: Hashable {
+        let fontSizeCentis: Int
+        let weight: CodeFontWeight
+        let role: MarkdownTextRole
+        let isHeading: Bool
+        let typographyKey: MarkdownTypographyStyle.InlineTypographyKey
+        let startsWithInlineCode: Bool
+    }
+
     struct Measurement: Equatable {
         let size: CGSize
         let firstBaseline: CGFloat
     }
 
     private static let cache = BoundedLRUCache<CacheKey, Measurement>(
-        maxEntries: 2048,
-        maxBytes: 2 * 1024 * 1024,
+        maxEntries: 4096,
+        maxBytes: 4 * 1024 * 1024,
         clearOnMainActor: true,
         appearanceSensitive: true
     )
+
+    private static var firstLineBaselineCache: [FirstLineBaselineKey: CGFloat] = [:]
 
     private static let textStorage = NSTextStorage()
     private static let layoutManager: MarkdownBackgroundLayoutManager = {
@@ -7979,6 +9133,75 @@ enum MarkdownAttributedMeasurer {
         return Int((value * 2).rounded())
     }
 
+    fileprivate static func cachedSize(
+        signature: RenderSignature,
+        maxWidth: CGFloat?,
+        maxMeasuredWidth: CGFloat?
+    ) -> CGSize? {
+        let key = CacheKey(
+            signature: signature,
+            maxWidthHalfPt: quantize(maxWidth),
+            maxMeasuredHalfPt: quantize(maxMeasuredWidth)
+        )
+        return cache.get(key)?.size
+    }
+
+    /// Performs the single TextKit layout pass directly on `nsView`'s own `markdownLayoutManager` when `sizeThatFits`
+    /// runs right after `makeNSView`, eliminating the duplicate offscreen + onscreen double layout on first scroll-in.
+    fileprivate static func measureInPlaceOnView(
+        nsView: AlmaSelectableMarkdownText.SelectableTextView,
+        textContainer: NSTextContainer,
+        signature: RenderSignature,
+        maxWidth: CGFloat?,
+        maxMeasuredWidth: CGFloat?
+    ) -> CGSize {
+        let containerWidth = maxWidth ?? maxMeasuredWidth.flatMap { $0 > 1 ? $0 : nil } ?? CGFloat.greatestFiniteMagnitude
+        textContainer.containerSize = NSSize(
+            width: max(1, containerWidth),
+            height: CGFloat.greatestFiniteMagnitude
+        )
+        let lm = nsView.markdownLayoutManager
+        lm.ensureLayout(for: textContainer)
+        nsView.lastLaidOutWidth = containerWidth
+
+        let used = lm.usedRect(for: textContainer)
+        let naturalWidth = max(1, ceil(used.width))
+        let width: CGFloat
+        if let maxWidth {
+            width = maxWidth
+        } else if let maxMeasuredWidth, maxMeasuredWidth > 1 {
+            width = min(naturalWidth, maxMeasuredWidth)
+        } else {
+            width = naturalWidth
+        }
+        let height = max(1, ceil(used.height))
+        let size = CGSize(width: width, height: height)
+
+        let baseline: CGFloat
+        if lm.numberOfGlyphs > 0 {
+            let lineFrag = lm.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
+            let glyphPoint = lm.location(forGlyphAt: 0)
+            let computed = lineFrag.minY + glyphPoint.y
+            baseline = (computed.isFinite && computed > 0) ? computed : max(10, signature.fontSize)
+        } else {
+            baseline = max(10, signature.fontSize)
+        }
+
+        let cacheKey = CacheKey(
+            signature: signature,
+            maxWidthHalfPt: quantize(maxWidth),
+            maxMeasuredHalfPt: quantize(maxMeasuredWidth)
+        )
+        cache.set(
+            Measurement(size: size, firstBaseline: baseline),
+            for: cacheKey,
+            cost: max(128, signature.linkedMarkdown.utf8.count + 128)
+        )
+        return size
+    }
+
+    /// O(1) role-scoped first-line baseline lookup: avoids building full `NSAttributedString` and running full-paragraph
+    /// TextKit layout just to align a list item's bullet marker with its first line.
     static func firstBaseline(
         linkedMarkdown: String,
         rawFallbackText: String,
@@ -7994,51 +9217,45 @@ enum MarkdownAttributedMeasurer {
     ) -> CGFloat {
         let resolvedTypography = typography ?? MarkdownTypographyStyle.current(fontSizeOverride: fontSize)
         let resolvedRole = role ?? (isHeading ? .heading(level: 1) : .body)
-        let alignmentRaw: Int = switch textAlignment {
-        case .leading: 0
-        case .center: 1
-        case .trailing: 2
-        }
-        let sig = RenderSignature(
-            linkedMarkdown: linkedMarkdown,
-            rawFallbackText: rawFallbackText,
-            fontSize: fontSize,
+        let typoKey = resolvedTypography.inlineSignatureKey(for: resolvedRole, isHeading: isHeading)
+        let startsWithCode = linkedMarkdown.first == "`"
+        let key = FirstLineBaselineKey(
+            fontSizeCentis: Int((fontSize * 100).rounded()),
             weight: CodeFontWeight.from(weight),
+            role: resolvedRole,
+            isHeading: isHeading,
+            typographyKey: typoKey,
+            startsWithInlineCode: startsWithCode
+        )
+        if let hit = firstLineBaselineCache[key] {
+            return hit
+        }
+        let sample = startsWithCode ? "`Ag`" : "Ag"
+        let built = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
+            linkedMarkdown: sample,
+            rawFallbackText: "Ag",
+            fontSize: fontSize,
+            weight: weight,
             color: color,
-            colorScheme: colorScheme,
-            alignmentRaw: alignmentRaw,
+            textAlignment: .leading,
             isHeading: isHeading,
             role: resolvedRole,
-            typographyKey: resolvedTypography.inlineSignatureKey(for: resolvedRole, isHeading: isHeading)
+            typography: resolvedTypography,
+            colorScheme: colorScheme
         )
-        let attr: NSAttributedString
-        if let hit = MarkdownAttributedRenderCache.shared.get(sig) {
-            attr = hit
-        } else {
-            let built = AlmaSelectableMarkdownText.Coordinator.buildAttributedString(
-                linkedMarkdown: linkedMarkdown,
-                rawFallbackText: rawFallbackText,
-                fontSize: fontSize,
-                weight: weight,
-                color: color,
-                textAlignment: textAlignment,
-                isHeading: isHeading,
-                role: resolvedRole,
-                typography: resolvedTypography,
-                colorScheme: colorScheme
-            )
-            MarkdownAttributedRenderCache.shared.set(built, for: sig)
-            attr = built
-        }
         let m = measureDetail(
-            attr,
-            signature: sig,
-            maxWidth: maxWidth,
+            built,
+            signature: nil,
+            maxWidth: 400,
             fallbackFontSize: fontSize,
             fallbackWeight: weight,
             fallbackRole: resolvedRole,
             fallbackTypography: resolvedTypography
         )
+        if firstLineBaselineCache.count > 128 {
+            firstLineBaselineCache.removeAll(keepingCapacity: true)
+        }
+        firstLineBaselineCache[key] = m.firstBaseline
         return m.firstBaseline
     }
 
@@ -8670,25 +9887,15 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> AlmaSelectableMarkdownText.SelectableTextView {
-        let tv = AlmaSelectableMarkdownText.SelectableTextView()
+        let tv = AlmaSelectableMarkdownText.Pool.acquirePrestyled()
         tv.delegate = context.coordinator
         tv.selectionCoordinator = selectionCoordinator
         tv.onOpenURL = onOpenURL
-        tv.isEditable = false
-        tv.isSelectable = true
-        tv.clipsToBounds = true
-        tv.drawsBackground = false
-        tv.isRichText = true
-        tv.importsGraphics = false
-        tv.displaysLinkToolTips = true
         tv.textContainerInset = NSSize(width: horizontalPadding, height: verticalPadding)
-        tv.textContainer?.lineFragmentPadding = 0
-        tv.textContainer?.widthTracksTextView = false
-        tv.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        tv.isVerticallyResizable = false
-        tv.isHorizontallyResizable = false
         tv.prestyledLineBackgrounds = lineBackgrounds
+        tv.isUpdatingFromSwiftUI = true
         tv.textStorage?.setAttributedString(attributedString)
+        tv.isUpdatingFromSwiftUI = false
         tv.lastAppliedPrestyledKey = contentKey
         return tv
     }
@@ -8724,10 +9931,7 @@ private struct AlmaSelectablePrestyledText: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ nsView: AlmaSelectableMarkdownText.SelectableTextView, coordinator: Coordinator) {
-        nsView.selectionCoordinator?.clearIfActive(nsView)
-        nsView.selectionCoordinator = nil
-        nsView.delegate = nil
-        nsView.onOpenURL = nil
+        AlmaSelectableMarkdownText.Pool.releasePrestyled(nsView)
     }
 
     func sizeThatFits(

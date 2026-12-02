@@ -144,6 +144,7 @@ if [ "$REUSE_BUNDLE" = "0" ]; then
     rm -rf "$APP"
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+rm -f "$APP/Contents/MacOS/$NAME"
 cp "$BIN_DIR/$PRODUCT" "$APP/Contents/MacOS/$NAME"
 # Back-deployment libraries come from the system; the toolchain's own folder means nothing on another Mac.
 while IFS= read -r rpath; do

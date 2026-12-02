@@ -2187,13 +2187,19 @@ final class LSPWatchedFileCoalescer: @unchecked Sendable {
         lspEvents.reserveCapacity(pendingByPath.count)
         var emitted = Set<String>()
         emitted.reserveCapacity(pendingByPath.count)
+        var hasStructuralChange = false
         for path in pendingOrder {
             guard emitted.insert(path).inserted, let kind = pendingByPath[path] else { continue }
             let changeType: LSPFileChangeType
             switch kind {
-            case .created: changeType = .created
-            case .changed: changeType = .changed
-            case .deleted: changeType = .deleted
+            case .created:
+                changeType = .created
+                hasStructuralChange = true
+            case .changed:
+                changeType = .changed
+            case .deleted:
+                changeType = .deleted
+                hasStructuralChange = true
             }
             lspEvents.append(LSPFileEvent(fileURL: URL(fileURLWithPath: path), type: changeType))
         }
@@ -2213,6 +2219,10 @@ final class LSPWatchedFileCoalescer: @unchecked Sendable {
         }
         inFlightTask = task
         lock.unlock()
+
+        if hasStructuralChange {
+            MarkdownDocumentParser.invalidateLinkRewriteCache()
+        }
     }
 
     private func finishDelivery() {

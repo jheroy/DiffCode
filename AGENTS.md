@@ -13,6 +13,7 @@
 2. **关于 `XCTest` / `swift test`**：
    - CommandLineTools 不包含 `XCTest.framework`，仅在 CLT 环境下 `swift test` 无法编译依赖 `XCTest` 的 `Tests/DifTests` 目标（需安装并切换至 `Xcode.app` 方可运行）。
    - 仅 CLT 环境下：仍须按规范将单元测试补充进 `Tests/DifTests`，同时可通过链接已编译的 `DifKit` 模块（`.build/arm64-apple-macosx/debug/Modules` 与 `DifAppStore.product/Objects.LinkFileList` 去除 `DifAppStore.build/main.swift.o`）运行临时独立 Swift 验证脚本对新增逻辑做真实运行时断言，不可只看编译通过。
+3. t3code 相关的可以参考 `~/my/t3code/` 下的代码
 
 ## 代码质量约定
 

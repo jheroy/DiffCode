@@ -2576,6 +2576,167 @@ final class ConnectProtocolTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(RelayMockURLProtocol.recordedStates.count, 2)
         let clearPayload = RelayMockURLProtocol.recordedStates.last
         XCTAssertEqual(clearPayload?["state"], .null)
+        await relay1.shutdownActivityTasks()
+        await relay2.shutdownActivityTasks()
+    }
+
+    func testRelayActivitySanitizesEmptyFieldsForRelayContract() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RelayMockURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        RelayMockURLProtocol.reset()
+
+        let auth = ConnectAuthService(environmentID: "env-relay-sanitize", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "env-cred-secret",
+            publishAgentActivity: true
+        )
+        let relay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "env-cred-secret",
+            urlSession: mockSession,
+            activityStateURL: nil
+        )
+        defer {
+            Task { await relay.shutdownActivityTasks() }
+        }
+
+        let threadID = UUID()
+        try await relay.publishAgentActivity(
+            threadID: threadID,
+            projectTitle: "   ",
+            threadTitle: "",
+            phase: .running,
+            headline: "  ",
+            detail: "   \n  ",
+            modelTitle: ""
+        )
+
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.count, 1)
+        let state = RelayMockURLProtocol.recordedStates[0]["state"]?.objectValue
+        XCTAssertEqual(state?["projectTitle"]?.stringValue, "DiffCode")
+        XCTAssertEqual(state?["threadTitle"]?.stringValue, "Thread")
+        XCTAssertEqual(state?["headline"]?.stringValue, "Running turn")
+        XCTAssertEqual(state?["modelTitle"]?.stringValue, "Agent")
+        XCTAssertNil(state?["detail"], "Empty or whitespace-only detail must be omitted to satisfy Relay TrimmedNonEmptyString")
+        await relay.shutdownActivityTasks()
+    }
+
+    func testRelayActivityHeartbeatRefreshesActiveRunAndStopsOnCompletion() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RelayMockURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        RelayMockURLProtocol.reset()
+
+        let auth = ConnectAuthService(environmentID: "env-relay-hb", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "env-cred-secret",
+            publishAgentActivity: true
+        )
+        let relay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "env-cred-secret",
+            urlSession: mockSession,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 0.06,
+            heartbeatRetryDelaySeconds: 0.03
+        )
+
+        let threadID = UUID()
+        await relay.scheduleAgentActivity(
+            threadID: threadID,
+            projectTitle: "MyDiffCode",
+            threadTitle: "Long Task",
+            phase: .running,
+            headline: "Running turn",
+            detail: "Working",
+            debounceSeconds: 0
+        )
+
+        // Wait long enough for initial publish + at least 2 heartbeat refreshes.
+        try await Task.sleep(nanoseconds: 240_000_000)
+        let runningCountBeforeCompletion = RelayMockURLProtocol.recordedStates.count
+        XCTAssertGreaterThanOrEqual(runningCountBeforeCompletion, 3)
+
+        let updatedTimestamps = RelayMockURLProtocol.recordedStates.compactMap {
+            $0["state"]?["updatedAt"]?.stringValue
+        }
+        XCTAssertEqual(updatedTimestamps.count, runningCountBeforeCompletion)
+
+        // Transitioning to terminal `.completed` must stop subsequent heartbeats.
+        await relay.scheduleAgentActivity(
+            threadID: threadID,
+            projectTitle: "MyDiffCode",
+            threadTitle: "Long Task",
+            phase: .completed,
+            headline: "Turn completed",
+            detail: "Done",
+            debounceSeconds: 0
+        )
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let countAtCompletion = RelayMockURLProtocol.recordedStates.count
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.last?["state"]?["phase"]?.stringValue, "completed")
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.count, countAtCompletion, "Heartbeat must stop once turn reaches terminal phase")
+        await relay.shutdownActivityTasks()
+    }
+
+    func testRelayActivityScheduleRetriesTransientFailureAndCancelsOnClear() async throws {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RelayMockURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+        RelayMockURLProtocol.reset(statusQueue: [503, 500, 200])
+
+        let auth = ConnectAuthService(environmentID: "env-relay-retry", persistToDisk: false)
+        let relayConfig = RelayConfiguration(
+            isEnabled: true,
+            relayURL: "https://relay.example.test",
+            environmentCredential: "env-cred-secret",
+            publishAgentActivity: true
+        )
+        let relay = CloudRelayAndNotifyService(
+            authService: auth,
+            relayConfig: relayConfig,
+            environmentCredential: "env-cred-secret",
+            urlSession: mockSession,
+            activityStateURL: nil,
+            heartbeatIntervalSeconds: 60,
+            retryDelaysNanoseconds: [20_000_000, 20_000_000]
+        )
+
+        let threadID = UUID()
+        await relay.scheduleAgentActivity(
+            threadID: threadID,
+            projectTitle: "MyDiffCode",
+            threadTitle: "Retry Check",
+            phase: .completed,
+            headline: "Turn completed",
+            detail: "Finished",
+            debounceSeconds: 0
+        )
+
+        try await Task.sleep(nanoseconds: 180_000_000)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.count, 3)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.last?["state"]?["phase"]?.stringValue, "completed")
+
+        // Ensure clearing sends `state: null` even if previous attempts were retried.
+        await relay.scheduleAgentActivity(
+            threadID: threadID,
+            projectTitle: "MyDiffCode",
+            threadTitle: "Retry Check",
+            phase: nil,
+            debounceSeconds: 0
+        )
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(RelayMockURLProtocol.recordedStates.last?["state"], .null)
+        await relay.shutdownActivityTasks()
     }
 
     func testAttachmentUploadCreateAssetLaunchAndProjectionRoundTrip() async throws {
@@ -4395,6 +4556,7 @@ final class ConnectProtocolTests: XCTestCase {
 private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private static var _recordedStates: [JSONValue] = []
+    private static var _statusQueue: [Int] = []
 
     static var recordedStates: [JSONValue] {
         lock.lock()
@@ -4402,9 +4564,10 @@ private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {
         return _recordedStates
     }
 
-    static func reset() {
+    static func reset(statusQueue: [Int] = []) {
         lock.lock()
         _recordedStates.removeAll()
+        _statusQueue = statusQueue
         lock.unlock()
     }
 
@@ -4424,14 +4587,15 @@ private final class RelayMockURLProtocol: URLProtocol, @unchecked Sendable {
             stream.close()
             bodyData = data
         }
+        Self.lock.lock()
         if let bodyData, let decoded = try? JSONDecoder().decode(JSONValue.self, from: bodyData) {
-            Self.lock.lock()
             Self._recordedStates.append(decoded)
-            Self.lock.unlock()
         }
-        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        let statusCode = Self._statusQueue.isEmpty ? 200 : Self._statusQueue.removeFirst()
+        Self.lock.unlock()
+        let response = HTTPURLResponse(url: request.url!, statusCode: statusCode, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data("{\"ok\":true}".utf8))
+        client?.urlProtocol(self, didLoad: Data("{\"ok\":\(statusCode < 300)}".utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 

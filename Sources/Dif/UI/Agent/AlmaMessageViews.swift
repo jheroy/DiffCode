@@ -1495,7 +1495,7 @@ struct AlmaThreadTurnView: View, Equatable {
                     )
                 }
 
-                if visibleBlocks.count > 10 {
+                if visibleBlocks.count > 28 {
                     let lazyBlocks = Array(visibleBlocks.dropLast(4))
                     let eagerBlocks = Array(visibleBlocks.suffix(4))
                     LazyVStack(alignment: .leading, spacing: 10) {
@@ -1597,7 +1597,7 @@ struct AlmaThreadTurnView: View, Equatable {
             .animation(.almaDisclosureSpring, value: layoutKey)
             .frame(maxWidth: .infinity, alignment: .leading)
             .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.12)) {
+                if assistantHoverRelay.isHovering != hovering {
                     assistantHoverRelay.isHovering = hovering
                 }
             }
@@ -1728,6 +1728,7 @@ struct AlmaThreadTurnView: View, Equatable {
                 onPreviewSubagentSession: onPreviewSubagentSession,
                 onPreviewSubagentResult: onPreviewSubagentResult
             )
+            .equatable()
 
         case .item(let item):
             itemView(
@@ -3181,6 +3182,7 @@ struct AlmaThinkingBlockView: View {
     @State private var revealTask: Task<Void, Never>?
     @State private var revealedCount: Int = 0
     @State private var isHostVisible: Bool = true
+    @State private var isFollowingEmbeddedBottom: Bool = true
 
     @MainActor
     init(
@@ -3386,6 +3388,9 @@ struct AlmaThinkingBlockView: View {
                                 .id("thinking-stream-bottom")
                         }
                         .padding(10)
+                        .background(
+                            AlmaEmbeddedScrollUserGuard(isFollowingBottom: $isFollowingEmbeddedBottom)
+                        )
                     }
                     .frame(maxHeight: 220)
                     .background(
@@ -3397,12 +3402,12 @@ struct AlmaThinkingBlockView: View {
                             .strokeBorder(visuallyStreaming ? Color.difAccent.opacity(0.32) : Color.difHairline, lineWidth: 0.75)
                     )
                     .onAppear {
-                        if visuallyStreaming {
+                        if visuallyStreaming && isFollowingEmbeddedBottom {
                             proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
                         }
                     }
                     .onChange(of: revealedCount) { _, _ in
-                        if visuallyStreaming && !animationsPaused && scenePhase != .background && isHostVisible {
+                        if visuallyStreaming && isFollowingEmbeddedBottom && !animationsPaused && scenePhase != .background && isHostVisible {
                             withAnimation(.easeOut(duration: 0.05)) {
                                 proxy.scrollTo("thinking-stream-bottom", anchor: .bottom)
                             }
@@ -3560,6 +3565,7 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
     @State private var showOutput: Bool
     @State private var userPinnedOpen = false
     @State private var userToggledOutput = false
+    @State private var isFollowingEmbeddedBottom = true
 
     nonisolated static func == (lhs: AlmaUnifiedToolCallView, rhs: AlmaUnifiedToolCallView) -> Bool {
         lhs.entry == rhs.entry
@@ -3753,25 +3759,28 @@ private struct AlmaUnifiedToolCallView: View, Equatable {
                     ScrollViewReader { proxy in
                         ScrollView {
                             payloadView
+                                .background(
+                                    AlmaEmbeddedScrollUserGuard(isFollowingBottom: $isFollowingEmbeddedBottom)
+                                )
                             Color.clear
                                 .frame(height: 1)
                                 .id("tool-call-bottom")
                         }
                         .frame(maxHeight: 220)
                         .onAppear {
-                            if entry.isRunning && showOutput {
+                            if entry.isRunning && showOutput && isFollowingEmbeddedBottom {
                                 proxy.scrollTo("tool-call-bottom", anchor: .bottom)
                             }
                         }
                         .onChange(of: entry.output) { _, _ in
-                            if entry.isRunning && showOutput {
+                            if entry.isRunning && showOutput && isFollowingEmbeddedBottom {
                                 withAnimation(.easeOut(duration: 0.08)) {
                                     proxy.scrollTo("tool-call-bottom", anchor: .bottom)
                                 }
                             }
                         }
                         .onChange(of: entry.input) { _, _ in
-                            if !style.isGroupedWell && entry.isRunning {
+                            if !style.isGroupedWell && entry.isRunning && isFollowingEmbeddedBottom {
                                 withAnimation(.easeOut(duration: 0.08)) {
                                     proxy.scrollTo("tool-call-bottom", anchor: .bottom)
                                 }
@@ -4160,7 +4169,11 @@ struct AlmaToolPayloadSectionsView: View {
     }
 
     private func collapsedOutputHint(_ text: String) -> String {
-        let count = max(1, text.components(separatedBy: .newlines).count)
+        var newlines = 0
+        for byte in text.utf8 where byte == 0x0A {
+            newlines &+= 1
+        }
+        let count = max(1, newlines + 1)
         return count == 1 ? L("1 line", "1 行") : L("\(count) lines", "\(count) 行")
     }
 }
@@ -5593,6 +5606,161 @@ extension ToolCallStatus {
     }
 }
 
+/// Lightweight AppKit scroll probe for nested 220pt streaming wells (thinking / tool output) that yields
+/// auto-scroll immediately when the user scrolls upward and only re-arms when scrolled back to the bottom.
+private struct AlmaEmbeddedScrollUserGuard: NSViewRepresentable {
+    @Binding var isFollowingBottom: Bool
+
+    @MainActor
+    final class Coordinator {
+        var isFollowingBottom: Binding<Bool>
+        weak var scrollView: NSScrollView?
+        var isUserLiveScrolling = false
+        nonisolated(unsafe) var liveStartObserver: NSObjectProtocol?
+        nonisolated(unsafe) var liveEndObserver: NSObjectProtocol?
+        nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
+        nonisolated(unsafe) var wheelMonitor: Any?
+
+        init(isFollowingBottom: Binding<Bool>) {
+            self.isFollowingBottom = isFollowingBottom
+        }
+
+        private final class MonitorCleanupBox: @unchecked Sendable {
+            let monitor: Any
+            init(_ monitor: Any) { self.monitor = monitor }
+            func remove() { NSEvent.removeMonitor(monitor) }
+        }
+
+        deinit {
+            if let obs = liveStartObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = liveEndObserver { NotificationCenter.default.removeObserver(obs) }
+            if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs) }
+            if let monitor = wheelMonitor {
+                let box = MonitorCleanupBox(monitor)
+                if Thread.isMainThread {
+                    box.remove()
+                } else {
+                    DispatchQueue.main.async { box.remove() }
+                }
+            }
+        }
+
+        func detach() {
+            if let obs = liveStartObserver { NotificationCenter.default.removeObserver(obs); liveStartObserver = nil }
+            if let obs = liveEndObserver { NotificationCenter.default.removeObserver(obs); liveEndObserver = nil }
+            if let obs = boundsObserver { NotificationCenter.default.removeObserver(obs); boundsObserver = nil }
+            if let monitor = wheelMonitor { NSEvent.removeMonitor(monitor); wheelMonitor = nil }
+            scrollView = nil
+            isUserLiveScrolling = false
+        }
+
+        func attachIfNeeded(to candidate: NSScrollView?) {
+            guard let candidate, candidate !== scrollView else { return }
+            detach()
+            scrollView = candidate
+            let clipView = candidate.contentView
+            clipView.postsBoundsChangedNotifications = true
+            liveStartObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.willStartLiveScrollNotification,
+                object: candidate,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.isUserLiveScrolling = true }
+            }
+            liveEndObserver = NotificationCenter.default.addObserver(
+                forName: NSScrollView.didEndLiveScrollNotification,
+                object: candidate,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isUserLiveScrolling = false
+                    self.syncBottomState(userInitiated: true)
+                }
+            }
+            boundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: clipView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.isUserLiveScrolling else { return }
+                    self.syncBottomState(userInitiated: true)
+                }
+            }
+            wheelMonitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel]) { [weak self] event in
+                guard let self,
+                      let sv = self.scrollView,
+                      !sv.isHiddenOrHasHiddenAncestor,
+                      let window = sv.window,
+                      event.window === window else { return event }
+                let pt = sv.convert(event.locationInWindow, from: nil)
+                if sv.bounds.contains(pt) {
+                    if event.scrollingDeltaY > 0.05 || (!event.hasPreciseScrollingDeltas && event.deltaY > 0.01) {
+                        if self.isFollowingBottom.wrappedValue {
+                            self.isFollowingBottom.wrappedValue = false
+                        }
+                    } else if event.scrollingDeltaY < -0.05 || (!event.hasPreciseScrollingDeltas && event.deltaY < -0.01) {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.syncBottomState(userInitiated: true)
+                        }
+                    }
+                }
+                return event
+            }
+        }
+
+        private func syncBottomState(userInitiated: Bool) {
+            guard userInitiated, let sv = scrollView, let docView = sv.documentView else { return }
+            let clipView = sv.contentView
+            let docBounds = docView.bounds
+            let targetY = docView.isFlipped
+                ? max(docBounds.minY - clipView.contentInsets.top, docBounds.maxY + clipView.contentInsets.bottom - clipView.bounds.height)
+                : docBounds.minY - clipView.contentInsets.bottom
+            let dist = docView.isFlipped ? (targetY - clipView.bounds.origin.y) : (clipView.bounds.origin.y - targetY)
+            if dist <= 6.0 {
+                if !isFollowingBottom.wrappedValue {
+                    isFollowingBottom.wrappedValue = true
+                }
+            } else if isFollowingBottom.wrappedValue {
+                isFollowingBottom.wrappedValue = false
+            }
+        }
+    }
+
+    final class ProbeView: NSView {
+        weak var coordinator: Coordinator?
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            coordinator?.attachIfNeeded(to: enclosingScrollView)
+        }
+        override func viewDidMoveToSuperview() {
+            super.viewDidMoveToSuperview()
+            coordinator?.attachIfNeeded(to: enclosingScrollView)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isFollowingBottom: $isFollowingBottom)
+    }
+
+    func makeNSView(context: Context) -> ProbeView {
+        let view = ProbeView(frame: .zero)
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateNSView(_ nsView: ProbeView, context: Context) {
+        context.coordinator.isFollowingBottom = $isFollowingBottom
+        context.coordinator.attachIfNeeded(to: nsView.enclosingScrollView)
+    }
+
+    static func dismantleNSView(_ nsView: ProbeView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+}
+
 private struct AlmaGlassPanelModifier<S: InsettableShape>: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.almaIsSnapshotRender) private var isSnapshotRender
@@ -6775,12 +6943,20 @@ struct AlmaSubagentStatusIcon: View {
 }
 
 /// Compact Liquid Glass group wrapping one or more subagent sessions launched in a turn.
-struct AlmaSubagentGroupView: View {
+struct AlmaSubagentGroupView: View, Equatable {
     let entries: [AlmaTimelineSegment.SubagentEntry]
     var liveActivitiesBySubagentID: [String: AlmaSubagentLiveActivity] = [:]
-    var onOpenSubagent: ((UUID?, String) -> Void)? = nil
-    var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
-    var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    nonisolated(unsafe) var onOpenSubagent: ((UUID?, String) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewSubagentSession: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+    nonisolated(unsafe) var onPreviewSubagentResult: ((AlmaTimelineSegment.SubagentEntry) -> Void)? = nil
+
+    nonisolated static func == (lhs: AlmaSubagentGroupView, rhs: AlmaSubagentGroupView) -> Bool {
+        lhs.entries == rhs.entries
+            && lhs.liveActivitiesBySubagentID == rhs.liveActivitiesBySubagentID
+            && (lhs.onOpenSubagent != nil) == (rhs.onOpenSubagent != nil)
+            && (lhs.onPreviewSubagentSession != nil) == (rhs.onPreviewSubagentSession != nil)
+            && (lhs.onPreviewSubagentResult != nil) == (rhs.onPreviewSubagentResult != nil)
+    }
 
     var body: some View {
         if entries.count == 1, let entry = entries.first {
@@ -6877,21 +7053,53 @@ struct AlmaSubagentCardView: View {
         entry.durationMs ?? entry.usage?.durationMs
     }
 
+    /// Extracts at most `maxChars` collapsed single-line preview characters without scanning or allocating
+    /// a 50KB single-line string (which would stall CoreText paragraph BiDi/line-breaking inside `Text.lineLimit(2)`).
+    private static func boundedPreviewSnippet(from raw: String?, maxChars: Int = 320) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        var out = ""
+        out.reserveCapacity(min(raw.count, maxChars + 4))
+        var lastWasSpace = true
+        var count = 0
+        for ch in raw {
+            if ch.isWhitespace || ch.isNewline {
+                if !lastWasSpace {
+                    out.append(" ")
+                    lastWasSpace = true
+                    count += 1
+                }
+            } else {
+                out.append(ch)
+                lastWasSpace = false
+                count += 1
+            }
+            if count >= maxChars {
+                out.append("…")
+                break
+            }
+        }
+        if lastWasSpace, out.last == " " {
+            out.removeLast()
+        }
+        return out.isEmpty ? nil : out
+    }
+
     private var previewText: String? {
-        if entry.status == .failed, let err = entry.errorMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
-            return err.replacingOccurrences(of: "\n", with: " ")
+        if entry.status == .failed, let snippet = Self.boundedPreviewSnippet(from: entry.errorMessage) {
+            return snippet
         }
-        if let result = entry.resultText?.trimmingCharacters(in: .whitespacesAndNewlines), !result.isEmpty {
-            return result.replacingOccurrences(of: "\n", with: " ")
+        if let snippet = Self.boundedPreviewSnippet(from: entry.resultText) {
+            return snippet
         }
-        if let prompt = entry.prompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
-            return prompt.replacingOccurrences(of: "\n", with: " ")
+        if let snippet = Self.boundedPreviewSnippet(from: entry.prompt) {
+            return snippet
         }
         return nil
     }
 
     var body: some View {
-        let hasReplyPreview = !(previewText ?? "").isEmpty
+        let resolvedPreview = previewText
+        let hasReplyPreview = resolvedPreview != nil
         let hasPreviewableContent = entry.childThreadID != nil
             || !(entry.childSessionID ?? "").isEmpty
             || hasReplyPreview
@@ -6982,7 +7190,7 @@ struct AlmaSubagentCardView: View {
                 ? L("Preview subagent conversation", "点击预览 Subagent 完整会话")
                 : (entry.childSessionID ?? entry.subagentID))
 
-            if let previewText, !previewText.isEmpty {
+            if let previewText = resolvedPreview {
                 Button {
                     if let onPreviewSubagentResult {
                         onPreviewSubagentResult(entry)

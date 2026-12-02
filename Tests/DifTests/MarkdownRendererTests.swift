@@ -2026,6 +2026,43 @@ final class MarkdownRendererTests: XCTestCase {
         let r2 = memo.resolve(selectedText: "TARGET_TOKEN", in: doc2)
         XCTAssertNotEqual(r1, r2)
     }
+
+    @MainActor
+    func testFastHTMLBreakBypassAndScrollableTableWidthsAndFirstBaselineCache() {
+        let angleBracketText = "Check <Sid> and Map<String, Int> with A <-> B transitions"
+        XCTAssertEqual(MarkdownDocumentParser.normalizeInlineHTMLBreaks(in: angleBracketText), angleBracketText)
+
+        let scrollableCols = MarkdownTableColumnLayout.resolveScrollableColumnWidths(
+            headers: ["Col1", "Col2", "Col3", "Col4"],
+            rows: [["short", "a much longer description column value", "123", "status"]],
+            minTotalWidth: 640,
+            fontSize: 13
+        )
+        XCTAssertEqual(scrollableCols.count, 4)
+        XCTAssertGreaterThanOrEqual(scrollableCols.reduce(0, +), 640)
+
+        let b1 = MarkdownAttributedMeasurer.firstBaseline(
+            linkedMarkdown: "Short item",
+            rawFallbackText: "Short item",
+            fontSize: 13,
+            weight: .regular,
+            color: .difText,
+            colorScheme: .dark,
+            maxWidth: 800,
+            role: .list(depth: 1, isTask: false)
+        )
+        let b2 = MarkdownAttributedMeasurer.firstBaseline(
+            linkedMarkdown: String(repeating: "Long paragraph item text ", count: 60),
+            rawFallbackText: String(repeating: "Long paragraph item text ", count: 60),
+            fontSize: 13,
+            weight: .regular,
+            color: .difText,
+            colorScheme: .dark,
+            maxWidth: 420,
+            role: .list(depth: 1, isTask: false)
+        )
+        XCTAssertEqual(b1, b2, accuracy: 0.01)
+    }
 }
 
 private extension NSColor {

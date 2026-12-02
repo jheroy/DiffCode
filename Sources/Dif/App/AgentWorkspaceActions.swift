@@ -88,6 +88,7 @@ final class AgentServicesCoordinator {
     var pendingWorktreeRenameThreadIDs: Set<UUID> = []
     var quotaIdleRefreshTask: Task<Void, Never>?
     var orphanAttachmentCleanupTask: Task<Void, Never>?
+    var wakeObserverTask: Task<Void, Never>?
     var activeScheduledTaskThreadIDs: [UUID: UUID] = [:]
     var lastQuotaRefreshAt: Date = .distantPast
     var lastAgentTurnActivityAt: Date = Date()
@@ -181,6 +182,7 @@ extension AppStore {
             await self.startOrchestrationEventSubscription(coordinator: coordinator)
             await self.configureScheduler(coordinator: coordinator)
             self.startQuotaIdleMonitor(coordinator: coordinator)
+            self.startRelayWakeObserver(coordinator: coordinator)
             await self.reloadAgentBootstrapState(coordinator: coordinator)
             self.scheduleIdleOrphanAttachmentCleanup(coordinator: coordinator)
 
@@ -209,6 +211,8 @@ extension AppStore {
             coordinator.quotaIdleRefreshTask = nil
             coordinator.orphanAttachmentCleanupTask?.cancel()
             coordinator.orphanAttachmentCleanupTask = nil
+            coordinator.wakeObserverTask?.cancel()
+            coordinator.wakeObserverTask = nil
             coordinator.activeScheduledTaskThreadIDs.removeAll()
             coordinator.workspaceSlashSyncTask?.cancel()
             coordinator.workspaceSlashSyncTask = nil
@@ -267,6 +271,7 @@ extension AppStore {
                         await server?.stop()
                     }
                     group.addTask {
+                        await relay.shutdownActivityTasks()
                         await relay.stopCloudflaredTunnel()
                     }
                     await group.waitForAll()
@@ -1505,7 +1510,15 @@ extension AppStore {
                     agentWorkspace.selectRealThread(record.id)
                 }
             }
-            if record.origin != .subagent, !record.isRunning && (record.isSettled || record.isArchived) {
+            let stoppedWithoutNotification =
+                (previous?.isRunning == true || previous?.latestTurnStatus == .waitingApproval)
+                && !record.isRunning
+                && record.latestTurnStatus != .waitingApproval
+                && record.turns.last?.status != .waitingApproval
+                && record.latestTurnStatus != .completed
+                && record.latestTurnStatus?.isFailed != true
+            if record.origin != .subagent,
+               !record.isRunning && (record.isSettled || record.isArchived || stoppedWithoutNotification) {
                 let projTitle = projectTitle(forThreadID: record.id)
                 Task {
                     await coordinator.relayService.scheduleAgentActivity(
@@ -1920,6 +1933,13 @@ extension AppStore {
            let task = await SchedulerService.shared.task(id: taskID),
            task.isHeartbeat,
            SchedulerService.isHeartbeatOK(payload.message) {
+            let projTitle = projectTitle(forThreadID: payload.threadID)
+            await coordinator.relayService.scheduleAgentActivity(
+                threadID: payload.threadID,
+                projectTitle: projTitle,
+                threadTitle: payload.threadTitle,
+                phase: nil
+            )
             return
         }
 
@@ -4536,6 +4556,18 @@ extension AppStore {
                     coordinator.lastQuotaRefreshAt = Date()
                     await self.refreshVisibleProviderQuotas(forceRefresh: true)
                 }
+            }
+        }
+    }
+
+    private func startRelayWakeObserver(coordinator: AgentServicesCoordinator) {
+        coordinator.wakeObserverTask?.cancel()
+        coordinator.wakeObserverTask = Task { [weak coordinator] in
+            let notifications = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification)
+            for await _ in notifications {
+                guard !Task.isCancelled, let coordinator else { break }
+                let allThreads = await coordinator.orchestration.listThreads(includeArchived: true)
+                await coordinator.relayService.reconcileAgentActivities(threads: allThreads)
             }
         }
     }

@@ -1088,27 +1088,41 @@ final class ProviderAPIAndUXTests: XCTestCase {
             )
         )
 
-        // User explicitly scrolled up by trackpad/wheel -> unlock auto-follow.
+        // User explicitly scrolled up by trackpad/wheel (even slightly within 96pt of bottom) -> immediately unlock auto-follow.
         XCTAssertFalse(
             AgentTimelineScrollView.resolvedNearBottom(
                 wasNearBottom: true,
                 previousDistanceFromBottom: 12,
-                distanceFromBottom: 220,
+                distanceFromBottom: 24,
                 previousContentOffsetY: 1400,
-                contentOffsetY: 1380,
+                contentOffsetY: 1388,
                 hasPinnedAnchor: false
             )
         )
 
-        // Scrolling back into the bottom threshold re-locks auto-follow.
-        XCTAssertTrue(
+        // Staying above the very bottom (e.g. 40pt away) while detached must NOT get yanked back by streaming output.
+        XCTAssertFalse(
             AgentTimelineScrollView.resolvedNearBottom(
                 wasNearBottom: false,
                 previousDistanceFromBottom: 220,
                 distanceFromBottom: 40,
                 previousContentOffsetY: 1380,
                 contentOffsetY: 1560,
-                hasPinnedAnchor: false
+                hasPinnedAnchor: false,
+                isUserDetached: true
+            )
+        )
+
+        // Scrolling all the way back to the very bottom (<= 8pt) re-locks auto-follow.
+        XCTAssertTrue(
+            AgentTimelineScrollView.resolvedNearBottom(
+                wasNearBottom: false,
+                previousDistanceFromBottom: 40,
+                distanceFromBottom: 4,
+                previousContentOffsetY: 1560,
+                contentOffsetY: 1596,
+                hasPinnedAnchor: false,
+                isUserDetached: true
             )
         )
 
