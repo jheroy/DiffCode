@@ -929,9 +929,21 @@ struct AgentAttachmentImageContentView: View {
     var body: some View {
         Group {
             if let nsImage = activeImage {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: contentMode)
+                if contentMode == .fill {
+                    // `.clipped()` only masks rendering; keep `.fill` hit-testing and `.onHover` within container bounds.
+                    Color.clear
+                        .overlay {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                        }
+                        .clipped()
+                        .contentShape(Rectangle())
+                } else {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .aspectRatio(contentMode: contentMode)
+                }
             } else if didFail {
                 VStack(spacing: 4) {
                     Image(systemName: "photo.badge.exclamationmark")
@@ -1194,6 +1206,8 @@ private struct ComposerImageTile: View {
     private var tileSize: CGFloat { UI.s(64) }
 
     var body: some View {
+        let tileShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
         Button(action: onPreview) {
             ZStack {
                 AgentAttachmentImageContentView(
@@ -1203,6 +1217,7 @@ private struct ComposerImageTile: View {
                 )
                 .frame(width: tileSize, height: tileSize)
                 .clipped()
+                .contentShape(Rectangle())
 
                 if isHovering {
                     Color.black.opacity(0.18)
@@ -1214,7 +1229,8 @@ private struct ComposerImageTile: View {
                 }
             }
             .frame(width: tileSize, height: tileSize)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .clipShape(tileShape)
+            .contentShape(tileShape)
             .overlay(alignment: .topLeading) {
                 Text("#\(indexNumber)")
                     .font(.code(9.5, weight: .bold))
@@ -1227,11 +1243,12 @@ private struct ComposerImageTile: View {
                     .allowsHitTesting(false)
             }
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                tileShape
                     .strokeBorder(
                         isHovering ? Color.difAccent.opacity(0.8) : Color.difHairline,
                         lineWidth: 1
                     )
+                    .allowsHitTesting(false)
             )
         }
         .buttonStyle(.plain)
@@ -1244,6 +1261,7 @@ private struct ComposerImageTile: View {
                     .frame(width: UI.s(17), height: UI.s(17))
                     .background(Circle().fill(Color.black.opacity(0.68)))
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.24), lineWidth: 0.7))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .padding(4)
@@ -1259,6 +1277,7 @@ private struct ComposerImageTile: View {
                         .frame(width: UI.s(18), height: UI.s(18))
                         .background(Circle().fill(Color.difAccent.opacity(0.92)))
                         .overlay(Circle().strokeBorder(Color.white.opacity(0.26), lineWidth: 0.7))
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .padding(4)
@@ -1266,6 +1285,8 @@ private struct ComposerImageTile: View {
             }
         }
         .frame(width: tileSize, height: tileSize)
+        .contentShape(Rectangle())
+        .zIndex(isHovering ? 1 : 0)
         .onHover { isHovering = $0 }
     }
 
@@ -1387,6 +1408,7 @@ struct AgentMessageImageGallery: View {
             )
             .frame(width: width, height: height)
             .clipped()
+            .contentShape(Rectangle())
             .background(Color.difPanel.opacity(0.6))
         } onTap: {
             onPreviewImage?(item.id)
