@@ -1772,7 +1772,7 @@ struct IconButton: View {
     }
 }
 
-/// Compact pill or icon button used to trigger or cancel an AI Code Review run.
+/// Compact pill or icon button used to trigger an AI Code Review run (or jump to the running review's conversation).
 /// When multiple review prompt presets are configured (and `isReviewing == false`), clicking opens a menu to choose a preset.
 struct AIReviewPillButton: View {
     var isReviewing: Bool
@@ -1896,7 +1896,7 @@ struct AIReviewPillButton: View {
 /// Context-menu items for triggering AI Code Review (single button when 1 preset exists, submenu when multiple exist).
 struct AIReviewContextMenuItems: View {
     var title: String
-    var cancelTitle: String = L("Cancel Code Review", "取消代码审查")
+    var reviewingTitle: String = L("Open Review Conversation", "打开审查会话")
     var isReviewing: Bool
     var isDisabled: Bool = false
     var promptPresets: [AIReviewPromptPreset]
@@ -1909,7 +1909,7 @@ struct AIReviewContextMenuItems: View {
             Button {
                 onReview(nil)
             } label: {
-                Label(isReviewing ? cancelTitle : title, systemImage: "doc.text.magnifyingglass")
+                Label(isReviewing ? reviewingTitle : title, systemImage: "doc.text.magnifyingglass")
             }
             .disabled(!isReviewing && isDisabled)
         } else {

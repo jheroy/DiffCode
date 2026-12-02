@@ -592,8 +592,8 @@ extension AppStore {
             let targets = menuCommits(commit, picked: project.selectedCommitIDs, in: project.commits)
             let presets = settings.effectiveReviewPromptPresets
             if project.isReviewingCommits {
-                menu.addItem(ClosureMenuItem(L("Cancel Code Review", "取消代码审查")) { [weak self] in
-                    self?.cancelAIReview(in: project)
+                menu.addItem(ClosureMenuItem(L("Open Review Conversation", "打开审查会话")) { [weak self] in
+                    self?.openActiveAIReviewThread(in: project)
                 })
             } else {
                 let reviewTitle = targets.count == 1

@@ -1842,18 +1842,32 @@ enum AICodeReviewer {
     /// Returns the report storage directory for `repoRoot` (isolated to a temp folder under XCTest).
     static func defaultReportsDirectory(for repoRoot: URL) -> URL {
         let repoFolder = sanitizePathComponent(repoRoot.lastPathComponent, fallback: "repository")
+        return defaultReportsRootDirectory().appendingPathComponent(repoFolder, isDirectory: true)
+    }
+
+    /// Root folder holding every repo's report directory (`…/DiffCode/reviews`; a temp folder under XCTest).
+    static func defaultReportsRootDirectory() -> URL {
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return FileManager.default.temporaryDirectory
                 .appendingPathComponent("DiffCodeTests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
                 .appendingPathComponent("reviews", isDirectory: true)
-                .appendingPathComponent(repoFolder, isDirectory: true)
         }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: (Sandbox.realHome as NSString).appendingPathComponent("Library/Application Support"))
         return appSupport
             .appendingPathComponent("DiffCode", isDirectory: true)
             .appendingPathComponent("reviews", isDirectory: true)
-            .appendingPathComponent(repoFolder, isDirectory: true)
+    }
+
+    /// Deletes saved `.md` review reports at `paths`; anything outside `defaultReportsRootDirectory()` is left untouched.
+    static func deleteManagedReports(atPaths paths: [String]) {
+        let rootPath = defaultReportsRootDirectory().standardizedFileURL.path + "/"
+        let fm = FileManager.default
+        for path in paths {
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            guard url.pathExtension.lowercased() == "md", url.path.hasPrefix(rootPath) else { continue }
+            try? fm.removeItem(at: url)
+        }
     }
 
     /// Writes `markdown` atomically to a timestamped `.md` file inside `baseDirectory ?? defaultReportsDirectory(for: repoRoot)`

@@ -1522,6 +1522,13 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         let scratchCandidates = collectScratchWorkspaceURLs(from: recordsToClean)
         await removeUnsharedScratchWorkspaces(scratchCandidates, excludingThreadIDs: allThreadIDSet, onlyKeepNonSettled: false)
 
+        // A review report belongs to its review conversation: delete the saved `.md` along with it
+        // (only files inside DiffCode's managed reports folder are touched).
+        let reportPaths = recordsToClean.compactMap { $0.reviewMetadata?.reportFilePath }
+        if !reportPaths.isEmpty {
+            AICodeReviewer.deleteManagedReports(atPaths: reportPaths)
+        }
+
         // Permanently delete agent-side sessions (e.g. Antigravity, Codex, Claude, OpenCode) for both settled and active threads.
         let sessionGroups = Self.collectProviderSessionCleanupGroups(from: recordsToClean)
         for group in sessionGroups {

@@ -1176,7 +1176,7 @@ struct AgentStandaloneWindowView: View {
                         viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
                     },
                     onOpenReviewResult: thread.map { currentThread in
-                        { viewModel.activeChangedFilesAIOverlay = .review(threadID: currentThread.id) }
+                        { viewModel.onOpenChangedFilesReview?(currentThread.id) }
                     },
                     onOpenCommitMessageEditor: thread.map { currentThread in
                         { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
@@ -1191,13 +1191,13 @@ struct AgentStandaloneWindowView: View {
                         threadID: thread.id,
                         state: aiState,
                         onOpenReviewResult: {
-                            viewModel.activeChangedFilesAIOverlay = .review(threadID: thread.id)
+                            viewModel.onOpenChangedFilesReview?(thread.id)
                         },
                         onOpenCommitMessageEditor: {
                             viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: thread.id)
                         },
-                        onCancelReview: {
-                            viewModel.onCancelChangedFilesAIReview?(thread.id)
+                        onOpenRunningReview: {
+                            viewModel.onOpenChangedFilesReview?(thread.id)
                         },
                         onCancelCommitMessage: {
                             viewModel.onCancelChangedFilesCommitMessage?(thread.id)

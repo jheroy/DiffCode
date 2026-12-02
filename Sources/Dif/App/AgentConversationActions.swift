@@ -63,32 +63,6 @@ extension AppStore {
         return project.url.path
     }
 
-    /// Most recent `.review` thread matching `target` inside `project`.
-    func reviewThread(for target: Project.AIReviewTarget, in project: Project) -> AgentThreadRecord? {
-        let projectPath = project.url.path
-        let projectID = project.id
-        var best: AgentThreadRecord?
-        for thread in agentWorkspace.threads where thread.origin == .review {
-            guard Self.readOnlyThread(thread, belongsToProjectID: projectID, projectPath: projectPath),
-                  target.matches(thread.reviewMetadata) else {
-                continue
-            }
-            if best == nil || thread.updatedAt > best!.updatedAt {
-                best = thread
-            }
-        }
-        if let best { return best }
-        if project.activeReviewTarget == target, let activeID = project.activeReviewThreadID {
-            return agentWorkspace.threads.first { $0.id == activeID }
-        }
-        return nil
-    }
-
-    /// Most recent `.review` thread for `groupID` inside `project`.
-    func reviewThread(forGroupID groupID: UUID, in project: Project) -> AgentThreadRecord? {
-        reviewThread(for: .group(groupID), in: project)
-    }
-
     /// Most recent `.grouping` thread matching `sessionID` (or active grouping session) inside `project`.
     func groupingThread(for sessionID: UUID? = nil, in project: Project) -> AgentThreadRecord? {
         let projectPath = project.url.path

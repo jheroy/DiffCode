@@ -548,7 +548,6 @@ struct ComparisonList: View {
                         isReviewing: project.activeReviewTarget == .comparison,
                         isReviewDisabled: project.activeReviewTarget != .comparison && (project.isLoadingCompare || project.compareChanges.isEmpty),
                         reviewHelp: comparisonReviewHelp,
-                        reviewThread: AppEnvironment.isAppStore ? nil : store.reviewThread(for: .comparison, in: project),
                         onGroupWithAI: AppEnvironment.isAppStore ? nil : {
                             store.generateComparisonAIGroups(for: project, comparison: comparison)
                         },
@@ -614,8 +613,8 @@ struct ComparisonList: View {
     private var comparisonReviewHelp: String {
         let agentDesc = store.aiReviewAgentDescription()
         if project.activeReviewTarget == .comparison {
-            return L("Generating code review report with \(agentDesc)… Click to cancel",
-                     "正在使用 \(agentDesc) 生成代码审查报告… 点击取消")
+            return L("Generating code review report with \(agentDesc)… Click to open the review conversation",
+                     "正在使用 \(agentDesc) 生成代码审查报告… 点击打开审查会话")
         }
         return L("Review compared changes with \(agentDesc) and open Markdown report",
                  "使用 \(agentDesc) 审查当前对比变更并生成打开 Markdown 报告")
@@ -709,7 +708,6 @@ private struct ComparisonBanner: View {
     var isReviewing: Bool = false
     var isReviewDisabled: Bool = false
     var reviewHelp: String = ""
-    var reviewThread: AgentThreadRecord? = nil
     var onGroupWithAI: (() -> Void)? = nil
     var isGroupDisabled: Bool = false
     var groupingThread: AgentThreadRecord? = nil
@@ -754,17 +752,6 @@ private struct ComparisonBanner: View {
                         onReviewWithAI(nil)
                     }
                 )
-                if let reviewThread {
-                    AgentStreamPillButton(
-                        isRunning: reviewThread.isRunning,
-                        hasError: reviewThread.latestTurnStatus?.isFailed == true,
-                        compactIconOnly: false,
-                        help: L("Open AI review conversation in Agent panel",
-                                "在 Agent 面板中打开 AI 审查会话")
-                    ) {
-                        onOpenThread?(reviewThread.id)
-                    }
-                }
             }
             if let onGroupWithAI {
                 Button(action: onGroupWithAI) {
@@ -848,8 +835,8 @@ private struct StashBanner: View {
                         isDisabled: reviewDisabled,
                         compactIconOnly: false,
                         help: isReviewing
-                            ? L("Generating code review report with \(agentDesc)… Click to cancel",
-                                "正在使用 \(agentDesc) 生成代码审查报告… 点击取消")
+                            ? L("Generating code review report with \(agentDesc)… Click to open the review conversation",
+                                "正在使用 \(agentDesc) 生成代码审查报告… 点击打开审查会话")
                             : L("Review stash changes with \(agentDesc) and open Markdown report",
                                 "使用 \(agentDesc) 审查此 Stash 变更并生成打开 Markdown 报告"),
                         promptPresets: store.settings.effectiveReviewPromptPresets,
@@ -862,17 +849,6 @@ private struct StashBanner: View {
                         }
                     ) {
                         store.reviewChanges(in: project)
-                    }
-                    if let reviewThread = store.reviewThread(for: .comparison, in: project) {
-                        AgentStreamPillButton(
-                            isRunning: reviewThread.isRunning,
-                            hasError: reviewThread.latestTurnStatus?.isFailed == true,
-                            compactIconOnly: false,
-                            help: L("Open AI review conversation in Agent panel",
-                                    "在 Agent 面板中打开 AI 审查会话")
-                        ) {
-                            store.openAgentThreadInPanel(reviewThread.id)
-                        }
                     }
                 }
                 if !AppEnvironment.isAppStore {
@@ -1783,8 +1759,8 @@ private struct CommitDetail: View {
                     isDisabled: reviewDisabled,
                     compactIconOnly: false,
                     help: isReviewingCommits
-                        ? L("Generating code review report for selected commits with \(agentDesc)… Click to cancel",
-                            "正在使用 \(agentDesc) 生成所选提交的代码审查报告… 点击取消")
+                        ? L("Generating code review report for selected commits with \(agentDesc)… Click to open the review conversation",
+                            "正在使用 \(agentDesc) 生成所选提交的代码审查报告… 点击打开审查会话")
                         : (commitCount <= 1
                             ? L("Review selected commit with \(agentDesc) and open Markdown report",
                                 "使用 \(agentDesc) 审查当前提交并生成打开 Markdown 报告")
@@ -1800,17 +1776,6 @@ private struct CommitDetail: View {
                     }
                 ) {
                     store.reviewCommits(project.selectedCommits, in: project)
-                }
-                if let reviewThread = store.reviewThread(for: .commits, in: project) {
-                    AgentStreamPillButton(
-                        isRunning: reviewThread.isRunning,
-                        hasError: reviewThread.latestTurnStatus?.isFailed == true,
-                        compactIconOnly: false,
-                        help: L("Open AI review conversation in Agent panel",
-                                "在 Agent 面板中打开 AI 审查会话")
-                    ) {
-                        store.openAgentThreadInPanel(reviewThread.id)
-                    }
                 }
                 let groupDisabled = project.isLoadingCommit || project.selectedCommits.isEmpty || project.commitFiles.isEmpty
                 Button {

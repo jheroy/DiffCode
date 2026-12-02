@@ -383,7 +383,6 @@ struct AIGroupPanel: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 3) {
                             ForEach(result.groups) { group in
-                                let rowThread = store.reviewThread(forGroupID: group.id, in: project)
                                 AIGroupRow(
                                     group: group,
                                     isSelected: group.id == activeGroupID,
@@ -392,7 +391,6 @@ struct AIGroupPanel: View {
                                     reviewHelp: groupReviewHelp(group: group, isReviewing: project.isReviewing(groupID: group.id)),
                                     reviewPromptPresets: store.settings.effectiveReviewPromptPresets,
                                     defaultReviewPromptPresetID: store.settings.defaultReviewPromptPresetID,
-                                    reviewThread: rowThread,
                                     onSelect: {
                                         store.selectAIGroup(group, in: project, openFirstFile: true)
                                     },
@@ -401,9 +399,6 @@ struct AIGroupPanel: View {
                                     },
                                     onManageReviewPrompts: {
                                         store.openReviewPromptSettings()
-                                    },
-                                    onOpenStream: rowThread.map { thread in
-                                        { store.openAgentThreadInPanel(thread.id) }
                                     },
                                     onDelete: {
                                         store.deleteAIGroup(group, in: project)
@@ -607,8 +602,8 @@ struct AIGroupPanel: View {
     private func groupReviewHelp(group: AIHunkGroup, isReviewing: Bool) -> String {
         let agentDesc = store.aiReviewAgentDescription()
         if isReviewing {
-            return L("Generating code review report for “\(group.name)” with \(agentDesc)… Click to cancel",
-                     "正在使用 \(agentDesc) 生成分组「\(group.name)」的代码审查报告… 点击取消")
+            return L("Generating code review report for “\(group.name)” with \(agentDesc)… Click to open the review conversation",
+                     "正在使用 \(agentDesc) 生成分组「\(group.name)」的代码审查报告… 点击打开审查会话")
         }
         return L("Review “\(group.name)” with \(agentDesc) and open Markdown report",
                  "使用 \(agentDesc) 审查分组「\(group.name)」并生成打开 Markdown 报告")
@@ -868,11 +863,9 @@ private struct AIGroupRow: View {
     let reviewHelp: String
     let reviewPromptPresets: [AIReviewPromptPreset]
     let defaultReviewPromptPresetID: UUID?
-    let reviewThread: AgentThreadRecord?
     let onSelect: () -> Void
     let onReview: (AIReviewPromptPreset?) -> Void
     let onManageReviewPrompts: () -> Void
-    let onOpenStream: (() -> Void)?
     let onDelete: () -> Void
     let onDeleteSession: () -> Void
     let onClearAll: () -> Void
@@ -908,17 +901,6 @@ private struct AIGroupRow: View {
                         action: {
                             onReview(nil)
                         }
-                    )
-                }
-
-                if let reviewThread, let onOpenStream,
-                   reviewThread.isRunning || reviewThread.latestTurnStatus?.isFailed == true || isReviewing || hovering {
-                    AgentStreamPillButton(
-                        isRunning: reviewThread.isRunning,
-                        hasError: reviewThread.latestTurnStatus?.isFailed == true,
-                        compactIconOnly: true,
-                        help: L("Open group review conversation in Agent panel", "在 Agent 面板中打开该分组的审查会话"),
-                        action: onOpenStream
                     )
                 }
 
@@ -1068,8 +1050,8 @@ private struct AIGroupChangesPane: View {
                         isDisabled: reviewDisabled,
                         compactIconOnly: false,
                         help: isReviewingGroup
-                            ? L("Generating code review report for “\(group.name)” with \(agentDesc)… Click to cancel",
-                                "正在使用 \(agentDesc) 生成分组「\(group.name)」的代码审查报告… 点击取消")
+                            ? L("Generating code review report for “\(group.name)” with \(agentDesc)… Click to open the review conversation",
+                                "正在使用 \(agentDesc) 生成分组「\(group.name)」的代码审查报告… 点击打开审查会话")
                             : L("Review “\(group.name)” with \(agentDesc) and open Markdown report",
                                 "使用 \(agentDesc) 审查分组「\(group.name)」并生成打开 Markdown 报告"),
                         promptPresets: store.settings.effectiveReviewPromptPresets,
@@ -1082,18 +1064,6 @@ private struct AIGroupChangesPane: View {
                         }
                     ) {
                         store.reviewGroup(group, in: session, project: project)
-                    }
-                    if let reviewThread = store.reviewThread(forGroupID: group.id, in: project)
-                        ?? store.reviewThread(for: .session(session.id), in: project) {
-                        AgentStreamPillButton(
-                            isRunning: reviewThread.isRunning,
-                            hasError: reviewThread.latestTurnStatus?.isFailed == true,
-                            compactIconOnly: false,
-                            help: L("Open AI review conversation in Agent panel",
-                                    "在 Agent 面板中打开 AI 审查会话")
-                        ) {
-                            store.openAgentThreadInPanel(reviewThread.id)
-                        }
                     }
                 }
                 if !flat, !snapshot.folderIDs.isEmpty {

@@ -30,11 +30,11 @@ extension AppStore {
     }
 
     /// Reviews the active Changes view: comparison/stash if open, otherwise working-tree changes.
-    /// Calling again while a Changes review is in progress cancels it.
+    /// Calling again while a Changes review is in progress opens its review conversation.
     func reviewChanges(in project: Project? = nil, promptPreset: AIReviewPromptPreset? = nil) {
         guard let project = project ?? currentProject else { return }
         if project.isReviewingChanges {
-            cancelAIReview(in: project)
+            openActiveAIReviewThread(in: project)
             return
         }
         if let comparison = project.comparison {
@@ -47,7 +47,7 @@ extension AppStore {
     /// Reviews the working-tree changes in `project` (prioritizing ticked files/lines; falls back to all changes if none are ticked).
     func reviewWorkingTreeChanges(in project: Project, promptPreset: AIReviewPromptPreset? = nil) {
         if project.activeReviewTarget == .workingTree {
-            cancelAIReview(in: project)
+            openActiveAIReviewThread(in: project)
             return
         }
         guard !AppEnvironment.isAppStore else {
@@ -85,7 +85,7 @@ extension AppStore {
         promptPreset: AIReviewPromptPreset? = nil
     ) {
         if project.activeReviewTarget == .comparison {
-            cancelAIReview(in: project)
+            openActiveAIReviewThread(in: project)
             return
         }
         guard !AppEnvironment.isAppStore else {
@@ -120,7 +120,7 @@ extension AppStore {
         service: LocalAgentService = .shared
     ) {
         if project.activeReviewTarget == .commits {
-            cancelAIReview(in: project)
+            openActiveAIReviewThread(in: project)
             return
         }
         guard !AppEnvironment.isAppStore else {
@@ -180,7 +180,7 @@ extension AppStore {
         promptPreset: AIReviewPromptPreset? = nil
     ) {
         if project.isReviewing(groupID: group.id) {
-            cancelAIReview(in: project)
+            openActiveAIReviewThread(in: project)
             return
         }
         guard !AppEnvironment.isAppStore else {
@@ -217,7 +217,7 @@ extension AppStore {
         promptPreset: AIReviewPromptPreset? = nil
     ) {
         if project.isReviewing(sessionID: session.id) {
-            cancelAIReview(in: project)
+            openActiveAIReviewThread(in: project)
             return
         }
         guard !AppEnvironment.isAppStore else {
@@ -244,6 +244,17 @@ extension AppStore {
             owningSessionID: session.id,
             promptPreset: promptPreset
         )
+    }
+
+    /// Jumps to the Agent conversation of the AI code review currently running in `project`.
+    /// Review buttons call this when clicked again while showing "Reviewing…"; cancelling is done from the conversation itself.
+    func openActiveAIReviewThread(in project: Project) {
+        guard project.isReviewing else { return }
+        if let threadID = project.activeReviewThreadID {
+            openAgentThreadInPanel(threadID)
+        } else {
+            showToast(L("Review conversation is being prepared…", "审查会话正在创建，请稍候…"))
+        }
     }
 
     /// Cancels any active AI code review run in `project`.

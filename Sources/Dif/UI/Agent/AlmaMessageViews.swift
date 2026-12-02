@@ -1538,6 +1538,7 @@ struct AlmaThreadTurnView: View, Equatable {
                             repoRootPath: repoRootPath,
                             isStreaming: isTurnActive,
                             useLazyLayout: !isTurnActive && turn.assistantMarkdown.utf8.count > 1_800,
+                            enableMultiBlockSelection: true,
                             onOpenURL: onOpenURL,
                             onAskSelection: onAskSelectionInCurrentThread,
                             onCiteSelection: onCiteSelectionInCurrentThread.map { cb in
@@ -1869,6 +1870,7 @@ struct AlmaThreadTurnView: View, Equatable {
                     repoRootPath: repoRootPath,
                     isStreaming: isMarkdownStreaming,
                     useLazyLayout: !isMarkdownStreaming && text.utf8.count > 1_800,
+                    enableMultiBlockSelection: true,
                     onOpenURL: onOpenURL,
                     onAskSelection: onAskSelectionInCurrentThread,
                     onCiteSelection: onCiteSelectionInCurrentThread.map { cb in

@@ -1783,6 +1783,7 @@ extension AppStore {
             if agentWorkspace.selectedThreadID == threadID {
                 agentWorkspace.selectedThreadID = agentWorkspace.visibleThreads.first?.id
             }
+            clearChangedFilesReviewState(forDeletedReviewThread: threadID)
             Task {
                 await coordinator.relayService.scheduleAgentActivity(
                     threadID: threadID,
@@ -3017,8 +3018,8 @@ extension AppStore {
             self?.commitThreadChangedFilesDraft(threadID: threadID, files: files, message: message)
         }
 
-        agentWorkspace.onCancelChangedFilesAIReview = { [weak self] threadID in
-            self?.cancelThreadChangedFilesAIReview(threadID: threadID)
+        agentWorkspace.onOpenChangedFilesReview = { [weak self] threadID in
+            self?.openThreadChangedFilesReview(threadID: threadID)
         }
 
         agentWorkspace.onCancelChangedFilesCommitMessage = { [weak self] threadID in
@@ -6268,44 +6269,141 @@ extension AppStore {
         let providerLabel = selection.provider.displayName
         let isChinese = Localization.isChinese
         let preset = promptPreset ?? settings.defaultReviewPromptPreset
+        let sourceThread = agentWorkspace.threads.first(where: { $0.id == threadID })
 
         runChangedFilesAITask(
             threadID: threadID,
             kind: .review,
             files: files,
             appStoreErrorDescription: AIReviewError.unavailableInAppStore.localizedDescription,
-            setRunning: { state, startedAt in state.review = .running(startedAt: startedAt) },
+            setRunning: { state, startedAt in
+                state.review = .running(startedAt: startedAt)
+                state.reviewThreadID = nil
+            },
             clearRunningIfNeeded: { state in
                 if case .running = state.review { state.review = .idle }
             },
             setFailed: { state, message in state.review = .failed(message: message) }
         ) { [weak self] scoped in
-            guard let self else { return }
-            let result = try await AICodeReviewer.generate(
-                repoRoot: scoped.repoURL,
-                scope: .workingTree(
-                    files: scoped.changes,
-                    excludedLines: [:],
-                    isInitial: scoped.isInitial,
-                    isPartialSelection: true
-                ),
-                repoContext: nil,
-                provider: provider,
-                model: model,
-                modelSelection: selection,
-                providerDisplayName: providerLabel,
-                isChinese: isChinese,
-                promptTemplate: preset.prompt,
-                promptName: preset.displayName,
-                persistSession: false
+            guard let self, let coordinator = self.agentServices else { return }
+            let scope = AIReviewScope.workingTree(
+                files: scoped.changes,
+                excludedLines: [:],
+                isInitial: scoped.isInitial,
+                isPartialSelection: true
             )
-            try Task.checkCancellation()
+            let changedPaths = scoped.changes.map(\.path)
+            let sourceTitle = sourceThread?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let scopeTitle = sourceTitle.isEmpty
+                ? L("Session Changes", "会话改动")
+                : L("Session Changes · \(sourceTitle)", "会话改动 · \(sourceTitle)")
+            let initialMeta = AgentReviewThreadMetadata(
+                targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                reviewScopeTitle: scopeTitle,
+                reviewPromptName: preset.displayName,
+                reviewFileCount: changedPaths.count,
+                reviewChangedFiles: changedPaths
+            )
+            let managed = try await coordinator.orchestration.beginExternalManagedTurn(
+                title: L("Review: \(scopeTitle)", "审查：\(scopeTitle)"),
+                origin: .review,
+                projectID: sourceThread?.projectID,
+                repoRootPath: sourceThread?.repoRootPath ?? scoped.repoURL.path,
+                worktreePath: scoped.repoURL.path,
+                branch: sourceThread?.branch,
+                modelSelection: selection,
+                runtimeMode: .readOnly,
+                userMessage: "\(scopeTitle)\n" + changedPaths.prefix(4).joined(separator: "\n"),
+                reviewMetadata: initialMeta,
+                onCancel: { [weak self] in
+                    Task { @MainActor in
+                        self?.cancelThreadChangedFilesAIReview(threadID: threadID)
+                    }
+                }
+            )
+            let reviewThreadID = managed.record.id
+            let turnID = managed.turnID
+            self.upsertThreadInViewModel(managed.record)
+
+            let result: AIReviewResult
+            do {
+                // A newer review may have replaced this one while the conversation was being created;
+                // don't let this stale run claim the source thread's review state.
+                try Task.checkCancellation()
+                self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
+                    state.reviewThreadID = reviewThreadID
+                }
+                result = try await self.withOrchestrationStream(
+                    coordinator: coordinator,
+                    threadID: reviewThreadID,
+                    turnID: turnID
+                ) { onEvent in
+                    try await AICodeReviewer.generate(
+                        repoRoot: scoped.repoURL,
+                        scope: scope,
+                        repoContext: nil,
+                        provider: provider,
+                        model: model,
+                        modelSelection: selection,
+                        providerDisplayName: providerLabel,
+                        isChinese: isChinese,
+                        promptTemplate: preset.prompt,
+                        promptName: preset.displayName,
+                        persistSession: true,
+                        onPromptReady: { [weak coordinator] fullPrompt in
+                            Task {
+                                await coordinator?.orchestration.updateExternalManagedTurnContext(
+                                    threadID: reviewThreadID,
+                                    turnID: turnID,
+                                    fullPrompt: fullPrompt
+                                )
+                            }
+                        },
+                        onEvent: onEvent
+                    )
+                }
+                try Task.checkCancellation()
+            } catch is CancellationError {
+                await coordinator.orchestration.finishExternalManagedTurn(
+                    threadID: reviewThreadID,
+                    turnID: turnID,
+                    status: .cancelled
+                )
+                throw CancellationError()
+            } catch {
+                await coordinator.orchestration.finishExternalManagedTurn(
+                    threadID: reviewThreadID,
+                    turnID: turnID,
+                    status: .failed(error.localizedDescription)
+                )
+                throw error
+            }
+
+            let fileName = result.fileURL.lastPathComponent
+            await coordinator.orchestration.finishExternalManagedTurn(
+                threadID: reviewThreadID,
+                turnID: turnID,
+                status: .completed,
+                finalMarkdown: result.markdown,
+                sessionID: result.sessionID,
+                statusNote: L("Saved review report: \(fileName)", "已保存审查报告：\(fileName)"),
+                reviewMetadata: AgentReviewThreadMetadata(
+                    targetKind: Project.AIReviewTarget.workingTree.targetKind,
+                    reportFilePath: result.fileURL.standardizedFileURL.path,
+                    reviewScopeTitle: scopeTitle,
+                    reviewRevisionSummary: result.revisionSummary,
+                    reviewPromptName: result.promptName ?? preset.displayName,
+                    reviewFileCount: result.fileCount,
+                    reviewHunkCount: result.hunkCount,
+                    reviewChangedFiles: result.changedFiles
+                )
+            )
             let modelLabel = result.model ?? model ?? providerLabel
             self.agentWorkspace.updateChangedFilesAIState(for: threadID) { state in
                 state.review = .completed(
                     markdown: result.markdown,
                     fileURL: result.fileURL,
-                    filePaths: scoped.changes.map(\.path),
+                    filePaths: changedPaths,
                     modelLabel: modelLabel,
                     promptName: result.promptName ?? preset.displayName,
                     hunkCount: result.hunkCount,
@@ -6314,7 +6412,43 @@ extension AppStore {
                     finishedAt: result.generatedAt
                 )
             }
-            self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to inspect", "AI 审查已完成，点击状态即可查看结果"))
+            self.showChangedFilesAIFeedback(L("AI Code Review finished · Click status badge to open the conversation", "AI 审查已完成，点击状态即可打开审查会话"))
+        }
+    }
+
+    /// Jumps to the review conversation spawned from `threadID`'s changed files
+    /// (falls back to the legacy result overlay for reviews that predate review conversations).
+    func openThreadChangedFilesReview(threadID: UUID) {
+        let state = agentWorkspace.changedFilesAIState(for: threadID)
+        if let reviewThreadID = state.reviewThreadID {
+            openAgentThreadInPanel(reviewThreadID)
+            return
+        }
+        switch state.review {
+        case .running:
+            showChangedFilesAIFeedback(L("Review conversation is being prepared…", "审查会话正在创建，请稍候…"))
+        case .completed:
+            agentWorkspace.activeChangedFilesAIOverlay = .review(threadID: threadID)
+        case .idle, .failed:
+            break
+        }
+    }
+
+    /// Once a changed-files review conversation is deleted (e.g. cleaned up together with its report after a commit,
+    /// or removed from the sidebar), its source thread stops offering "View Review".
+    private func clearChangedFilesReviewState(forDeletedReviewThread reviewThreadID: UUID) {
+        let sourceIDs = agentWorkspace.changedFilesAIStateByThreadID
+            .filter { $0.value.reviewThreadID == reviewThreadID }
+            .map(\.key)
+        for sourceID in sourceIDs {
+            cancelThreadChangedFilesAIReview(threadID: sourceID)
+            agentWorkspace.updateChangedFilesAIState(for: sourceID) { state in
+                state.review = .idle
+                state.reviewThreadID = nil
+            }
+            if agentWorkspace.activeChangedFilesAIOverlay == .review(threadID: sourceID) {
+                agentWorkspace.activeChangedFilesAIOverlay = nil
+            }
         }
     }
 

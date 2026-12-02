@@ -585,7 +585,8 @@ final class AgentWorkspaceViewModel {
     var onGenerateChangedFilesCommitMessage: ((UUID, [TurnChangedFile]) -> Void)?
     var onReviewChangedFiles: ((UUID, [TurnChangedFile], AIReviewPromptPreset?) -> Void)?
     var onCommitChangedFilesWithMessage: ((UUID, [TurnChangedFile], String) -> Void)?
-    var onCancelChangedFilesAIReview: ((UUID) -> Void)?
+    /// Opens the review conversation spawned from the changed files of the given source thread.
+    var onOpenChangedFilesReview: ((UUID) -> Void)?
     var onCancelChangedFilesCommitMessage: ((UUID) -> Void)?
     var onCancelChangedFilesAICommit: ((UUID) -> Void)?
     var onOpenReviewReportFile: ((URL) -> Void)?
@@ -2707,7 +2708,7 @@ struct AgentWorkspaceView: View {
                         viewModel.onOpenSettingsTab?(SettingsTab.ai.rawValue)
                     },
                     onOpenReviewResult: thread.map { currentThread in
-                        { viewModel.activeChangedFilesAIOverlay = .review(threadID: currentThread.id) }
+                        { viewModel.onOpenChangedFilesReview?(currentThread.id) }
                     },
                     onOpenCommitMessageEditor: thread.map { currentThread in
                         { viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: currentThread.id) }
@@ -2722,13 +2723,13 @@ struct AgentWorkspaceView: View {
                         threadID: thread.id,
                         state: aiState,
                         onOpenReviewResult: {
-                            viewModel.activeChangedFilesAIOverlay = .review(threadID: thread.id)
+                            viewModel.onOpenChangedFilesReview?(thread.id)
                         },
                         onOpenCommitMessageEditor: {
                             viewModel.activeChangedFilesAIOverlay = .commitMessage(threadID: thread.id)
                         },
-                        onCancelReview: {
-                            viewModel.onCancelChangedFilesAIReview?(thread.id)
+                        onOpenRunningReview: {
+                            viewModel.onOpenChangedFilesReview?(thread.id)
                         },
                         onCancelCommitMessage: {
                             viewModel.onCancelChangedFilesCommitMessage?(thread.id)
@@ -4551,7 +4552,7 @@ struct AgentChangedFilesPopoverButton: View {
                         } else {
                             Button {
                                 isPresented = false
-                                if isReviewReady, let onOpenReviewResult {
+                                if isReviewReady || isReviewRunning, let onOpenReviewResult {
                                     onOpenReviewResult()
                                 } else {
                                     onReview(nil)
@@ -4567,17 +4568,22 @@ struct AgentChangedFilesPopoverButton: View {
                                         Image(systemName: isReviewReady ? "checkmark.shield.fill" : "checkmark.shield")
                                             .font(.ui(size: 10, weight: .semibold))
                                     }
-                                    Text(isReviewReady ? L("View Review", "查看审查") : L("Review", "审查"))
+                                    Text(isReviewRunning
+                                         ? L("Reviewing…", "审查中…")
+                                         : (isReviewReady ? L("View Review", "查看审查") : L("Review", "审查")))
                                         .font(.ui(size: 10.5, weight: .medium))
                                 }
-                                .foregroundStyle(isReviewReady ? Color.difAdded : Color.difText)
+                                .foregroundStyle(isReviewReady ? Color.difAdded : (isReviewRunning ? Color.indigo : Color.difText))
                                 .padding(.horizontal, 9)
                                 .frame(height: UI.s(24))
-                                .liquidGlassControl(.neutral, in: Capsule())
+                                .liquidGlassControl(isReviewRunning ? .accent : .neutral, in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .disabled(isReviewRunning)
-                            .difHelp(L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
+                            // Without an "open review" handler, clicking while running would restart the review.
+                            .disabled(isReviewRunning && onOpenReviewResult == nil)
+                            .difHelp(isReviewRunning || isReviewReady
+                                     ? L("Open the AI code review conversation", "打开 AI 审查会话")
+                                     : L("Run AI code review in background for these files", "后台对本会话修改的文件执行 AI 代码审查"))
                         }
                     }
                 }

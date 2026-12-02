@@ -2532,6 +2532,58 @@ final class OrchestrationEngineTests: XCTestCase {
         XCTAssertEqual(Set(driver.deletedSessionIDs), Set(["agy-rev-1", "agy-grp-1"]))
     }
 
+    func testDeletingReviewThreadDeletesManagedReportOnly() async throws {
+        let session = MockProviderSession(provider: .agy)
+        let driver = MockProviderDriver(kind: .agy, session: session)
+        let (_, _, engine) = makeEngine(driver: driver)
+        let fm = FileManager.default
+
+        let reportsDir = AICodeReviewer.defaultReportsDirectory(for: repoDir)
+        try fm.createDirectory(at: reportsDir, withIntermediateDirectories: true)
+        let managedReport = reportsDir.appendingPathComponent("review-\(UUID().uuidString).md")
+        try Data("# Review".utf8).write(to: managedReport)
+        let outsideReport = repoDir.appendingPathComponent("user-notes.md")
+        try Data("# Mine".utf8).write(to: outsideReport)
+
+        func makeReviewThread(reportPath: String) async throws -> UUID {
+            let meta = AgentReviewThreadMetadata(targetKind: "workingTree", reviewChangedFiles: ["src/App.swift"])
+            let turn = try await engine.beginExternalManagedTurn(
+                title: "Review",
+                origin: .review,
+                projectID: UUID(),
+                repoRootPath: repoDir.path,
+                worktreePath: repoDir.path,
+                branch: "main",
+                modelSelection: ModelSelection(provider: .agy, modelID: "mock-model"),
+                runtimeMode: .readOnly,
+                userMessage: "Review",
+                reviewMetadata: meta
+            )
+            var done = meta
+            done.reportFilePath = reportPath
+            await engine.finishExternalManagedTurn(
+                threadID: turn.record.id,
+                turnID: turn.turnID,
+                status: .completed,
+                finalMarkdown: "# Review",
+                reviewMetadata: done
+            )
+            return turn.record.id
+        }
+
+        // Manual deletion (sidebar) removes the managed report.
+        let manualID = try await makeReviewThread(reportPath: managedReport.standardizedFileURL.path)
+        _ = try await engine.execute(.deleteThread(threadID: manualID))
+        XCTAssertFalse(fm.fileExists(atPath: managedReport.path))
+
+        // A report path outside DiffCode's reports folder is never touched.
+        let outsideID = try await makeReviewThread(reportPath: outsideReport.path)
+        _ = await engine.deleteReadOnlyContextThreads { $0.id == outsideID }
+        let remaining = await engine.thread(id: outsideID)
+        XCTAssertNil(remaining)
+        XCTAssertTrue(fm.fileExists(atPath: outsideReport.path))
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(

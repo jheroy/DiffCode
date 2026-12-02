@@ -90,17 +90,6 @@ struct CommitPanel: View {
                     ) {
                         store.reviewWorkingTreeChanges(in: project)
                     }
-                    if let reviewThread = store.reviewThread(for: .workingTree, in: project) {
-                        AgentStreamPillButton(
-                            isRunning: reviewThread.isRunning,
-                            hasError: reviewThread.latestTurnStatus?.isFailed == true,
-                            compactIconOnly: false,
-                            help: L("Open AI review conversation in Agent panel",
-                                    "在 Agent 面板中打开 AI 审查会话")
-                        ) {
-                            store.openAgentThreadInPanel(reviewThread.id)
-                        }
-                    }
                 }
                 StatBadge(additions: added, deletions: deleted)
             }
@@ -264,8 +253,8 @@ struct CommitPanel: View {
     private func aiReviewHelp(isReviewing: Bool, hasChanges: Bool, hasChecked: Bool) -> String {
         let agentDesc = store.aiReviewAgentDescription()
         if isReviewing {
-            return L("Generating code review report with \(agentDesc)… Click to cancel",
-                     "正在使用 \(agentDesc) 生成代码审查报告… 点击取消")
+            return L("Generating code review report with \(agentDesc)… Click to open the review conversation",
+                     "正在使用 \(agentDesc) 生成代码审查报告… 点击打开审查会话")
         }
         if !hasChanges {
             return L("No working tree changes to review", "工作区暂无可审查的变更")

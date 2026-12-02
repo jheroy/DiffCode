@@ -37,6 +37,8 @@ struct AgentChangedFilesAITaskState: Equatable {
     }
 
     var review: ReviewPhase = .idle
+    /// Agent review conversation streaming the latest changed-files review (opened by the review badge / button).
+    var reviewThreadID: UUID? = nil
     var commitMessage: CommitMessagePhase = .idle
     var aiCommit: AICommitPhase = .idle
     var isCommittingDraft: Bool = false
@@ -74,7 +76,7 @@ struct AgentChangedFilesAIStatusBadges: View {
     let state: AgentChangedFilesAITaskState
     let onOpenReviewResult: () -> Void
     let onOpenCommitMessageEditor: () -> Void
-    let onCancelReview: () -> Void
+    let onOpenRunningReview: () -> Void
     let onCancelCommitMessage: () -> Void
     let onCancelAICommit: () -> Void
     let onDismissReviewState: () -> Void
@@ -194,7 +196,7 @@ struct AgentChangedFilesAIStatusBadges: View {
         case .idle:
             EmptyView()
         case .running:
-            Button(action: onCancelReview) {
+            Button(action: onOpenRunningReview) {
                 HStack(spacing: 4) {
                     AlmaWorkingDotGrid(phase: .triangleMorph, size: 10, tint: .indigo)
                     Text(L("Reviewing…", "审查中…"))
@@ -207,7 +209,7 @@ struct AgentChangedFilesAIStatusBadges: View {
             }
             .buttonStyle(.plain)
             .fixedSize()
-            .help(L("AI Code Review running in background (Click to cancel)", "后台 AI 审查进行中（点击取消）"))
+            .help(L("AI Code Review running in background (Click to open the review conversation)", "后台 AI 审查进行中（点击打开审查会话）"))
 
         case .completed:
             HStack(spacing: 0) {
@@ -226,7 +228,7 @@ struct AgentChangedFilesAIStatusBadges: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(L("Click to view AI Code Review result", "点击查看 AI 审查结果"))
+                .help(L("Click to open the AI Code Review conversation", "点击打开 AI 审查会话"))
 
                 Button(action: onDismissReviewState) {
                     Image(systemName: "xmark")

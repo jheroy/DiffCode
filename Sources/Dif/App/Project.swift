@@ -268,18 +268,6 @@ final class Project: Identifiable {
             if case .session(let id) = self { return id }
             return nil
         }
-
-        func matches(_ meta: AgentReviewThreadMetadata?) -> Bool {
-            guard let meta, meta.targetKind == targetKind else { return false }
-            switch self {
-            case .workingTree, .comparison, .commits:
-                return true
-            case .group(let id):
-                return meta.groupID == id
-            case .session(let id):
-                return meta.sessionID == id
-            }
-        }
     }
 
     /// Which target (working tree, comparison, AI group, or grouping session) is currently being reviewed by AI.

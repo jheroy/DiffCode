@@ -7146,6 +7146,10 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
     @ObservationIgnored private var isScrollRefreshScheduled = false
 
     @ObservationIgnored var supportsMultiBlockSelection: Bool = false
+    /// True while `trackDragSelection` owns the mouse loop. Each block's `setSelectedRange` posts
+    /// `textViewDidChangeSelection` → async `publishSelectionIfNeeded`; if those ran mid-drag they would call
+    /// single-block `updateSelection`, which wipes every other block's range and breaks cross-paragraph selection.
+    @ObservationIgnored private(set) var isTrackingDragSelection = false
     @ObservationIgnored var onAskSelection: ((String) -> Void)?
     @ObservationIgnored var onCiteSelection: ((String, String?, String?, String?) -> Void)?
     @ObservationIgnored var onSideChatSelection: ((String) -> Void)?
@@ -7441,19 +7445,30 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
         }
 
         let initialWinPt = locationInTargetWindow(for: initialEvent)
-        let startDocPt = host.convert(initialWinPt, from: nil)
+        let clickDocPt = host.convert(initialWinPt, from: nil)
+        // Shift+click extends the current selection (across blocks) from its far end, like a native text view;
+        // subsequent drags keep that anchor.
+        let shiftAnchor = initialEvent.modifierFlags.contains(.shift)
+            ? shiftExtendAnchorDocPoint(in: host, clickDocPt: clickDocPt)
+            : nil
+        let startDocPt = shiftAnchor ?? clickDocPt
         let startCharIdx: Int = {
             guard let startTV else { return 0 }
             let local = startTV.convert(initialWinPt, from: nil)
             return startTV.characterIndexForInsertion(at: local)
         }()
         let startFrameInHost = startTV.map { host.convert($0.bounds, from: $0) } ?? .zero
-        var multiBlockActive = (startTV == nil)
+        var multiBlockActive = (startTV == nil) || shiftAnchor != nil
 
         if let startTV, !initialEvent.modifierFlags.contains(.shift) {
             clearMultiBlockTextViewHighlights(except: startTV)
         }
+        if let shiftAnchor {
+            applyMultiBlockDrag(in: host, startDocPt: shiftAnchor, curDocPt: clickDocPt)
+        }
 
+        isTrackingDragSelection = true
+        defer { isTrackingDragSelection = false }
         window.trackEvents(
             matching: [.leftMouseDragged, .leftMouseUp],
             timeout: .greatestFiniteMagnitude,
@@ -7544,6 +7559,38 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
                 break
             }
         }
+    }
+
+    /// Far end of the current selection relative to `clickDocPt` (selection end when clicking before its start,
+    /// otherwise its start), so Shift+click grows or shrinks the selection toward the click point.
+    private func shiftExtendAnchorDocPoint(in host: NSView, clickDocPt: CGPoint) -> CGPoint? {
+        guard !selectedText.isEmpty else { return nil }
+        var views = activeSelectedTextViews.filter { $0.window === host.window }
+        if views.isEmpty,
+           let active = activeTextView as? AlmaSelectableMarkdownText.SelectableTextView,
+           active.window === host.window,
+           active.selectedRange().length > 0 {
+            views = [active]
+        }
+        let ordered = views
+            .map { (tv: $0, frame: host.convert($0.bounds, from: $0)) }
+            .sorted { lhs, rhs in
+                if abs(lhs.frame.minY - rhs.frame.minY) > 3 {
+                    return lhs.frame.minY < rhs.frame.minY
+                }
+                return lhs.frame.minX < rhs.frame.minX
+            }
+            .map(\.tv)
+        guard let first = ordered.first, let last = ordered.last else { return nil }
+        let firstRange = first.selectedRange()
+        let lastRange = last.selectedRange()
+        guard let start = first.characterBoundaryAnchor(firstRange.location, trailing: false, in: host),
+              let end = last.characterBoundaryAnchor(lastRange.location + lastRange.length, trailing: true, in: host) else {
+            return nil
+        }
+        let clickBeforeStart = clickDocPt.y < start.lineRect.minY
+            || (clickDocPt.y <= start.lineRect.maxY && clickDocPt.x < start.point.x)
+        return clickBeforeStart ? end.point : start.point
     }
 
     private func applyMultiBlockDrag(
@@ -7828,6 +7875,19 @@ final class AlmaMarkdownSelectionCoordinator: @unchecked Sendable {
             }
             if AlmaActiveSelectionRegistry.shared.containsPointInExternalPillHost(event) {
                 return event
+            }
+
+            // Shift+click inside this document extends the selection (handled by `trackDragSelection`); keep it.
+            if event.type == .leftMouseDown,
+               supportsMultiBlockSelection,
+               event.modifierFlags.contains(.shift),
+               let host = documentHostView,
+               let hostWindow = host.window,
+               event.window === hostWindow {
+                let pointInHost = host.convert(event.locationInWindow, from: nil)
+                if !host.visibleRect.isEmpty, host.visibleRect.contains(pointInHost) {
+                    return event
+                }
             }
 
             let selectedViews = activeSelectedTextViews
@@ -8626,7 +8686,8 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 guard let self else { return }
                 self.isPublishScheduled = false
                 guard !self.isUpdatingFromSwiftUI, !self.isDraggingSelection else { return }
-                if self.selectionCoordinator?.hasMultiBlockSelection == true {
+                if self.selectionCoordinator?.hasMultiBlockSelection == true
+                    || self.selectionCoordinator?.isTrackingDragSelection == true {
                     return
                 }
                 let range = self.selectedRange()
@@ -8643,6 +8704,39 @@ struct AlmaSelectableMarkdownText: NSViewRepresentable {
                 let rect = self.boundingRectForSelectedRange(range)
                 self.selectionCoordinator?.updateSelection(text: rawSelected, localRect: rect, from: self)
             }
+        }
+
+        /// `host`-space point that `characterIndexForInsertion(at:)` maps back to `charIndex`, plus its line rect.
+        /// `trailing` anchors on the right edge of the previous glyph (selection end) instead of the left edge of the next.
+        func characterBoundaryAnchor(_ charIndex: Int, trailing: Bool, in host: NSView) -> (point: CGPoint, lineRect: CGRect)? {
+            guard let layoutManager, let textContainer else { return nil }
+            let ns = string as NSString
+            guard ns.length > 0 else { return nil }
+            let idx = max(0, min(ns.length, charIndex))
+            var useTrailing = idx >= ns.length || (trailing && idx > 0)
+            // A boundary right after a hard line break sits at the start of the next line, not after the newline glyph.
+            if useTrailing, idx < ns.length, ns.character(at: idx - 1) == 0x0A {
+                useTrailing = false
+            }
+            let glyphCharIdx = useTrailing ? idx - 1 : idx
+            layoutManager.ensureLayout(for: textContainer)
+            let glyphRange = layoutManager.glyphRange(
+                forCharacterRange: NSRange(location: glyphCharIdx, length: 1),
+                actualCharacterRange: nil
+            )
+            guard glyphRange.length > 0 else { return nil }
+            let glyphRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
+            var lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+            let nudge = min(0.5, max(0, glyphRect.width / 4))
+            var local = CGPoint(
+                x: useTrailing ? glyphRect.maxX - nudge : glyphRect.minX + nudge,
+                y: lineRect.midY
+            )
+            local.x += textContainerOrigin.x
+            local.y += textContainerOrigin.y
+            lineRect.origin.x += textContainerOrigin.x
+            lineRect.origin.y += textContainerOrigin.y
+            return (host.convert(local, from: self), host.convert(lineRect, from: self))
         }
 
         func boundingRectForSelectedRange(_ charRange: NSRange) -> CGRect {

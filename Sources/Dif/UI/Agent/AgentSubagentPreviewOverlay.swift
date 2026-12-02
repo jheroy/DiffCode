@@ -491,6 +491,7 @@ struct AgentSubagentPreviewOverlay: View {
                         markdown: res,
                         repoRootPath: resolvedRepoRootPath,
                         isStreaming: liveStatus.isActive,
+                        enableMultiBlockSelection: true,
                         onOpenURL: viewModel.onOpenLink,
                         onAskSelection: { quote in
                             quoteIntoParentComposer(quote)
@@ -542,6 +543,7 @@ struct AgentSubagentPreviewOverlay: View {
                         markdown: markdown,
                         repoRootPath: resolvedRepoRootPath,
                         isStreaming: liveStatus.isActive,
+                        enableMultiBlockSelection: true,
                         onOpenURL: viewModel.onOpenLink,
                         onAskSelection: { quote in
                             quoteIntoParentComposer(quote)
