@@ -3358,6 +3358,25 @@ struct SettingsView: View {
                     task: .review,
                     settings: settings
                 )
+                row(L("Review tool permission", "审查工具权限")) {
+                    Picker("", selection: $settings.aiReviewRuntimeMode) {
+                        Text(L("Read Only", "只读")).tag(RuntimeMode.readOnly)
+                        Text(L("Approvals", "需审批")).tag(RuntimeMode.approvalRequired)
+                        Text(L("Auto-Edit", "自动编辑")).tag(RuntimeMode.autoAcceptEdits)
+                        Text(L("Full Access", "完全权限")).tag(RuntimeMode.fullAccess)
+                        Text(L("Disabled", "禁用工具")).tag(RuntimeMode.disabled)
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(width: UI.s(240))
+                }
+                Text(L(
+                    "Default tool and file-edit permission policy applied when launching automatic AI code reviews.",
+                    "发起自动代码审查时默认使用的工具与文件编辑权限策略。"
+                ))
+                .font(.ui(size: 11))
+                .foregroundStyle(Color.difText3)
+                .fixedSize(horizontal: false, vertical: true)
                 row(L("Grouping file filter", "分组文件过滤")) {
                     TextField(L("e.g. *.go *.sql", "如 *.go *.sql"), text: $settings.aiGroupingIncludePatterns)
                         .textFieldStyle(.roundedBorder)
