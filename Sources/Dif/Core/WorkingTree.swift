@@ -115,49 +115,154 @@ enum WorkingTree {
                      modified: attributes[.modificationDate] as? Date ?? .distantPast)
     }
 
+    /// Splits `paths` into command-line-safe batches (~60 KB per batch) and runs `body` for each non-empty batch.
+    private static func forEachPathBatch(_ paths: [String], _ body: ([String]) async throws -> Void) async rethrows {
+        var batch: [String] = []
+        var bytes = 0
+        for path in paths {
+            batch.append(path)
+            bytes += path.utf8.count + 1
+            if bytes > 60_000 {
+                try await body(batch)
+                batch = []
+                bytes = 0
+            }
+        }
+        if !batch.isEmpty { try await body(batch) }
+    }
+
     /// Runs `git <arguments> -- <paths>` in as many batches as the command line needs. Paths are taken literally:
     /// a file called `*.kt` names itself, not every Kotlin file.
     /// - Parameter environment: added to git's own (`GIT_INDEX_FILE`, for an index of DiffCode's own).
     static func git(_ arguments: [String], paths: [String], in root: URL, environment: [String: String] = [:]) async throws {
-        var batch: [String] = []
-        var bytes = 0
-        func flush() async throws {
-            guard !batch.isEmpty else { return }
+        try await forEachPathBatch(paths) { batch in
             _ = try await Git.run(["--literal-pathspecs"] + arguments + ["--"] + batch, in: root, environment: environment)
-            batch = []
-            bytes = 0
         }
+    }
+
+    /// Normalizes a repo-relative pathspec (stripping redundant `.` segments and duplicate/trailing `/`)
+    /// so it can be matched against git's canonical `-z` output paths.
+    private static func normalizeRelativePath(_ raw: String) -> String {
+        guard !raw.hasPrefix("/") else {
+            var trimmed = raw
+            while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed.removeLast() }
+            return trimmed
+        }
+        let segments = raw.split(separator: "/", omittingEmptySubsequences: true)
+        if segments.contains("..") {
+            var trimmed = raw
+            while trimmed.count > 1 && trimmed.hasSuffix("/") { trimmed.removeLast() }
+            return trimmed
+        }
+        let cleaned = segments.filter { $0 != "." }
+        return cleaned.isEmpty ? "." : cleaned.joined(separator: "/")
+    }
+
+    /// All ancestor directory prefixes of canonical repo-relative file paths (e.g. `"a/b/c.swift"` → `"a"`, `"a/b"`).
+    private static func ancestorDirectories(of paths: Set<String>) -> Set<String> {
+        var dirs = Set<String>()
         for path in paths {
-            batch.append(path)
-            bytes += path.utf8.count + 1
-            if bytes > 60_000 { try await flush() }
+            var idx = path.startIndex
+            while let slash = path[idx...].firstIndex(of: "/") {
+                dirs.insert(String(path[..<slash]))
+                idx = path.index(after: slash)
+            }
         }
-        try await flush()
+        return dirs
+    }
+
+    /// Whether `path` (which may be non-canonical like `./src/A.kt` or a directory like `src/`) matches any canonical
+    /// file path in `matched`.
+    private static func matchesNormalizedPath(_ path: String, in matched: Set<String>, ancestorDirs: Set<String>) -> Bool {
+        let normalized = normalizeRelativePath(path)
+        if normalized == "." { return !matched.isEmpty }
+        return matched.contains(normalized) || ancestorDirs.contains(normalized)
+    }
+
+    /// Which of `paths` exist in the index (at any stage, including unmerged entries).
+    /// Propagates real git/index failures and task cancellation instead of silently returning an empty set.
+    static func pathsInIndex(_ paths: [String], in root: URL, environment: [String: String] = [:]) async throws -> Set<String> {
+        var found = Set<String>()
+        try await forEachPathBatch(paths) { batch in
+            let data = try await Git.run(["--literal-pathspecs", "ls-files", "-z", "--"] + batch,
+                                         in: root, environment: environment)
+            for name in data.split(separator: 0, omittingEmptySubsequences: true) {
+                found.insert(String(decoding: name, as: UTF8.self))
+            }
+        }
+        return found
+    }
+
+    /// Which of `paths` appear in the staged diff (`git diff --cached --no-renames`), including already-staged
+    /// deletions and staged-rename old paths.
+    static func stagedDiffPaths(_ paths: [String], in root: URL, environment: [String: String] = [:]) async throws -> Set<String> {
+        var found = Set<String>()
+        try await forEachPathBatch(paths) { batch in
+            let data = try await Git.run(["--literal-pathspecs", "diff", "--cached", "--no-renames", "--name-only", "-z", "--"] + batch,
+                                         in: root, environment: environment)
+            for name in data.split(separator: 0, omittingEmptySubsequences: true) {
+                found.insert(String(decoding: name, as: UTF8.self))
+            }
+        }
+        return found
+    }
+
+    /// Returns the subset of `paths` that `git add -A -- <paths>` can match: paths present on disk
+    /// (without following symlinks) or still present in the index (including non-canonical relative paths
+    /// and deleted directories whose files remain indexed).
+    /// Already-staged deletions (`D `) and staged-rename old paths exist in neither place, so passing
+    /// them to `git add -A -- <path>` fails with `pathspec ... did not match any files`.
+    static func stageablePaths(_ paths: [String], in root: URL, environment: [String: String] = [:]) async throws -> [String] {
+        guard !paths.isEmpty else { return [] }
+        var seen = Set<String>()
+        var uniquePaths: [String] = []
+        var onDisk = Set<String>()
+        var missingFromDisk: [String] = []
+        for path in paths where seen.insert(path).inserted {
+            uniquePaths.append(path)
+            if stamp(root.appendingPathComponent(path)) != nil {
+                onDisk.insert(path)
+            } else {
+                missingFromDisk.append(path)
+            }
+        }
+        guard !missingFromDisk.isEmpty else { return uniquePaths }
+        let indexed = try await pathsInIndex(missingFromDisk, in: root, environment: environment)
+        let indexedDirs = ancestorDirectories(of: indexed)
+        return uniquePaths.filter {
+            onDisk.contains($0) || matchesNormalizedPath($0, in: indexed, ancestorDirs: indexedDirs)
+        }
+    }
+
+    /// Among `requested` paths excluded from `stageable`, returns those that also do not match any staged change
+    /// (i.e. genuinely invalid/non-existent pathspecs rather than already-staged deletions or rename old paths).
+    static func invalidPathsNotInStagedDiff(
+        from requested: [String],
+        stageable: [String],
+        in root: URL,
+        environment: [String: String] = [:]
+    ) async throws -> [String] {
+        let stageableSet = Set(stageable)
+        var seen = Set<String>()
+        let dropped = requested.filter { seen.insert($0).inserted && !stageableSet.contains($0) }
+        guard !dropped.isEmpty else { return [] }
+        let staged = try await stagedDiffPaths(dropped, in: root, environment: environment)
+        let stagedDirs = ancestorDirectories(of: staged)
+        return dropped.filter { !matchesNormalizedPath($0, in: staged, ancestorDirs: stagedDirs) }
     }
 
     /// Which of `paths` HEAD has. Asked just before acting, because the list on screen may be a moment old
     /// and "added" or "untracked" is only safe to act on while it is still true.
     private static func pathsInHead(_ paths: [String], in root: URL) async -> Set<String> {
         var found = Set<String>()
-        var batch: [String] = []
-        var bytes = 0
-        func flush() async {
-            guard !batch.isEmpty else { return }
+        await forEachPathBatch(paths) { batch in
             // Fails in a repository with no commits yet, where HEAD has nothing.
             if let data = try? await Git.run(["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--"] + batch, in: root) {
                 for name in data.split(separator: 0, omittingEmptySubsequences: true) {
                     found.insert(String(decoding: name, as: UTF8.self))
                 }
             }
-            batch = []
-            bytes = 0
         }
-        for path in paths {
-            batch.append(path)
-            bytes += path.utf8.count + 1
-            if bytes > 60_000 { await flush() }
-        }
-        await flush()
         return found
     }
 
@@ -341,7 +446,16 @@ enum WorkingTree {
         }
         let present = record.restagePresent.filter { stamp(record.root.appendingPathComponent($0)) != nil }
         let absent = record.restageAbsent.filter { stamp(record.root.appendingPathComponent($0)) == nil }
-        try? await git(["add", "-A"], paths: present + absent, in: record.root)
+        let indexedAbsent: [String]
+        if absent.isEmpty {
+            indexedAbsent = []
+        } else if let indexed = try? await pathsInIndex(absent, in: record.root) {
+            let indexedDirs = ancestorDirectories(of: indexed)
+            indexedAbsent = absent.filter { matchesNormalizedPath($0, in: indexed, ancestorDirs: indexedDirs) }
+        } else {
+            indexedAbsent = []
+        }
+        try? await git(["add", "-A"], paths: present + indexedAbsent, in: record.root)
         return (restored, skipped)
     }
 }

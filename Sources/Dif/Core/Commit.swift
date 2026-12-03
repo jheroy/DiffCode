@@ -135,7 +135,8 @@ extension WorkingTree {
 
         // The modes HEAD has, for a partial file the working tree no longer has (deleted, in part).
         let headModes = try await stagedModes(partialPaths, in: root, environment: environment)
-        try await git(["add", "-A"], paths: paths, in: root, environment: environment)
+        let stageable = try await stageablePaths(paths, in: root, environment: environment)
+        try await git(["add", "-A"], paths: stageable, in: root, environment: environment)
         let modes = try await stagedModes(partialPaths, in: root, environment: environment)
         for (number, item) in contents.enumerated() {
             let mode = modes[item.path] ?? headModes[item.path] ?? "100644"
@@ -193,7 +194,8 @@ extension WorkingTree {
             paths.append(change.path)
             if change.kind == .renamed, let old = change.oldPath { paths.append(old) }
         }
-        try await git(["add", "-A"], paths: paths, in: root)
+        let stageable = try await stageablePaths(paths, in: root)
+        try await git(["add", "-A"], paths: stageable, in: root)
         let gitDir = await Git.gitDirectory(in: root)
         let hasAutoStash: Bool
         if let gitDir {

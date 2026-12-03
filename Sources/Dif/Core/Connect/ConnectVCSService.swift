@@ -1496,7 +1496,25 @@ actor ConnectVCSService {
             await emit(progressEvent(["kind": .string("phase_started"), "phase": .string("commit"), "label": .string("Staging & committing...")]))
             do {
                 if let filePaths, !filePaths.isEmpty {
-                    _ = try await Git.run(["add", "-A", "--"] + filePaths, in: worktreeRoot, environment: Self.nonInteractiveGitEnv)
+                    let stageable = try await WorkingTree.stageablePaths(
+                        filePaths,
+                        in: worktreeRoot,
+                        environment: Self.nonInteractiveGitEnv
+                    )
+                    let invalid = try await WorkingTree.invalidPathsNotInStagedDiff(
+                        from: filePaths,
+                        stageable: stageable,
+                        in: worktreeRoot,
+                        environment: Self.nonInteractiveGitEnv
+                    )
+                    // Pass invalid pathspecs through so git reports the pathspec failure instead of
+                    // silently succeeding or committing unrelated staged files.
+                    try await WorkingTree.git(
+                        ["add", "-A"],
+                        paths: invalid.isEmpty ? stageable : invalid,
+                        in: worktreeRoot,
+                        environment: Self.nonInteractiveGitEnv
+                    )
                 } else {
                     _ = try await Git.run(["add", "-A"], in: worktreeRoot, environment: Self.nonInteractiveGitEnv)
                 }

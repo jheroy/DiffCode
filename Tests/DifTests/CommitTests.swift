@@ -223,4 +223,133 @@ final class CommitTests: XCTestCase {
         let count = try await output("rev-list", "--count", "HEAD")
         XCTAssertEqual(count, "1")
     }
+
+    func testCommitMergeSucceedsWhenMergeStagesDeletionAndRenameAlongsideUnstagedEdits() async throws {
+        try write("extra.txt", "extra\n")
+        try git("add", "extra.txt")
+        try git("commit", "-q", "-m", "Add extra")
+
+        try git("checkout", "-q", "-b", "feature")
+        try write("src/A.kt", "class A { val from = \"feature\" }\n")
+        try git("add", "src/A.kt")
+        try git("rm", "-q", "src/B.kt")
+        try git("mv", "old.txt", "renamed.txt")
+        try git("commit", "-q", "-m", "Feature changes with deletion and rename")
+
+        try git("checkout", "-q", "main")
+        try write("src/A.kt", "class A { val from = \"main\" }\n")
+        try git("add", "src/A.kt")
+        try git("commit", "-q", "-m", "Main edits A")
+
+        // Merge stops on conflict in src/A.kt while staging `D  src/B.kt` and `R  old.txt -> renamed.txt`.
+        let mergeProcess = Process()
+        mergeProcess.executableURL = URL(fileURLWithPath: Git.executable)
+        mergeProcess.arguments = ["merge", "feature"]
+        mergeProcess.currentDirectoryURL = root
+        mergeProcess.standardOutput = FileHandle.nullDevice
+        mergeProcess.standardError = FileHandle.nullDevice
+        try mergeProcess.run()
+        mergeProcess.waitUntilExit()
+        XCTAssertNotEqual(mergeProcess.terminationStatus, 0)
+
+        // Resolve conflict, stage it, then add an unstaged edit (`MM`) and an unstaged deletion (` D`).
+        try write("src/A.kt", "class A { val from = \"merged\" }\n")
+        try git("add", "src/A.kt")
+        try write("src/A.kt", "class A { val from = \"merged-followup\" }\n")
+        try fm.removeItem(at: root.appendingPathComponent("extra.txt"))
+
+        let now = try await changes()
+        XCTAssertEqual(now["src/B.kt"]?.kind, .deleted)
+        XCTAssertEqual(now["renamed.txt"]?.kind, .renamed)
+        XCTAssertEqual(now["extra.txt"]?.kind, .deleted)
+
+        let result = try await WorkingTree.commitMerge(
+            message: "Merge branch 'feature' into main",
+            adding: Array(now.values),
+            in: root
+        )
+        XCTAssertFalse(result.isRoot)
+        let parents = try await output("rev-list", "--parents", "-n", "1", "HEAD").split(separator: " ")
+        XCTAssertEqual(parents.count, 3, "Merge commit must have 2 parents")
+
+        let after = try await changes()
+        XCTAssertTrue(after.isEmpty, "Working tree should be clean after commitMerge: \(after.keys)")
+
+        let tree = Set((try await output("ls-tree", "-r", "--name-only", "HEAD")).split(separator: "\n").map(String.init))
+        XCTAssertFalse(tree.contains("src/B.kt"))
+        XCTAssertFalse(tree.contains("old.txt"))
+        XCTAssertFalse(tree.contains("extra.txt"))
+        XCTAssertTrue(tree.contains("renamed.txt"))
+        let mergedA = try await output("show", "HEAD:src/A.kt")
+        XCTAssertEqual(mergedA, "class A { val from = \"merged-followup\" }")
+    }
+
+    func testStageablePathsFiltersStagedDeletionsAndKeepsIndexedAndOnDiskPaths() async throws {
+        try git("rm", "-q", "src/B.kt")                                     // D  (absent from disk and index)
+        try fm.removeItem(at: root.appendingPathComponent("old.txt"))       //  D (absent from disk, still in index)
+        try write("src/A.kt", "class A { val x = 2 }\n")                    //  M (on disk)
+        try fm.createSymbolicLink(atPath: root.appendingPathComponent("broken-link").path,
+                                  withDestinationPath: "does-not-exist")    // broken symlink (lstat exists on disk)
+
+        let filtered = try await WorkingTree.stageablePaths(
+            ["src/B.kt", "old.txt", "src/A.kt", "broken-link", "old.txt", "never-existed.txt"],
+            in: root
+        )
+        XCTAssertEqual(filtered, ["old.txt", "src/A.kt", "broken-link"])
+    }
+
+    func testStageablePathsSupportsNonCanonicalRelativePathsAndDeletedDirectories() async throws {
+        try fm.removeItem(at: root.appendingPathComponent("src"))           // entire tracked dir deleted on disk
+
+        let filtered = try await WorkingTree.stageablePaths(
+            ["./src/A.kt", "src//B.kt", "src", "src/", "typo.swift"],
+            in: root
+        )
+        XCTAssertEqual(filtered, ["./src/A.kt", "src//B.kt", "src", "src/"])
+    }
+
+    func testStageablePathsPropagatesIndexFailuresInsteadOfDroppingDeletions() async throws {
+        try fm.removeItem(at: root.appendingPathComponent("old.txt"))
+        let corruptIndex = root.appendingPathComponent(".git/corrupt-index")
+        try Data("not-a-valid-git-index".utf8).write(to: corruptIndex)
+        defer { try? fm.removeItem(at: corruptIndex) }
+
+        do {
+            _ = try await WorkingTree.stageablePaths(
+                ["old.txt"],
+                in: root,
+                environment: ["GIT_INDEX_FILE": corruptIndex.path]
+            )
+            XCTFail("Expected corrupt index to throw instead of silently returning []")
+        } catch {
+            // Expected: real git/index error must propagate.
+        }
+    }
+
+    func testInvalidPathsNotInStagedDiffAllowsStagedDeletesAndFlagsTypos() async throws {
+        try git("rm", "-q", "src/B.kt")
+        try git("mv", "old.txt", "renamed.txt")
+
+        let requested = ["src/B.kt", "old.txt", "renamed.txt", "typo.swift"]
+        let stageable = try await WorkingTree.stageablePaths(requested, in: root)
+        XCTAssertEqual(stageable, ["renamed.txt"])
+
+        let invalid = try await WorkingTree.invalidPathsNotInStagedDiff(
+            from: requested,
+            stageable: stageable,
+            in: root
+        )
+        XCTAssertEqual(invalid, ["typo.swift"])
+
+        // When only already-staged deletions/renames are requested, none should be flagged invalid.
+        let stagedOnly = ["./src/B.kt", "old.txt"]
+        let stageable2 = try await WorkingTree.stageablePaths(stagedOnly, in: root)
+        XCTAssertTrue(stageable2.isEmpty)
+        let invalid2 = try await WorkingTree.invalidPathsNotInStagedDiff(
+            from: stagedOnly,
+            stageable: stageable2,
+            in: root
+        )
+        XCTAssertTrue(invalid2.isEmpty)
+    }
 }
