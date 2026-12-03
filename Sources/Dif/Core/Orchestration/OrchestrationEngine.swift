@@ -420,7 +420,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
         id threadID: UUID,
         willAutoResume: Bool = false
     ) async -> AgentThreadRecord? {
-        guard activeRuns[threadID] == nil, activeSessions[threadID] == nil else {
+        guard activeRuns[threadID] == nil, activeSessions[threadID] == nil, activeExternalRuns[threadID] == nil else {
             return nil
         }
         let note = willAutoResume
@@ -1820,7 +1820,10 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             guard let initial = await threadStore.thread(id: threadID) else {
                 throw OrchestrationError.threadNotFound(threadID)
             }
-            if activeRuns[threadID] == nil && activeSessions[threadID] == nil && Self.needsOrphanedRunRecovery(initial) {
+            if activeRuns[threadID] == nil
+                && activeSessions[threadID] == nil
+                && activeExternalRuns[threadID] == nil
+                && Self.needsOrphanedRunRecovery(initial) {
                 _ = await recoverOrphanedThreadIfNeeded(id: threadID)
             }
             let current = await threadStore.thread(id: threadID) ?? initial
@@ -1828,7 +1831,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
                 return .outcome(.notFound)
             }
 
-            let isBusy = activeRuns[threadID] != nil || current.isRunning
+            let isBusy = activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil || current.isRunning
             if isBusy {
                 if let session = activeSessions[threadID] {
                     if await session.isAlive {
@@ -2017,12 +2020,15 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
             guard let initial = await threadStore.thread(id: threadID) else {
                 throw OrchestrationError.threadNotFound(threadID)
             }
-            if activeRuns[threadID] == nil && activeSessions[threadID] == nil && Self.needsOrphanedRunRecovery(initial) {
+            if activeRuns[threadID] == nil
+                && activeSessions[threadID] == nil
+                && activeExternalRuns[threadID] == nil
+                && Self.needsOrphanedRunRecovery(initial) {
                 _ = await recoverOrphanedThreadIfNeeded(id: threadID)
             }
 
             let currentSnapshot = await threadStore.thread(id: threadID) ?? initial
-            let isBusy = activeRuns[threadID] != nil || currentSnapshot.isRunning
+            let isBusy = activeRuns[threadID] != nil || activeExternalRuns[threadID] != nil || currentSnapshot.isRunning
 
             if isBusy {
                 switch mode {
@@ -2065,7 +2071,7 @@ actor OrchestrationEngine: OrchestrationServiceProtocol {
 
                 case .restartActive:
                     _ = try await handleInterruptRunUnlocked(threadID: threadID, clearQueue: false)
-                    guard activeRuns[threadID] == nil else {
+                    guard activeRuns[threadID] == nil, activeExternalRuns[threadID] == nil else {
                         throw OrchestrationError.threadBusy(threadID)
                     }
                 }

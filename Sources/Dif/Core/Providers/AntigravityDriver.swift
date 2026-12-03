@@ -4448,6 +4448,10 @@ struct AntigravityToolCallTracker: Sendable {
         return completions
     }
 
+    mutating func markClosed(id: String) {
+        removeOpenTool(id: id)
+    }
+
     private mutating func removeOpenTool(id: String) {
         guard openByID.removeValue(forKey: id) != nil else { return }
         orderedIDs.removeAll { $0 == id }
@@ -4605,6 +4609,8 @@ final class AntigravitySession: T3ProviderSession, @unchecked Sendable {
             await stateActor.isAlive
         }
     }
+
+    var handlesReadOnlyDenialRecoveryInternally: Bool { true }
 
     func close() async {
         await stateActor.close()
@@ -5607,12 +5613,16 @@ private actor AntigravitySessionActor {
 
         switch runtimeMode {
         case .disabled:
+            if let reqID = toolCall?["toolCallId"]?.stringValue, !reqID.isEmpty {
+                toolCallTracker.markClosed(id: reqID)
+            }
             return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
         case .readOnly:
             let decision = ACPTransport.evaluateReadOnlyPermission(params: paramsObj, repoRoot: cwd)
             if case .deny(let summary, let reason) = decision {
                 readOnlyAttemptTracker.recordDenial(summary: summary, reason: reason)
                 let reqID = toolCall?["toolCallId"]?.stringValue ?? "ro-denied-\(UUID().uuidString)"
+                toolCallTracker.markClosed(id: reqID)
                 let title = toolCall?["title"]?.stringValue ?? summary
                 let detail = toolCall?["rawInput"]?.compactText(maxChars: 800)
                 activeDeltaHandler?(.toolCallUpdated(
@@ -5668,10 +5678,13 @@ private actor AntigravitySessionActor {
             case .allowAlways:
                 return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["allow_always", "allow_once"], allow: true)
             case .denyOnce:
+                toolCallTracker.markClosed(id: reqID)
                 return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_once", "reject_always"], allow: false)
             case .denyAlways:
+                toolCallTracker.markClosed(id: reqID)
                 return ACPSharedHelpers.selectPermissionOutcome(options: options, preferredKinds: ["reject_always", "reject_once"], allow: false)
             case .cancel:
+                toolCallTracker.markClosed(id: reqID)
                 return .object(["outcome": .object(["outcome": .string("cancelled")])])
             }
         }

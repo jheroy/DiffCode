@@ -1034,6 +1034,307 @@ final class AICodeReviewerTests: XCTestCase {
         XCTAssertEqual(payload.revisionSummary, String(secondSHA.prefix(7)))
         XCTAssertTrue(payload.files[0].body.contains("let w = 3"))
     }
+
+    @MainActor
+    func testSettingsAIReviewRuntimeModeDefaultsAndPersistence() throws {
+        let suiteName = "DifTests.ReviewRuntimeMode.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = Settings(defaults: defaults)
+        XCTAssertEqual(settings.aiReviewRuntimeMode, .readOnly)
+
+        settings.aiReviewRuntimeMode = .approvalRequired
+        settings.save()
+
+        let reloaded = Settings(defaults: defaults)
+        XCTAssertEqual(reloaded.aiReviewRuntimeMode, .approvalRequired)
+
+        reloaded.aiReviewRuntimeMode = .fullAccess
+        reloaded.save()
+
+        let reloadedFull = Settings(defaults: defaults)
+        XCTAssertEqual(reloadedFull.aiReviewRuntimeMode, .fullAccess)
+    }
+
+    func testProviderRegistryOneShotForwardsSubagentDeltasRuntimeRequestsAndRecoverySemantics() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("dif-review-stream-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. Subagent & SwarmBoard forwarding + interactive permission resolution on Turn #1
+        let interactiveSession = SpyReviewStreamSession(provider: .codex, handlesRecoveryInternally: false)
+        interactiveSession.behavior = .subagentAndPermission
+        let interactiveDriver = SpyReviewStreamDriver(kind: .codex, session: interactiveSession)
+        let registry = ProviderRegistry(drivers: [.codex: interactiveDriver])
+
+        let store = ThreadStore(directoryURL: tempDir.appendingPathComponent("threads", isDirectory: true))
+        let checkpoints = CheckpointService(storageRootURL: tempDir.appendingPathComponent("checkpoints", isDirectory: true))
+        let engine = OrchestrationEngine(
+            threadStore: store,
+            checkpointService: checkpoints,
+            driverLookup: { _ in nil }
+        )
+
+        let turn = try await engine.beginExternalManagedTurn(
+            title: "Review: Interactive",
+            origin: .review,
+            projectID: UUID(),
+            repoRootPath: tempDir.path,
+            worktreePath: tempDir.path,
+            branch: "main",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            runtimeMode: .approvalRequired,
+            userMessage: "Review changes"
+        )
+
+        let resolverTask = Task {
+            let deadline = Date().addingTimeInterval(3.0)
+            while Date() < deadline {
+                if let current = await engine.thread(id: turn.record.id),
+                   let items = current.turns.last?.items,
+                   let pendingID = items.compactMap({ item -> String? in
+                       if case let .runtimeRequest(requestID, _, _, _, resolution) = item.kind, resolution == nil {
+                           return requestID
+                       }
+                       return nil
+                   }).first {
+                    _ = try? await engine.execute(.resolveRuntimeRequest(
+                        threadID: turn.record.id,
+                        requestID: pendingID,
+                        resolution: RuntimeRequestResolution(decision: .allowOnce)
+                    ))
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+
+        let result = try await registry.generateTextWithStream(
+            prompt: "Review this",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            cwd: tempDir,
+            runtimeMode: .approvalRequired,
+            timeoutSeconds: 10,
+            onDelta: { delta in
+                Task {
+                    await engine.applyExternalStreamDelta(delta, threadID: turn.record.id, turnID: turn.turnID)
+                }
+            },
+            onRuntimeRequest: { delta, session in
+                switch delta {
+                case .permissionRequested(let id, _, _, _, _, _):
+                    let resolution = await engine.awaitRuntimeRequestResolution(threadID: turn.record.id, requestID: id)
+                    try? await session.respondToPermission(requestID: id, decision: resolution.decision)
+                case .userInputRequested(let id, _, _):
+                    let resolution = await engine.awaitRuntimeRequestResolution(threadID: turn.record.id, requestID: id)
+                    try? await session.respondToUserInput(requestID: id, answers: resolution.answers)
+                default:
+                    break
+                }
+            }
+        )
+        await resolverTask.value
+        XCTAssertEqual(result.text, "# Review Complete")
+        XCTAssertEqual(interactiveSession.permissionDecisions, [.allowOnce])
+
+        // Wait briefly for async delta tasks to settle before finishing external turn
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        await engine.finishExternalManagedTurn(
+            threadID: turn.record.id,
+            turnID: turn.turnID,
+            status: .completed,
+            finalMarkdown: result.text
+        )
+        let savedThread = await engine.thread(id: turn.record.id)
+        XCTAssertEqual(savedThread?.subagentEntries.count, 1)
+        XCTAssertEqual(savedThread?.subagentEntries.first?.status, AgentSubagentStatus.completed)
+        XCTAssertEqual(savedThread?.swarmBoardState?.title, "Review Swarm")
+
+        // 2. Outer recovery emits onDelta(.statusNote) and ignores pre-denial filler text
+        let preDenialSession = SpyReviewStreamSession(provider: .codex, handlesRecoveryInternally: false)
+        preDenialSession.behavior = .preDenialTextThenRecover
+        let recoveryRegistry = ProviderRegistry(drivers: [.codex: SpyReviewStreamDriver(kind: .codex, session: preDenialSession)])
+
+        final class DeltaRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [ProviderStreamDelta] = []
+            func append(_ d: ProviderStreamDelta) { lock.withLock { items.append(d) } }
+            func snapshot() -> [ProviderStreamDelta] { lock.withLock { items } }
+        }
+        let recorder = DeltaRecorder()
+        let recovered = try await recoveryRegistry.generateTextWithStream(
+            prompt: "Review this",
+            modelSelection: ModelSelection(provider: .codex, modelID: "gpt-5.4"),
+            cwd: tempDir,
+            runtimeMode: .readOnly,
+            timeoutSeconds: 10,
+            onDelta: { recorder.append($0) }
+        )
+        XCTAssertEqual(recovered.text, "# Recovered Final Review")
+        XCTAssertEqual(preDenialSession.promptCount, 2)
+        XCTAssertTrue(recorder.snapshot().contains {
+            if case .statusNote(let note) = $0 { return note.contains("Tool call blocked") }
+            return false
+        })
+
+        // 3. Drivers handling recovery internally do not trigger duplicate outer recovery
+        let internalSession = SpyReviewStreamSession(provider: .agy, handlesRecoveryInternally: true)
+        internalSession.behavior = .preDenialTextAndDeniedOnly
+        let internalRegistry = ProviderRegistry(drivers: [.agy: SpyReviewStreamDriver(kind: .agy, session: internalSession)])
+        do {
+            _ = try await internalRegistry.generateTextWithStream(
+                prompt: "Review this",
+                modelSelection: ModelSelection(provider: .agy, modelID: "gemini-4-hydrogen-high"),
+                cwd: tempDir,
+                runtimeMode: .readOnly,
+                timeoutSeconds: 10
+            )
+            XCTFail("Expected read-only denial error when no post-denial text exists")
+        } catch {
+            XCTAssertEqual(internalSession.promptCount, 1)
+        }
+    }
+}
+
+private final class SpyReviewStreamSession: T3ProviderSession, @unchecked Sendable {
+    enum Behavior {
+        case subagentAndPermission
+        case preDenialTextThenRecover
+        case preDenialTextAndDeniedOnly
+    }
+
+    let provider: T3ProviderKind
+    let sessionID: String = "spy-review-stream-session"
+    let handlesReadOnlyDenialRecoveryInternally: Bool
+    var behavior: Behavior = .subagentAndPermission
+    private let lock = NSLock()
+    private(set) var promptCount: Int = 0
+    private(set) var permissionDecisions: [RuntimeRequestDecision] = []
+    private var permContinuation: CheckedContinuation<RuntimeRequestDecision, Never>?
+
+    init(provider: T3ProviderKind, handlesRecoveryInternally: Bool) {
+        self.provider = provider
+        self.handlesReadOnlyDenialRecoveryInternally = handlesRecoveryInternally
+    }
+
+    var isAlive: Bool {
+        get async { true }
+    }
+
+    func sendPrompt(
+        _ prompt: String,
+        attachments: [ChatAttachment],
+        interactionMode: InteractionMode,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?,
+        onDelta: @Sendable (ProviderStreamDelta) -> Void
+    ) async throws {
+        let count = lock.withLock {
+            promptCount += 1
+            return promptCount
+        }
+        onDelta(.sessionStarted(sessionID: sessionID, metadata: [:]))
+        switch behavior {
+        case .subagentAndPermission:
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "sub-review-1",
+                childSessionID: "child-review-1",
+                title: "Security Audit",
+                status: .running
+            )))
+            onDelta(.swarmBoardUpdated(SwarmBoardState(swarmID: "swarm-review-1", title: "Review Swarm")))
+            let decision = await withCheckedContinuation { cont in
+                lock.withLock { permContinuation = cont }
+                onDelta(.permissionRequested(
+                    id: "perm-1",
+                    title: "Run swift test",
+                    kind: "execute",
+                    detail: "swift test",
+                    rawCommand: "swift test",
+                    targetPaths: []
+                ))
+            }
+            lock.withLock { permissionDecisions.append(decision) }
+            onDelta(.subagentUpdated(SubagentUpdatePayload(
+                subagentID: "sub-review-1",
+                childSessionID: "child-review-1",
+                title: "Security Audit",
+                status: .completed
+            )))
+            onDelta(.messageDelta("# Review Complete"))
+            onDelta(.turnCompleted(stopReason: "end_turn"))
+
+        case .preDenialTextThenRecover:
+            if count == 1 {
+                onDelta(.messageDelta("Let me check..."))
+                onDelta(.toolCallUpdated(
+                    id: "tc-ro-1",
+                    title: "execute",
+                    status: .permissionDenied,
+                    input: nil,
+                    output: "command blocked"
+                ))
+                onDelta(.turnCompleted(stopReason: "cancelled"))
+            } else {
+                onDelta(.messageDelta("# Recovered Final Review"))
+                onDelta(.turnCompleted(stopReason: "end_turn"))
+            }
+
+        case .preDenialTextAndDeniedOnly:
+            onDelta(.messageDelta("Let me check..."))
+            onDelta(.toolCallUpdated(
+                id: "tc-ro-2",
+                title: "execute",
+                status: .permissionDenied,
+                input: nil,
+                output: "command blocked"
+            ))
+            onDelta(.turnCompleted(stopReason: "cancelled"))
+        }
+    }
+
+    func steer(_ prompt: String) async throws {}
+    func interrupt() async throws {}
+    func respondToPermission(requestID: String, decision: RuntimeRequestDecision) async throws {
+        let cont = lock.withLock {
+            let c = permContinuation
+            permContinuation = nil
+            return c
+        }
+        cont?.resume(returning: decision)
+    }
+    func respondToUserInput(requestID: String, answers: [String: [String]]) async throws {}
+    func updateModelSelection(_ selection: ModelSelection) async throws {}
+    func close() async {}
+}
+
+private final class SpyReviewStreamDriver: T3ProviderDriver, @unchecked Sendable {
+    let kind: T3ProviderKind
+    let transportKind: ProviderTransportKind = .acp
+    private let session: SpyReviewStreamSession
+
+    init(kind: T3ProviderKind, session: SpyReviewStreamSession) {
+        self.kind = kind
+        self.session = session
+    }
+
+    func probeHealth(config: ProviderInstanceConfig) async -> ProviderHealthStatus {
+        ProviderHealthStatus(provider: kind, isInstalled: true, isAuthenticated: true, transportKind: transportKind)
+    }
+
+    func listModels(config: ProviderInstanceConfig, cwd: URL?) async throws -> [ProviderModelDescriptor] { [] }
+
+    func startSession(
+        config: ProviderInstanceConfig,
+        cwd: URL,
+        resumeSessionID: String?,
+        runtimeMode: RuntimeMode,
+        modelSelection: ModelSelection?
+    ) async throws -> any T3ProviderSession {
+        session
+    }
 }
 
 private final class SpyStructuredSession: T3ProviderSession, @unchecked Sendable {

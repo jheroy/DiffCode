@@ -2441,6 +2441,9 @@ struct SettingsView: View {
                 store.loadAgentModels(for: provider, forceRefresh: false)
             }
         }
+        .onChange(of: settings.aiReviewRuntimeMode) { _, _ in
+            settings.save()
+        }
         .onChange(of: settings.aiGroupingIncludePatterns) { _, _ in
             settings.save()
         }

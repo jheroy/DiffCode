@@ -2466,10 +2466,13 @@ final class OrchestrationEngineTests: XCTestCase {
         )
         XCTAssertTrue(reviewTurn.record.isRunning)
 
-        // Read-only context threads lock runtimeMode to `.readOnly`.
+        // Review threads allow switching runtimeMode, while grouping threads stay locked to `.readOnly`.
         _ = try await engine.execute(.setRuntimeMode(threadID: reviewTurn.record.id, runtimeMode: .fullAccess))
-        let lockedRecord = await engine.thread(id: reviewTurn.record.id)
-        XCTAssertEqual(lockedRecord?.runtimeMode, .readOnly)
+        let updatedReviewRecord = await engine.thread(id: reviewTurn.record.id)
+        XCTAssertEqual(updatedReviewRecord?.runtimeMode, .fullAccess)
+        _ = try await engine.execute(.setRuntimeMode(threadID: reviewTurn.record.id, runtimeMode: .readOnly))
+        let restoredReviewRecord = await engine.thread(id: reviewTurn.record.id)
+        XCTAssertEqual(restoredReviewRecord?.runtimeMode, .readOnly)
 
         await engine.applyExternalStreamEvent(.sessionStarted("agy-rev-1"), threadID: reviewTurn.record.id, turnID: reviewTurn.turnID)
         await engine.applyExternalStreamEvent(.thinkingDelta("Inspecting diff"), threadID: reviewTurn.record.id, turnID: reviewTurn.turnID)
@@ -2510,6 +2513,9 @@ final class OrchestrationEngineTests: XCTestCase {
             userMessage: "Group working tree",
             groupingMetadata: groupingMeta
         )
+        _ = try await engine.execute(.setRuntimeMode(threadID: groupingTurn.record.id, runtimeMode: .fullAccess))
+        let lockedGroupingRecord = await engine.thread(id: groupingTurn.record.id)
+        XCTAssertEqual(lockedGroupingRecord?.runtimeMode, .readOnly)
         await engine.applyExternalStreamEvent(.sessionStarted("agy-grp-1"), threadID: groupingTurn.record.id, turnID: groupingTurn.turnID)
         await engine.finishExternalManagedTurn(
             threadID: groupingTurn.record.id,

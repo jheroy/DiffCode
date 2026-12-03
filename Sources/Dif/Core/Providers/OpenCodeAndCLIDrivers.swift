@@ -2913,6 +2913,8 @@ final class GenericACPSession: T3ProviderSession, @unchecked Sendable {
         await stateActor.close()
     }
 
+    var handlesReadOnlyDenialRecoveryInternally: Bool { true }
+
     static func buildPromptBlocks(
         prompt: String,
         attachments: [ChatAttachment],

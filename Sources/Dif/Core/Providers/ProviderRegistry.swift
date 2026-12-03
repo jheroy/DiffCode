@@ -1012,37 +1012,41 @@ actor ProviderRegistry {
                                 lastDenial = latest
                             }
                             let trimmed = summary.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let trimmedPostDenial = summary.postDenialText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let hasUsableText = summary.denials.isEmpty ? !trimmed.isEmpty : !trimmedPostDenial.isEmpty
 
-                            // Mirror ACPTransport's soft-denial recovery: when read-only policy rejects a tool call
-                            // and the provider terminates the turn without emitting final text, instruct the same
-                            // session to skip the blocked command and finish generating the response.
-                            if runtimeMode == .readOnly,
-                               trimmed.isEmpty,
+                            // Mirror ACPTransport's soft-denial recovery for drivers that do not recover inside `sendPrompt`:
+                            // when read-only policy rejects a tool call and no text is emitted after the rejection,
+                            // instruct the same session to skip the blocked command and finish generating the response.
+                            if !session.handlesReadOnlyDenialRecoveryInternally,
+                               runtimeMode == .readOnly,
+                               !hasUsableText,
                                !summary.denials.isEmpty,
                                recoveryCount < max(0, maxPermissionDeniedRecoveries),
                                let latest = summary.denials.last {
                                 recoveryCount += 1
-                                onEvent?(.statusNote(
-                                    "Tool call blocked (\(latest.reason)); instructing agent to continue without it (\(recoveryCount)/\(maxPermissionDeniedRecoveries))…"
-                                ))
+                                let note = "Tool call blocked (\(latest.reason)); instructing agent to continue without it (\(recoveryCount)/\(maxPermissionDeniedRecoveries))…"
+                                onEvent?(.statusNote(note))
+                                onDelta?(.statusNote(note))
                                 currentPrompt = ACPTransport.makePermissionDeniedRecoveryPrompt(blocked: summary.denials)
                                 continue
                             }
 
-                            if trimmed.isEmpty {
+                            if !hasUsableText {
                                 if let failure = summary.failure {
                                     throw ProviderDriverError.protocolError(modelSelection.provider, detail: failure)
                                 }
-                                if let denied = lastDenial {
+                                if let denied = summary.denials.last ?? lastDenial {
                                     throw ProviderDriverError.protocolError(
                                         modelSelection.provider,
                                         detail: "Read-only policy rejected tool call (\(denied.summary)): \(denied.reason)"
                                     )
                                 }
                             }
+                            let finalText = summary.denials.isEmpty ? trimmed : (trimmedPostDenial.isEmpty ? trimmed : trimmedPostDenial)
                             let rawSID = session.sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
                             let sid = summary.sessionID ?? (rawSID.isEmpty ? nil : rawSID)
-                            return AgentGenerateResult(text: trimmed, sessionID: sid)
+                            return AgentGenerateResult(text: finalText, sessionID: sid)
                         }
                     }
                     group.addTask {
@@ -1215,6 +1219,8 @@ actor ProviderRegistry {
 private final class OneShotDeltaCollector: @unchecked Sendable {
     private let lock = NSLock()
     private var chunks: [String] = []
+    private var postDenialChunks: [String] = []
+    private var sawDenial = false
     private var failureDetail: String?
     private var sessionID: String?
     private var denials: [(summary: String, reason: String)] = []
@@ -1223,6 +1229,8 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         chunks.removeAll(keepingCapacity: true)
+        postDenialChunks.removeAll(keepingCapacity: true)
+        sawDenial = false
         failureDetail = nil
         denials.removeAll(keepingCapacity: true)
     }
@@ -1238,6 +1246,9 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
             }
         case .messageDelta(let text):
             chunks.append(text)
+            if sawDenial {
+                postDenialChunks.append(text)
+            }
         case .turnFailed(let detail):
             failureDetail = detail
         case .toolCallUpdated(let id, let title, let status, _, let output)
@@ -1249,15 +1260,23 @@ private final class OneShotDeltaCollector: @unchecked Sendable {
                 ? output!.trimmingCharacters(in: .whitespacesAndNewlines)
                 : "command blocked by read-only policy"
             denials.append((summary: summary, reason: reason))
+            sawDenial = true
+            postDenialChunks.removeAll(keepingCapacity: true)
         default:
             break
         }
     }
 
-    func summary() -> (text: String, failure: String?, sessionID: String?, denials: [(summary: String, reason: String)]) {
+    func summary() -> (
+        text: String,
+        postDenialText: String,
+        failure: String?,
+        sessionID: String?,
+        denials: [(summary: String, reason: String)]
+    ) {
         lock.lock()
         defer { lock.unlock() }
-        return (chunks.joined(), failureDetail, sessionID, denials)
+        return (chunks.joined(), postDenialChunks.joined(), failureDetail, sessionID, denials)
     }
 }
 

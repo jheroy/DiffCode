@@ -781,9 +781,12 @@ protocol T3ProviderSession: Sendable {
     func updateModelSelection(_ selection: ModelSelection) async throws
     func close() async
     var isAlive: Bool { get async }
+    var handlesReadOnlyDenialRecoveryInternally: Bool { get }
 }
 
 extension T3ProviderSession {
+    var handlesReadOnlyDenialRecoveryInternally: Bool { false }
+
     func steer(_ prompt: String, attachments: [ChatAttachment]) async throws {
         try await steer(prompt)
     }
