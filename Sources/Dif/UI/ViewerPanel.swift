@@ -2241,6 +2241,10 @@ private struct ViewerBottomStatusBar: View {
                     LSPFooterStatusBadge(info: status) {
                         viewer.retryLSPConnection()
                     }
+                    .layoutPriority(1)
+                    Rectangle()
+                        .fill(Color.difHairline)
+                        .frame(width: 1, height: UI.s(11))
                 }
 
                 Text("Ln \(viewer.vimCursorLine), Col \(viewer.vimCursorColumn)")
@@ -2328,7 +2332,11 @@ private struct LSPFooterStatusBadge: View {
             }
             lines.append(L("Click to restart language server", "点击重试并重启语言服务"))
         case .unavailable:
-            break
+            lines.append(L(
+                "Status: \(info.serverName) is not installed or not found in PATH",
+                "状态：未检测到 \(info.serverName)（未安装或不在 PATH 中）"
+            ))
+            lines.append(L("Click to re-check installation", "点击重新检测是否已安装"))
         }
 
         if case .error = info.phase {
@@ -2349,7 +2357,7 @@ private struct LSPFooterStatusBadge: View {
                         .controlSize(.mini)
                         .scaleEffect(0.6)
                         .frame(width: UI.s(11), height: UI.s(11))
-                    Text(L("Starting \(info.serverName)...", "正在加载 \(info.serverName)..."))
+                    Text(L("LSP: Loading \(info.serverName)...", "LSP: 正在加载 \(info.serverName)..."))
                         .font(.ui(size: 10.5, weight: .medium))
                         .foregroundStyle(Color.difText2)
                         .lineLimit(1)
@@ -2361,7 +2369,7 @@ private struct LSPFooterStatusBadge: View {
                         .controlSize(.mini)
                         .scaleEffect(0.6)
                         .frame(width: UI.s(11), height: UI.s(11))
-                    Text(indexingLabel)
+                    Text(L("LSP: \(indexingLabel)", "LSP: \(indexingLabel)"))
                         .font(.ui(size: 10.5, weight: .medium))
                         .foregroundStyle(Color.difText2)
                         .lineLimit(1)
@@ -2401,7 +2409,27 @@ private struct LSPFooterStatusBadge: View {
                 .buttonStyle(.plain)
                 .onHover { isHoveringRetry = $0 }
             case .unavailable:
-                EmptyView()
+                Button(action: onRetry) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .strokeBorder(Color.difText3.opacity(0.75), lineWidth: 1)
+                            .frame(width: UI.s(6), height: UI.s(6))
+                        Text(L("LSP: \(info.serverName) Not Installed", "LSP: 未安装 \(info.serverName)"))
+                            .font(.ui(size: 10.5, weight: .medium))
+                            .foregroundStyle(isHoveringRetry ? Color.difText2 : Color.difText3)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(isHoveringRetry ? Color.difText.opacity(0.08) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringRetry = $0 }
             }
         }
         .difHelp(helpText)

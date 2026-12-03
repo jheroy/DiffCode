@@ -2331,6 +2331,7 @@ final class LSPIntegrationTests: XCTestCase {
         var observedPhases: [LSPServerPhase] = []
         let req = DiffRequest(root: repo, path: "main.go", oldPath: nil, kind: nil, source: .file)
         viewer.open(req)
+        XCTAssertEqual(viewer.lspStatus?.phase, .starting, "Opening a Go file must immediately seed .starting status")
 
         let reachedReady = await waitUntil {
             if let phase = viewer.lspStatus?.phase, observedPhases.last != phase {
@@ -2415,16 +2416,16 @@ final class LSPIntegrationTests: XCTestCase {
     }
 
     @MainActor
-    func testViewerUnavailableLSPKeepsFooterHiddenAndClearsLSPDocument() async throws {
+    func testViewerUnavailableLSPShowsFooterNoticeAndClearsLSPDocument() async throws {
         let originalEdition = AppEnvironment.edition
         AppEnvironment.edition = .direct
         defer { AppEnvironment.edition = originalEdition }
 
         let dir = try makeTempDir(prefix: "dif-viewer-unavailable")
         let repo = dir.appendingPathComponent("repo", isDirectory: true)
-        let goFile = repo.appendingPathComponent("main.go")
-        try writeFile(repo.appendingPathComponent("go.mod"), contents: "module example.com/repo\ngo 1.22\n")
-        try writeFile(goFile, contents: "package main\nfunc main() {}\n")
+        let rustFile = repo.appendingPathComponent("main.rs")
+        try writeFile(repo.appendingPathComponent("Cargo.toml"), contents: "[package]\nname = \"repo\"\n")
+        try writeFile(rustFile, contents: "fn main() {}\n")
 
         let manager = LSPManager(isEnabled: true, serverResolver: { _ in nil })
         defer { Task { await manager.shutdownAll() } }
@@ -2433,8 +2434,9 @@ final class LSPIntegrationTests: XCTestCase {
         viewer.settings = Settings.shared
         viewer.lspManager = manager
 
-        let req = DiffRequest(root: repo, path: "main.go", oldPath: nil, kind: nil, source: .file)
+        let req = DiffRequest(root: repo, path: "main.rs", oldPath: nil, kind: nil, source: .file)
         viewer.open(req)
+        XCTAssertEqual(viewer.lspStatus?.phase, .starting, "Opening an LSP-supported file must immediately show loading state")
 
         let settled = await waitUntil {
             viewer.document != nil
@@ -2444,7 +2446,8 @@ final class LSPIntegrationTests: XCTestCase {
         }
         XCTAssertTrue(settled, "Expected .unavailable status when binary is missing, got \(String(describing: viewer.lspStatus))")
         XCTAssertEqual(viewer.lspStatus?.phase, .unavailable)
-        XCTAssertFalse(viewer.shouldShowLSPStatusInFooter)
+        XCTAssertEqual(viewer.lspStatus?.serverName, "rust-analyzer")
+        XCTAssertTrue(viewer.shouldShowLSPStatusInFooter, "Uninstalled LSP-supported files should still show status in footer")
         XCTAssertNil(viewer.lspDocument, "Unavailable server must not leave misleading lspDocument")
     }
 

@@ -4866,6 +4866,31 @@ enum TimelineScrollPhysics {
     nonisolated static let almaFollowOmega: CGFloat = (2.0 * .pi) / almaFollowDuration
     nonisolated static let almaFollowZeta: CGFloat = 1.0
 
+    /// Fixed wall-clock duration for long-distance scroll-to-bottom transitions (e.g. sending while scrolled up).
+    /// Because total duration stays fixed regardless of content length, middle travel speed scales naturally with distance.
+    nonisolated static let fixedLongScrollDuration: CFTimeInterval = 0.42
+    nonisolated static let minShortScrollDuration: CFTimeInterval = 0.24
+    nonisolated static let shortScrollDistanceKnee: CGFloat = 180.0
+
+    nonisolated static func easedScrollDuration(forDistance distance: CGFloat) -> CFTimeInterval {
+        let d = abs(distance)
+        guard d.isFinite, d > 0.5 else { return minShortScrollDuration }
+        if d >= shortScrollDistanceKnee {
+            return fixedLongScrollDuration
+        }
+        let ratio = Double(d / shortScrollDistanceKnee)
+        return minShortScrollDuration + (fixedLongScrollDuration - minShortScrollDuration) * ratio
+    }
+
+    /// Asymmetric ease-in / gentle ease-out curve (`E(0)=0, E'(0)=0, E(1)=1, E'(1)=0`).
+    /// Accelerates smoothly from rest, cruises fastest in the middle proportionally to total distance,
+    /// and decelerates softly over the final stretch with zero overshoot.
+    nonisolated static func asymmetricEaseInOut(_ progress: CGFloat) -> CGFloat {
+        let u = min(1.0, max(0.0, progress))
+        let s = 1.0 - pow(1.0 - u, 1.35)
+        return s * s * s * (10.0 - 15.0 * s + 6.0 * s * s)
+    }
+
     nonisolated static func step(
         position: CGFloat,
         velocity: CGFloat,
@@ -4970,6 +4995,10 @@ private final class TimelineDampedScroller {
     private var lastObservedDocumentHeight: CGFloat?
     private var wasContentFullBeforeResize = false
     private var isProgrammaticScrollAdjustment = false
+    private var isEasedScrollActive = false
+    private var easedStartY: CGFloat = 0
+    private var easedStartTime: CFTimeInterval = 0
+    private var easedDuration: CFTimeInterval = TimelineScrollPhysics.fixedLongScrollDuration
     private var pinnedFooterMaskLayer: CAGradientLayer?
     private var pinnedFooterMaskActive = false
     private var pinnedFooterMaskGroupEligible = false
@@ -5682,6 +5711,13 @@ private final class TimelineDampedScroller {
             onContentFilledViewportChanged?(isContentFull)
         }
 
+        // While a fixed-duration eased scroll-to-bottom is actively flying down the thread,
+        // let its wall-clock interpolator track the live document bottom instead of snapping abruptly mid-flight.
+        if isEasedScrollActive {
+            emitScrollMetricsIfPossible()
+            return
+        }
+
         let isSynchronousFollowActive = now < synchronousFollowDeadline
         let action = AgentTimelineScrollView.resolveDocumentResizeScrollAction(
             isUserDetachedFromBottom: isUserDetachedFromBottom,
@@ -6020,6 +6056,9 @@ private final class TimelineDampedScroller {
         timer = nil
         velocity = 0
         lastAppliedY = nil
+        isEasedScrollActive = false
+        easedStartY = 0
+        easedStartTime = 0
         onSettled = nil
     }
 
@@ -6153,6 +6192,68 @@ private final class TimelineDampedScroller {
         }
     }
 
+    /// Scrolls to the live document bottom over a fixed wall-clock duration with asymmetric ease-in / gentle ease-out,
+    /// so middle travel speed scales naturally with content distance and never drags into a long linear crawl.
+    @discardableResult
+    func scrollToBottomEased(
+        duration: CFTimeInterval? = nil,
+        onSettled: (@MainActor () -> Void)? = nil
+    ) -> CFTimeInterval? {
+        guard !isPaused, !isUserDetachedFromBottom, !isDraggingScrollerKnob else { return nil }
+        if !hasRecentUserScrollInput && !isUserLiveScrolling {
+            hideManualScroller()
+        }
+        guard let scrollView,
+              !scrollView.isHiddenOrHasHiddenAncestor,
+              scrollView.window != nil,
+              let docView = scrollView.documentView else {
+            return nil
+        }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            snapToBottom()
+            onSettled?()
+            return 0
+        }
+        let clipView = scrollView.contentView
+        let startY = clipView.bounds.origin.y
+        let targetY = bottomOriginY(for: scrollView, documentView: docView)
+        let resolvedDuration = duration ?? TimelineScrollPhysics.easedScrollDuration(forDistance: abs(targetY - startY))
+        if abs(targetY - startY) <= 0.5 {
+            stop()
+            onSettled?()
+            return 0
+        }
+        stop()
+        if !isUserLiveScrolling && !isDraggingScrollerKnob {
+            lastUserScrollInputAt = 0
+        }
+        isEasedScrollActive = true
+        easedStartY = startY
+        easedStartTime = CACurrentMediaTime()
+        easedDuration = max(0.12, resolvedDuration)
+        self.onSettled = onSettled
+        lastTickTime = easedStartTime
+        lastAppliedY = startY
+        startDisplayTimer(for: scrollView)
+        return easedDuration
+    }
+
+    private func startDisplayTimer(for scrollView: NSScrollView) {
+        guard timer == nil else { return }
+        let screenFPS = scrollView.window?.screen?.maximumFramesPerSecond
+            ?? NSScreen.main?.maximumFramesPerSecond
+            ?? 60
+        let clampedFPS = min(max(screenFPS, 30), 120)
+        let interval = 1.0 / Double(clampedFPS)
+        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.tick()
+            }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
     /// Starts or continuously updates a critically damped spring chasing the live document bottom.
     func chaseBottom(omega: CGFloat = TimelineScrollPhysics.almaFollowOmega, onSettled: (@MainActor () -> Void)? = nil) -> Bool {
         guard !isPaused, !isUserDetachedFromBottom, !isDraggingScrollerKnob else { return false }
@@ -6176,6 +6277,7 @@ private final class TimelineDampedScroller {
               scrollView.documentView != nil else {
             return false
         }
+        isEasedScrollActive = false
         activeOmega = omega
         if let onSettled {
             self.onSettled = onSettled
@@ -6183,18 +6285,7 @@ private final class TimelineDampedScroller {
         if timer == nil {
             lastTickTime = CACurrentMediaTime()
             lastAppliedY = scrollView.contentView.bounds.origin.y
-            let screenFPS = scrollView.window?.screen?.maximumFramesPerSecond
-                ?? NSScreen.main?.maximumFramesPerSecond
-                ?? 60
-            let clampedFPS = min(max(screenFPS, 30), 120)
-            let interval = 1.0 / Double(clampedFPS)
-            let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    self?.tick()
-                }
-            }
-            RunLoop.main.add(t, forMode: .common)
-            timer = t
+            startDisplayTimer(for: scrollView)
         }
         return true
     }
@@ -6234,6 +6325,26 @@ private final class TimelineDampedScroller {
 
         let targetY = bottomOriginY(for: scrollView, documentView: docView)
         let now = CACurrentMediaTime()
+
+        if isEasedScrollActive {
+            let progress = CGFloat(min(1.0, max(0.0, (now - easedStartTime) / max(0.05, easedDuration))))
+            let eased = TimelineScrollPhysics.asymmetricEaseInOut(progress)
+            let nextY = progress >= 0.999 ? targetY : (easedStartY + (targetY - easedStartY) * eased)
+            performImmediateClipScroll(toY: nextY, in: scrollView, clipView: clipView)
+            syncScrollerVisibility()
+            lastAppliedY = nextY
+            lastTickTime = now
+            if progress >= 0.999 {
+                let settledCallback = onSettled
+                stop()
+                emitScrollMetricsIfPossible()
+                settledCallback?()
+            } else {
+                emitScrollMetricsIfPossible()
+            }
+            return
+        }
+
         let dt = CGFloat(max(0.001, now - lastTickTime))
         lastTickTime = now
 
@@ -8152,6 +8263,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
 
     @State private var scrollChrome = TimelineScrollChromeState()
     @State private var footerPinState = AlmaActiveFooterPinState()
+    @Environment(\.agentMessageFlightCoordinator) private var flightCoordinator
     @State private var scrollToBottomToken = 0
     @State private var clampToBottomToken = 0
     @State private var viewportSize: CGSize = .zero
@@ -8338,7 +8450,7 @@ private struct AgentTimelineScrollBody: View, Equatable {
                             )
                         }
                         .id(thread.id)
-                        .modifier(InitialTimelineScrollAnchorModifier(preferBottom: initialPlacement == .bottom))
+                        .modifier(InitialTimelineScrollAnchorModifier(preferBottom: initialPlacement == .bottom && thread.turns.count > 1))
                         // Native indicator margin: SwiftUI's HostingScrollView re-asserts `scrollerInsets` on layout,
                         // so declare the composer avoidance here instead of only poking AppKit (which gets reset to 0).
                         .contentMargins(.bottom, max(0, bottomOverlayInset), for: .scrollIndicators)
@@ -8650,9 +8762,12 @@ private struct AgentTimelineScrollBody: View, Equatable {
                         scrollChrome.activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         framesCache.lastAutoScrollAt = Date()
                         if dampedScroller.isAttached {
-                            _ = dampedScroller.chaseBottom(omega: TimelineScrollPhysics.almaFollowOmega)
+                            _ = dampedScroller.scrollToBottomEased(onSettled: {
+                                setNearBottom(true)
+                                syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
+                            })
                         } else {
-                            withAnimation(.almaEaseOut(duration: 0.28)) {
+                            withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.36)) {
                                 proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                             }
                         }
@@ -8660,25 +8775,62 @@ private struct AgentTimelineScrollBody: View, Equatable {
                     .onChange(of: sendScrollToken) { _, _ in
                         framesCache.scrollThrottleTask?.cancel()
                         framesCache.scrollThrottleTask = nil
-                        let wasFollowingBottom = scrollChrome.isNearBottom && !dampedScroller.isUserDetachedFromBottom && framesCache.pinnedTurnID == nil
+                        let targetTurnID = thread.turns.last?.id
                         framesCache.pinnedTurnID = nil
                         dampedScroller.setUserDetachedFromBottom(false)
-                        setNearBottom(true)
                         scrollChrome.activeTurnIndex = thread.turns.isEmpty ? nil : thread.turns.count - 1
                         framesCache.lastAutoScrollAt = Date()
-                        // Already following the bottom: glue the viewport synchronously so the new bubble pushes older
-                        // content up in the same frame (no "drop then spring back up" round trip).
-                        if wasFollowingBottom, dampedScroller.beginSynchronousBottomFollow() {
-                            return
-                        }
+
+                        // Hold the bubble flight until we measure whether the timeline already has empty room
+                        // for the new bubble; if not, scroll older content upward first, then launch cleanly.
+                        flightCoordinator?.beginWaitingForSpaceClearance(for: targetTurnID)
+                        let coordinator = flightCoordinator
+
                         Task { @MainActor in
+                            // Wait one layout pass so the newly appended (opacity-0) user bubble commits its
+                            // real height to `documentView` before deciding if upward scrolling is needed.
                             await Task.yield()
                             if dampedScroller.isAttached {
-                                _ = dampedScroller.chaseBottom(omega: TimelineScrollPhysics.almaFollowOmega)
+                                if let scrollView = dampedScroller.attachedScrollView {
+                                    scrollView.layoutSubtreeIfNeeded()
+                                    scrollView.documentView?.layoutSubtreeIfNeeded()
+                                }
+                                let neededDistance = dampedScroller.distanceFromBottom ?? 0
+                                if neededDistance <= 2.0 {
+                                    // Enough open space already exists on screen: launch directly to the settled target rect.
+                                    setNearBottom(true)
+                                    syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
+                                    coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
+                                } else {
+                                    // Not enough room (either full-screen or scrolled up): scroll older content up first
+                                    // over a fixed-duration asymmetric ease-in-out curve, then compute target & fly bubble.
+                                    let duration = TimelineScrollPhysics.easedScrollDuration(forDistance: neededDistance)
+                                    if let started = dampedScroller.scrollToBottomEased(
+                                        duration: duration,
+                                        onSettled: {
+                                            setNearBottom(true)
+                                            syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
+                                            coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
+                                        }
+                                    ) {
+                                        if started <= 0.01 {
+                                            setNearBottom(true)
+                                            syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
+                                            coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
+                                        }
+                                    } else {
+                                        setNearBottom(true)
+                                        syncActiveFooterPinning(for: framesCache.latestThread ?? thread)
+                                        coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
+                                    }
+                                }
                             } else {
-                                withAnimation(.almaEaseOut(duration: 0.28)) {
+                                setNearBottom(true)
+                                withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.34)) {
                                     proxy.scrollTo("workspace-timeline-bottom", anchor: .bottom)
                                 }
+                                try? await Task.sleep(for: .milliseconds(350))
+                                coordinator?.notifySpaceReadyAndLaunch(for: targetTurnID)
                             }
                         }
                     }
@@ -11191,8 +11343,8 @@ struct AgentComposerPanel: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .glassRecessed(cornerRadius: 10)
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
-                        sendFlightCoordinator?.updateComposerEditorRect(rect)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+                        sendFlightCoordinator?.updateComposerEditorGlobalRect(rect)
                     }
                     .popover(item: $editingCitation, arrowEdge: .top) { citation in
                         AlmaComposerCitationCommentSheet(
@@ -13192,8 +13344,8 @@ struct AgentSideChatDrawer: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .glassRecessed(cornerRadius: 10)
-            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(AgentMessageFlightSpace.name)) } action: { rect in
-                sideFlightCoordinator.updateComposerEditorRect(rect)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
+                sideFlightCoordinator.updateComposerEditorGlobalRect(rect)
             }
 
             if isRunning {

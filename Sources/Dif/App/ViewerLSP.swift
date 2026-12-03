@@ -69,13 +69,7 @@ extension ViewerModel {
 
     /// Whether the footer bar should display an LSP status badge for the current document.
     var shouldShowLSPStatusInFooter: Bool {
-        guard AppEnvironment.hasLSP,
-              isCurrentDocumentLSPEnabled,
-              let status = lspStatus,
-              status.phase != .unavailable else {
-            return false
-        }
-        return true
+        AppEnvironment.hasLSP && isCurrentDocumentLSPEnabled && lspStatus != nil
     }
 
     private static func isRegularFileOnDisk(_ url: URL) -> Bool {
@@ -149,6 +143,30 @@ extension ViewerModel {
         lspExpectedKey = nextKey
     }
 
+    private func seedInitialLSPStatusIfNeeded(
+        forFileURL fileURL: URL,
+        language: LanguageSpec,
+        repoRoot: URL?
+    ) {
+        guard lspStatus == nil else { return }
+        let canonicalFile = LSPURI.canonicalFileURL(fileURL)
+        let canonicalRepo = repoRoot.map { LSPURI.canonicalFileURL($0) }
+        guard let descriptor = LSPServerRegistry.descriptor(for: language)
+            ?? LSPServerRegistry.descriptor(forLanguageID: LSPServerRegistry.languageID(for: canonicalFile, language: language)) else {
+            return
+        }
+        let workspace = LSPWorkspaceResolver.resolve(fileURL: canonicalFile, descriptor: descriptor, repoRoot: canonicalRepo)
+        let placeholder = LSPStatusInfo(
+            serverID: descriptor.id,
+            serverName: descriptor.candidates.first?.executableName ?? descriptor.id,
+            workspaceRoot: workspace.rootURL,
+            executablePath: nil,
+            phase: .starting,
+            detail: nil
+        )
+        applyIncomingLSPStatus(placeholder)
+    }
+
     func cancelLSPPrewarmAndClearStatus() {
         lspPrewarmTask?.cancel()
         lspPrewarmTask = nil
@@ -179,6 +197,7 @@ extension ViewerModel {
 
         startLSPStatusSubscriptionIfNeeded()
         updateExpectedLSPKey(expectedKey)
+        seedInitialLSPStatusIfNeeded(forFileURL: fileURL, language: resolvedLang, repoRoot: repoRoot)
 
         if let target = lspPrewarmTarget,
            lspPrewarmTask != nil,
@@ -397,6 +416,7 @@ extension ViewerModel {
         let expectedKey = Self.expectedLSPKey(forFileURL: fileURL, language: doc.language, repoRoot: repoRoot)
         startLSPStatusSubscriptionIfNeeded()
         updateExpectedLSPKey(expectedKey)
+        seedInitialLSPStatusIfNeeded(forFileURL: fileURL, language: doc.language, repoRoot: repoRoot)
 
         guard isCurrentDocumentLSPSyncEnabled else {
             closeLSPDocument()
@@ -526,6 +546,20 @@ extension ViewerModel {
         let repoRoot = request.lspRepoRoot.map { LSPURI.canonicalFileURL($0) }
         let expectedKey = Self.expectedLSPKey(forFileURL: fileURL, language: doc.language, repoRoot: repoRoot)
         updateExpectedLSPKey(expectedKey)
+        if let existing = lspStatus,
+           existing.serverID == expectedKey?.serverID,
+           LSPURI.canonicalFileURL(existing.workspaceRoot).path == expectedKey?.workspaceRootPath {
+            lspStatus = LSPStatusInfo(
+                serverID: existing.serverID,
+                serverName: existing.serverName,
+                workspaceRoot: existing.workspaceRoot,
+                executablePath: existing.executablePath,
+                phase: .starting,
+                detail: nil
+            )
+        } else {
+            seedInitialLSPStatusIfNeeded(forFileURL: fileURL, language: doc.language, repoRoot: repoRoot)
+        }
 
         lspPrewarmTask?.cancel()
         lspPrewarmTask = nil

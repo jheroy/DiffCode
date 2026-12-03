@@ -367,4 +367,103 @@ final class TimelineSmoothScrollTests: XCTestCase {
             .chaseBottomCriticallyDamped
         )
     }
+
+    func testFixedDurationAsymmetricEaseInOutCurveAndSpeedScaling() {
+        // Duration stays strictly fixed for any long scroll distance (so middle speed scales with distance).
+        let d500 = TimelineScrollPhysics.easedScrollDuration(forDistance: 500)
+        let d5000 = TimelineScrollPhysics.easedScrollDuration(forDistance: 5_000)
+        let d30000 = TimelineScrollPhysics.easedScrollDuration(forDistance: 30_000)
+        XCTAssertEqual(d500, TimelineScrollPhysics.fixedLongScrollDuration, accuracy: 0.0001)
+        XCTAssertEqual(d5000, TimelineScrollPhysics.fixedLongScrollDuration, accuracy: 0.0001)
+        XCTAssertEqual(d30000, TimelineScrollPhysics.fixedLongScrollDuration, accuracy: 0.0001)
+
+        // Short jumps (< 180pt) smoothly trim duration down to minShortScrollDuration.
+        let dShort = TimelineScrollPhysics.easedScrollDuration(forDistance: 40)
+        XCTAssertGreaterThanOrEqual(dShort, TimelineScrollPhysics.minShortScrollDuration)
+        XCTAssertLessThan(dShort, TimelineScrollPhysics.fixedLongScrollDuration)
+
+        // Curve boundaries, strict monotonicity, zero overshoot, and faster middle than start/end.
+        XCTAssertEqual(TimelineScrollPhysics.asymmetricEaseInOut(0), 0, accuracy: 0.0001)
+        XCTAssertEqual(TimelineScrollPhysics.asymmetricEaseInOut(1), 1, accuracy: 0.0001)
+        var prev: CGFloat = 0
+        for step in 1...100 {
+            let u = CGFloat(step) / 100.0
+            let val = TimelineScrollPhysics.asymmetricEaseInOut(u)
+            XCTAssertGreaterThanOrEqual(val, prev - 0.00001)
+            XCTAssertLessThanOrEqual(val, 1.00001)
+            prev = val
+        }
+        let startSlope = TimelineScrollPhysics.asymmetricEaseInOut(0.05) - TimelineScrollPhysics.asymmetricEaseInOut(0.0)
+        let midSlope = TimelineScrollPhysics.asymmetricEaseInOut(0.38) - TimelineScrollPhysics.asymmetricEaseInOut(0.33)
+        let endSlope = TimelineScrollPhysics.asymmetricEaseInOut(1.0) - TimelineScrollPhysics.asymmetricEaseInOut(0.95)
+        XCTAssertGreaterThan(midSlope, startSlope * 3.0)
+        XCTAssertGreaterThan(midSlope, endSlope * 3.0)
+    }
+
+    func testActiveToolPanelAndFoldedActivityGroupShareStableTransitionID() {
+        let tool1ID = UUID()
+        let tool2ID = UUID()
+        let activeItems: [AgentTurnItem] = [
+            AgentTurnItem(id: tool1ID, kind: .toolCall(id: "c1", title: "read A", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+            AgentTurnItem(id: tool2ID, kind: .toolCall(id: "c2", title: "read B", kind: "read", input: nil, output: "ok", status: .outputAvailable, segmentKey: nil, durationMs: nil)),
+        ]
+        let preReplySegments = AlmaTimelineSegment.group(activeItems, isTurnActive: true, hasAssistantMarkdownFallback: false)
+        let preReplyBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(from: preReplySegments)
+        XCTAssertEqual(preReplyBlocks.count, 1)
+
+        var withReplyItems = activeItems
+        withReplyItems.append(AgentTurnItem(kind: .markdown(text: "Hello")))
+        let foldedSegments = AlmaTimelineSegment.group(withReplyItems, isTurnActive: true, hasAssistantMarkdownFallback: false)
+        let foldedBlocks = AlmaTimelineSegment.coalesceVisibleBlocks(from: foldedSegments)
+        XCTAssertEqual(foldedBlocks.count, 2)
+
+        // Same leading item -> identical stableTransitionID so SwiftUI collapses height smoothly in place.
+        XCTAssertEqual(preReplyBlocks[0].stableTransitionID, foldedBlocks[0].stableTransitionID)
+    }
+
+    @MainActor
+    func testMessageFlightGlobalCoordinateAndLongScrollParallelSync() throws {
+        let coordinator = AgentMessageFlightCoordinator()
+        coordinator.updateOverlayGlobalOrigin(CGPoint(x: 100, y: 200))
+        coordinator.updateComposerEditorGlobalRect(CGRect(x: 124, y: 820, width: 520, height: 42))
+
+        coordinator.beginOutgoingFlight(text: "测试精准坐标", attachments: [], maxBubbleWidth: 480)
+        let flight = try XCTUnwrap(coordinator.activeFlight)
+        XCTAssertEqual(flight.sourceRect, CGRect(x: 24, y: 620, width: 520, height: 42))
+
+        let turnID = UUID()
+        coordinator.bindOptimisticTurnID(turnID)
+
+        // Offscreen target below composer must NOT set a fake bottom-right targetRect or launch prematurely.
+        coordinator.reportTargetGlobalRect(CGRect(x: 500, y: 950, width: 120, height: 34), for: turnID)
+        XCTAssertNil(coordinator.activeFlight?.targetRect)
+        XCTAssertFalse(coordinator.activeFlight?.isLaunched ?? true)
+
+        // Top-right target (e.g. first message of a new thread) converts cleanly from global to overlay space.
+        coordinator.reportTargetGlobalRect(CGRect(x: 500, y: 240, width: 120, height: 34), for: turnID)
+        XCTAssertEqual(coordinator.activeFlight?.targetRect, CGRect(x: 400, y: 40, width: 120, height: 34))
+        coordinator.finishFlight(id: flight.id, turnID: turnID)
+
+        // Two-stage space-clearance flow: holds flight while scrolling up, records settled target, then releases.
+        coordinator.beginOutgoingFlight(text: "顶部发消息", attachments: [], maxBubbleWidth: 480)
+        let longFlight = try XCTUnwrap(coordinator.activeFlight)
+        let longTurnID = UUID()
+        coordinator.bindOptimisticTurnID(longTurnID)
+        coordinator.beginWaitingForSpaceClearance(for: longTurnID)
+        XCTAssertTrue(coordinator.activeFlight?.isWaitingForSpaceClearance ?? false)
+        coordinator.reportTargetGlobalRect(CGRect(x: 500, y: 740, width: 120, height: 34), for: longTurnID)
+        XCTAssertEqual(coordinator.activeFlight?.targetRect, CGRect(x: 400, y: 540, width: 120, height: 34))
+        XCTAssertFalse(coordinator.activeFlight?.isLaunched ?? true)
+        coordinator.notifySpaceReadyAndLaunch(for: longTurnID)
+        XCTAssertFalse(coordinator.activeFlight?.isWaitingForSpaceClearance ?? true)
+        coordinator.finishFlight(id: longFlight.id, turnID: longTurnID)
+    }
+
+    func testLongUserBubbleCollapsePolicyAtFiveLines() {
+        XCTAssertFalse(AlmaUserBubbleLayoutPolicy.shouldCollapseLongText("短消息一行", maxBubbleWidth: 480))
+        XCTAssertFalse(AlmaUserBubbleLayoutPolicy.shouldCollapseLongText("1\n2\n3\n4\n5", maxBubbleWidth: 480))
+        XCTAssertTrue(AlmaUserBubbleLayoutPolicy.shouldCollapseLongText("1\n2\n3\n4\n5\n6", maxBubbleWidth: 480))
+        let longSingleParagraph = String(repeating: "这是一段非常长的发送文本用于验证自动折行超过五行的折叠规则。", count: 15)
+        XCTAssertTrue(AlmaUserBubbleLayoutPolicy.shouldCollapseLongText(longSingleParagraph, maxBubbleWidth: 480))
+    }
 }
